@@ -1,21 +1,42 @@
 use super::*;
 
 #[test]
-fn options_load_web_host_defaults_off_and_fails_closed_on_invalid_paths() {
+fn options_load_web_host_defaults_on_and_fails_closed_on_invalid_paths() {
     use crate::storage::tests::RedirectFixture;
     let skill = temp_root("fw-options-web-host");
     let daemon = skill.join("daemon");
     fs::create_dir(&daemon).unwrap();
 
-    // Off by default when missing, null, false, or non-bool enabled.
+    let mut isolated = Options::default();
+    assert!(isolated.bridge_userdata.is_none());
+    isolated.bridge_userdata = Some(skill.join("fixture"));
+    isolated.enable_demo_mode();
+    assert!(isolated.bridge_userdata.is_none());
+
+    // On by default without config.json, or when the section or its switch is omitted.
+    assert!(Options::for_daemon_dir(&daemon).unwrap().web_host.enabled);
     for config in [
         json!({}),
+        json!({"daemon_http": {"enabled": true}}),
         json!({"daemon_web_host": null}),
+        json!({"daemon_web_host": {}}),
+        json!({"daemon_web_host": {"apk_path": null}}),
+    ] {
+        fs::write(skill.join(CONFIG_FILE), config.to_string()).unwrap();
+        let opts = Options::for_daemon_dir(&daemon).unwrap();
+        assert!(opts.web_host.enabled, "{config}");
+        assert!(opts.web_host.build_web_host_config().unwrap().unwrap().has_web_ui());
+    }
+
+    // Off when false or malformed.
+    for config in [
+        json!({"daemon_web_host": false}),
         json!({"daemon_web_host": {"enabled": false, "index_html_path": "../bad.html"}}),
         json!({"daemon_web_host": {"enabled": "true", "index_html_path": "../bad.html"}}),
     ] {
         fs::write(skill.join(CONFIG_FILE), config.to_string()).unwrap();
         let opts = Options::for_daemon_dir(&daemon).unwrap();
+        assert_eq!(opts.bridge_userdata, crate::t3_integration::userdata());
         assert_eq!(opts.web_host, WebHostRuntimeConfig::default(), "{config}");
         assert!(!opts.web_host.enabled);
     }
@@ -114,7 +135,7 @@ fn live_daemon_serves_web_host_index_and_healthz_only_when_enabled() {
     let html = "<!doctype html><html><body>Fleet Watch Stage-1</body></html>";
     fs::write(&index_path, html).unwrap();
 
-    // Off by default: GET / returns 404, GET /healthz still responds 200.
+    // Disabled: GET / returns 404, GET /healthz still responds 200.
     let off_opts = Options {
         http: HttpConfig {
             enabled: true,

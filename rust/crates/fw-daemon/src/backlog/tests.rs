@@ -28,6 +28,37 @@ fn events(db: &Ledger) -> i64 {
         .unwrap()
 }
 #[test]
+fn writer_epoch_is_atomic_across_handles_and_reopen() {
+    let root = TempDir::new("backlog-fence");
+    let open = |epoch| Ledger::open_fenced(root.path(), epoch).unwrap();
+    let mut old = open(7);
+    let id = old.upsert(&entry("one")).unwrap();
+    open(7).upsert(&entry("two")).unwrap();
+    assert_eq!(open(9).close("unknown", close()), Err(Error::Missing));
+    open(8).upsert(&entry("three")).unwrap();
+    let stale = Err(Error::StaleFenceEpoch(StaleFenceEpoch {
+        incoming: 7,
+        current: 8,
+    }));
+    assert_eq!(old.close(&id, close()), stale);
+    assert_eq!(events(&old), 3);
+    drop(old);
+    assert_eq!(open(7).close(&id, close()), stale);
+    assert_eq!(open(8).close(&id, close()), Ok(()));
+    open(u64::MAX).upsert(&entry("four")).unwrap();
+    let mut ordinary = Ledger::open(root.path()).unwrap();
+    let editable = ordinary.upsert(&entry("local")).unwrap();
+    ordinary.close(&editable, close()).unwrap();
+    assert_eq!(
+        open(0).upsert(&entry("five")),
+        Err(Error::StaleFenceEpoch(StaleFenceEpoch {
+            incoming: 0,
+            current: u64::MAX,
+        }))
+    );
+}
+
+#[test]
 fn identity_is_active_and_repo_scoped() {
     let mut db = ledger();
     let mut e = entry("queue");
@@ -64,7 +95,7 @@ fn terminal_requires_consistent_complete_receipt() {
         ("bogus", "x", "y"),
         ("merged_pr", " ", "y"),
         ("merged_pr", "x", ""),
-        ("dropped_by_ariel", "x", "y"),
+        ("dropped_by_owner", "x", "y"),
     ] {
         let mut c = close();
         c.receipt.kind = kind.into();
@@ -75,7 +106,7 @@ fn terminal_requires_consistent_complete_receipt() {
     assert_eq!(events(&db), 1);
     let mut c = close();
     c.status = "dropped".into();
-    c.receipt.kind = "dropped_by_ariel".into();
+    c.receipt.kind = "dropped_by_owner".into();
     db.close(&id, c).unwrap();
     assert_eq!(db.close(&id, close()), Err(Error::Conflict));
     assert!(
@@ -514,4 +545,82 @@ fn poisoned_cache_is_cleared_only_once() {
     assert!(!Arc::ptr_eq(&first, &recovered));
     let reused = Ledger::shared_in(root.path(), &cache, Ledger::open_validated).unwrap();
     assert!(Arc::ptr_eq(&recovered, &reused));
+}
+
+#[test]
+fn upgrades_legacy_drop_constraint_without_rewriting_history() {
+    let root = TempDir::new("backlog-legacy-drop");
+    let path = validate_ledger_dir(root.path()).unwrap();
+    let mut db = Ledger(Connection::open(path).unwrap(), None);
+    db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", "").replace(",'completed_by_claim'", ""))
+        .unwrap();
+    // `upsert` writes columns that every opened ledger has had added.
+    fencing::migrate_claims(&db.0).unwrap();
+    let old = db.upsert(&entry("old")).unwrap();
+    let receipt = serde_json::to_string(&close().receipt)
+        .unwrap()
+        .replace("merged_pr", "dropped_by_ariel");
+    db.0.execute(
+        "UPDATE backlog_items SET status='dropped',terminal_receipt_json=?1 WHERE id=?2",
+        params![receipt, old],
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Ledger::open(root.path()).unwrap();
+    schema::initialize(&db.0).unwrap();
+    assert_eq!(events(&db), 1);
+    assert_eq!(
+        db.0.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        1
+    );
+    let item = serde_json::to_value(snapshot::item(&db.0, &old).unwrap()).unwrap();
+    assert_eq!(item["terminal_receipt_json"]["kind"], "dropped_by_owner");
+    assert_eq!(
+        db.0.query_row("SELECT terminal_receipt_json FROM backlog_items", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        receipt
+    );
+    let new = db.upsert(&entry("new")).unwrap();
+    assert_eq!(new, "BL-0002");
+    let mut c = close();
+    c.status = "dropped".into();
+    c.receipt.kind = "dropped_by_owner".into();
+    db.close(&new, c).unwrap();
+}
+#[test]
+fn upgrades_a_ledger_without_leases_and_keeps_its_rows() {
+    let root = TempDir::new("backlog-before-leases");
+    let path = validate_ledger_dir(root.path()).unwrap();
+    let start = schema::SCHEMA.find(" slice_id TEXT").unwrap();
+    let end = schema::SCHEMA.find(" CHECK ((status IN").unwrap();
+    let indexes = schema::SCHEMA.find("CREATE INDEX IF NOT EXISTS idx_backlog_leases").unwrap();
+    let refill = schema::SCHEMA.find("CREATE TABLE IF NOT EXISTS refill_claims").unwrap();
+    let old = [&schema::SCHEMA[..start], &schema::SCHEMA[end..indexes], &schema::SCHEMA[refill..]]
+        .concat()
+        .replace(",'completed_by_claim'", "");
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute_batch(&old).unwrap();
+    conn.execute_batch(
+        "INSERT INTO backlog_items(repo,title,priority,status,created_at,updated_at)
+         VALUES('fw','kept','P1','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,epoch,heartbeat_ms)
+         SELECT id,'run-1','2026-01-01T00:00:00Z',1,'epoch-1',1 FROM backlog_items;",
+    )
+    .unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        let db = Ledger::open(root.path()).unwrap();
+        let row: (String, String, Option<String>) = db.0
+            .query_row("SELECT id,status,claim_lease_id FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(row, ("BL-0001".into(), "in_progress".into(), None));
+        assert_eq!(db.0.query_row("SELECT item_id FROM refill_claims", [], |r| r.get::<_, String>(0)).unwrap(), "BL-0001");
+        assert!(!db.0.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    }
+    let mut db = Ledger::open(root.path()).unwrap();
+    assert_eq!(db.upsert(&entry("new")).unwrap(), "BL-0002");
 }

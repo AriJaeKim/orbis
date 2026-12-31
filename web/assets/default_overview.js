@@ -41,7 +41,10 @@
     const sendBtn = document.getElementById("composerSendBtn");
     const taEl = document.getElementById("composerTextarea");
     if (sendBtn) sendBtn.addEventListener("click", () => { if ((taEl?.value || "").trim()) revealTraces(); }, true);
-    if (taEl) taEl.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey && (taEl.value || "").trim()) revealTraces(); }, true);
+    if (taEl) taEl.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
+      if (ev.key === "Enter" && !ev.shiftKey && (taEl.value || "").trim()) revealTraces();
+    }, true);
   }
 
   function renderInlineTraces(traces) {
@@ -89,7 +92,7 @@
   async function refreshInlineTraces() {
     if (document.hidden) return;
     if (document.documentElement.getAttribute("data-mode") !== "default") return;
-    if (window.FW_DEMO) {
+    if (window.fwDemoActive?.() || window.FW_DEMO) {
       renderInlineTraces((window.fwDemoSnapshot && window.fwDemoSnapshot.thinking_traces) || []);
       return;
     }
@@ -186,5 +189,5 @@
   if (simpleMachinesEl) {
     new MutationObserver(() => scheduleDefaultModeOverviewCollapse(false)).observe(simpleMachinesEl, { childList: true });
   }
-  fwVisibleInterval(refreshInlineTraces, INLINE_TRACES_POLL_MS);
+  fwVisibleInterval(refreshInlineTraces, INLINE_TRACES_POLL_MS, 60000);
 })();

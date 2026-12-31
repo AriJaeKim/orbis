@@ -14,12 +14,16 @@
 pub const MAX_OVERDUE_ARM_MS: i64 = 24 * 60 * 60 * 1000;
 /// Error class that marks a usage-limit failure.
 pub const USAGE_LIMIT_ERROR_CLASS: &str = "usage_limit";
+/// Error class that marks a provider outage. Its reset time is the next allowed replay.
+pub const PROVIDER_OUTAGE_ERROR_CLASS: &str = "provider_outage";
 /// Prompt sent when a held run is resumed.
 pub const RESUME_TEXT: &str = "Continue where you left off.";
 const FAILED_STATUS: &str = "failed";
 const SETTLED_OVERRIDE: &str = "settled";
 const ARM_PREFIX: &str = "limit-arm";
 const RESUME_PREFIX: &str = "limit-resume";
+const OUTAGE_ARM_PREFIX: &str = "outage-arm";
+const OUTAGE_RESUME_PREFIX: &str = "outage-resume";
 const LEGACY_REQUEST_ID: &str = "legacy";
 
 /// Recovery state already recorded on a thread.
@@ -86,8 +90,12 @@ pub fn limit_recovery_command(
     now_ms: i64,
     snooze: bool,
 ) -> Option<LimitRecoveryCommand> {
+    let (arm_prefix, resume_prefix) = match thread.last_error_class.as_deref()? {
+        USAGE_LIMIT_ERROR_CLASS => (ARM_PREFIX, RESUME_PREFIX),
+        PROVIDER_OUTAGE_ERROR_CLASS => (OUTAGE_ARM_PREFIX, OUTAGE_RESUME_PREFIX),
+        _ => return None,
+    };
     if thread.status != FAILED_STATUS
-        || thread.last_error_class.as_deref() != Some(USAGE_LIMIT_ERROR_CLASS)
         || thread.archived
         || thread.settled_override.as_deref() == Some(SETTLED_OVERRIDE)
         || thread.has_pending_runtime_request
@@ -117,7 +125,7 @@ pub fn limit_recovery_command(
             return None;
         }
         return Some(LimitRecoveryCommand::Arm {
-            command_id: format!("{ARM_PREFIX}:{identity}"),
+            command_id: format!("{arm_prefix}:{identity}"),
             thread_id: thread.id.clone(),
             limit_recovery: ArmedRecovery {
                 run_id: run_id.to_string(),
@@ -138,8 +146,8 @@ pub fn limit_recovery_command(
         recovery.request_id.as_deref().unwrap_or(LEGACY_REQUEST_ID)
     );
     Some(LimitRecoveryCommand::Resume {
-        command_id: format!("{RESUME_PREFIX}:{delivery}"),
-        message_id: format!("{RESUME_PREFIX}:{delivery}"),
+        command_id: format!("{resume_prefix}:{delivery}"),
+        message_id: format!("{resume_prefix}:{delivery}"),
         thread_id: thread.id.clone(),
         continuation_of_run_id: run_id.to_string(),
         recovery_request_id: recovery.request_id.clone(),
@@ -181,6 +189,25 @@ mod tests {
             snooze: false,
             request_id: request.map(str::to_string),
         });
+    }
+
+    #[test]
+    fn a_provider_outage_uses_its_own_ids() {
+        let mut thread = failed_thread(HOUR_MS, 0);
+        thread.last_error_class = Some(PROVIDER_OUTAGE_ERROR_CLASS.into());
+        let Some(LimitRecoveryCommand::Arm { command_id, .. }) =
+            limit_recovery_command(&thread, true, NOW_MS, false)
+        else {
+            panic!("expected arm");
+        };
+        assert!(command_id.starts_with("outage-arm:thread:limited:run:limited:"));
+        armed(&mut thread, true, None);
+        let Some(LimitRecoveryCommand::Resume { command_id, message_id, .. }) =
+            limit_recovery_command(&thread, true, NOW_MS, false)
+        else {
+            panic!("expected resume");
+        };
+        assert!(command_id.starts_with("outage-resume:") && message_id == command_id);
     }
 
     #[test]

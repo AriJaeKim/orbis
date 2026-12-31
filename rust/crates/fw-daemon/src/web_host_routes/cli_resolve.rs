@@ -136,10 +136,20 @@ pub(super) fn resolve_npm_cmd_shim(cmd_path: &Path, path_var: &OsStr) -> Option<
     Some((node_exe, script))
 }
 
+/// Starts a resolved `exe` with the environment policy of the CLI named `program`.
+pub(super) fn cli_command(exe: PathBuf, program: &str) -> Command {
+    fw_core::child_env::command(exe, fw_core::child_env::Child::for_program(program))
+}
+
 #[cfg(windows)]
-pub(super) fn cmd_shim_command(cmd_path: &Path, args: &[String]) -> Result<Command, PromptError> {
+pub(super) fn cmd_shim_command(
+    cmd_path: &Path,
+    args: &[String],
+    program: &str,
+) -> Result<Command, PromptError> {
+    let child = fw_core::child_env::Child::for_program(program);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    crate::windows_spawn::batch_command(cmd_path, &args).map_err(|err| {
+    crate::windows_spawn::batch_command(cmd_path, &args, child).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidInput {
             PromptError::InvalidInput("invalid path or arguments for CLI shim".into())
         } else {
@@ -220,7 +230,7 @@ pub(crate) fn resolve_cli_target(
     None
 }
 
-pub(super) const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
+pub(crate) const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub(super) const AGY_PRINT_TIMEOUT_MARGIN_SECS: u64 = 8;
 pub(super) const AGY_MIN_PRINT_TIMEOUT_SECS: u64 = 10;
 
@@ -311,6 +321,21 @@ pub(super) fn normalize_agy_effort(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Admission and launch must agree on suffixes and explicit effort precedence.
+pub(crate) fn agy_cli_target<'a>(
+    model: &'a str,
+    effort: Option<&str>,
+) -> (&'a str, Option<&'static str>) {
+    let model = model.trim();
+    let (base, suffix) = model
+        .rsplit_once('-')
+        .filter(|(base, _)| !base.is_empty())
+        .and_then(|(base, level)| normalize_agy_effort(Some(level)).map(|e| (base, Some(e))))
+        .unwrap_or((model, None));
+    let effort = normalize_agy_effort(effort).or(suffix);
+    (base, fw_core::direct_cli_runner::agy_effort(base, effort))
+}
+
 #[cfg(test)]
 pub(crate) fn build_agy_command_args(
     request: &ResolvedPromptRequest,
@@ -325,32 +350,18 @@ pub(crate) fn build_agy_command_args_for_mode(
     stream_json: bool,
 ) -> Result<(Vec<String>, String), PromptError> {
     let validated_model = validate_cli_prompt_and_model(request)?;
-    let mut model = validated_model.unwrap_or_else(|| AGY_DEFAULT_MODEL.to_owned());
-    let mut effort = normalize_agy_effort(request.effort.as_deref());
-
-    let lower = model.to_ascii_lowercase();
-    for (suffix, eff) in [
-        ("-xhigh", "xhigh"),
-        ("-max", "xhigh"),
-        ("-medium", "medium"),
-        ("-high", "high"),
-        ("-low", "low"),
-    ] {
-        if lower.ends_with(suffix) && model.len() > suffix.len() {
-            model.truncate(model.len() - suffix.len());
-            if effort.is_none() {
-                effort = Some(eff);
-            }
-            break;
-        }
-    }
-
-    let effort = fw_core::direct_cli_runner::agy_effort(&model, effort);
+    let (model, effort) = agy_cli_target(
+        validated_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
+        request.effort.as_deref(),
+    );
+    let model = model.to_owned();
     let agy_ceiling = cli_activity_hard_ceiling(timeout);
-    let print_timeout_s = agy_ceiling
-        .as_secs()
-        .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
-        .max(AGY_MIN_PRINT_TIMEOUT_SECS);
+    let print_timeout_s = if timeout.is_zero() { 0 } else {
+        agy_ceiling
+            .as_secs()
+            .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
+            .max(AGY_MIN_PRINT_TIMEOUT_SECS)
+    };
     let mut args = vec![
         "--output-format".to_owned(),
         if stream_json {
@@ -360,12 +371,19 @@ pub(crate) fn build_agy_command_args_for_mode(
         },
         "--disable-slash-commands".to_owned(),
         "--mode".to_owned(),
-        "auto".to_owned(),
+        request.agy_mode.mode.as_str().to_owned(),
         "--print-timeout".to_owned(),
         format!("{print_timeout_s}s"),
         "--model".to_owned(),
         model.clone(),
     ];
+    // agy --print cannot display an approval prompt.
+    if request.agy_mode.skip_permissions() {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
+    // A daemon prompt must not attach to a desktop server running in another Windows session.
+    #[cfg(windows)]
+    args.push("--no-server".to_owned());
     if let Some(eff) = effort {
         args.push("--effort".to_owned());
         args.push(eff.to_owned());
@@ -373,6 +391,21 @@ pub(crate) fn build_agy_command_args_for_mode(
     let effective_prompt = cli_prompt_with_image_names(request)?;
     args.push(format!("--print={effective_prompt}"));
     Ok((args, model))
+}
+
+/// Only reply fields count. Provider error messages and denied tool names
+/// must never become successful replies or trace details.
+pub(super) fn agy_reply_text(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    fn text(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+        ["response", "result", "text", "output", "content", "delta", "text_delta"]
+            .into_iter()
+            .filter_map(|key| obj.get(key))
+            .chain(obj.get("message").and_then(|m| m.get("content")))
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+    obj.get("result").and_then(Value::as_object).and_then(text).or_else(|| text(obj))
 }
 
 pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> {
@@ -394,28 +427,10 @@ pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> 
     let Some(outer_obj) = parsed.as_object() else {
         return Err(PromptError::Backend("agy_bad_json".into()));
     };
-    let obj = outer_obj
-        .get("result")
-        .and_then(Value::as_object)
-        .unwrap_or(outer_obj);
-    if let Some(status) = obj.get("status").and_then(Value::as_str)
-        && !status.eq_ignore_ascii_case("SUCCESS")
-        && !status.eq_ignore_ascii_case("OK")
-    {
-        let short: String = status.to_ascii_lowercase().chars().take(24).collect();
-        return Err(PromptError::Backend(format!("agy_status_{short}")));
+    if let Some(error) = cli_runner_io::agy_result_error(outer_obj) {
+        return Err(error);
     }
-    let raw_reply = ["response", "result", "text", "output", "content"]
-        .iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| {
-            obj.get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+    let raw_reply = agy_reply_text(outer_obj)
         .ok_or_else(|| PromptError::Backend(AGY_EMPTY_REPLY.into()))?;
     Ok(secrets::redact_string(raw_reply))
 }

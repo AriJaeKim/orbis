@@ -278,6 +278,77 @@ pub(crate) fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
     }
 }
 
+/// Returns a . b for two equal-width rows: [`dot_and_norm_sq`] without the norm accumulator, for
+/// scans that already hold each row's squared norm.
+fn dot_only(arch: Arch, a: &[i8], b: &[i8]) -> i32 {
+    let scalar = |a: &[i8], b: &[i8]| -> i32 {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| i32::from(x) * i32::from(y))
+            .sum()
+    };
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    macro_rules! x86_dot {
+        ($simd:ident, $width:literal, $extend:ident, $madd:ident) => {
+            $simd.vectorize(|| {
+                let (xs, xt) = a.as_chunks::<$width>();
+                let (ys, yt) = b.as_chunks::<$width>();
+                let mut dot = $simd.splat_i32s(0);
+                for (&x, &y) in xs.iter().zip(ys) {
+                    let x = $simd.$extend(pulp::cast(x));
+                    let y = $simd.$extend(pulp::cast(y));
+                    dot = $simd.add_i32s(dot, $simd.$madd(x, y));
+                }
+                pulp::cast::<_, [i32; $width / 2]>(dot)
+                    .into_iter()
+                    .sum::<i32>()
+                    + scalar(xt, yt)
+            })
+        };
+    }
+    match arch {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V4(s) => x86_dot!(
+            s,
+            32,
+            convert_i8x32_to_i16x32,
+            multiply_wrapping_add_adjacent_i16x32
+        ),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Arch::V3(s) => x86_dot!(
+            s,
+            16,
+            convert_i8x16_to_i16x16,
+            multiply_wrapping_add_adjacent_i16x16
+        ),
+        #[cfg(target_arch = "aarch64")]
+        Arch::Neon(s) => s.vectorize(|| {
+            let (xs, xt) = a.as_chunks::<8>();
+            let (ys, yt) = b.as_chunks::<8>();
+            let neon = s.neon;
+            let mut dot = neon.vdupq_n_s32(0);
+            for (&x, &y) in xs.iter().zip(ys) {
+                dot = neon.vpadalq_s16(dot, neon.vmull_s8(pulp::cast(x), pulp::cast(y)));
+            }
+            neon.vaddvq_s32(dot) + scalar(xt, yt)
+        }),
+        _ => scalar(a, b),
+    }
+}
+
+/// Relative slack on the squared-cosine pre-filter. It is far wider than the few ulps of `f64`
+/// rounding on either side of the comparison, so a row is only skipped when its exact
+/// [`cosine_from_parts`] score cannot beat the threshold.
+const PREFILTER_MARGIN: f64 = 1e-12;
+
+/// `worst^2 * |query|^2`, shrunk by [`PREFILTER_MARGIN`]; `None` when `worst` is negative,
+/// because squaring would then reverse the comparison.
+fn squared_threshold(worst: f32, query_norm_sq: i32) -> Option<f64> {
+    (worst >= 0.0).then(|| {
+        f64::from(worst) * f64::from(worst) * f64::from(query_norm_sq) * (1.0 - PREFILTER_MARGIN)
+    })
+}
+
 pub(crate) fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
     // A zero norm implies a zero dot product.
     if dot == 0 {
@@ -358,8 +429,10 @@ pub struct SearchHit {
 
 /// A flat, contiguous store of equal-width quantized embeddings.
 ///
-/// Rows live in two arenas (levels and step sizes) rather than one heap allocation per vector, so
-/// the per-row cost is exactly [`QuantizedIndex::row_byte_size`] with no allocator overhead.
+/// Rows live in flat arenas (levels and step sizes) rather than one heap allocation per vector, so
+/// the per-row payload is exactly [`QuantizedIndex::row_byte_size`] with no allocator overhead.
+/// Each row also carries a derived 4-byte squared norm, computed on insert so searches only need
+/// the dot product. It is a cache, not payload, and is not counted by the byte-size methods.
 #[derive(Debug)]
 pub struct QuantizedIndex {
     id: u64,
@@ -367,6 +440,7 @@ pub struct QuantizedIndex {
     dimensions: usize,
     scales: Vec<f32>,
     codes: Vec<i8>,
+    row_norms_sq: Vec<i32>,
 }
 
 impl Clone for QuantizedIndex {
@@ -377,6 +451,7 @@ impl Clone for QuantizedIndex {
             dimensions: self.dimensions,
             scales: self.scales.clone(),
             codes: self.codes.clone(),
+            row_norms_sq: self.row_norms_sq.clone(),
         }
     }
 }
@@ -399,6 +474,7 @@ impl QuantizedIndex {
             dimensions,
             scales: Vec::new(),
             codes: Vec::new(),
+            row_norms_sq: Vec::new(),
         })
     }
 
@@ -422,6 +498,7 @@ impl QuantizedIndex {
     pub fn clear(&mut self) {
         self.scales.clear();
         self.codes.clear();
+        self.row_norms_sq.clear();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -435,6 +512,8 @@ impl QuantizedIndex {
         }
         let scale = quantize_into(values, &mut self.codes)?;
         self.scales.push(scale);
+        let row = &self.codes[self.codes.len() - self.dimensions..];
+        self.row_norms_sq.push(dot_only(Arch::new(), row, row));
         self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
     }
@@ -451,8 +530,12 @@ impl QuantizedIndex {
         if !scale.is_finite() || scale < 0.0 || bytes.contains(&128) {
             return Err(RagCompactError::InvalidEncoding);
         }
-        self.codes
-            .extend(bytes.iter().map(|&b| i8::from_ne_bytes([b])));
+        // Score the norm from the source bytes: reading them back right after the copy stalls
+        // on store forwarding and costs more than the search saves.
+        let levels: &[i8] = pulp::bytemuck::cast_slice(bytes);
+        self.row_norms_sq
+            .push(dot_only(Arch::new(), levels, levels));
+        self.codes.extend_from_slice(levels);
         self.scales.push(scale);
         self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
@@ -512,13 +595,21 @@ impl QuantizedIndex {
             return Ok(zero_score_hits(0..limit));
         }
         let mut hits: Vec<SearchHit> = Vec::with_capacity(limit);
-        for (row, codes) in self.codes.chunks_exact(self.dimensions).enumerate() {
-            let (dot, row_norm_sq) = dot_and_norm_sq(arch, &query.codes, codes);
-            let full = hits.len() == limit;
-            if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
-                continue;
+        // Set once the top-k is full and its worst score is not negative.
+        let mut threshold: Option<f64> = None;
+        let rows = self.codes.chunks_exact(self.dimensions);
+        for (row, (codes, &row_norm_sq)) in rows.zip(&self.row_norms_sq).enumerate() {
+            let dot = dot_only(arch, &query.codes, codes);
+            // Skip the square root and division for rows that cannot enter the top-k. Every
+            // other row is scored by `cosine_from_parts`, so results are unaffected.
+            if let Some(threshold) = threshold {
+                let dot = i64::from(dot);
+                if dot <= 0 || (dot * dot) as f64 <= threshold * f64::from(row_norm_sq) {
+                    continue;
+                }
             }
             let score = cosine_from_parts(dot, query_norm_sq, row_norm_sq);
+            let full = hits.len() == limit;
             if full && hits.last().is_some_and(|worst| worst.score >= score) {
                 continue;
             }
@@ -527,6 +618,9 @@ impl QuantizedIndex {
                 hits.pop();
             }
             hits.insert(position, SearchHit { row, score });
+            if hits.len() == limit {
+                threshold = squared_threshold(hits[limit - 1].score, query_norm_sq);
+            }
         }
         Ok(hits)
     }
@@ -595,7 +689,8 @@ impl QuantizedIndex {
 
         for row in candidate_rows {
             let codes = &self.codes[row * self.dimensions..(row + 1) * self.dimensions];
-            let (dot, row_norm_sq) = dot_and_norm_sq(arch, &query.codes, codes);
+            let dot = dot_only(arch, &query.codes, codes);
+            let row_norm_sq = self.row_norms_sq[row];
             let full = hits.len() == limit;
             if full && dot < 0 && hits.last().is_some_and(|worst| worst.score >= 0.0) {
                 continue;
@@ -659,12 +754,15 @@ impl QuantizedIndex {
                 self.codes
                     .copy_within(start..start + self.dimensions, target * self.dimensions);
                 self.scales[target] = self.scales[*source];
+                self.row_norms_sq[target] = self.row_norms_sq[*source];
             }
         }
         self.scales.truncate(keep.len());
         self.codes.truncate(keep.len() * self.dimensions);
+        self.row_norms_sq.truncate(keep.len());
         self.scales.shrink_to_fit();
         self.codes.shrink_to_fit();
+        self.row_norms_sq.shrink_to_fit();
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -1929,5 +2027,107 @@ mod tests {
         let expected = vec![SearchHit { row: 0, score: 1.0 }];
         assert_eq!(index.search(&query, 1).unwrap(), expected);
         assert_eq!(index.search_binary_rescore(&query, 1, 2).unwrap(), expected,);
+    }
+
+    fn assert_search_matches_reference(index: &QuantizedIndex, query: &QuantizedVector) {
+        for limit in [0, 1, 10, MAX_TOP_K] {
+            let actual: Vec<_> = index
+                .search(query, limit)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.row, hit.score.to_bits()))
+                .collect();
+            assert_eq!(
+                actual,
+                reference_search(index, query, 0..index.len(), limit),
+                "{} rows, limit {limit}",
+                index.len(),
+            );
+        }
+    }
+
+    fn assert_norm_cache(index: &QuantizedIndex) {
+        let expected: Vec<i32> = (0..index.len())
+            .map(|row| {
+                let codes = index.row_codes(row).unwrap();
+                codes.iter().map(|&c| i32::from(c).pow(2)).sum()
+            })
+            .collect();
+        assert_eq!(index.row_norms_sq, expected);
+    }
+
+    #[test]
+    fn prefiltered_search_is_bit_identical_across_ties_zeros_and_negatives() {
+        // A three-level alphabet makes exact ties, proportional rows (equal cosines from
+        // different norms), zero rows and negative dot products all common.
+        let mut rng = TestRng(0x5EED_C051);
+        for (dimensions, row_count) in [(1, 40), (3, 200), (17, 300), (TEST_DIMENSIONS, 2000)] {
+            let mut vector = || -> Vec<f32> {
+                (0..dimensions)
+                    .map(|_| (rng.unit() * 3.0).floor().min(2.0) - 1.0)
+                    .collect()
+            };
+            let mut index = QuantizedIndex::new(dimensions).unwrap();
+            for row in 0..row_count {
+                let mut values = vector();
+                if row % 11 == 0 {
+                    values.fill(0.0);
+                }
+                index.push(&values).unwrap();
+            }
+            assert_norm_cache(&index);
+            for query in [
+                vector(),
+                vector(),
+                vec![1.0; dimensions],
+                vec![0.0; dimensions],
+            ] {
+                let query = QuantizedVector::quantize(&query).unwrap();
+                assert_search_matches_reference(&index, &query);
+            }
+        }
+    }
+
+    #[test]
+    fn prefiltered_search_is_bit_identical_for_near_ties_and_all_negative_rows() {
+        let mut rng = TestRng(0x0BAD_71E5);
+        let base = rng.vector(TEST_DIMENSIONS);
+        let mut near = QuantizedIndex::new(TEST_DIMENSIONS).unwrap();
+        let mut negative = QuantizedIndex::new(TEST_DIMENSIONS).unwrap();
+        for row in 0..600 {
+            // One component nudged per row: scores differ only in their last bits.
+            let mut values = base.clone();
+            values[row % TEST_DIMENSIONS] *= 1.0 + rng.unit() * 0.02;
+            near.push(&values).unwrap();
+            let opposite: Vec<f32> = values.iter().map(|v| -v).collect();
+            negative.push(&opposite).unwrap();
+        }
+        let query = QuantizedVector::quantize(&base).unwrap();
+        assert_search_matches_reference(&near, &query);
+        assert_search_matches_reference(&negative, &query);
+    }
+
+    #[test]
+    fn norm_cache_follows_every_mutation() {
+        let mut rng = TestRng(0x00CA_C4E5);
+        let mut index = QuantizedIndex::new(TEST_DIMENSIONS).unwrap();
+        for _ in 0..8 {
+            index.push(&rng.vector(TEST_DIMENSIONS)).unwrap();
+        }
+        let encoded = vec![0x81_u8; TEST_DIMENSIONS];
+        index.push_encoded(&encoded, 1.0).unwrap();
+        assert_norm_cache(&index);
+        assert!(index.push(&[1.0]).is_err());
+        assert!(index.push_encoded(&[128; TEST_DIMENSIONS], 1.0).is_err());
+        assert_norm_cache(&index);
+        assert_norm_cache(&index.clone());
+        index.retain_rows(&[1, 4, 8]).unwrap();
+        assert_norm_cache(&index);
+        let query = QuantizedVector::quantize(&rng.vector(TEST_DIMENSIONS)).unwrap();
+        assert_search_matches_reference(&index, &query);
+        index.clear();
+        assert_norm_cache(&index);
+        index.push(&rng.vector(TEST_DIMENSIONS)).unwrap();
+        assert_norm_cache(&index);
     }
 }

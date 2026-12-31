@@ -156,3 +156,62 @@ fn corrupt_store_is_reported_not_reset() {
     storage::atomic_with(&path, None, |file| file.write_all(stale)).unwrap();
     bad(get(tmp.path()), 500, "bookmarks_store_corrupt");
 }
+
+#[test]
+fn peer_reconcile_rejects_authority_and_ignores_free_text() {
+    use crate::backlog::{Entry, Ledger};
+    use crate::peer_reconcile::{Error, View};
+    use crate::toggles::{FleetSharingConfig, PeerSharingOverrides};
+    let tmp = TempDir::new("fw-replica");
+    let dir = tmp.path();
+    let mut db = Ledger::open(dir).unwrap();
+    let store = BookmarkStore::new(dir);
+    let mut sharing = FleetSharingConfig::default();
+    sharing.shared_project_ids.push("shared".into());
+    let snapshot = |cfg: &FleetSharingConfig, ledger: &Ledger| {
+        let rows = crate::http::peers::reconciliation::project(
+            cfg, "peer", ("shared", "fw"), "origin", ledger, Some(&store),
+        )?;
+        let mut view = View::default();
+        view.refresh(rows, 1)?;
+        Ok::<_, Error>(view.replica)
+    };
+    assert_eq!(snapshot(&sharing, &db), Err(Error::Disabled));
+    sharing.peers.insert(
+        "peer".into(),
+        PeerSharingOverrides {
+            services: Some(true),
+            ..Default::default()
+        },
+    );
+    let empty = snapshot(&sharing, &db).unwrap();
+    let mut entry = Entry {
+        repo: "fw".into(),
+        title: "title".into(),
+        branch: Some("branch".into()),
+        priority: Some("P1".into()),
+        ..Default::default()
+    };
+    db.upsert(&entry).unwrap();
+    let queue = snapshot(&sharing, &db).unwrap();
+    assert_ne!(queue, empty);
+    entry.notes = Some("lease secret token policy".into());
+    db.upsert(&entry).unwrap();
+    assert_eq!(queue, snapshot(&sharing, &db).unwrap());
+    assert_eq!(put(dir, vec![item("a", "title")]).status, 200);
+    let clean = snapshot(&sharing, &db).unwrap();
+    assert_ne!(clean, queue);
+    for field in ["lease", "claim_lease_id", "secret", "token", "policy"] {
+        let mut dirty = item("a", "title");
+        dirty[field] = json!("sensitive");
+        assert_eq!(put(dir, vec![dirty]).status, 400);
+        assert_eq!(clean, snapshot(&sharing, &db).unwrap());
+    }
+    let mut altered = item("a", "secret");
+    altered["summary"] = json!("policy");
+    altered["url"] = json!("https://example.com/?token=private");
+    assert_eq!(put(dir, vec![altered]).status, 200);
+    let after = snapshot(&sharing, &db).unwrap();
+    assert_eq!(clean, after);
+    assert_eq!(clean.fingerprint(), after.fingerprint());
+}

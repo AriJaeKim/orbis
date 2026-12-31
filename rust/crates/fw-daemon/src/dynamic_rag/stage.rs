@@ -2,9 +2,10 @@ use super::{
     DeviceTier, DynamicRagRouter, ProjectScope, RAG_STAGE_TIMEOUT_MS, RAG_STAGE_WORKER_THREAD_NAME,
     RagEngineKind, RagPolicyConfig, RagPolicyError, RagPolicyStore, RagRetrievalOutcome,
     RagRetriever, RagRouteDecision, RagRouteInput, RagStageTimings, RagUiMode, RetrievalReceipt,
-    attach_rag_context_to_user_tail, elapsed_ms, tail::format_hits_for_tail,
+    attach_rag_context_to_user_tail, elapsed_ms,
+    tail::{dedup_hits, format_hits_for_tail},
 };
-use crate::personal_rag;
+use crate::{modular_choices::RagEngineType, personal_rag};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -12,6 +13,37 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Longest file walk for a prompt that did not ask for its own files or logs.
+/// The walk keeps the hits found by then, or falls back to the index results.
+const IMPLICIT_FILE_WALK_BUDGET_MS: u64 = 15;
+
+/// How often a waiting stage checks whether its caller gave up.
+const INTERRUPT_POLL_MS: u64 = 20;
+
+/// Words that ask for a file, note or log. The walk then gets its full time, even
+/// when the symbol index already filled the page.
+fn asks_for_files(query: &str) -> bool {
+    query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
+                | "note" | "notes" | "file" | "files" | "document" | "documents" | "doc" | "docs"
+                | "md" | "pdf" | "recall" | "meeting" | "summary"
+        )
+    })
+}
+
+/// Time for the file walk, given what is `remaining` of the retrieval timeout.
+fn file_walk_budget(full_walk: bool, remaining: Duration) -> Duration {
+    // Leave time for the worker to return after reaching the scanner's deadline.
+    let half = remaining / 2;
+    if full_walk {
+        half
+    } else {
+        half.min(Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS))
+    }
+}
 
 /// Status string recorded for a pre-execution RAG stage in `PromptTraceStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +118,7 @@ enum PolicySource {
 /// Pre-execution Dynamic RAG pipeline stage wired into `POST /v1/prompt` and `POST /v1/adhoc`.
 #[derive(Clone)]
 pub struct DynamicRagStage {
+    pub(crate) rag_root: Option<std::path::PathBuf>,
     policy: PolicySource,
     retriever: Option<Arc<dyn RagRetriever>>,
 }
@@ -113,6 +146,7 @@ impl DynamicRagStage {
         retriever: Option<Arc<dyn RagRetriever>>,
     ) -> Self {
         Self {
+            rag_root: None,
             policy: PolicySource::Static(config),
             retriever,
         }
@@ -125,6 +159,7 @@ impl DynamicRagStage {
         retriever: Option<Arc<dyn RagRetriever>>,
     ) -> Self {
         Self {
+            rag_root: None,
             policy: PolicySource::Store(store),
             retriever,
         }
@@ -144,6 +179,18 @@ impl DynamicRagStage {
     /// to the user-turn tail, and fails open cleanly when no index is available.
     #[must_use]
     pub fn execute(&self, input: &RagRouteInput<'_>, user_prompt: &str) -> RagStageResult {
+        self.execute_until(input, user_prompt, &|| false)
+    }
+
+    /// `execute`, given up as soon as `interrupted` says the caller no longer waits.
+    /// It is asked on the calling thread.
+    #[must_use]
+    pub fn execute_until(
+        &self,
+        input: &RagRouteInput<'_>,
+        user_prompt: &str,
+        interrupted: &dyn Fn() -> bool,
+    ) -> RagStageResult {
         let started = Instant::now();
         let mut retrieval_receipt = RetrievalReceipt {
             project_scope: if input.project.is_some() {
@@ -189,20 +236,33 @@ impl DynamicRagStage {
         };
 
         let router = DynamicRagRouter::new(config);
-        let selection = match &self.policy {
-            PolicySource::Static(_) => None,
+        let (selection, active_engine_cfg) = match &self.policy {
+            PolicySource::Static(_) => (None, None),
             PolicySource::Store(store) => {
-                use crate::modular_choices::{ModularChoicesStore, RagEngineType};
+                use crate::modular_choices::ModularChoicesStore;
                 let choices = ModularChoicesStore::new(store.state_dir());
-                match choices.load_rag_engine().map(|cfg| cfg.engine) {
-                    Ok(RagEngineType::Off) | Err(_) => Some(RagEngineKind::None),
-                    Ok(RagEngineType::TreeIndex) => Some(RagEngineKind::TreeIndex),
-                    Ok(RagEngineType::Hybrid) => Some(RagEngineKind::Hybrid),
-                    _ => None,
+                match choices.load_rag_engine() {
+                    Ok(cfg) => {
+                        let sel = match cfg.engine {
+                            RagEngineType::Off => Some(RagEngineKind::None),
+                            RagEngineType::TreeIndex => Some(RagEngineKind::TreeIndex),
+                            RagEngineType::Hybrid
+                            | RagEngineType::HybridBgeSmall
+                            | RagEngineType::BinaryCompact1Bit
+                            | RagEngineType::ExternalHttp => Some(RagEngineKind::Hybrid),
+                            RagEngineType::Fts5KeywordOnly => None,
+                        };
+                        (sel, Some(cfg))
+                    }
+                    Err(_) => (Some(RagEngineKind::None), None),
                 }
             }
         };
-        let decision = router.route_with_selection(input, selection);
+        let mut decision = router.route_with_selection(input, selection);
+        if crate::context_packet::private_query(&router.config().excluded_paths,input.prompt,input.touched_paths) {
+            decision.engine=RagEngineKind::None;
+            decision.reason="excluded_path".into();
+        }
 
         if !decision.engine.is_active() {
             let status = if decision.reason == "rag_auto_inject_disabled" {
@@ -236,7 +296,16 @@ impl DynamicRagStage {
                 decision.engine,
                 RagEngineKind::Federated | RagEngineKind::TreeIndex
             );
-        if retriever.is_none() && !personal_enabled {
+        // A global endpoint cannot replace a project, peer or metadata-only route.
+        let active_engine_cfg = active_engine_cfg.filter(|cfg| {
+            decision.engine != RagEngineKind::Federated
+                && (!decision.metadata_only || cfg.engine != RagEngineType::ExternalHttp)
+                && !router.project_override(input).is_some_and(|o| o.forced_engine.is_some())
+        });
+        let standalone = active_engine_cfg.as_ref().is_some_and(|cfg| {
+            matches!(cfg.engine, RagEngineType::ExternalHttp | RagEngineType::BinaryCompact1Bit)
+        });
+        if retriever.is_none() && !personal_enabled && !standalone {
             return RagStageResult {
                 prompt: user_prompt.to_owned(),
                 trace: RagTraceRecord {
@@ -256,21 +325,35 @@ impl DynamicRagStage {
 
         let timeout = Duration::from_millis(decision.timeout_ms.min(RAG_STAGE_TIMEOUT_MS));
         let engine = decision.engine;
-        let query = input.prompt.to_owned();
+        let query = fw_core::secrets::redact_rule(input.prompt);
         let project = input.project.map(str::to_owned);
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;
 
+        let rag_root = self.rag_root.clone();
         let policy_dir = match &self.policy {
             PolicySource::Static(_) => None,
             PolicySource::Store(store) => Some(store.state_dir().to_owned()),
         };
-        let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, move |times| {
+        let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, interrupted, move |times| {
             let retrieval_started = Instant::now();
-            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
-                return RagRetrievalOutcome::Unavailable;
-            };
-            let existing =
+            if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
+                && cfg.engine == RagEngineType::ExternalHttp
+            {
+                return crate::rag_admin::stage_retrieve_engine(
+                    cfg,
+                    state_dir,
+                    rag_root.as_deref(),
+                    None,
+                    &query,
+                    project.as_deref(),
+                    max_hits,
+                    metadata_only,
+                    RagRetrievalOutcome::Unavailable,
+                );
+            }
+            let symbols_db = retriever.as_ref().and_then(|r| r.index_path());
+            let mut existing =
                 retriever
                     .as_ref()
                     .map_or(RagRetrievalOutcome::Unavailable, |retriever| {
@@ -283,54 +366,72 @@ impl DynamicRagStage {
                             timeout,
                         );
                         *times = measured;
-                        if engine == RagEngineKind::SymbolAst {
-                            times.retrieval.indexed_present =
-                                matches!(&result, RagRetrievalOutcome::Hits(h) if !h.is_empty());
-                        }
                         result
                     });
+            if let (Some(cfg), Some(state_dir)) = (active_engine_cfg.as_ref(), policy_dir.as_deref())
+                && matches!(cfg.engine, RagEngineType::BinaryCompact1Bit | RagEngineType::HybridBgeSmall)
+            {
+                existing = crate::rag_admin::stage_retrieve_engine(
+                    cfg,
+                    state_dir,
+                    rag_root.as_deref(),
+                    symbols_db,
+                    &query,
+                    project.as_deref(),
+                    max_hits,
+                    metadata_only,
+                    existing,
+                );
+            }
+            if super::cancel::cancelled() {
+                return RagRetrievalOutcome::Timeout;
+            }
+            // Load after retrieval so a concurrent visibility edit wins.
+            let revision = || crate::file_policy::revision(policy_dir.as_deref());
+            let before = if personal_enabled {
+                match revision() {
+                    Ok(stamp) => stamp,
+                    Err(_) => return RagRetrievalOutcome::Unavailable,
+                }
+            } else {
+                None
+            };
+            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
+                return RagRetrievalOutcome::Unavailable;
+            };
             let supplement = || {
                 // A filled symbol page needs no synchronous filesystem walk.
                 // Keep the configured personal search for explicit file/log requests.
                 if !personal_enabled {
                     return existing;
                 }
-                let implicit_symbols = engine == RagEngineKind::SymbolAst
-                    && !query.split(|c: char| !c.is_alphanumeric()).any(|word| {
-                        matches!(
-                            word.to_ascii_lowercase().as_str(),
-                            "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
-                        )
-                    });
-                if implicit_symbols
+                let explicit_files = asks_for_files(&query);
+                if engine == RagEngineKind::SymbolAst
+                    && !explicit_files
                     && matches!(&existing, RagRetrievalOutcome::Hits(hits) if hits.len() >= max_hits)
                 {
                     return existing;
                 }
+                // Without an index the files are the only source.
+                let full_walk = explicit_files || retriever.is_none();
                 let remaining = timeout.saturating_sub(retrieval_started.elapsed());
-                // Leave time for the worker to return after reaching the scanner's deadline.
-                let mut scan_budget = remaining / 2;
-                if implicit_symbols {
-                    // Supplement sparse code results without spending the full stage budget.
-                    const SYMBOL_SUPPLEMENT_BUDGET: Duration = Duration::from_millis(15);
-                    scan_budget = scan_budget.min(SYMBOL_SUPPLEMENT_BUDGET);
-                }
                 let Some(personal) = personal_rag::search(
                     &visibility,
                     router.config(),
                     &query,
                     max_hits,
-                    scan_budget,
+                    file_walk_budget(full_walk, remaining),
                 ) else {
                     return existing;
                 };
                 match existing {
-                    RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
-                        // Reserve a slot for the best personal match when other sources fill the result.
-                        hits.truncate(max_hits.saturating_sub(1));
-                        hits.extend(personal);
-                        hits.truncate(max_hits);
-                        RagRetrievalOutcome::Hits(hits)
+                    RagRetrievalOutcome::Hits(hits) if !personal.is_empty() => {
+                        RagRetrievalOutcome::Hits(merge_personal_hits(
+                            hits,
+                            personal,
+                            max_hits,
+                            metadata_only,
+                        ))
                     }
                     RagRetrievalOutcome::Unavailable | RagRetrievalOutcome::Timeout
                         if !personal.is_empty() =>
@@ -342,15 +443,21 @@ impl DynamicRagStage {
                 }
             };
             let mut outcome = supplement();
+            if super::cancel::cancelled() {
+                return RagRetrievalOutcome::Timeout;
+            }
+            if personal_enabled && !revision().is_ok_and(|now| now == before) {
+                return RagRetrievalOutcome::Unavailable;
+            }
             if let RagRetrievalOutcome::Hits(hits) = &mut outcome {
-                let db = retriever.as_ref().and_then(|r| r.index_path());
                 if times
                     .retrieval
-                    .filter(hits, policy_dir.as_deref(), db, router.config())
+                    .filter(hits, policy_dir.as_deref(), symbols_db, router.config(), visibility)
                     .is_none()
                 {
                     return RagRetrievalOutcome::Unavailable;
                 }
+                dedup_hits(hits, metadata_only);
             }
             outcome
         });
@@ -445,27 +552,245 @@ impl DynamicRagStage {
     }
 }
 
+fn merge_personal_hits(
+    mut hits: Vec<super::RagHitItem>,
+    personal: Vec<super::RagHitItem>,
+    max_hits: usize,
+    metadata_only: bool,
+) -> Vec<super::RagHitItem> {
+    if personal.is_empty() || max_hits == 0 {
+        dedup_hits(&mut hits, metadata_only);
+        hits.truncate(max_hits);
+        return hits;
+    }
+    // Deduplicate before applying hit limits so duplicate snippets do not waste slots.
+    dedup_hits(&mut hits, metadata_only);
+    // Reserve a slot for the best personal match when other sources fill the result,
+    // preserving displaced distinct hits to backfill if personal only adds duplicates.
+    let keep = max_hits.saturating_sub(1);
+    let displaced = if hits.len() > keep {
+        hits.split_off(keep)
+    } else {
+        Vec::new()
+    };
+    hits.extend(personal);
+    hits.extend(displaced);
+    dedup_hits(&mut hits, metadata_only);
+    hits.truncate(max_hits);
+    hits
+}
+
 fn run_retriever_with_timeout(
     timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
     retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
 ) -> (RagRetrievalOutcome, RagStageTimings) {
+    static ACTIVE: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
+        std::sync::LazyLock::new(Arc::default);
+    let Ok(slot) = super::local::WorkerSlot::acquire(&ACTIVE) else {
+        return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
+    };
+    let cancel = super::cancel::Cancel::default();
+    let install = cancel.worker();
     let (tx, rx) = mpsc::channel();
     let spawn_res = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
+            let _slot = slot;
+            install();
+            if super::cancel::cancelled() {
+                return;
+            }
             let mut times = RagStageTimings::default();
             let _ = tx.send((retrieve(&mut times), times));
         });
     if spawn_res.is_err() {
         return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
     }
-    match rx.recv_timeout(timeout) {
-        Ok(outcome) => outcome,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            (RagRetrievalOutcome::Timeout, RagStageTimings::default())
+    let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(INTERRUPT_POLL_MS);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(poll)) {
+            Ok(outcome) => return outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) if left > poll && !interrupted() => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancel.signal();
+                return (RagRetrievalOutcome::Timeout, RagStageTimings::default());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
+            }
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RagHitItem;
+    use super::*;
+
+    struct DuplicateSnippetRetriever(Vec<RagHitItem>);
+
+    impl RagRetriever for DuplicateSnippetRetriever {
+        fn retrieve(
+            &self,
+            _: RagEngineKind,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+            _: bool,
+            _: Duration,
+        ) -> RagRetrievalOutcome {
+            RagRetrievalOutcome::Hits(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn stage_deduplicates_normalized_snippets_before_applying_hit_limit() {
+        let config = RagPolicyConfig {
+            rag_auto_inject: true,
+            ..Default::default()
+        };
+
+        let mut hits = vec![
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-1".into(),
+                kind: "message".into(),
+                score: 0.99,
+                snippet: "Verify   Session\nGuard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-2".into(),
+                kind: "message".into(),
+                score: 0.98,
+                snippet: "verify session guard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-3".into(),
+                kind: "message".into(),
+                score: 0.97,
+                snippet: "  VERIFY\tSESSION  GUARD  ".into(),
+            },
+        ];
+        for idx in 1..super::super::MAX_RAG_HITS_PER_STAGE {
+            hits.push(RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: format!("thread:uniq-{idx}"),
+                kind: "message".into(),
+                score: 0.90 - (idx as f64) * 0.01,
+                snippet: format!("Distinct hit number {idx} survives limit"),
+            });
+        }
+
+        let stage = DynamicRagStage::with_static_policy(
+            config,
+            Some(Arc::new(DuplicateSnippetRetriever(hits))),
+        );
+        let prompt = "What did we decide about session guard resilience in earlier threads?";
+        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert_eq!(result.trace.rag_hits, super::super::MAX_RAG_HITS_PER_STAGE);
+        assert_eq!(
+            result.trace.retrieval_receipt.injected_count,
+            super::super::MAX_RAG_HITS_PER_STAGE
+        );
+        assert!(result.prompt.contains("thread:dup-1"));
+        assert!(!result.prompt.contains("thread:dup-2"));
+        assert!(!result.prompt.contains("thread:dup-3"));
+        assert!(result.prompt.contains(&format!(
+            "thread:uniq-{}",
+            super::super::MAX_RAG_HITS_PER_STAGE - 1
+        )));
+    }
+
+    #[test]
+    fn merge_personal_hits_backfills_displaced_hit_when_personal_only_duplicates() {
+        let hit = |source: &str, path: &str, snippet: &str, score: f64| RagHitItem {
+            source: source.into(),
+            path_or_id: path.into(),
+            kind: "chunk".into(),
+            score,
+            snippet: snippet.into(),
+        };
+
+        let existing = vec![
+            hit("thread_rag", "thread:1", "Alpha  shared  snippet", 0.99),
+            hit("thread_rag", "thread:2", "Beta distinct snippet", 0.95),
+            hit("thread_rag", "thread:3", "Gamma displaced distinct snippet", 0.90),
+            hit("thread_rag", "thread:4", "Delta fourth snippet", 0.85),
+        ];
+
+        // 1. Personal only contains duplicates of already-retained hits -> backfill thread:3.
+        let personal_dups = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/dup-b.md", "  BETA DISTINCT SNIPPET ", 0.94),
+        ];
+        let merged = merge_personal_hits(existing.clone(), personal_dups, 3, false);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "thread:3"]
+        );
+
+        // 2. Personal contains a distinct hit -> it takes the reserved 3rd slot.
+        let personal_fresh = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/fresh.md", "Personal unique finding", 0.92),
+        ];
+        let merged_fresh = merge_personal_hits(existing, personal_fresh, 3, false);
+        assert_eq!(
+            merged_fresh
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "notes/fresh.md"]
+        );
+    }
+
+    #[test]
+    fn a_caller_that_gives_up_ends_the_wait_and_cancels_the_retriever() {
+        let (cancelled, seen) = mpsc::channel();
+        let polls = std::cell::Cell::new(0);
+        let interrupted = || {
+            polls.set(polls.get() + 1);
+            polls.get() == 2
+        };
+        // Only a cancel ends this retriever, so a missed one fails the test.
+        let (outcome, _) = run_retriever_with_timeout(Duration::from_secs(60), &interrupted, move |_| {
+            while !super::super::cancel::cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cancelled.send(()).unwrap();
+            RagRetrievalOutcome::Timeout
+        });
+        assert!(matches!(outcome, RagRetrievalOutcome::Timeout));
+        seen.recv_timeout(Duration::from_secs(5)).expect("the retriever was cancelled");
+    }
+
+    #[test]
+    fn implicit_file_walk_is_capped_and_never_exceeds_half_the_remaining_time() {
+        let stage = Duration::from_millis(RAG_STAGE_TIMEOUT_MS);
+        assert_eq!(file_walk_budget(false, stage), Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS));
+        assert_eq!(file_walk_budget(true, stage), stage / 2);
+        let nearly_out = Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS);
+        assert_eq!(file_walk_budget(false, nearly_out), nearly_out / 2);
+        assert_eq!(file_walk_budget(false, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn only_words_for_files_notes_or_logs_ask_for_the_longer_walk() {
+        for query in ["show the crash logs", "Personal notes", "open notes.TXT",
+            "recall quartzguide", "that README.md", "last meeting", "Summary of the PDF"] {
+            assert!(asks_for_files(query), "{query}");
+        }
+        for query in ["explain the login flow", "architecture of the catalog", "profile the documentary", ""] {
+            assert!(!asks_for_files(query), "{query}");
         }
     }
 }

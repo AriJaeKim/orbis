@@ -1,6 +1,7 @@
 //! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
 use crate::delegation_contract::{CapabilityGrant, ExecutionRole, ResultReceipt, TaskPacket};
 use crate::dispatch::{AuthorProvider, DispatchTaskKind, RiskLevel, ScopeSize};
+use crate::schedule_state::ScheduleMonitor;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -101,6 +102,10 @@ pub enum ScheduleCategory {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     /// Retire a temporary, paused single-run schedule after its run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retire: bool,
@@ -154,6 +159,8 @@ pub struct CreateScheduleRequest {
     pub actions_mode: Option<ActionsMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<ScheduleMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(
@@ -420,6 +427,15 @@ pub struct BacklogEntry {
     pub pr_number: Option<i64>,
     pub head_sha: Option<String>,
     pub notes: Option<String>,
+    /// Groups the tasks of one slice for claim-next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_id: Option<String>,
+    /// Item this task was split from. Set when the task is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Repository-relative paths. Tasks with overlapping paths are never leased together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_scope: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -429,14 +445,30 @@ pub enum BacklogRequest {
     Transition { id: String, action: String },
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BacklogItem {
     pub id: String,
     #[serde(flatten)]
     pub entry: BacklogEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<bool>,
     pub created_at: String,
     pub updated_at: String,
     pub terminal_receipt_json: Option<Value>,
+    /// Computer that holds the lease. Host, worker and expiry are absent when unclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<String>,
+    /// Pull request reported when the task was completed. Kept after the lease ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_pr_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -446,144 +478,6 @@ pub struct BacklogCounts {
     pub by_priority: BTreeMap<String, i64>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct BacklogResponse {
-    pub items: Vec<BacklogItem>,
-    pub counts: BacklogCounts,
-}
+pub use crate::permission::PermissionMode;
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct BacklogMutationResponse {
-    pub ok: bool,
-    pub id: String,
-    pub backlogged: Option<bool>,
-    pub item: Option<BacklogItem>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionMode {
-    ReadOnly,
-    Supervised,
-    AutoAcceptEdits,
-    Auto,
-    FullAccess,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DelegateRequest {
-    pub parent_thread_id: String,
-    /// Auto, a verified CLI (claude, codex, agy or gemini), qwen4, bonsai, colab or a registered loopback text endpoint.
-    pub provider: String,
-    pub prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_kind: Option<DispatchTaskKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.
-    pub text_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub risk_level: Option<RiskLevel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope_size: Option<ScopeSize>,
-    #[serde(alias = "author", skip_serializing_if = "Option::is_none")]
-    pub author_provider: Option<AuthorProvider>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub touched_paths: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub touches_ml: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_context: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "String")]
-    pub client_request_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_group_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_size: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub isolation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repo_path: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "PermissionMode")]
-    pub permission_mode: Option<PermissionMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_node: Option<String>,
-    #[serde(default)]
-    pub required_capabilities: Vec<String>,
-    /// Run that asked for this delegate; refused past `MAX_DELEGATION_DEPTH`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<String>,
-    /// Only `worker` is accepted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_role: Option<ExecutionRole>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capability_grant: Option<CapabilityGrant>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = crate::delegation_contract::MAX_SEAT_ID_BYTES))]
-    pub seat_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_packet: Option<TaskPacket>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct Delegate {
-    pub id: String,
-    pub parent_thread_id: String,
-    pub provider: String,
-    pub model: String,
-    pub state: String,
-    pub updated_at: String,
-    pub worktree: Option<String>,
-    pub summary: Option<String>,
-    pub restart_continuation: Option<Value>,
-    #[serde(default)]
-    pub execution_role: ExecutionRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seat_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_task_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<String>,
-    #[serde(default)]
-    pub delegation_depth: Option<u8>,
-    #[serde(default)]
-    pub capability_grant: Option<CapabilityGrant>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_packet: Option<TaskPacket>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_receipt: Option<ResultReceipt>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct DelegatesResponse {
-    pub schema_version: u8,
-    pub delegates: Vec<Delegate>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct DelegateResponse {
-    pub schema_version: u8,
-    pub delegate: Delegate,
-    pub command_plan: Option<Value>,
-    pub isolation: Option<Value>,
-    pub target_node: Option<String>,
-    pub routing_reason: Option<String>,
-}
+include!("work/backlog.rs");

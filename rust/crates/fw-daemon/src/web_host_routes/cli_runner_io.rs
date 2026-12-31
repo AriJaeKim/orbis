@@ -1,12 +1,14 @@
 //! Provider CLI runner I/O, timeouts and output collection.
 
 use super::*;
+use super::cli_prompt_runner::warm::AgySessions;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
-pub(crate) use exit::{CliExit, cli_exit_failure};
-
-pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
+mod outage;
+#[cfg(test)] pub(super) use exit::agy_exit_error;
+pub(super) use exit::{agy_result_error, known_agy_status, prompt_exit_error, report_account};
+pub(crate) use exit::{CliExit, captured_exit_failure, cli_exit_failure, stderr_indicates_auth_prompt};
 
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.
 /// Do not silently promote the entire profile (or the daemon's cwd) to a
@@ -55,12 +57,18 @@ pub struct StdCliPromptRunner {
     pub(super) agy_timeout: Duration,
     pub(super) max_output_bytes: usize,
     pub(super) path_override: Option<OsString>,
+    /// Home whose provider configs are checked before launch, instead of the real one.
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
+    pub(super) effort_meters: crate::slot_refill_publisher::live::MeterUpdates,
     pub(super) media_state: Option<PathBuf>,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
+    /// Set only on the daemon's interactive runner.
+    pub(super) agy_sessions: Option<AgySessions>,
 }
 
 impl Default for StdCliPromptRunner {
@@ -70,19 +78,31 @@ impl Default for StdCliPromptRunner {
 }
 
 impl StdCliPromptRunner {
+    pub(super) fn output_timeout(&self, program: &str) -> Duration {
+        match program {
+            "agy" | "gemini" => self.agy_timeout,
+            _ => self.timeout,
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
-            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
+            // Zero means no deadline for interactive Gemini, including the legacy CLI.
+            agy_timeout: effective_cli_prompt_timeout(Duration::ZERO),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
+            #[cfg(test)]
+            home_override: None,
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            effort_meters: Default::default(),
             media_state: None,
             codex_api_dir: None,
             trace_store: None,
+            agy_sessions: None,
         }
     }
 
@@ -91,9 +111,32 @@ impl StdCliPromptRunner {
         self
     }
 
+    pub(crate) fn with_agy_sessions(mut self, sessions: AgySessions) -> Self {
+        self.agy_sessions = Some(sessions);
+        self
+    }
+
     pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
         self.codex_api_dir = Some(dir);
         self
+    }
+
+    /// Re-read managed policy before any provider starts, so a limit added since
+    /// admission still applies. Every task type and launch path uses this request.
+    pub(super) fn launch_request(
+        &self,
+        request: &ResolvedPromptRequest,
+    ) -> Result<ResolvedPromptRequest, PromptError> {
+        let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+        if self.scheduled && request.provider == "claude" {
+            schedule_runner::admission::check_scheduled_mode("claude", policy.as_ref())
+                .map_err(|code| PromptError::Unavailable(code.into()))?;
+        }
+        self.guard_prompt_effort(request, request.model.as_deref())?;
+        let mut launch = request.clone();
+        launch.agy_mode = launch.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+        Ok(launch)
     }
 
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
@@ -103,14 +146,8 @@ impl StdCliPromptRunner {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
             scheduled: true,
-            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
-            media_state: None,
-            codex_api_dir: None,
-            trace_store: None,
+            ..Self::new()
         }
     }
 
@@ -150,26 +187,29 @@ impl StdCliPromptRunner {
 
 // A capture limit must never close a live pipe. Even discarded bytes count as
 // activity, and a writer can panic on BrokenPipe if we return before EOF.
+// Returns `true` only on clean EOF; an I/O error returns `false` so callers
+// never certify an incomplete stream as having zero tool calls.
 pub(super) fn drain_cli_pipe(
     mut reader: impl Read,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
     mut consume: impl FnMut(&[u8]),
-) {
+) -> bool {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false, // The rest of the output is lost.
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_bounded_pipe_with_activity(
     reader: impl Read,
     limit: usize,
@@ -196,7 +236,11 @@ pub(super) fn emit_stream_line_to_trace(
 ) {
     let raw = String::from_utf8_lossy(line_bytes);
     let elapsed_ms = elapsed_millis_u64(started);
-    for mut ev in parse_cli_stream_line(&raw) {
+    let (events, unknown_activity) = stream_json::parse_cli_stream_line_observed(&raw);
+    if unknown_activity {
+        trace_store.block_replay(prompt_id);
+    }
+    for mut ev in events {
         if ev.kind == "done" && ev.detail.trim().is_empty() {
             continue;
         }
@@ -296,7 +340,8 @@ fn observe_response(
     }
 }
 
-pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>);
+/// Output, generated images, and whether any output was cut or lost.
+pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>, bool);
 
 // Keep the normal parser and overflow sentinel for short streams and plain
 // output. For verbose NDJSON, retain one complete reply frame independently
@@ -309,7 +354,7 @@ pub(super) fn read_and_stream_stdout(
     on_repetition: impl FnOnce(),
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> CliCapture {
+) -> Result<CliCapture, CliCapture> {
     let hard_cap = limit.saturating_add(1);
     let mut guard = RepetitionGuard::default();
     let mut advisory = Some(on_repetition);
@@ -325,7 +370,7 @@ pub(super) fn read_and_stream_stdout(
     if !stream_json {
         let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
         let mut observed = 0;
-        drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
             out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
             // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
             while observed < out.len() {
@@ -348,7 +393,9 @@ pub(super) fn read_and_stream_stdout(
                 }
             }
         });
-        return (out, Vec::new());
+        let cut = !clean_eof || out.len() > limit;
+        let capture = (out, Vec::new(), cut);
+        return if clean_eof { Ok(capture) } else { Err(capture) };
     }
 
     let mut images = Vec::new();
@@ -358,8 +405,17 @@ pub(super) fn read_and_stream_stdout(
     let mut overflowed = false;
     let mut reply = Vec::new();
     let mut trace_remaining = limit;
+    let mut reported_gap = false;
     let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
+        // Empty lines are otherwise ignored. Signal a trace gap once so
+        // Auto cannot replay a turn with an unobserved tool call.
+        if !reported_gap && (overflowed || line.len() > MAX_STREAM_LINE_BYTES || line.len() > trace_remaining)
+            && let Some(send) = on_line.as_mut()
+        {
+            reported_gap = true;
+            send(&[]);
+        }
         if overflowed {
             lost_frame = true;
             reply.clear();
@@ -407,7 +463,7 @@ pub(super) fn read_and_stream_stdout(
             }
         }
     };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+    let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
         out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let content = part.strip_suffix(b"\n").unwrap_or(part);
@@ -424,18 +480,26 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
+    let cut = !clean_eof || out.len() > limit || lost_frame;
+    if !clean_eof && !reported_gap
+        && let Some(send) = on_line.as_mut()
+    {
+        send(&[]);
+    }
     // An image-only completion can have no agent_message at all. Never
     // use an image to turn a discarded oversized frame into success.
     if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {
         out = reply;
     }
-    (out, images)
+    let capture = (out, images, cut);
+    if clean_eof { Ok(capture) } else { Err(capture) }
 }
 
 pub(super) enum StdoutMsg {
     Repetition,
     Line(Vec<u8>),
     Done(CliCapture),
+    ReadError(CliCapture),
 }
 
 #[cfg(test)]
@@ -468,6 +532,11 @@ pub(super) fn extract_cli_stream_reply_with_usage(
                 .get("type")
                 .or_else(|| obj.get("event"))
                 .and_then(Value::as_str);
+            if obj.get("event").and_then(Value::as_str) == Some("result")
+                && let Some(error) = agy_result_error(&obj)
+            {
+                return Err(error);
+            }
             match kind {
                 Some("result" | "done" | "complete" | "completed") => {
                     let is_err = obj
@@ -486,7 +555,11 @@ pub(super) fn extract_cli_stream_reply_with_usage(
                             .is_some_and(|s| {
                                 matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR")
                             });
-                    let text = extract_result_text_from_obj(&obj);
+                    let text = if obj.get("event").and_then(Value::as_str) == Some("result") {
+                        agy_reply_text(&obj).unwrap_or_default().to_owned()
+                    } else {
+                        extract_result_text_from_obj(&obj)
+                    };
                     if is_err {
                         last_error_text = Some(if text.is_empty() { "cli_result_error".into() } else { text });
                     } else if !text.is_empty() {
@@ -598,153 +671,4 @@ pub(super) fn extract_cli_stream_reply_with_usage(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    #[test]
-    fn noisy_codex_stream_keeps_bounded_images_with_or_without_text() {
-        let limit = MAX_CLI_PROMPT_OUTPUT_BYTES;
-        let status = format!("{{\"type\":\"init\",\"detail\":\"{}\"}}\n", "a".repeat(8192));
-        let noise = status.repeat(limit / status.len() + 1);
-        let image = r#"{"type":"item.completed","item":{"type":"image_generation","savedPath":"one.png"}}"#;
-        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
-        for tail in ["", message] {
-            let input = format!("{image}\n{noise}{image}\n{tail}");
-            assert!(input.len() > limit);
-            let (bytes, images) = read_and_stream_stdout(
-                input.as_bytes(), limit, true, None, || {}, Instant::now(), &AtomicU64::new(0),
-            );
-            assert_eq!(bytes, tail.as_bytes());
-            assert_eq!(images, [PathBuf::from("one.png")]);
-        }
-    }
-
-    #[test]
-    fn normal_chunks_and_repeated_status_frames_are_quiet() {
-        let status = "{\"type\":\"status\",\"message\":\"still working\"}\n".repeat(10);
-        let text = "Checking the first file.\nPreparing a summary.\nThe final check passed.\n";
-        let stream = format!(
-            "{status}{{\"type\":\"delta\",\"text\":\"{0}\"}}\n{status}",
-            text.trim().replace('\n', " ")
-        );
-        for (input, json) in [(text, false), (&stream, true)] {
-            let (a, b) = input.as_bytes().split_at(input.len() / 2);
-            let (out, _) = read_and_stream_stdout(
-                a.chain(b),
-                input.len(),
-                json,
-                None,
-                || panic!("unexpected repetition advisory"),
-                Instant::now(),
-                &AtomicU64::new(0),
-            );
-            assert_eq!(out, input.as_bytes());
-        }
-    }
-
-    #[test]
-    fn repeated_deltas_warn_once_and_preserve_trace_and_final_reply() {
-        let event = concat!(
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","#,
-            r#""delta":{"type":"text_delta","text":"retry the same route\n"}}}"#,
-            "\n"
-        );
-        let first = event.repeat(3);
-        let rest = format!(
-            "{}{}",
-            event.repeat(6),
-            r#"{"type":"result","result":"finished"}"#
-        );
-        let input = format!("{first}{rest}");
-        let mut traces = Vec::new();
-        let mut warned = false;
-        let (out, _) = read_and_stream_stdout(
-            first.as_bytes().chain(rest.as_bytes()),
-            input.len(),
-            true,
-            Some(&mut |line| traces.push(line.to_vec())),
-            || warned = true,
-            Instant::now(),
-            &AtomicU64::new(0),
-        );
-        assert!(warned);
-        assert_eq!(out, input.as_bytes());
-        assert!(
-            traces
-                .iter()
-                .map(Vec::as_slice)
-                .eq(input.lines().map(str::as_bytes))
-        );
-        assert_eq!(
-            extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
-            "finished"
-        );
-    }
-
-    #[test]
-    fn assistant_summary_counts_only_without_streamed_text() {
-        let line = "retry the same route\n";
-        let delta = serde_json::json!({
-            "type": "stream_event",
-            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": line}}
-        });
-        let summary = serde_json::json!({
-            "type": "assistant",
-            "message": {"content": [{"type": "text", "text": line.repeat(2)}]}
-        });
-        // Two lines plus their replay would falsely reach the four-line threshold,
-        // while a subsequent summary-only assistant turn after a streamed turn still counts.
-        let user_msg = serde_json::json!({
-            "type": "message",
-            "role": "user",
-            "text": line.repeat(4)
-        });
-        let assistant_msg = serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "text": line.repeat(4)
-        });
-        for (input, expected) in [
-            (format!("{delta}\n{delta}\n{summary}"), false),
-            (format!("{summary}\n{summary}"), true),
-            (format!("{delta}\n{delta}\n{summary}\n{summary}"), true),
-            (format!("{user_msg}"), false),
-            (format!("{assistant_msg}"), true),
-        ] {
-            let mut warned = false;
-            let (out, _) = read_and_stream_stdout(
-                input.as_bytes(),
-                input.len(),
-                true,
-                None,
-                || warned = true,
-                Instant::now(),
-                &AtomicU64::new(0),
-            );
-            assert_eq!(warned, expected);
-            assert_eq!(out, input.as_bytes());
-        }
-    }
-
-    #[test]
-    fn plain_loop_crosses_a_split_utf8_character_and_still_drains() {
-        let phrase = "try the same route \u{2603}\n";
-        let input = phrase.repeat(4);
-        let (a, b) = input.as_bytes().split_at(phrase.len() - 2);
-        let mut reader = a.chain(b).chain(&b"extra bytes past the capture limit"[..]);
-        let mut warned = false;
-        let (out, _) = read_and_stream_stdout(
-            &mut reader,
-            input.len() - 1,
-            false,
-            None,
-            || warned = true,
-            Instant::now(),
-            &AtomicU64::new(0),
-        );
-        assert!(warned);
-        assert_eq!(out, input.as_bytes());
-        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
-    }
-}
+mod tests;

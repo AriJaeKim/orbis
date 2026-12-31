@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const onboarding = require("../web/assets/oss_onboarding.js");
 
 function makeNode(tag) {

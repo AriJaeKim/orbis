@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
-const html = readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const pipeline = readFileSync(require.resolve("../web/assets/orch_thinking_pipeline.js"), "utf8");
 
 function element() {

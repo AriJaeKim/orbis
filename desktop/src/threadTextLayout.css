@@ -42,6 +42,10 @@
   border-color: var(--accent, currentColor);
   color: var(--accent, inherit);
 }
+.threads-layout-controls,
+.threads-layout-editor,
+.threads-layout-editor input[type="text"],
+.threads-layout-editor select { min-width: 0; max-width: 100%; }
 .threads-layout-editor {
   display: flex;
   flex-wrap: wrap;
@@ -137,7 +141,12 @@
 .threads-row.is-unread .threads-row-title,
 .threads-row.selected .threads-row-title { font-weight: 600; }
 .threads-row-tag {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 30%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 10.5px;
   color: var(--muted, inherit);
   text-transform: uppercase;

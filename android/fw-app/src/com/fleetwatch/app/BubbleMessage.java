@@ -43,7 +43,7 @@ final class BubbleMessage {
     }
 
     static boolean validTarget(BubblePage page, String entry, String id, String identifier) {
-        if (id == null) return identifier == null || !identifier.startsWith(PREFIX);
+        if (id == null) return page != null && entry != null && page.intentIdentifier(entry).equals(identifier);
         return page == BubblePage.CHATS && entry != null && validThread(id)
                 && shortcutId(entry, id).equals(identifier);
     }

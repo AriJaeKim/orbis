@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct RwOptions {
     pub(super) daemon_dir: PathBuf,
     pub(super) skill_dir: PathBuf,
+    pub(super) restart: Arc<crate::runtime::restart::RestartControl>,
 }
 
 #[derive(Deserialize)]
@@ -23,7 +24,7 @@ pub(super) fn read_existing_json_object(path: &std::path::Path) -> io::Result<Ma
     if bytes.len() > 1024 * 1024 {
         return Err(crate::storage::invalid("file too large"));
     }
-    let value = fw_core::json::parse_strict(&bytes, fw_core::json::Limits::default())
+    let value = fw_core::json::parse_config(&bytes, fw_core::json::Limits::default())
         .map_err(|_| crate::storage::invalid("invalid JSON"))?;
     value
         .as_object()

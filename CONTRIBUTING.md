@@ -11,7 +11,7 @@ Orbis is open-source software licensed under the [MIT License](LICENSE).
 
 ## Directory Map
 
-The [Rust workspace](rust/) contains the CLI, daemon, hooks, meters, shared core and MCP server. The [desktop](desktop/), [Android](android/) and [iOS](ios/) directories hold the platform clients.
+The [Rust workspace](rust/) contains the CLI, daemon, hooks, meters, shared core and MCP server. [Unwired internal modules](docs/INTERNAL_MODULES.md) lists Rust modules that no shipped binary calls yet. The [desktop](desktop/), [Android](android/) and [iOS](ios/) directories hold the platform clients.
 
 ## Quick checks
 
@@ -28,6 +28,8 @@ Use Rust with edition 2024 support, Git and Python 3.11 or newer for the full su
 ## Development checks
 
 Run `python -I -B -X utf8 tools/verify.py --suite core` on the commit proposed for review. Pass `--json PATH` to choose the receipt location. The receipt records the checkout identity, results and skipped counts. The [native installation doctor](tools/rust_live_doctor.py) checks executable and client registration paths. The [rollback smoke tool](tools/rust_live_cutover_smoke.py) exercises the native commands against synthetic state. Desktop UI changes also need the checks in the [desktop guide](desktop/README.md).
+
+The doctor's `--json` report replaces home directory prefixes with `~`. Use `--show-local-paths` only for local troubleshooting. Review reports for private information before sharing them.
 
 ## Auditable release builds
 

@@ -15,11 +15,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+const CLIENT_SESSION_CACHE_CAPACITY: usize = 64;
+const TLS_MODE_COUNT: usize = 3;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
@@ -29,6 +35,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    const fn cache_index(self) -> usize {
+        match self {
+            Self::HybridPreferred => 0,
+            Self::HybridRequired => 1,
+            Self::Standard => 2,
+        }
+    }
+
     fn provider(self) -> Arc<CryptoProvider> {
         let mut provider = default_provider();
         provider.kx_groups = match self {
@@ -39,11 +53,29 @@ impl Mode {
         Arc::new(provider)
     }
 
-    pub fn client(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
-        Ok(ClientConfig::builder_with_provider(self.provider())
+    fn client_with_roots(
+        self,
+        roots: impl Into<Arc<RootCertStore>>,
+    ) -> Result<ClientConfig, rustls::Error> {
+        let mut config = ClientConfig::builder_with_provider(self.provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
-            .with_no_client_auth())
+            .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::store(Arc::new(
+            rustls::client::ClientSessionMemoryCache::new(CLIENT_SESSION_CACHE_CAPACITY),
+        ));
+        Ok(config)
+    }
+
+    pub fn client(self, roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+        self.client_with_roots(roots)
+    }
+
+    /// Process-wide cached `Arc<ClientConfig>` per `Mode` using `webpki_roots`
+    /// and a shared `ClientSessionMemoryCache` without weakening cert checks.
+    pub(crate) fn cached_client(self) -> Result<Arc<ClientConfig>, rustls::Error> {
+        static CACHE: OnceLock<ClientConfigCache> = OnceLock::new();
+        CACHE.get_or_init(ClientConfigCache::new).get(self)
     }
 
     pub fn server(
@@ -55,6 +87,61 @@ impl Mode {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)
+    }
+}
+
+/// Caches one `RootCertStore` and one `Arc<ClientConfig>` per [`Mode`].
+pub(crate) struct ClientConfigCache {
+    roots: OnceLock<Arc<RootCertStore>>,
+    configs: [OnceLock<Arc<ClientConfig>>; TLS_MODE_COUNT],
+    init_lock: Mutex<()>,
+    root_allocations: AtomicUsize,
+    config_allocations: AtomicUsize,
+}
+
+impl ClientConfigCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            roots: OnceLock::new(),
+            configs: std::array::from_fn(|_| OnceLock::new()),
+            init_lock: Mutex::new(()),
+            root_allocations: AtomicUsize::new(0),
+            config_allocations: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn get(&self, mode: Mode) -> Result<Arc<ClientConfig>, rustls::Error> {
+        let slot = &self.configs[mode.cache_index()];
+        if let Some(config) = slot.get() {
+            return Ok(Arc::clone(config));
+        }
+        let _guard = self
+            .init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = slot.get() {
+            return Ok(Arc::clone(config));
+        }
+        let roots = self.roots.get_or_init(|| {
+            self.root_allocations.fetch_add(1, Ordering::Relaxed);
+            Arc::new(RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            ))
+        });
+        let config = Arc::new(mode.client_with_roots(Arc::clone(roots))?);
+        self.config_allocations.fetch_add(1, Ordering::Relaxed);
+        let _ = slot.set(Arc::clone(&config));
+        Ok(config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_allocations(&self) -> usize {
+        self.root_allocations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_allocations(&self) -> usize {
+        self.config_allocations.load(Ordering::Relaxed)
     }
 }
 
@@ -144,7 +231,16 @@ impl Listener {
             result.map_err(io::Error::other)?;
         }
         let group = negotiated_group(&conn);
-        let tls = BufReader::new(StreamOwned::new(conn, socket.try_clone()?));
+        let tls_socket = socket.try_clone()?;
+        tls_socket.set_read_timeout(None)?;
+        tls_socket.set_write_timeout(Some(timeout))?;
+        let tls = BufReader::new(StreamOwned::new(
+            conn,
+            DeadlineSocket {
+                socket: tls_socket,
+                limit: None,
+            },
+        ));
         Ok(HttpStream {
             socket,
             tls: Some(Arc::new(Mutex::new(tls))),
@@ -154,7 +250,51 @@ impl Listener {
     }
 }
 
-type Session = BufReader<StreamOwned<ServerConnection, TcpStream>>;
+/// When reads must end, and how long a single one may wait.
+#[derive(Clone, Copy)]
+struct ReadLimit {
+    until: Instant,
+    idle: Duration,
+}
+
+impl ReadLimit {
+    /// Set `socket` up for its next read, or fail once the time is over.
+    fn arm(self, socket: &TcpStream) -> io::Result<()> {
+        let remaining = self.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(remaining.min(self.idle)))
+    }
+}
+
+/// The socket under a TLS session. One decrypted read can take many socket reads when a
+/// record arrives in pieces, so the limit has to apply here, to each of them. It must also be
+/// set on this handle: on Windows a timeout set on a socket does not reach its clones.
+struct DeadlineSocket {
+    socket: TcpStream,
+    limit: Option<ReadLimit>,
+}
+
+impl Read for DeadlineSocket {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if let Some(limit) = self.limit {
+            limit.arm(&self.socket)?;
+        }
+        self.socket.read(b)
+    }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.socket.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+type Session = BufReader<StreamOwned<ServerConnection, DeadlineSocket>>;
 // Worker handoffs duplicate the socket handle. All handles must share the
 // same record sequence and decrypted buffer, including on spawn failure.
 pub struct HttpStream {
@@ -199,17 +339,40 @@ impl HttpStream {
         }
         self.socket.shutdown(how)
     }
-    pub(crate) fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(d)
+    fn with_active_socket<T>(&self, f: impl FnOnce(&TcpStream) -> T) -> T {
+        match &self.tls {
+            Some(tls) => f(&tls.lock().unwrap().get_ref().sock.socket),
+            None => f(&self.socket),
+        }
+    }
+    /// End the reads that follow at `until`, or sooner after `idle` without a byte. Plain TCP
+    /// callers must call this before every read; TLS applies it to each socket read itself.
+    pub(crate) fn set_read_deadline(&self, until: Instant, idle: Duration) -> io::Result<()> {
+        let limit = ReadLimit { until, idle };
+        if let Some(tls) = &self.tls {
+            let mut guard = tls.lock().unwrap();
+            guard.get_mut().sock.limit = Some(limit);
+            return limit.arm(&guard.get_ref().sock.socket);
+        }
+        limit.arm(&self.socket)
+    }
+    pub(crate) fn clear_read_deadline(&self) {
+        if let Some(tls) = &self.tls {
+            let mut guard = tls.lock().unwrap();
+            guard.get_mut().sock.limit = None;
+            let _ = guard.get_ref().sock.socket.set_read_timeout(None);
+        } else {
+            let _ = self.socket.set_read_timeout(None);
+        }
     }
     pub(crate) fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.socket.set_write_timeout(d)
+        self.with_active_socket(|sock| sock.set_write_timeout(d))
     }
     pub(crate) fn set_nonblocking(&self, b: bool) -> io::Result<()> {
-        self.socket.set_nonblocking(b)
+        self.with_active_socket(|sock| sock.set_nonblocking(b))
     }
     pub(crate) fn set_nodelay(&self, b: bool) -> io::Result<()> {
-        self.socket.set_nodelay(b)
+        self.with_active_socket(|sock| sock.set_nodelay(b))
     }
 }
 impl Read for HttpStream {
@@ -317,5 +480,128 @@ mod tests {
             exchange(Mode::HybridRequired, "/v1/toggles", "").unwrap()["tls_group"],
             "X25519MLKEM768"
         );
+    }
+
+    #[test]
+    fn tls_socket_options_mutate_deadline_socket_and_clear_read_timeout() {
+        let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = id.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let tls_listener = Listener::bind(
+            0,
+            vec![cert],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        tls_listener.socket.set_nonblocking(false).unwrap();
+        let addr = tls_listener.socket.local_addr().unwrap();
+
+        let client_config = Mode::HybridPreferred.client(roots).unwrap();
+        let client_thread = std::thread::spawn(move || {
+            let sock = TcpStream::connect(addr).unwrap();
+            let conn = rustls::ClientConnection::new(
+                client_config.into(),
+                "localhost".try_into().unwrap(),
+            )
+            .unwrap();
+            let mut client = StreamOwned::new(conn, sock);
+            client.write_all(b"ping").unwrap();
+            client.flush().unwrap();
+            client
+        });
+
+        let (accepted, _) = tls_listener.socket.accept().unwrap();
+        let mut server = tls_listener
+            .handshake(accepted, Mode::HybridPreferred, Duration::from_secs(5))
+            .unwrap();
+        let mut client = client_thread.join().unwrap();
+
+        // Drain the client's initial ping so the TLS record buffer is empty.
+        let mut ping = [0u8; 4];
+        server.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+
+        // 1. set_write_timeout and set_nodelay mutate the underlying DeadlineSocket TcpStream.
+        let wt = Duration::from_secs(1);
+        server.set_write_timeout(Some(wt)).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            let got = guard.get_ref().sock.socket.write_timeout().unwrap().unwrap();
+            assert!(
+                got >= wt && got <= wt + Duration::from_millis(50),
+                "expected write_timeout near {wt:?}, got {got:?}"
+            );
+        }
+        server.set_write_timeout(None).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.get_ref().sock.socket.write_timeout().unwrap(), None);
+        }
+
+        server.set_nodelay(true).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.socket.nodelay().unwrap());
+        }
+        server.set_nodelay(false).unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(!guard.get_ref().sock.socket.nodelay().unwrap());
+        }
+
+        // 2. set_read_deadline arms SO_RCVTIMEO on DeadlineSocket, and clear_read_deadline clears both limit and SO_RCVTIMEO.
+        server
+            .set_read_deadline(Instant::now() + Duration::from_millis(500), Duration::from_millis(120))
+            .unwrap();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.limit.is_some());
+            assert!(guard.get_ref().sock.socket.read_timeout().unwrap().is_some());
+        }
+        server.clear_read_deadline();
+        {
+            let guard = server.tls.as_ref().unwrap().lock().unwrap();
+            assert!(guard.get_ref().sock.limit.is_none());
+            assert_eq!(guard.get_ref().sock.socket.read_timeout().unwrap(), None);
+        }
+
+        // 3. set_nonblocking(true) mutates DeadlineSocket so peek returns WouldBlock immediately on an idle peer.
+        server.set_nonblocking(true).unwrap();
+        let err = server.peek(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "expected WouldBlock, got {err}");
+        server.set_nonblocking(false).unwrap();
+
+        // Keep client alive until after non-blocking peek check.
+        client.write_all(b"pong").unwrap();
+        client.flush().unwrap();
+        let mut pong = [0u8; 4];
+        server.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+    }
+
+    #[test]
+    fn client_config_cache_reuses_arc_across_1000_rpcs_with_bounded_allocations() {
+        let cache = ClientConfigCache::new();
+        let modes = [Mode::HybridPreferred, Mode::HybridRequired, Mode::Standard];
+        let first: Vec<Arc<ClientConfig>> = modes
+            .iter()
+            .map(|&mode| cache.get(mode).expect("build cached client config"))
+            .collect();
+        for i in 0..1_000 {
+            let idx = i % modes.len();
+            let got = cache.get(modes[idx]).expect("cached client config");
+            assert!(Arc::ptr_eq(&first[idx], &got));
+        }
+        assert_eq!(cache.root_allocations(), 1);
+        assert_eq!(cache.config_allocations(), 3);
+        assert!(cache.root_allocations() <= 3);
+        assert!(cache.config_allocations() <= 3);
+        // Process-wide helper also returns identical Arc pointers per Mode.
+        for mode in modes {
+            let a = mode.cached_client().unwrap();
+            let b = mode.cached_client().unwrap();
+            assert!(Arc::ptr_eq(&a, &b));
+        }
     }
 }

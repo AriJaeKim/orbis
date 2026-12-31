@@ -2,23 +2,32 @@
 
 use super::*;
 
+mod admission;
+
 impl LoopbackServer {
-    pub(super) fn serve_request(
+    pub(super) fn serve_request<'a>(
         &self,
         request: dispatch_pool::Request,
-        snap: &Snapshot,
+        serving: impl Into<dispatch_pool::Serving<'a>>,
         sessions: Option<&SessionService>,
         prompt_sessions: Option<Arc<SessionService>>,
         worktrees: Option<&WorktreeService>,
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) {
+        let serving = serving.into();
+        let snap = &serving.snap;
         let dispatch_pool::Request {
-            mut stream, peer, secure, mut raw, conn_slot,
+            mut stream, peer, secure, raw, mut conn_slot,
         } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
-        let seconds = Utc::now().timestamp().max(0) as u64;
+        let peer_ip = source.clone();
+        let transport = transport::VerifiedTransport::socket(peer, self.listener.local_addr().ok(), secure);
+        use fw_core::trace_context::{Hop, Span, TraceContext};
+        // Any request may carry a password or a secret, so its bytes are wiped when it ends.
+        let mut raw = Zeroizing::new(raw);
+        let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
@@ -26,6 +35,30 @@ impl LoopbackServer {
         }
         if let Ok(head) = &parsed && self.web_host.demo_mode && !demo_read(head) {
             reject_from_head(&mut stream, &error(403, "demo_read_only"));
+            return;
+        }
+        if let Ok(head) = &parsed {
+            let seconds = Utc::now().timestamp().max(0) as u64;
+            stream.response_headers.extend(pairing_routes::cors_headers(root, head, &raw, &source, seconds));
+        }
+        if let Ok(head) = &parsed && pairing_routes::is_route(head) {
+            let length = match pairing_routes::preflight(head) {
+                Ok(n) => n,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            };
+            let start = head.body_start;
+            let until = Instant::now() + body_read_deadline(length);
+            if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let caller = pairing_routes::Caller {
+                    root, source: &source, now: Utc::now().timestamp().max(0) as u64,
+                    tls: secure, token: self.token.as_ref(), cookie_ui: self.web_host.has_web_ui(),
+                };
+                let resp = peer_verify::respond_pairing(self.toggles.as_ref(), &raw, peer.ip().is_loopback(), &caller);
+                write_response(&mut stream, resp);
+            }
             return;
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
@@ -37,18 +70,50 @@ impl LoopbackServer {
                 }
             };
             let start = head.body_start;
-            let until = Instant::now() + IO_DEADLINE;
+            let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let source = match peer_source::resolve(&raw, &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        write_response(&mut stream, response);
+                        return;
+                    }
+                };
+                let seconds = Utc::now().timestamp().max(0) as u64;
+                let local = auth::Local { transport: &transport, gate: Some(&self.owner_gate) };
                 let response = auth::respond(
-                    &raw, root, &source, seconds, secure, self.environment,
+                    &raw, root, &source, seconds, &local, self.environment, self.token.as_ref(),
                 );
                 write_response(&mut stream, response);
             }
             return;
         }
-        let scoped = self.token.as_ref().and_then(|token| {
-            auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
-        });
+        let source = match parsed.as_ref() {
+            Ok(head) if auth::peer_id(head).is_some() => {
+                match peer_source::from_headers(&raw[..head.body_start], &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        reject_from_head(&mut stream, &response);
+                        return;
+                    }
+                }
+            }
+            _ => source,
+        };
+        let seconds = Utc::now().timestamp().max(0) as u64;
+        let paired = match parsed.as_ref() {
+            Ok(head) => match pairing_routes::scope(self.token.as_ref(), root, head, &raw, &peer_ip, seconds) {
+                Ok(paired) => paired,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            },
+            Err(_) => None,
+        };
+        let scoped = paired.or_else(|| self.token.as_ref().and_then(|token| {
+            auth::scoped(token, root, parsed.as_ref().ok()?, &raw, &source, seconds)
+        }));
         let request_token = scoped.as_ref().or(self.token.as_ref());
         let (need_body, body_start, is_head) = match parsed {
             Ok(head) => match preflight_head(
@@ -60,6 +125,11 @@ impl LoopbackServer {
                 self.web_host.ui_dir.is_some(),
             ) {
                 Ok(res) => {
+                    let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+                    if peer_verify::refuses_stream(self.toggles.as_ref(), res, &head, &raw, remote, request_token, &mut stream) { return; }
+                    if let Err(response) = self.owner_caller(&head, &raw, request_token, root, &transport).admit(res) {
+                        return reject_from_head(&mut stream, &response);
+                    }
                     if res == Resource::HarnessPrompt
                         && (self.harness.is_none() || self.token.is_none())
                     {
@@ -71,23 +141,37 @@ impl LoopbackServer {
                         reject_from_head(&mut stream, &response);
                         return;
                     }
+                    let stream_session = || match (root, scoped.as_ref()) {
+                        (Some(root), Some(BearerToken {
+                            browser: auth::Browser::Session(hash), environment, ..
+                        })) => {
+                            Some(crate::auth_store::StreamSession::new(root, *environment, *hash))
+                        }
+                        _ => None,
+                    };
                     if res == Resource::EventsStream && head.method == "GET" {
-                        let last_event_id = crate::sse::request_cursor(head.last_event_id);
+                        let last_event_id = match crate::sse::stream_cursor(head.last_event_id, head.query) {
+                            Ok(cursor) => cursor,
+                            Err(code) => {
+                                reject_from_head(&mut stream, &error(400, code));
+                                return;
+                            }
+                        };
                         match self.events.subscribe(last_event_id) {
-                            Ok(subscription) => {
+                            Ok(mut subscription) => {
+                                subscription.session = stream_session();
+                                // The routes that list these requests need a bearer, so their
+                                // references are never sent by a server without one.
+                                subscription.open_requests =
+                                    self.token.is_some().then(|| self.open_request_feed());
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
-                                let _ = std::thread::Builder::new()
-                                    .name("fw-sse-client".into())
-                                    .spawn(move || {
+                                dispatch_sse(stream, move |stream| {
+                                    std::thread::Builder::new().name("fw-sse-client".into()).spawn(move || {
                                         let _conn_slot = conn_slot;
-                                        crate::sse::serve_sse_stream(
-                                            stream,
-                                            subscription,
-                                            config,
-                                            Some(&shutdown),
-                                        );
-                                    });
+                                        crate::sse::serve_sse_stream(stream, subscription, config, Some(&shutdown));
+                                    })
+                                });
                             }
                             Err(err) => {
                                 let code = match err {
@@ -111,26 +195,19 @@ impl LoopbackServer {
                                 if let Some(slot) =
                                     try_acquire_slot(&self.active_trace_sse, MAX_CONCURRENT_TRACE_SSE)
                                 {
+                                    let session = stream_session();
                                     let prompt_id = parsed.id.to_owned();
                                     let after = parsed.after;
                                     let store = Arc::clone(&self.web_host.prompt_trace_store);
                                     let shutdown = Arc::clone(&self.shutdown);
-                                    if std::thread::Builder::new()
-                                        .name("fw-prompt-trace-sse".into())
-                                        .spawn(move || {
+                                    let resume = head.last_event_id.map(str::to_owned);
+                                    dispatch_sse(stream, move |stream| {
+                                        std::thread::Builder::new().name("fw-prompt-trace-sse".into()).spawn(move || {
                                             let _conn_slot = conn_slot;
                                             let _slot = slot;
-                                            store.serve_sse(
-                                                stream,
-                                                &prompt_id,
-                                                after,
-                                                Some(&shutdown),
-                                            );
+                                            store.serve_sse(stream, &prompt_id, after, resume, session, Some(&shutdown));
                                         })
-                                        .is_err()
-                                    {
-                                        // Guards drop if spawn failed.
-                                    }
+                                    });
                                 } else {
                                     reject_from_head(&mut stream, &error(503, "too_many_subscribers"));
                                 }
@@ -145,12 +222,13 @@ impl LoopbackServer {
                     }
                     let need = if method_carries_body(head.method) {
                         head.content_length.map(|n| n as usize)
-                    } else {
-                        None
-                    };
+                    } else { None };
                     (need, head.body_start, head.method == "HEAD")
                 }
-                Err(mut response) => {
+                Err(rejection) => {
+                    let mut response = preflight::browser_rejection(
+                        rejection, &head, request_token, self.web_host.has_web_ui(),
+                    );
                     if head.method == "HEAD" {
                         response.body.clear();
                     }
@@ -165,11 +243,7 @@ impl LoopbackServer {
         };
 
         if let Some(content_len) = need_body {
-            let body_until = Instant::now() + if content_len > MAX_BODY_BYTES {
-                LARGE_BODY_IO_DEADLINE
-            } else {
-                IO_DEADLINE
-            };
+            let body_until = Instant::now() + body_read_deadline(content_len);
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {
@@ -187,6 +261,27 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
+            let remote = peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), &head, &raw);
+            let verified = match peer_verify::guard(self.toggles.as_ref(), Some(res), &head, &raw, remote, request_token) {
+                Ok(verified) => verified,
+                Err(mut r) => {
+                    encode_api_json(&head, &mut r);
+                    if is_head { r.body.clear(); }
+                    return write_response(&mut stream, r);
+                }
+            };
+            let estop_store = self.estop_store(sessions);
+            if let Some(mut r) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now(),
+                || peer_verify::estop_signer(verified.as_ref(), request_token, self.workload_balancer.as_deref(),
+                    self.toggles.as_ref(), self.live_services.as_ref())) {
+                encode_api_json(&head, &mut r);
+                if is_head { r.body.clear(); }
+                return write_response(&mut stream, r);
+            }
+            match self.admit(&res, &head) {
+                Ok(permit) => conn_slot.1 = permit,
+                Err(response) => return write_response(&mut stream, response),
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -206,29 +301,25 @@ impl LoopbackServer {
                 let web_host = self.web_host.clone();
                 let live = self.live_services.clone();
                 let token = request_token.cloned();
-                if std::thread::Builder::new()
-                    .name("fw-local-llm".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let mut response = match parse_head(&raw) {
-                            Ok(head) => respond_local_llm(
-                                action, &head, Some(&web_host), live.as_ref(), token.as_ref(),
-                            ),
-                            Err(response) => response,
-                        };
-                        if is_head {
-                            response.body.clear();
-                        } else if action != crate::local_llm::Action::Status
-                            && (200..300).contains(&response.status)
-                            && let Some(live) = live
-                        {
-                            live.invalidate_live_cache();
-                        }
-                        write_response(&mut reply, response);
-                    })
-                    .is_err()
-                {
+                if spawn_response_worker("fw-local-llm", move || {
+                    let _conn_slot = conn_slot;
+                    let _slot = slot;
+                    let mut response = match parse_head(&raw) {
+                        Ok(head) => respond_local_llm(
+                            action, &head, Some(&web_host), live.as_ref(), token.as_ref(),
+                        ),
+                        Err(response) => response,
+                    };
+                    if is_head {
+                        response.body.clear();
+                    } else if action != crate::local_llm::Action::Status
+                        && (200..300).contains(&response.status)
+                        && let Some(live) = live
+                    {
+                        live.invalidate_live_cache();
+                    }
+                    write_response(&mut reply, response);
+                }).is_err() {
                     write_response(&mut stream, unavailable("local_llm_unavailable"));
                 }
                 return;
@@ -238,8 +329,14 @@ impl LoopbackServer {
                 return;
             }
             if res == Resource::WebPrompt {
-                let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS)
-                else {
+                let limit = match server::web_prompt_limit(self.toggles.as_ref()) {
+                    Ok(limit) => limit,
+                    Err(code) => {
+                        write_response(&mut stream, error(503, code));
+                        return;
+                    }
+                };
+                let Some(slot) = try_acquire_slot(&self.active_web_prompts, limit) else {
                     write_response(&mut stream, error(429, "prompt_busy"));
                     return;
                 };
@@ -249,7 +346,7 @@ impl LoopbackServer {
                         write_response(&mut stream, error(503, "threads_unavailable"));
                         return;
                     };
-                    match guard.try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS) {
+                    match guard.try_lock_console_slot(limit) {
                         Ok(Some(lock)) => Some(lock),
                         Ok(None) => {
                             write_response(&mut stream, error(429, "prompt_busy"));
@@ -266,6 +363,8 @@ impl LoopbackServer {
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
+                web_host_owned.interactive_browser = prompt_routes::interactive_browser(&head, request_token);
+                web_host_owned.authenticated_user = prompt_routes::user_input(&head, request_token);
                 web_host_owned.core_dir = self.modular_choices.as_ref().map(|s|s.state_dir().to_owned());
                 if request_token.is_some_and(|t| t.authorizes(head.authorization)) {
                     web_host_owned.harness_dir = self.custom_providers.as_ref()
@@ -277,43 +376,56 @@ impl LoopbackServer {
                         .with_prompt_wake_inbox(sessions.wake_inbox());
                 }
                 let prompt_live = self.live_services.clone();
+                let balancer = self.workload_balancer.clone().filter(|_| self.token.is_some());
+                let telemetry = self.resource_telemetry.clone();
                 let auto_policy_owned = self.auto_policy.clone();
                 let provider_eval_owned = self.provider_eval.clone();
                 let ad_hoc_owned = self.ad_hoc.clone();
                 let feature_requests_owned = self.feature_requests.clone();
                 let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-web-prompt".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let _shared_slot = shared_slot;
-                        let response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => {
-                                let worker_snap = Snapshot {
-                                    status: &status_owned,
-                                    providers: &providers_owned,
-                                };
-                                respond_with_delegation(
-                                    parsed_head.query,
-                                    parsed_head.body,
-                                    &worker_snap,
-                                    Some(&web_host_owned),
-                                    auto_policy_owned.as_ref(),
-                                    provider_eval_owned.as_ref(),
-                                    ad_hoc_owned.as_ref(),
-                                    feature_requests_owned.as_deref(),
-                                    Utc::now(),
-                                    prompt_sessions.as_deref().filter(|_| parsed_head.fw_run_id.is_none())
-                                        .map(|sessions| PromptDelegation { sessions, live: prompt_live.as_ref() }),
-                                )
-                            }
-                            Err(err_resp) => err_resp,
-                        };
+                let gate = self.rw_options.as_ref().map(|rw| rw.restart.gate().clone());
+                if spawn_response_worker("fw-web-prompt", move || {
+                    if let Some(gate) = &gate { crate::runtime::interrupt::install(gate); }
+                    let _conn_slot = conn_slot;
+                    let _slot = slot;
+                    let _shared_slot = shared_slot;
+                    // Retain admission slots after handing the socket back early.
+                    let socket = Arc::new(std::sync::Mutex::new(Some(stream)));
+                    let early = socket.clone();
+                    web_host_owned.accept_prompt = Some(Arc::new(move |response| {
+                        if let Some(mut stream) = early.lock().unwrap().take() {
+                            write_response(&mut stream, response);
+                        }
+                    }));
+                    let response = match parse_head(&raw_owned) {
+                        Ok(parsed_head) => {
+                            let worker_snap = Snapshot {
+                                status: &status_owned,
+                                providers: &providers_owned,
+                            };
+                            respond_with_delegation(
+                                parsed_head.query,
+                                parsed_head.body,
+                                &worker_snap,
+                                Some(&web_host_owned),
+                                auto_policy_owned.as_ref(),
+                                provider_eval_owned.as_ref(),
+                                ad_hoc_owned.as_ref(),
+                                feature_requests_owned.as_deref(),
+                                Utc::now(),
+                                prompt_sessions.as_deref().filter(|_| parsed_head.fw_run_id.is_none())
+                                    .map(|sessions| PromptDelegation {
+                                        sessions, live: prompt_live.as_ref(), balancer: balancer.as_deref(),
+                                        telemetry: telemetry.as_deref(),
+                                    }),
+                            )
+                        }
+                        Err(err_resp) => err_resp,
+                    };
+                    if let Some(mut stream) = socket.lock().unwrap().take() {
                         write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
+                    }
+                }).is_err() {
                     // Guard drops if spawn failed.
                 }
                 return;
@@ -326,7 +438,7 @@ impl LoopbackServer {
                 let svc = worktrees.cloned();
                 let token = self.token.clone();
                 dispatch_prune(stream, move |mut reply| {
-                    std::thread::Builder::new().name("fw-prune".into()).spawn(move || {
+                    spawn_response_worker("fw-prune", move || {
                         let (_conn_slot, _slot) = (conn_slot, slot);
                         let response = match parse_head(&raw) {
                             Ok(head) => respond_worktree(
@@ -357,15 +469,13 @@ impl LoopbackServer {
                     Ok((job, permit, reservation)) => {
                         if let Some(verifier) = verifier {
                             // A failed spawn drops the closure, releasing all permits.
-                            let _ = std::thread::Builder::new().name("fw-verify".into()).spawn(
-                                move || {
-                                    let _conn_slot = conn_slot;
-                                    let _permit = permit;
-                                    let _reservation = reservation;
-                                    let response = verify_response(job, verifier.as_ref());
-                                    write_response(&mut stream, response);
-                                },
-                            );
+                            let _ = spawn_response_worker("fw-verify", move || {
+                                let _conn_slot = conn_slot;
+                                let _permit = permit;
+                                let _reservation = reservation;
+                                let response = verify_response(job, verifier.as_ref());
+                                write_response(&mut stream, response);
+                            });
                         } else {
                             let _permit = permit;
                             let _reservation = reservation;
@@ -377,6 +487,13 @@ impl LoopbackServer {
                 }
                 return;
             }
+            // The login may have ended while the body arrived.
+            if let Err(response) = self.owner_caller(&head, &raw, request_token, root, &transport).admit(res) {
+                return write_response(&mut stream, response);
+            }
+            if matches!(res, Resource::ApprovalRespond(_)) {
+                return self.serve_owner_reply(stream, conn_slot, raw, request_token, root, transport);
+            }
             if res == Resource::SecretsRequest {
                 let Some(slot) =
                     try_acquire_slot(&self.active_secret_waits, MAX_CONCURRENT_SECRET_WAITS)
@@ -387,23 +504,18 @@ impl LoopbackServer {
                 let store_owned = Arc::clone(&self.secrets_prompt);
                 let shutdown_owned = Arc::clone(&self.shutdown);
                 let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-secret-request".into())
-                    .spawn(move || {
-                        let _slot = slot;
-                        let response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => respond_secret_request(
-                                &parsed_head,
-                                &store_owned,
-                                Some(&shutdown_owned),
-                                Utc::now(),
-                            ),
-                            Err(err_resp) => err_resp,
-                        };
-                        write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
+                // `conn_slot` is released here: a request that waits for a person has its own limit.
+                if spawn_response_worker("fw-secret-request", move || {
+                    let _slot = slot;
+                    let response = match parse_head(&raw_owned) {
+                        Ok(parsed_head) => respond_secrets_prompt(
+                            Resource::SecretsRequest, &parsed_head, Some(&store_owned), Some(&shutdown_owned),
+                            Utc::now(), &|| false, &|| false,
+                        ),
+                        Err(err_resp) => err_resp,
+                    };
+                    write_response(&mut stream, response);
+                }).is_err() {
                     // Guard drops if spawn failed.
                 }
                 return;
@@ -419,24 +531,20 @@ impl LoopbackServer {
                 let script_id = id.to_owned();
                 let store_owned = self.custom_scripts.clone();
                 let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-custom-script-run".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => respond_script_run(
-                                &parsed_head,
-                                &script_id,
-                                store_owned.as_ref(),
-                                Utc::now(),
-                            ),
-                            Err(err_resp) => err_resp,
-                        };
-                        write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
+                if spawn_response_worker("fw-custom-script-run", move || {
+                    let _conn_slot = conn_slot;
+                    let _slot = slot;
+                    let response = match parse_head(&raw_owned) {
+                        Ok(parsed_head) => respond_script_run(
+                            &parsed_head,
+                            &script_id,
+                            store_owned.as_ref(),
+                            Utc::now(),
+                        ),
+                        Err(err_resp) => err_resp,
+                    };
+                    write_response(&mut stream, response);
+                }).is_err() {
                     // Guard drops if spawn failed.
                 }
                 return;
@@ -458,84 +566,85 @@ impl LoopbackServer {
                     .map(|r| r.daemon_dir.clone())
                     .or_else(|| self.live_services.as_ref().and_then(|s| s.daemon_dir.clone()));
                 let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-device-op".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let mut response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => match resource(parsed_head.path) {
-                                Some(Resource::Devices) => {
-                                    crate::device_routes::respond_list(parsed_head.query)
-                                }
-                                Some(Resource::DeviceScreenshot(id)) => {
-                                    crate::device_routes::respond_screenshot(
-                                        id,
-                                        parsed_head.query,
-                                        parsed_head.body,
-                                        Some(&web_host_owned),
-                                        daemon_dir_owned.as_deref(),
-                                        Utc::now(),
-                                    )
-                                }
-                                Some(Resource::DeviceAction(id)) => {
-                                    crate::device_routes::respond_action(
-                                        id,
-                                        parsed_head.query,
-                                        parsed_head.body,
-                                    )
-                                }
-                                _ => error(404, "not_found"),
-                            },
-                            Err(err_resp) => err_resp,
-                        };
-                        if is_head {
-                            response.body.clear();
-                        }
-                        write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
+                if spawn_response_worker("fw-device-op", move || {
+                    let _conn_slot = conn_slot;
+                    let _slot = slot;
+                    let mut response = match parse_head(&raw_owned) {
+                        Ok(parsed_head) => match resource(parsed_head.path) {
+                            Some(Resource::Devices) => {
+                                crate::device_routes::respond_list(parsed_head.query)
+                            }
+                            Some(Resource::DeviceScreenshot(id)) => {
+                                crate::device_routes::respond_screenshot(
+                                    id,
+                                    parsed_head.query,
+                                    parsed_head.body,
+                                    Some(&web_host_owned),
+                                    daemon_dir_owned.as_deref(),
+                                    Utc::now(),
+                                )
+                            }
+                            Some(Resource::DeviceAction(id)) => {
+                                crate::device_routes::respond_action(
+                                    id,
+                                    parsed_head.query,
+                                    parsed_head.body,
+                                )
+                            }
+                            _ => error(404, "not_found"),
+                        },
+                        Err(err_resp) => err_resp,
+                    };
+                    if is_head {
+                        response.body.clear();
+                    }
+                    write_response(&mut stream, response);
+                }).is_err() {
                     // Guards drop if spawn failed.
                 }
                 return;
             }
-            if res == Resource::PreviewScreenshot {
-                let Some(slot) =
-                    try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS)
-                else {
+            if matches!(res, Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewFetch) {
+                let Some(slot) = try_acquire_slot(&self.active_preview_ops, MAX_CONCURRENT_PREVIEW_OPS) else {
                     write_response(&mut stream, error(429, "preview_busy"));
                     return;
                 };
-                let preview_store = self.preview_sessions.clone();
-                let web_host_owned = self.web_host.clone();
-                let daemon_dir_owned = self
-                    .rw_options
-                    .as_ref()
-                    .map(|r| r.daemon_dir.clone())
+                let op = (res == Resource::PreviewScreenshot, res == Resource::PreviewSnapshot);
+                let (preview_store, web_host_owned, raw_owned) = (self.preview_sessions.clone(), self.web_host.clone(), raw);
+                let daemon_dir_owned = self.rw_options.as_ref().map(|r| r.daemon_dir.clone())
                     .or_else(|| self.live_services.as_ref().and_then(|s| s.daemon_dir.clone()));
-                let raw_owned = raw;
-                if std::thread::Builder::new()
-                    .name("fw-preview-shot".into())
-                    .spawn(move || {
-                        let _conn_slot = conn_slot;
-                        let _slot = slot;
-                        let response = match parse_head(&raw_owned) {
-                            Ok(parsed_head) => crate::preview_routes::respond_screenshot(
-                                parsed_head.query,
-                                parsed_head.body,
-                                &preview_store,
-                                Some(&web_host_owned),
-                                daemon_dir_owned.as_deref(),
-                                Utc::now(),
-                            ),
-                            Err(err_resp) => err_resp,
-                        };
-                        write_response(&mut stream, response);
-                    })
-                    .is_err()
-                {
-                    // Guards drop if spawn failed.
+                let _ = spawn_response_worker("fw-preview-op", move || {
+                    let (_conn_slot, _slot) = (conn_slot, slot);
+                    let response = match parse_head(&raw_owned) {
+                        Ok(h) if op.0 => crate::preview_routes::respond_screenshot(
+                            h.query, h.body, &preview_store, Some(&web_host_owned), daemon_dir_owned.as_deref(), Utc::now(),
+                        ),
+                        Ok(h) if op.1 => crate::preview_routes::respond_snapshot(h.query, h.body, &preview_store),
+                        Ok(h) => crate::preview_routes::respond_fetch(h.query, h.body),
+                        Err(err_resp) => err_resp,
+                    };
+                    write_response(&mut stream, response);
+                });
+                return;
+            }
+            if res == Resource::Peers && peers::backlog_claim::forwarded(&head) {
+                let token = request_token.cloned();
+                self.serve_backlog_claim(&mut stream, conn_slot, std::mem::take(&mut *raw), token, verified);
+                return;
+            }
+            if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
+                || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards))
+                || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
+                self.serve_peer_change(&mut stream, conn_slot, std::mem::take(&mut *raw));
+                return;
+            }
+            if res == Resource::Onboarding(crate::http::onboarding::OnboardingRoute::Verify) {
+                match onboarding_routes::prepare(
+                    &head, sessions, snap, self.toggles.as_ref(), self.auto_policy.as_ref(), self.workload_balancer.as_deref(),
+                    self.live_services.as_ref(), self.resource_telemetry.as_deref(), Utc::now(),
+                ) {
+                    Ok(ready) => self.serve_onboarding_verify(&mut stream, conn_slot, ready),
+                    Err(response) => write_response(&mut stream, response),
                 }
                 return;
             }
@@ -546,7 +655,7 @@ impl LoopbackServer {
                         BalanceContext {
                             balancer: self.workload_balancer.as_deref(),
                             live: self.live_services.as_ref(),
-                            telemetry: self.resource_telemetry.as_ref(),
+                            telemetry: self.resource_telemetry.as_deref(),
                             authenticated: self.token.is_some(),
                             caller_run_id: head.fw_run_id,
                             ..Default::default()
@@ -557,9 +666,16 @@ impl LoopbackServer {
                 };
                 match response {
                     Ok(DelegatePlacement::Remote { endpoint, id, input, pending }) => {
-                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input, pending);
+                        self.serve_peer_dispatch(&mut stream, conn_slot, peer_dispatch::Job {
+                            endpoint, id, input: *input, pending: *pending,
+                        }, prompt_sessions, snap, head.fw_run_id.map(str::to_owned));
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
+                        crate::delegate_events::publish_created(
+                            &self.events,
+                            self.web_host.prompt_trace_store.history(),
+                            &response,
+                        );
                         if (200..300).contains(&response.status)
                             && let Some(live) = self.live_services.as_ref()
                         {
@@ -570,6 +686,20 @@ impl LoopbackServer {
                 }
                 return;
             }
+            if res == Resource::LocalMedia {
+                return local_media::serve(self, &mut stream, &head);
+            }
+            if res == Resource::Status && head.method == "GET" && verified.is_none()
+                && !crate::demo::is_demo_query(head.query)
+                && !crate::demo::is_demo_snapshot(snap.status)
+                && let Some(encoded) = serving.encoded
+            {
+                let fields = self.status_fields(estop_store, head.tls_group);
+                let (response, body) = encoded.response(&head, fields);
+                let bytes = if response.status == 200 { &body[..] } else { &[] };
+                write_parts(&mut stream, response, bytes);
+                return;
+            }
             let removal = if let (Resource::Worktree(id), "DELETE") = (res, head.method) {
                 match self.worktree_activity.remove(id) {
                     Ok(permit) => Some(permit),
@@ -578,11 +708,9 @@ impl LoopbackServer {
                         return;
                     }
                 }
-            } else {
-                None
-            };
+            } else { None };
             let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
-                rw_options_response(res, &head, self.rw_options.as_ref())
+                rw_options_response(res, &head, self.rw_options.as_ref(), self.toggles.as_ref())
             } else if matches!(
                 res,
                 Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery
@@ -592,6 +720,8 @@ impl LoopbackServer {
                 respond_schedules(res, &head, Some(&self.schedules), Utc::now())
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, Some(&self.hook_timers), Utc::now())
+            } else if let Some(answered) = self.respond_owner(res, &self.owner_caller(&head, &raw, request_token, root, &transport)) {
+                answered
             } else if is_secrets_prompt_resource(res) {
                 respond_secrets_prompt(
                     res,
@@ -599,6 +729,8 @@ impl LoopbackServer {
                     Some(self.secrets_prompt.as_ref()),
                     Some(&self.shutdown),
                     Utc::now(),
+                    &|| self.owner_caller(&head, &raw, request_token, root, &transport).is_owner(),
+                    &|| approval_routes::stopped(estop_store),
                 )
             } else {
                 let host_memory = matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3)
@@ -606,6 +738,7 @@ impl LoopbackServer {
                     .flatten();
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     self.rw_options.as_ref(),
                     snap,
@@ -645,12 +778,14 @@ impl LoopbackServer {
                     self.environment,
                     Utc::now(),
                     host_memory,
-                    self.resource_telemetry.as_ref(),
-                    self.workload_balancer.as_deref(),
+                    self.resource_telemetry.as_deref(),
+                    self.workload_balancer.as_deref(), verified.as_ref(),
+                    Some(&self.events),
                 )
             };
             drop(removal);
-            encode_api_json(&head, &mut response);
+            if !approval_routes::is_private(res, request_token) { encode_api_json(&head, &mut response); }
+            peer_verify::seal_reply(self.toggles.as_ref(), verified.as_ref(), &head, &mut response);
             if is_head {
                 response.body.clear();
             } else if matches!(head.method, "POST" | "PUT" | "PATCH" | "DELETE")

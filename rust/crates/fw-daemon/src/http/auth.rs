@@ -1,42 +1,34 @@
-//! Browser sessions are checked once per request before normal API preflight.
+//! Browser sessions are checked before API preflight and periodically during SSE.
 //! Never turn a browser login into a bearer credential.
 #![forbid(unsafe_code)]
 use super::{BearerToken, Head, Response, RuntimeEnvironment, error, json_response, parse};
 use crate::auth_store::{self, AuthResult};
-use fw_contract::payload::{AuthStatus, LoginRequest, SessionResponse};
+use fw_contract::payload::{
+    AuthInitRequest, AuthInitResponse, AuthStatus, LoginRequest, SessionResponse,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{io, path::Path};
+use std::{io, net::IpAddr, path::Path};
 
 use super::{
-    AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT, AUTH_RESET as RESET, AUTH_STATUS as STATUS,
+    AUTH_INIT as INIT, AUTH_PAIRING as PAIRING, AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT,
+    AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
-const MAX_BODY: u64 = 8 * 1024;
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum Browser {
-    Legacy,
-    Denied,
-    Session([u8; auth_store::DIGEST_BYTES]),
-}
-pub(super) fn credential<'a>(header: Option<&'a str>, cookie_name: &str) -> Option<&'a str> {
-    let mut id = None;
-    for pair in header?.split(';') {
-        let pair = pair.trim_matches([' ', '\t']);
-        if pair.is_empty() {
-            continue;
-        }
-        let (name, value) = pair.split_once('=')?;
-        if name == cookie_name && id.replace(value).is_some() {
-            return None;
-        }
-    }
-    id
-}
+mod init;
+pub(super) use init::Local;
+
+pub(super) const MAX_BODY: u64 = 8 * 1024;
+pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, use the terminal command \
+    fleet-watch auth init, then sign in here. To use the browser instead, open \
+    http://127.0.0.1:39180/#login (Settings > General > Login & Remote Access). \
+    Enable Login there needs a code from fleet-watch auth confirm-init.";
+pub(super) use fw_auth::browser::{Browser,credential};
 pub(super) fn scoped(
     token: &BearerToken,
     root: Option<&Path>,
     head: &Head<'_>,
+    raw: &[u8],
     source: &str,
     now: u64,
 ) -> Option<BearerToken> {
@@ -45,9 +37,11 @@ pub(super) fn scoped(
         Some(r) => matches!(auth_store::enabled(r), Ok(false)),
     };
     if auth_disabled {
-        if !super::is_strict_loopback_host(head.host) {
+        if !super::is_strict_loopback_host(head.host)
+            || has_forwarded_or_tailscale_header(&raw[..head.body_start])
+        {
             let mut scoped = token.clone();
-            scoped.browser = Browser::Denied;
+            scoped.browser = Browser::RemoteLoginDisabled;
             return Some(scoped);
         }
         return None;
@@ -55,7 +49,18 @@ pub(super) fn scoped(
     let root = root?;
     let mut scoped = token.clone();
     scoped.browser = Browser::Denied;
-    if !token.authorizes(head.authorization)
+    if let Some(id) = peer_id(head)
+        && head.cookie.is_none() && head.origin.is_none()
+        && (head.path == "/v1/peers/estop" || (head.path == "/v1/peers" && (super::peers::peer_scope(head) || super::peers::local_transfer(head)))
+            || (head.path == crate::live_routes::fleet_threads::PATH
+                && head.method == "GET" && head.query == Some("local_only=1")))
+        && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
+    {
+        scoped.browser = Browser::Peer(Sha256::digest(id).into(), match source {
+            "loopback" => Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            _ => source.parse().ok(),
+        });
+    } else if !token.authorizes(head.authorization)
         && let Some(id) = credential(head.cookie, token.session_cookie())
         && let Ok((true, _)) = auth_store::session(root, token.environment, source, now, Some(id), false)
     {
@@ -63,18 +68,21 @@ pub(super) fn scoped(
     }
     Some(scoped)
 }
+pub(super) fn peer_id<'a>(head: &Head<'a>) -> Option<&'a str> {
+    head.authorization?.strip_prefix("Peer ").filter(|id| id.len() <= 128 && super::bearer::is_token68(id))
+}
+
 const GATE_JS: &str = "/auth_gate.js";
 pub(super) fn is_route(path: &str) -> bool {
-    matches!(path, STATUS | LOGIN | LOGOUT | RESET | GATE_JS)
+    matches!(path, STATUS | INIT | LOGIN | LOGOUT | RESET | GATE_JS | PAIRING)
 }
 pub(super) fn preflight(head: &Head<'_>) -> Result<usize, Response> {
+    // Before any other rule, so a scoped token always gets the same answer here.
+    super::deny_scoped_credential(head)?;
+
     let expected = if matches!(head.path, STATUS | GATE_JS) { "GET" } else { "POST" };
     if head.method != expected {
-        return Err(super::error_with_allow(
-            405,
-            "method_not_allowed",
-            Some(expected),
-        ));
+        return Err(super::error_with_allow(405, "method_not_allowed", Some(expected)));
     }
     if head.query.is_some() {
         return Err(error(400, "unexpected_query"));
@@ -118,13 +126,40 @@ pub(super) fn check_origin(head: &Head<'_>) -> Result<(), Response> {
     Err(error(403, "origin_mismatch"))
 }
 
+fn is_loopback_source(source: &str) -> bool {
+    source.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn has_forwarded_or_tailscale_header(head_bytes: &[u8]) -> bool {
+    head_bytes.split(|&b| b == b'\n').skip(1).any(|line| {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return false;
+        };
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        name.eq_ignore_ascii_case("forwarded")
+            || name.eq_ignore_ascii_case("x-real-ip")
+            || name.eq_ignore_ascii_case("x-client-ip")
+            || name.eq_ignore_ascii_case("true-client-ip")
+            || name.eq_ignore_ascii_case("cf-connecting-ip")
+            || name.eq_ignore_ascii_case("x-original-forwarded-for")
+            || name.eq_ignore_ascii_case("via")
+            || name.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("x-forwarded-"))
+            || name.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("tailscale-"))
+            || name.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("x-tailscale-"))
+    })
+}
+
 pub(super) fn respond(
     raw: &[u8],
     root: Option<&Path>,
     source: &str,
     now: u64,
-    tls: bool,
+    local: &Local<'_>,
     environment: RuntimeEnvironment,
+    token: Option<&BearerToken>,
 ) -> Response {
     let mut head = match parse(raw) {
         Ok(h) => h,
@@ -133,8 +168,10 @@ pub(super) fn respond(
     if let Err(e) = preflight(&head) {
         return e;
     }
-    head.secure_cookie |= tls;
+    head.secure_cookie |= local.transport.tls;
+    // Setup checks the origin itself, after it has refused remote callers.
     if head.method == "POST"
+        && head.path != INIT
         && (head.origin.is_some() || credential(head.cookie, environment.session_cookie()).is_some())
         && let Err(response) = check_origin(&head)
     {
@@ -176,9 +213,24 @@ pub(super) fn respond(
             body,
         };
     }
-    handle(&head, root, source, now, head.secure_cookie, environment)
-        .unwrap_or_else(|_| error(503, "auth_unavailable"))
+    let result = if head.path == INIT {
+        let caller = init::Caller { root, source, now, environment, token, local };
+        init::respond(&head, &raw[..head.body_start], &caller)
+    } else {
+        handle(&head, root, source, now, head.secure_cookie, environment)
+    };
+    result.unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
+
+fn auth_status(enabled: bool, authenticated: bool, lockout_remaining_s: u64) -> serde_json::Value {
+    json!(AuthStatus {
+        enabled,
+        authenticated,
+        lockout_remaining_s,
+        owner_confirmation_available: auth_store::owner::platform_verifier().is_available(),
+    })
+}
+
 fn handle(
     head: &Head<'_>,
     root: Option<&Path>,
@@ -191,7 +243,7 @@ fn handle(
         return Ok(if head.path == STATUS {
             json_response(
                 200,
-                &json!(AuthStatus { enabled: false, authenticated: false, lockout_remaining_s: 0 }),
+                &auth_status(false, false, 0),
             )
         } else {
             error(409, "auth_disabled")
@@ -204,10 +256,45 @@ fn handle(
             let (authenticated, remaining) = auth_store::session(root, environment, source, now, id, false)?;
             json_response(
                 200,
-                &json!(AuthStatus { enabled: true, authenticated, lockout_remaining_s: remaining }),
+                &auth_status(true, authenticated, remaining),
             )
         }
+        PAIRING => {
+            let Some(owner) = id else { return Ok(error(401, "unauthorized")) };
+            match auth_store::pairing_code(root, environment, now, owner)? {
+                Some(code) => json_response(200, &json!({
+                    "pairing_code": code, "expires_in_s": auth_store::PAIRING_TTL_SECS
+                })),
+                None => error(401, "unauthorized"),
+            }
+        }
         LOGIN => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct PeerLogin {
+                username: Option<String>, password: Option<String>, pairing_code: Option<String>, scope: String
+            }
+            if let Ok(c) = serde_json::from_slice::<PeerLogin>(head.body) {
+                if c.scope != "peer" || head.cookie.is_some() || head.origin.is_some() {
+                    return Ok(error(400, "invalid_login"));
+                }
+                let result = match (c.username, c.password, c.pairing_code) {
+                    (Some(user), Some(password), None) =>
+                        auth_store::issue(root, environment, source, now, &user, &password, None)?,
+                    (None, None, Some(code)) => {
+                        // Include time waiting for the store lock in the pairing TTL.
+                        let started = std::time::Instant::now();
+                        auth_store::redeem_pairing(root, environment, source,
+                            || now.saturating_add(started.elapsed().as_secs()), &code)?
+                    },
+                    _ => return Ok(error(400, "invalid_login")),
+                };
+                return Ok(match result {
+                    AuthResult::Granted(id) => json_response(200, &json!({"peer_session":id, "instance":crate::workload_balancer::linked::instance()})),
+                    AuthResult::Denied => error(401, "unauthorized"),
+                    AuthResult::Locked => error(429, "locked"),
+                });
+            }
             let Ok(c) = serde_json::from_slice::<LoginRequest>(head.body) else {
                 return Ok(error(400, "invalid_login"));
             };
@@ -233,6 +320,10 @@ fn handle(
             }
         }
         LOGOUT => {
+            if let Some(peer) = peer_id(head) {
+                auth_store::check_session(root, environment, source, now, Some(peer), true, true)?;
+                return Ok(json_response(200, &json!({"authenticated":false})));
+            }
             auth_store::session(root, environment, source, now, id, true)?;
             let mut r = json_response(200, &json!(SessionResponse { authenticated: false }));
             cookie(&mut r, cookie_name, "", secure, Some(0));
@@ -260,129 +351,4 @@ fn handle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use RuntimeEnvironment::Production;
-
-    const START: u64 = 100;
-    const DEFAULT_IDLE_SECS: u64 = 30 * 60;
-    const DAY_SECS: u64 = 24 * 60 * 60;
-    const EXPECTED_TTL_SECS: u64 = 30 * DAY_SECS;
-    const REMEMBER: &str = r#"{"username":"owner","password":"test","stay_logged_in":true}"#;
-
-    fn post(root: &Path, path: &str, body: &str, pair: &str, tls: bool, now: u64) -> Response {
-        let scheme = if tls { "https" } else { "http" };
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: {scheme}://localhost\r\n\
-             Cookie: {pair}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        respond(
-            request.as_bytes(),
-            Some(root),
-            "local",
-            now,
-            tls,
-            Production,
-        )
-    }
-
-    fn set_cookie(response: &Response) -> &str {
-        assert_eq!(response.status, 200);
-        &response
-            .headers
-            .iter()
-            .find(|(k, _)| *k == "Set-Cookie")
-            .unwrap()
-            .1
-    }
-
-    fn active(root: &Path, pair: &str, now: u64) -> bool {
-        let request = format!("GET {STATUS} HTTP/1.1\r\nHost: localhost\r\nCookie: {pair}\r\n\r\n");
-        let response = respond(
-            request.as_bytes(),
-            Some(root),
-            "local",
-            now,
-            true,
-            Production,
-        );
-        assert_eq!(response.status, 200);
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        body["authenticated"].as_bool().unwrap()
-    }
-
-    #[test]
-    fn sixth_login_failure_returns_locked_immediately() {
-        const SIXTH_FAILURE: usize = 6;
-        let root = crate::storage::tests::temp_root("login-threshold");
-        auth_store::init(&root, "owner", "test").unwrap();
-        let wrong = REMEMBER.replace("test", "wrong");
-        for _ in 1..SIXTH_FAILURE {
-            assert_eq!(post(&root, LOGIN, &wrong, "", true, START).status, 401);
-        }
-        assert_eq!(post(&root, LOGIN, &wrong, "", true, START).status, 429);
-        assert_eq!(post(&root, LOGIN, REMEMBER, "", true, START).status, 429);
-    }
-
-    #[test]
-    fn login_defaults_to_browser_session_and_rejects_non_boolean() {
-        let root = crate::storage::tests::temp_root("browser-session");
-        auth_store::init(&root, "owner", "test").unwrap();
-        for body in [
-            r#"{"username":"owner","password":"test"}"#,
-            r#"{"username":"owner","password":"test","stay_logged_in":false}"#,
-        ] {
-            let response = post(&root, LOGIN, body, "", false, START);
-            let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
-            assert_eq!(attributes, " Path=/; HttpOnly; SameSite=Strict");
-            assert!(active(&root, pair, START));
-            assert!(!active(&root, pair, START + DEFAULT_IDLE_SECS));
-        }
-        let invalid = REMEMBER.replace("true", r#""true""#);
-        assert_eq!(post(&root, LOGIN, &invalid, "", true, START).status, 400);
-    }
-
-    #[test]
-    fn persistent_login_survives_store_reopen_until_fixed_deadline() {
-        let root = crate::storage::tests::temp_root("persistent-session");
-        auth_store::init(&root, "owner", "test").unwrap();
-        let response = post(&root, LOGIN, REMEMBER, "", true, START);
-        let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
-        assert_eq!(
-            attributes,
-            format!(" Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age={EXPECTED_TTL_SECS}")
-        );
-        // Each request reopens the encrypted store. Even a last-second touch cannot renew it.
-        let deadline = START + EXPECTED_TTL_SECS;
-        assert!(active(&root, pair, deadline - 1));
-        assert!(!active(&root, pair, deadline));
-    }
-
-    #[test]
-    fn logout_revokes_one_persistent_session_and_reset_revokes_the_rest() {
-        let root = crate::storage::tests::temp_root("persistent-revocation");
-        let codes = auth_store::init(&root, "owner", "test").unwrap();
-        let login = || {
-            let response = post(&root, LOGIN, REMEMBER, "", false, START);
-            let (pair, attributes) = set_cookie(&response).split_once(';').unwrap();
-            assert_eq!(
-                attributes,
-                format!(" Path=/; HttpOnly; SameSite=Strict; Max-Age={EXPECTED_TTL_SECS}")
-            );
-            pair.to_owned()
-        };
-        let first = login();
-        let second = login();
-        let now = START + DAY_SECS;
-        assert!(active(&root, &first, now));
-        let logout = post(&root, LOGOUT, "", &first, true, now);
-        assert!(set_cookie(&logout).ends_with("; Secure; Max-Age=0"));
-        assert!(!active(&root, &first, now));
-        assert!(active(&root, &second, now));
-        let body = json!({"recovery_code": codes[0], "new_password": "replacement"}).to_string();
-        let reset = post(&root, RESET, &body, "", true, now);
-        assert!(set_cookie(&reset).ends_with("; Secure; Max-Age=0"));
-        assert!(!active(&root, &second, now));
-    }
-}
+mod tests;

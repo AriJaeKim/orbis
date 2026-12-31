@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn demo_or_empty_dir_skips_skill_state_binding() {
+    for (dir, demo) in [("", true), ("real-state", true), ("", false)] {
+        assert!(
+            crate::runtime::bind_skill_state(std::path::Path::new(dir), demo)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
     let home = PathBuf::from("example-home");
     let skill_dir = PathBuf::from("example-skill");
@@ -11,6 +22,10 @@ fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
             home.join("Documents").join(".agents").join("skills"),
             home.join(".agents").join("skills"),
             skill_dir.join(".agents").join("skills"),
+            home.join(".claude/skills"),
+            home.join(".codex/skills"),
+            home.join(".gemini/skills"),
+            home.join(".gemini/config/skills"),
         ]
     );
     // Deduplicates when skill_dir == home.
@@ -20,6 +35,10 @@ fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
         vec![
             home.join("Documents").join(".agents").join("skills"),
             home.join(".agents").join("skills"),
+            home.join(".claude/skills"),
+            home.join(".codex/skills"),
+            home.join(".gemini/skills"),
+            home.join(".gemini/config/skills"),
         ]
     );
 }
@@ -31,6 +50,35 @@ fn staging_default_http_port_never_collides_with_production_default() {
     assert_eq!(prod_default.http.port, DEFAULT_HTTP_PORT);
     assert_ne!(STAGING_DEFAULT_HTTP_PORT, prod_default.http.port);
     assert!(STAGING_DEFAULT_HTTP_PORT > prod_default.http.port);
+}
+
+#[test]
+fn web_dashboard_is_per_run_and_serves_first_run_without_a_config() {
+    let root = temp_root("web-first-run");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    let mut args = RunOverrides { web: true, ..Default::default() };
+    let opts = Options::for_run(&dir, &args).unwrap();
+    assert_eq!(opts.http.port, 39180);
+    assert!(opts.http.enabled && opts.web_host.enabled);
+    args.port = Some(0);
+    let options = Options::for_run(&dir, &args).unwrap();
+    assert_eq!(options.http.port, 0);
+    with_live_daemon(&dir, options, |port, _| {
+        let (code, _, page) = raw_http_get(port, "/", None);
+        assert_eq!(code, 200);
+        assert!(page.contains("/assets/connect_guide.js"));
+        let (code, _, script) = raw_http_get(port, "/assets/connect_guide.js", None);
+        assert_eq!(code, 200);
+        assert!(script.contains("Copy AI Setup Prompt"));
+        let (code, auth) = http_exchange(port, "GET", "/v1/auth/status", None, "");
+        assert_eq!(code, 200);
+        assert_eq!(auth["enabled"], false);
+        assert_eq!(raw_http_get(port, "/v1/projects", None).0, 401);
+    });
+    let normal = Options::for_daemon_dir(&dir).unwrap();
+    assert!(!normal.http.enabled && normal.web_host.enabled);
+    assert!(!root.join("config.json").exists());
 }
 
 #[test]
@@ -102,16 +150,24 @@ fn shared_state_serves_separate_bundles_and_shares_edits_without_dispatch() {
     let dev = Options::for_run(&dir, &args).unwrap();
     assert!(!dev.schedules.enabled);
     assert_eq!(dev.http.port, 0);
+    let full = vec![b'x'; 1024 * 1024];
+    for name in ["daemon.log", "daemon.staging.log"] {
+        fs::write(dir.join(name), &full).unwrap();
+    }
+    let check_launch = |stem: &str| {
+        let log = fs::read_to_string(dir.join(format!("{stem}.log"))).unwrap();
+        assert!(log.contains(&format!(" started pid={}\n", std::process::id())));
+        assert_eq!(fs::read(dir.join(format!("{stem}.1.log"))).unwrap(), full);
+    };
     with_live_daemon(&dir, primary, |prod, prod_token| {
+        check_launch("daemon");
         with_live_daemon(&dir, dev, |stage, stage_token| {
+            check_launch("daemon.staging");
             assert_ne!(prod, stage);
             assert_ne!(prod_token, stage_token);
             for name in ["daemon.lock", "daemon.staging.lock"] {
                 assert!(dir.join(name).is_file());
                 assert!(lock(&dir.join(name)).unwrap().is_none());
-            }
-            for name in ["daemon.log", "daemon.staging.log"] {
-                assert!(dir.join(name).is_file());
             }
             for (port, token, wrong, env, descriptor) in [
                 (
@@ -423,6 +479,67 @@ fn staging_and_production_daemons_isolate_state_ports_tokens_and_environment() {
             },
         );
     });
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_state_does_not_reconcile_dependencies() {
+    use crate::web_host_routes::durable_turn::Journal;
+    use chrono::{Duration, Utc};
+    use fw_contract::turn_settlement::{DependencyKind, DependencyStatus};
+
+    let root = temp_root("shared-state-no-dep-reconcile");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    let config = json!({
+        "daemon_http": {"enabled": true, "port": 39180}
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+
+    // Seed a pending child dependency past the missing-child grace window.
+    // A `--shared-state` secondary daemon must leave the stored row untouched,
+    // whereas the primary daemon reconciles it to `lost` at startup.
+    let journal = Journal::open(&dir).unwrap();
+    let status = journal
+        .register_dependency("thr_parent", "p_1", DependencyKind::ChildDelegate, "child_missing")
+        .unwrap();
+    assert_eq!(status, DependencyStatus::Pending);
+    drop(journal);
+
+    let past = (Utc::now() - Duration::hours(1)).to_rfc3339();
+    let db = rusqlite::Connection::open(dir.join("prompt-turns.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE turn_dependencies SET created_at=?, updated_at=? WHERE parent_prompt_id='p_1'",
+        rusqlite::params![past, past],
+    )
+    .unwrap();
+    drop(db);
+
+    let read_status = || -> String {
+        let db = rusqlite::Connection::open(dir.join("prompt-turns.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT status FROM turn_dependencies WHERE parent_prompt_id='p_1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    let args = RunOverrides {
+        staging: true,
+        shared_state: true,
+        port: Some(0),
+        ..RunOverrides::default()
+    };
+    let dev = Options::for_run(&dir, &args).unwrap();
+    with_live_daemon(&dir, dev, |_port, _token| {});
+    assert_eq!(read_status(), "pending");
+
+    let mut primary = Options::for_daemon_dir(&dir).unwrap();
+    primary.http.port = 0;
+    with_live_daemon(&dir, primary, |_port, _token| {});
+    assert_eq!(read_status(), "lost");
 
     let _ = fs::remove_dir_all(&root);
 }

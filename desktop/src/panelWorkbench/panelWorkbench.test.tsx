@@ -53,7 +53,10 @@ describe("registry coverage of audit Gap #5", () => {
       const mounted = registrySource.includes(`<${name} `) || registrySource.includes(`<${name}\n`);
       expect(mounted || consolidated.has(name), name).toBe(true);
     }
-    expect(WORKBENCH_PANELS.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
+    const additions = WORKBENCH_PANELS.filter(p =>
+      ["turn-events", "account-watch", "context-lifecycle", "thread-mailbox"].includes(p.id));
+    expect(additions).toHaveLength(4);
+    expect(WORKBENCH_PANELS.length - additions.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
     for (const c of WORKBENCH_CONSOLIDATED) {
       expect(WORKBENCH_PANELS.some((p) => p.id === c.reachableVia), c.component).toBe(true);
       expect(c.reason.length).toBeGreaterThan(10);
@@ -69,10 +72,10 @@ describe("registry coverage of audit Gap #5", () => {
 });
 
 describe("reachability from the Desktop shell", () => {
-  it("opens the Panels tab and navigates to every registered panel", async () => {
+  it("opens Settings and navigates to every registered panel", async () => {
     render(<App />);
     expect(screen.queryByTestId("panel-workbench")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Panels" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const nav = await screen.findByRole("navigation", { name: "Panel directory" });
 
     for (const panel of WORKBENCH_PANELS) {
@@ -193,7 +196,7 @@ describe("review fixes: stale live source, local-only routing, mobile nav column
   it("defines one single-row mobile bottom-nav column per shell view", () => {
     const { container } = render(<App />);
     const tabs = container.querySelectorAll(".bottom-nav button.bottom-tab").length;
-    expect(tabs).toBe(8);
+    expect(tabs).toBe(6);
     const css = fs.readFileSync("src/styles.css", "utf8") as string;
     const declarations = css.split("\n").filter((line) => /\.bottom-nav\s*\{[^}]*grid-template-columns/.test(line));
     expect(declarations.length).toBeGreaterThanOrEqual(2);
@@ -283,8 +286,10 @@ describe("live workbench writes", () => {
     const updated = await gates.save({ ...gates.value, storageGateFreeGb: 75 });
     expect(updated.value.storageGateFreeGb).toBe(75);
     const refill = await loadRefill();
-    expect(refill.value).toEqual({ enabled: true, minActiveStreams: 2, maxActiveStreams: null, ramCeilingPct: 90 });
-    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 72 };
+    expect(refill.value).toEqual({
+      enabled: true, minActiveStreams: 2, maxActiveStreams: null, burnMinStreams: null, ramCeilingPct: 90,
+    });
+    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: null, ramCeilingPct: 72 };
     expect((await refill.save(next)).value).toEqual(next);
     expect(patches[1]).toEqual({ engine_settings: {
       ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 3, max_active_streams: 6, max_ram_pct: 72 },
@@ -304,6 +309,55 @@ describe("live workbench writes", () => {
     const cleared = await refill.save({ ...refill.value, maxActiveStreams: null });
     expect(cleared.value.maxActiveStreams).toBeNull();
     expect(patches[1]).toMatchObject({ engine_settings: { slot_refill: { ...slot, max_active_streams: null } } });
+  });
+
+  it("preserves burn_min_streams (including explicit 1) when saving the Refill panel", async () => {
+    for (const burnMin of [1, 3]) {
+      const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: burnMin };
+      const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+      const refill = await loadRefill();
+      const saved = await refill.save({ ...refill.value, minActiveStreams: 3, ramCeilingPct: 82 });
+      expect(saved.value).toEqual({
+        enabled: true, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: burnMin, ramCeilingPct: 82,
+      });
+      expect(patches[0]).toEqual({
+        engine_settings: {
+          ...engine,
+          slot_refill: {
+            enabled: true,
+            min_active_streams: 3,
+            max_active_streams: 6,
+            max_ram_pct: 82,
+            burn_min_streams: burnMin,
+          },
+        },
+      });
+    }
+  });
+
+  it("sets and clears the burn-mode minimum through the daemon toggles", async () => {
+    const patches = daemon({ engine_settings: engine });
+    const refill = await loadRefill();
+    const set = await refill.save({ ...refill.value, burnMinStreams: 5 });
+    expect(set.value.burnMinStreams).toBe(5);
+    expect(patches[0]).toMatchObject({ engine_settings: { slot_refill: { burn_min_streams: 5 } } });
+    const cleared = await set.save({ ...set.value, burnMinStreams: null });
+    expect(cleared.value.burnMinStreams).toBeNull();
+    expect((patches[1].engine_settings as typeof engine).slot_refill).not.toHaveProperty("burn_min_streams");
+  });
+
+  it("rejects lowering maxActiveStreams below the burn-mode minimum with a clear error", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: 4 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    const refill = await loadRefill();
+    await expect(refill.save({ ...refill.value, maxActiveStreams: 3 }))
+      .rejects.toThrow("Burn-mode minimum streams cannot exceed Max Active Streams (3).");
+    expect(patches).toHaveLength(0);
+    const atFloor = await refill.save({ ...refill.value, maxActiveStreams: 4 });
+    expect(atFloor.value.maxActiveStreams).toBe(4);
+    expect(patches[0]).toMatchObject({
+      engine_settings: { slot_refill: { max_active_streams: 4, burn_min_streams: 4 } },
+    });
   });
 
   it("rejects malformed refill limits before they can be replaced by defaults", async () => {

@@ -62,6 +62,7 @@ fn guard_service(dispatcher: &Arc<GuardDispatcher>, cap: Option<usize>) -> Sched
 
 fn cron_req(name: &str, expression: &str) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        read_only: false, target_node: None,
         name: name.into(),
         ..sample_req(ScheduleCadence::Cron {
             expression: expression.into(),
@@ -244,6 +245,76 @@ fn capped_tick_fires_the_earliest_due_schedule_first() {
 }
 
 #[test]
+fn failover_same_due_run_is_dispatched_once_across_transfer() {
+    let (a, b) = crate::failover_leases::tests::pair();
+    let dispatcher = GuardDispatcher::ok();
+    let first = guard_service(&dispatcher, None);
+    let second = guard_service(&dispatcher, None);
+    assert!(first.failover.set(a.clone()).is_ok());
+    assert!(second.failover.set(b.clone()).is_ok());
+    let now = rfc3339_ms("2027-01-04T12:00:00Z");
+    create_top_of_hour_burst(&first, now - 60_000);
+    let ids = create_top_of_hour_burst(&second, now - 60_000);
+    assert_eq!(second.request_run(&ids[0], now), Err(ScheduleError::Io("lease_fenced".into())));
+    assert_eq!(second.tick(now).succeeded, 0);
+    assert_eq!(second.store().count_due(now), 4);
+    let runs = first.store().tick_due(now).unwrap();
+    let dispatch = |svc: &ScheduleService| {
+        svc.dispatch_runs(runs.clone(), now, std::time::Instant::now(), Default::default())
+    };
+    assert_eq!(dispatch(&first).succeeded, 4);
+    crate::failover_leases::tests::transfer(&a, &b);
+    assert_eq!(dispatch(&second).succeeded, 0);
+    assert_eq!(dispatcher.call_count(), 4);
+}
+
+/// The new owner claims the same due rows from its own copy of the store. The
+/// fence refuses them, and that refusal must not book a retry under a new stamp.
+#[test]
+fn failover_fenced_due_run_is_never_retried() {
+    let now = rfc3339_ms("2027-01-04T12:00:00Z");
+    let retry_delay_ms = crate::schedules::retry_ladder::RETRY_DELAYS_SECS[0] * 1_000;
+    let hourly = interval_req("hourly", 3600);
+    let mut once = interval_req("once", 3600);
+    once.max_iterations = Some(1);
+    for (request, status) in [(hourly, ScheduleStatus::Active), (once, ScheduleStatus::Completed)] {
+        let (a, b) = crate::failover_leases::tests::pair();
+        let dispatcher = GuardDispatcher::ok();
+        let paths = [(); 2].map(|()| {
+            let dir = temp_test_dir("schedule-failover");
+            fs::create_dir_all(&dir).unwrap();
+            dir.join(SCHEDULES_FILE_NAME)
+        });
+        let open = |path: &PathBuf, balancer: &Arc<_>| {
+            let store = ScheduleStore::open(path).unwrap();
+            let service = ScheduleService::new(store, Box::new(Arc::clone(&dispatcher)));
+            assert!(service.failover.set(Arc::clone(balancer)).is_ok());
+            service
+        };
+        let first = open(&paths[0], &a);
+        let id = first.store().create(request, now - 3_600_000).unwrap().id;
+        fs::copy(&paths[0], &paths[1]).unwrap();
+        let second = open(&paths[1], &b);
+
+        assert_eq!(first.tick(now).succeeded, 1);
+        crate::failover_leases::tests::transfer(&a, &b);
+        assert_eq!(second.tick(now).failed, 1);
+        let record = second.store().get(&id).unwrap().unwrap();
+        assert_eq!(record.last_outcome.as_deref(), Some("error: lease_fenced"));
+        assert_eq!(record.retry, None);
+        assert_eq!(record.status, status);
+        if status == ScheduleStatus::Active {
+            assert_eq!(record.next_run_at_ms, Some(now + 3_600_000), "normal cadence");
+        }
+        assert_eq!(
+            second.tick(now + retry_delay_ms),
+            ScheduleTickReport::default()
+        );
+        assert_eq!(dispatcher.call_count(), 1);
+    }
+}
+
+#[test]
 fn uncapped_service_still_dispatches_every_due_schedule_in_one_tick() {
     let dispatcher = GuardDispatcher::ok();
     let service = ScheduleService::new(
@@ -382,9 +453,69 @@ fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
 }
 
 #[test]
+fn a_clock_failure_during_the_second_refusal_survives_recovery_before_the_next_tick() {
+    let clock = Arc::new(fw_core::boot_clock::FakeBootClock::new(1_000, 0));
+    let during_dispatch = clock.clone();
+    let dispatcher = GuardDispatcher::new(Box::new(move |index, _| {
+        if index == 1 {
+            during_dispatch.reboot();
+        }
+        Err(CONSOLE_BUSY.into())
+    }));
+    let service = guard_service(&dispatcher, None);
+    service.lock_retries().test_clock = Some(clock.clone());
+    let mut request = interval_req("busy", 3600);
+    request.execution_mode = ExecutionMode::Console;
+    let row = service.store().create(request, 1).unwrap();
+    service.request_run(&row.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    assert_eq!(service.tick(4).deferred_busy, 1);
+    clock.advance(1_001);
+    assert_eq!(service.tick(5).failed, 1);
+    assert_eq!(dispatcher.call_count(), 2);
+    assert_eq!(service.pending_runs(), 0);
+    let row = service.store().get(&row.id).unwrap().unwrap();
+    assert_eq!(row.last_outcome.as_deref(), Some("error: timed out waiting for console admission"));
+}
+
+#[test]
+fn slow_admission_delays_only_the_stale_telemetry_retry() {
+    for reason in [CONSOLE_BUSY, STALE_TELEMETRY] {
+        let clock = Arc::new(fw_core::boot_clock::FakeBootClock::new(1_000, 0));
+        let during_dispatch = clock.clone();
+        let dispatcher = GuardDispatcher::new(Box::new(move |index, _| {
+            if index == 0 {
+                during_dispatch.advance(10);
+                Err(reason.into())
+            } else {
+                Ok("launched".into())
+            }
+        }));
+        let service = guard_service(&dispatcher, None);
+        service.lock_retries().test_clock = Some(clock.clone());
+        let mut req = interval_req("slow-admission", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        req.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+        service.store().create(req, 0).unwrap();
+        let fire_ms = 3_600_000;
+        assert_eq!(service.tick(fire_ms).deferred_busy, 1);
+        if reason == CONSOLE_BUSY {
+            assert_eq!(service.tick(fire_ms - 1).succeeded, 1);
+        } else {
+            clock.advance(STALE_TELEMETRY_RETRY_DELAY_MS - 1);
+            assert_eq!(service.tick(fire_ms + 60_000).succeeded, 0);
+            clock.advance(1);
+            assert_eq!(service.tick(fire_ms).succeeded, 1);
+        }
+        assert_eq!(dispatcher.call_count(), 2);
+    }
+}
+
+#[test]
 fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
     let dispatcher = GuardDispatcher::new(Box::new(|index, _| {
         if index == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
             Err(TRANSIENT_ERR.into())
         } else {
             Ok("launched".into())
@@ -416,7 +547,9 @@ fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
     );
     assert_eq!(dispatcher.call_count(), 1);
 
-    let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
+    assert!(ready_ms >= fire_ms + CAP_TEST_BACKOFF_MS + 10);
+    let retry = service.tick(ready_ms);
     assert_eq!(
         (retry.succeeded, retry.failed, retry.retried),
         (1, 0, 0),
@@ -449,7 +582,8 @@ fn persistent_transient_failure_stops_after_one_retry() {
     let fire_ms = 3_600_000;
 
     assert_eq!(service.tick(fire_ms).retried, 1);
-    let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
+    let retry = service.tick(ready_ms);
     assert_eq!(
         (retry.succeeded, retry.failed, retry.retried),
         (0, 1, 0),
@@ -514,7 +648,7 @@ fn transient_retry_waits_for_ram_and_the_dispatch_budget() {
 
     // Backoff elapsed but RAM is high: both retries stay queued, nothing fails.
     *ram.lock().unwrap() = Some(95.0);
-    let ready_ms = fire_ms + CAP_TEST_BACKOFF_MS;
+    let ready_ms = service.lock_retries().waiting.iter().map(|e| e.ready_at_ms).max().unwrap();
     let blocked = service.tick(ready_ms);
     assert_eq!(
         (blocked.deferred_ram, blocked.failed, blocked.succeeded),
@@ -542,9 +676,10 @@ fn retry_of_a_deleted_schedule_is_dropped() {
         .unwrap()
         .id;
     assert_eq!(service.tick(3_600_000).retried, 1);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
     service.store().delete(&id).unwrap();
     assert_eq!(
-        service.tick(3_600_000 + CAP_TEST_BACKOFF_MS),
+        service.tick(ready_ms),
         ScheduleTickReport::default()
     );
     assert_eq!(dispatcher.call_count(), 1);

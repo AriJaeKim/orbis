@@ -135,7 +135,12 @@ pub fn ensure_scheduled_work_thread(
     match created {
         Ok(_) => Ok(id),
         // Lost a creation race: re-check ownership of whoever won.
-        Err(StoreError::AlreadyExists(_)) => claim(&store.get_thread(&id)?, &id),
+        Err(conflict @ StoreError::AlreadyExists(_)) => match store.get_thread(&id) {
+            Ok(thread) => claim(&thread, &id),
+            // An earlier parent may still have retained delegate history.
+            Err(StoreError::NotFound(_)) => Err(conflict),
+            Err(err) => Err(err),
+        },
         Err(err) => Err(err),
     }
 }

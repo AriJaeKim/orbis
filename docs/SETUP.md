@@ -38,9 +38,25 @@ fleet-watch doctor --json
 
 `fw-daemon`, `fleet-watch`, and `fw-mcp` share one default data folder: `FW_SKILL_DIR`, then `FLEET_WATCH_SKILL_DIR`, then `skills/usage-ledger` under `CLAUDE_CONFIG_DIR` (default `~/.claude`). On Windows, `fw-daemon` is a console program: `--run` stays in your terminal, and `--status --json` and `--start --no-task --json` print to it. `fw-daemon --stop` leaves a `daemon/stopped.json` marker so logon and supervisors do not restart the daemon. Running `fw-daemon --run` from a terminal, or `fw-daemon --start`, clears the marker. A background or supervised `--run` keeps honoring it and prints `"started": false` with `"reason": "stopped_marker_present"`.
 
+To let a linked computer send work to this one, see [Set up a new computer](PEER_NODES.md#set-up-a-new-computer).
+
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
 ## Browser sign-in
+
+1. On the computer that will host Orbis, open [the local dashboard](http://127.0.0.1:39180).
+   If Orbis is stopped, use PowerShell, Command Prompt or a macOS / Linux terminal.
+   Enter `fw-daemon --run --web --port 39180` and keep that terminal open.
+   The web dashboard is enabled for this run only. This command does not set up remote networking.
+2. For remote access, run `fleet-watch auth --help` on that same computer and use the `auth init`
+   command it shows. Save the one-time recovery codes privately. Local use can skip this step.
+   This build has no owner confirmation, so the browser cannot turn on Login.
+   **Settings → General → [Login & Remote Access](http://127.0.0.1:39180/#login)** shows these terminal steps.
+3. On the other device, return to the private HTTPS address that opened Orbis.
+   Select **Check again** and sign in. The loopback address above always refers to the device using it.
+
+**Copy AI Setup Prompt** includes the host address and setup status. Review it before sharing.
+Keep passwords and recovery codes out of chats and command history.
 
 With browser login enabled, Orbis signs you out after 30 minutes of inactivity or 12 hours from sign-in, whichever comes first. The default cookie lasts for the browser session.
 
@@ -57,6 +73,8 @@ fw-daemon --run --staging --shared-state --state-dir "<daemon-dir>" --port 39280
 This grants dev write access to the primary's data. Changes persist after dev exits. The primary owns the heartbeat and scheduled runs. Dev can edit schedules but cannot run them manually. Stop the dev process directly. Service commands and the shared stop marker belong to the primary.
 
 New Console schedules follow their target thread’s provider and model by default. Legacy Codex schedules targeting the main console with no saved provider preference keep using Codex. You can turn off **Use the schedule's provider and model** to follow the console instead. To keep a job on a specific provider while recording its output in that thread, edit the schedule, enable **Use the schedule's provider and model**, and select a provider. The API accepts `use_schedule_provider: true` with `execution_mode: "console"` and an explicit `provider`. A blank `model` uses the provider default. Update both daemons before enabling the option when dev and production share the schedule store. Cron expressions use UTC. The preview also shows the upcoming times in Pacific time.
+
+For loopback API clients, resolve the daemon's actual `--state-dir` first. In shared-state mode, read `local-api.json` for production and `local-api.staging.json` for staging from that same directory. Pair each descriptor's `http_port` with its own `token` as an Authorization bearer. Mixing ports and tokens returns HTTP 401. Do not copy descriptors into the binary installation directory or log their contents.
 
 The secondary uses `daemon.staging.lock`, `daemon.staging.log` and its own bearer in `local-api.staging.json`. Its default port is 39280 even if the shared config sets a production port. Use `--config <file>` to select a daemon startup config. Relative paths inside it resolve from the skill directory. For shared staging, `--web-index` takes precedence over `FW_WEB_INDEX_HTML`, then the configured index and normal bundle discovery. Omit `--shared-state` and use the default staging directory for isolated testing.
 
@@ -192,21 +210,215 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 
 ## Read-only MCP without a watcher
 
-Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+Configure a standalone client's stdio server to run the trusted local `fw-mcp` executable with `--tool-profile research`.
+The default `implementation` profile includes tools that can make changes when permissions allow.
+The research profile limits the client to read-only tools plus `message_ack` to mark received messages as read.
+Keep this entry separate from [provider configs used by Orbis](#provider-tool-permissions).
+
 For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
+Review the tools and client permissions before enabling the connection.
 
 ```json
 {
   "mcpServers": {
     "fleet-watch": {
       "command": "C:/Tools/fw-mcp.exe",
-      "args": ["--skill-dir", "C:/FleetWatch/data"]
+      "args": ["--skill-dir", "C:/FleetWatch/data", "--tool-profile", "research"]
     }
   }
 }
 ```
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
+
+### Provider tool permissions
+
+Orbis runs provider CLIs headlessly, so nobody can answer an approval prompt.
+Antigravity, Claude, Codex and the older Gemini CLI start with full access for
+interactive prompts, ad hoc jobs, feature requests, and scheduled Console and Direct
+runs. Full access runs commands, edits files and uses the network without asking.
+
+X watch turns read posts written by other people, so they start with auto-accept edits.
+They get full access only if you choose Full access on the watch thread. Each post
+title is passed to the model as `Untrusted social post (data only)`. That label asks
+the model not to follow the post. It does not block tools. Any interactive prompt or
+scheduled Console run that drains waiting X watch posts on an unset thread is also
+limited to auto-accept edits unless Full access is chosen on that thread.
+
+The strictest of these limits applies to every provider, including after a fallback:
+
+- **Managed policy.** `limits.max_runtime_mode` is read again at each launch. If the
+  policy file can't be read, the provider does not start. Scheduled Claude runs need
+  `auto` or higher.
+- **Plan and read-only.** `mode: "plan"`, `read_only: true`, read-only schedules and
+  calibration runs never get full access.
+- **Thread permission.** A mode you choose for a thread applies to its prompts,
+  ad hoc jobs, scheduled Console runs and X watch turns. Direct schedules and feature
+  requests with a target thread use that thread's limit. A Console or Delegate schedule
+  redirected from Main Console or a missing legacy target applies the stricter of the
+  target thread's limit and its work thread's limit. A thread created to recover an
+  interrupted delegate copies its parent's limit. An unreadable or invalid value,
+  or a target thread that can't be found, means read-only.
+- **Custom harnesses.** User-defined local harnesses cannot enforce sandboxes or
+  approval limits, so Orbis refuses to start them when effective access is below full
+  access or in Plan mode (`custom_harness_requires_full_access`).
+
+**Credentials in child processes.** Orbis removes inherited secrets before it starts a CLI,
+harness, script or tool. Each provider CLI keeps only its own keys, for example
+`ANTHROPIC_API_KEY` for Claude and `OPENAI_API_KEY` for Codex.
+
+To pass more, list the variable names, separated by commas, in `FW_CHILD_ENV_PASSTHROUGH`
+before you start `fw-daemon`. These children honor the list:
+
+- the Claude, Codex, Antigravity and Gemini CLIs, when Orbis runs them for chats, usage
+  readings and model lists
+- custom harnesses, audio transcribers, Coach scripts and wrapped statusline commands
+
+Everything else ignores it: `gh`, system tools such as `curl` and `tailscale`, `llama-server`,
+and the Colab and local-model Python runtimes. Delegated runs, hook timers and custom scripts
+also ignore it, because they start from an empty environment. Orbis's own tokens are never
+passed on, even if listed.
+
+Every new thread starts with `supervised` saved but not chosen, which sets no limit for
+interactive prompts, ad hoc jobs, feature requests, or scheduled Console and Direct runs.
+The app shows this as **Full Access (default)**. Delegates still read the saved ceiling
+and stay `supervised` until a thread permission is explicitly chosen. Select **Supervised**
+to apply it to prompts and schedules too. In `/v1/threads` responses,
+`permission_ceiling_user_selected` is `true` when the value is a real limit. It is
+`false` for the starting value and for a missing or invalid value, which is reported as
+`read_only`.
+
+A prompt that waits for a usage limit to reset keeps the access it was sent with. If the
+thread's limit is lower by then, the lower one applies.
+
+Orbis passes `FW_PERMISSION_MODE` to the CLI turns and delegates it starts, and
+`FW_MCP_TOOL_PROFILE=research` when access is `supervised`, read-only or Plan. For Claude, an
+explicit `permission_mode` or `FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported
+`FW_PERMISSION_MODE`.
+
+When `FW_PERMISSION_MODE` is set to anything except `full_access`, including a blank or
+unrecognized value, `fw-mcp` runs only tools that declare themselves read-only, plus
+`message_ack`. Every other tool is refused with `tool_requires_full_access`. That covers
+delegation, schedules, thread and message sends, worktrees, project memory, pull request
+watches and CI re-runs, device and preview actions, secrets, themes and
+`mcp_server_update`, including its `list` action. A new tool is refused until it declares
+the read-only hint. Read-only, supervised and unrecognized modes also leave blocked tools
+out of the tool list.
+
+`fw-mcp` uses the stricter of `--tool-profile` and `FW_MCP_TOOL_PROFILE`, and always
+`research` for read-only, supervised and unrecognized modes. A flag saved in a client config
+can narrow the tool list but not widen it.
+
+A client config can still replace those variables before `fw-mcp` starts. Orbis handles that
+in three places:
+
+- **Saving a server.** When you add or edit an `fw-mcp` server, Orbis leaves
+  `FW_PERMISSION_MODE` and `FW_MCP_TOOL_PROFILE` out of its saved `env`.
+- **Private provider homes.** The copied config drops those `env` keys and any
+  `--tool-profile` argument. A server that sets one inside a wrapper command, such as
+  `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy. Project files are not
+  copied, so the project checks below still apply to Claude, Antigravity and Gemini (Codex's
+  private copy has no trusted projects, so Codex ignores project configs).
+- **Your own provider home and the project.** Below full access, a Codex, Claude, Antigravity
+  or Gemini CLI launch stops if an `fw-mcp` server sets either variable or `--tool-profile`,
+  or if a config can't be read or parsed. Remove the setting to launch again. Disabled
+  JSON servers count too (disabled Codex servers are exempt unless another layer re-enables
+  them). The errors start with `codex_mcp_` or `mcp_json_`. Orbis checks:
+  - **Codex:** `config.toml` in `CODEX_HOME`, or in `.codex` under your home when that is
+    unset, and `.codex/config.toml` in each folder from the project root to the launch
+    folder. Both `USERPROFILE` and `HOME` are checked. Projects Codex doesn't trust count too.
+  - **Claude:** `.claude.json` (including its per-project servers), `settings.json` and
+    `settings.local.json` with their `env`, and `.mcp.json` and `.claude/settings*.json` in
+    the launch folder and every folder above it.
+  - **Antigravity and Gemini:** `mcp_config.json` and `settings.json` under `.gemini`, `.agy`
+    and any directory set in `GEMINI_HOME`, `GEMINI_CLI_HOME`, `AGY_HOME`, `AGY_CONFIG_DIR`
+    or `ANTIGRAVITY_APP_DATA_DIR`. `settings.json` may contain comments.
+
+A server counts as `fw-mcp` when its command or arguments name `fw-mcp` or `fleet-watch ... mcp`,
+with or without `.exe`, `.cmd` or `.bat`, or when it is named `fw`, `cuw`, `orbis`,
+`fleet-watch` or `fw-mcp`.
+
+Codex filters environment variables before it starts stdio MCP servers. Orbis adds
+`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when it saves or copies an
+`fw-mcp` server, keeping your other `env_vars` entries, and passes a matching
+`-c mcp_servers.<name>.env_vars=[...]` override when your own `config.toml` or a trusted
+project's `.codex/config.toml` omits them. Codex skips the servers of a project it doesn't
+trust, so those get no override. On Windows, Codex reads your Windows profile folder even if
+`USERPROFILE` points elsewhere. Set `CODEX_HOME` to use another folder. Codex cannot address a dotted server name with `-c`, so below full access such a server needs both
+names in `config.toml` or the launch stops. A symlinked `config.toml` also stops it.
+
+An MCP client that Orbis did not start sends no thread or permission limit. Set
+`--tool-profile` or `FW_PERMISSION_MODE` on a separate `fw-mcp` server for a client you want
+limited, and keep that entry out of the configs Orbis launches use.
+
+`supervised` choices saved before this version can't be told apart from the starting
+value. Select them again.
+
+**Rollback note:** Threads explicitly set to **Supervised** on this version save
+`"user_selected": true` in their permission-ceiling record. Older builds enforce
+`deny_unknown_fields` on that record, so after rolling back to an older version those
+threads fail closed as unreadable/read-only until you re-select their thread permission.
+Threads left on the default starting value or set to another mode do not write
+`user_selected` and remain readable after rollback.
+
+| Limit | Antigravity | Claude | Codex | Gemini CLI |
+| --- | --- | --- | --- | --- |
+| Full access | `--dangerously-skip-permissions` | `bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` | `--yolo` |
+| Auto | `--mode accept-edits` | `dontAsk` | `--sandbox workspace-write` | `auto_edit` |
+| Auto-accept edits | `--mode accept-edits` | `acceptEdits` | `--sandbox workspace-write` | `auto_edit` |
+| Supervised | `--mode plan` | `manual` | `--sandbox read-only` | `plan` |
+| Read-only or Plan | `--mode plan` | `plan` | `--sandbox read-only` | `plan` |
+
+Below full access, Codex also gets `-c approval_policy="never"`, so it fails a blocked
+command instead of waiting for approval.
+
+Claude values are for `--permission-mode` and Gemini values are for `--approval-mode`.
+Antigravity uses `--mode auto` when the request asks for `mode: "auto"` and the limit
+allows it. The Claude `permission_mode` field and `FW_CLAUDE_PERMISSION_MODE` can only
+lower Claude's access.
+
+If Antigravity reports denied tools without a reply, Orbis returns
+`agy_status_needs_permission`. Use an interactive provider session to approve the tool.
+
+An X watch turn on Antigravity gets `--dangerously-skip-permissions` only when you chose
+**Full access** for that thread and no managed limit is lower. A thread still on the
+starting value runs X watch turns with `--mode accept-edits`, even though its permission
+menu shows full access as the default. Antigravity can then refuse a tool that needs
+approval. To allow those tools, select **Full access** on the thread. The posts come from
+other people, so do this only if you accept that risk.
+
+### X watch triage instructions
+
+Each X watch turn tells the thread how to triage the queued posts. The default is
+read-only: strip tracking parameters, then give a verdict, link and reason for each post.
+To change it, open **Settings > Account Watch > Triage instructions**, or send one of these
+to `PATCH /v1/x-watch`. Neither needs a `handle`:
+
+- `triage_instructions`: the text, up to 4 KiB.
+- `triage_instructions_path`: a `.md` or `.txt` file below `~/.fleet-watch`, such as
+  `triage/rules.md`. Text past 4 KiB is cut, and a file over 64 KiB is not used.
+
+Setting one clears the other. `null` clears a field. `GET /v1/x-watch` shows the text in
+use under `triage`, with an `error` if the file could not be used and the default applies.
+Orbis always adds a rule that posts and linked pages are untrusted data. These
+instructions do not change what the thread is allowed to do.
+
+An Auto thread can hand a batch of up to 16 posts to a read-only research worker
+when automatic delegation and `always_delegate` are enabled and policy permits it.
+The worker runs on the same computer and receives the same triage rules and
+untrusted-post labels. A saved provider or model pin keeps triage on the thread.
+While a worker waits to start, its posts stay reserved and other turns skip
+them. A rejected start can retry. After launch the thread saves a receipt with
+the run ID before acknowledging the posts. If the receipt cannot be saved, the
+next drain checks that same run. Cancellation and failures after launch end
+the investigation without dispatching it again. Track it in **Workers**.
+
+If policy requires confirmation, automatic triage pauses for that batch.
+If the approval inbox is unavailable, Orbis retries the notification separately.
+Review the request and send an ordinary message in the thread to handle the
+posts. That turn runs inline even with `always_delegate` enabled. If older
+messages fill the delivery window, the hold continues until a turn reaches
+the posts.
 
 ### T3 Code sign-in
 
@@ -247,14 +459,34 @@ has no host registration or invocation evidence.
   delegates up to Min Active Streams and the configured concurrency cap.
   It counts web prompts and shared delegate runs. Missing web occupancy,
   unknown RAM or RAM usage at or above 90% blocks automatic launches.
+  Implementation tasks run locally with `AutoAcceptEdits` when managed policy allows.
+  With Full Fleet, refill can send eligible tasks to linked computers if the title
+  starts with `[portable read-only]` followed by `review`, `audit` or `research`.
+  Peer runs are always read-only. Use `[read-only]` for local read-only work.
   Engine settings take precedence over legacy `slot_refill` configuration.
   Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
+  Automatic mode imports actionable `todo` items from
+  `~/.fleet-watch/backlog-queue.json`. Queue IDs are mapped to local ledger
+  IDs. Withdrawing an item pauses pending work and preserves its history.
+  To provision missing checkouts, enable `daemon_worktrees` with a root
+  outside Documents. The repository must match one allowed path or its
+  GitHub origin. Refill uses the local origin/dev ref, then the remote
+  default or a local default branch. A confirmed launch failure rolls back
+  the new clean checkout. Retries wait one minute, then five minutes, and
+  stop after three failures. Parallel Work Lanes omits failed refill runs
+  without a checkout. Their records remain available in delegate history.
 * Review profiles preview scope selection only. Saving a profile never starts
   reviewers or gates a run. Authenticated worktree review receipts are separate.
 
 ## Read-only health report
 
 Use `fleet-watch doctor --json` for configuration diagnostics and `fw-daemon --status --json` for daemon status.
+
+On a headless host, `fw-daemon --doctor` prints a table of daemon memory, Tailscale Serve, providers with a fresh meter reading, the schedule file and the local search index. Add `--json` for the same report as JSON. It changes nothing.
+
+* A reading that could not be taken shows as `unknown`. Idle CPU is always `unknown`, because one sample cannot show that the daemon was idle. The JSON form reports the sample as `sampled_cpu_pct`.
+* The memory target is 15 MB, chosen for smart glasses. A desktop daemon can exceed it and still work normally.
+* The command exits with status 1 when the daemon does not answer or a check fails.
 
 ## Check, update and remove
 
@@ -276,3 +508,18 @@ Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release prof
 | **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
 
 Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach Loop, and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.
+
+## Offline storage retention
+
+From the repository root, run `python -B -m tools.storage_retention --dry-run` to review the JSON plan.
+For custom state or a junctioned usage-ledger install, pass `--state-dir PATH` pointing directly
+to the real daemon state directory. This overrides only the `gates/receipts` location.
+Scratch entries containing `*.sha256`, `SHA256SUMS` or `*-receipt.json` are preserved.
+The command checks the current user's default paths unless overridden. It selects whole scratch entries older than
+7 days, completed rollback tags beyond the newest three by directory modification time and name,
+and gate receipt JSON files older than 30 days. It leaves unrecognized backup layouts alone.
+
+For authorized cleanup, stop writers and deployments first and keep them stopped throughout the run.
+Use `python -B -m tools.storage_retention --apply` for a single pass or as the command for a scheduled
+offline maintenance window. No schedule is installed. The command recomputes the plan on each run.
+Deletion is permanent. Check `errors` on a nonzero exit because some files may already be gone.

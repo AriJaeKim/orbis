@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const path = require("node:path");
 const { readFileSync } = require("node:fs");
 const web = path.join(__dirname, "../web");
-const html = readFileSync(path.join(web, "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const styles = /<style\b[^>]*>([\s\S]*?)<\/style>|<link\b[^>]*rel="stylesheet"[^>]*href="(assets\/styles\/[^"]+)"[^>]*>/g;
 const css = [...html.matchAll(styles)]
   .map(([, inline, href]) => href ? readFileSync(path.join(web, href), "utf8") : inline)
@@ -91,7 +91,7 @@ function resolver(mode, { explicit = true, manual = ["engineer", "complex", "pro
   const ctx = vm.createContext({
     $: id => selects[id] || null, composerComputerSelection: "Local Host",
     window: win, document: { documentElement: { getAttribute: name => name === "data-mode" ? mode : null } },
-    apiProfiles: new Map(), autoDefaults: { Auto: "Bonsai", Claude: "Claude Sonnet 5.5" },
+    apiProfiles: new Map(), autoDefaults: vm.runInNewContext(section("const autoDefaults = window.FW_COMPOSER_DEFAULTS", "function resolveComposerSelection()") + "autoDefaults", {window: win}),
     getModelsForProvider: () => ["Claude Sonnet 5.5"], findFamilyForModel: () => "Claude"
   });
   const fn = vm.runInContext(section("function resolveComposerSelection()", "const DELEGATION_MODES") + "resolveComposerSelection", ctx);
@@ -106,6 +106,9 @@ test("resolveComposerSelection forces Auto/Auto/Auto in default and vibe even wi
     assert.equal(sel.model, "Auto", mode);
     assert.equal(sel.effort, "Auto", mode);
     assert.equal(sel.isAllAuto, true, mode);
+    assert.equal(sel.resolvedModel, "Auto", mode);
+    assert.equal(sel.resolvedFamily, "Auto", mode);
+    assert.equal(sel.label, "Auto", mode);
     // The saved manual choice is left in place for when the user switches to Engineer/Complex.
     assert.equal(selects.composerFamily.value, "Claude");
     assert.equal(selects.composerModel.value, "Claude Opus 5.5");
@@ -179,6 +182,7 @@ function feed({ running = [], saved = null, finished = [] } = {}) {
     localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
     collectRunningItems: () => running.map(it => ({ ...it })),
     t3RunningThreads: () => [], collectOrchestratorOutputItems: () => [], t3Outputs: () => [],
+    optimisticSideChats: new Map(),
     isRunningStatus: s => s === "running", loadThread() {}, t3Open() {}, allThreads: [], localThreadsCache: new Map(), window: win
   });
   const render = vm.runInContext(section("let lastMainFeedSig =", "function restoreMainConsoleView") + "renderMainConsoleLiveFeed", ctx);

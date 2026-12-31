@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const editorialCss = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
 const geminiBCss = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "gemini-design-system-b.css"), "utf8");
 const navJs = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
@@ -32,7 +32,7 @@ test("chat message footer prevents 1-char vertical wrap and bounds usage pill on
   assert.match(livePart, /badge\.className = "tag mono fw-md-usage"/);
 
   assert.match(html, /const row = createChatEntry\(stream, kind, label, message, meta\)/);
-  assert.match(html, /const row = window\.__fwCreateChatEntry\(targetStream, kind, label, m.content/);
+  assert.match(html, /const row = live \|\| window\.__fwCreateChatEntry\(targetStream, kind, label, m\.content/);
 });
 
 test("mobile corner tools reserve top clearance on <= 768px tabs so + New Custom Schedule never overlaps", () => {
@@ -149,7 +149,8 @@ test("PromptTraceStore settles running events on finishPrompt and prompt_end whi
   // Unrelated promptId must NOT settle p-1
   win.fwOrbitEmitRealTrace({ kind: "prompt_end", promptId: "p-other", ok: true });
   assert.equal(store.getSnapshot().done, false);
-  assert.equal(store.getSnapshot().events[0].status, "running");
+  assert.equal(store.getSnapshot().events[0].status, "done");
+  assert.equal(store.getSnapshot().events.find(row => row.id === "c-run").status, "running");
 
   // Matching prompt_end settles open running rows to done, preserving actual error status
   win.fwOrbitEmitRealTrace({ kind: "prompt_end", promptId: "p-1", ok: true });
@@ -254,7 +255,7 @@ test("multi-image ingest uses bounded concurrency (3), preserves order, reports 
   const toasts = [];
   const uploadedPayloads = [];
   const ctx = vm.createContext({
-    window: { __fwSyncComposerButtons() {} },
+    window: { __fwSyncComposerButtons() {}, V1_ROUTES: { postAttachments: "/v1/attachments" } },
     state: { attachments: [], attachmentUploads: 0 },
     isTextLikeFile: () => false,
     renderAttachments() {},
@@ -388,22 +389,25 @@ test("BL-0191 Web Settings consolidates everyday controls first, collapses advan
 
   // Search auto-opens matching folds and restores them on clear
   const searchScript = html.match(/<script id="fwSettingsSearchScript">([\s\S]*?)<\/script>/)[1];
-  const fold = { open: false, dataset: {} };
   const classes = new Set();
   const group = {
     textContent: "Custom CLI Harnesses",
-    classList: {
-      remove: (c) => classes.delete(c),
-      toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
-    },
-    querySelectorAll: () => [fold],
+    matches: () => false,
+    classList: { toggle: (c, on) => on ? classes.add(c) : classes.delete(c) },
+  };
+  const fold = { open: false, dataset: {}, closest: () => classes.has("is-search-hidden") ? group : null };
+  const body = {
+    addEventListener() {},
+    querySelectorAll: selector => selector === ".settings-page" ? [group] : [fold],
   };
   let onInput;
   const input = { value: "", addEventListener: (_t, fn) => { onInput = fn; } };
-  const count = { hidden: true, textContent: "" };
-  const sheet = { classList: { add() {}, remove() {} }, querySelectorAll: () => [group] };
-  const byId = { settingsSheet: sheet, settingsSearchInput: input, settingsSearchCount: count };
-  vm.runInNewContext(searchScript, { document: { getElementById: (id) => byId[id] ?? null } });
+  const sheet = { classList: { toggle() {} } };
+  const byId = { settingsSheet: sheet, settingsSheetBody: body, settingsSearchInput: input };
+  vm.runInNewContext(searchScript, {
+    document: { getElementById: (id) => byId[id] ?? null },
+    MutationObserver: class { observe() {} disconnect() {} },
+  });
 
   input.value = "Harnesses";
   onInput();
@@ -591,7 +595,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   restored.querySelector = () => restoredBody;
 
   const toolbar = makeEl("button");
-  const stream = { querySelectorAll: () => [row, restored] };
+  const stream = { querySelector: () => null, querySelectorAll: () => [row, restored] };
   const scriptSrc = html.match(/<script id="orchReplyDisclosure">([\s\S]*?)<\/script>/)[1];
   vm.runInNewContext(scriptSrc, {
     document: { createElement: makeEl, getElementById: (id) => (id === "orchStream" ? stream : toolbar) },
@@ -613,7 +617,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
 });
 
 test("chat stream anchors bottom-to-top and console stays pinned with collapse-into-pill toggle", () => {
-  const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const css = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
   const js = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
 

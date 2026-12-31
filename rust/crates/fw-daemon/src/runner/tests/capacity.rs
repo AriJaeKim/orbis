@@ -239,3 +239,30 @@ fn slot_refill_never_admits_a_partial_stream_scan() {
     );
     assert!(matches!(result, Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 1 }))));
 }
+
+#[test]
+fn estop_blocks_new_delegates_and_preserves_running_completion() {
+    let root = crate::storage::tests::TempDir::new("estop-delegates");
+    let runner = Arc::new(CappedStubRunner::new(1));
+    let svc = SessionService::new(ThreadStore::open(root.path()).unwrap(), runner.clone());
+    let now = Utc::now();
+    svc.create_thread(NewThread {
+        id: Some("parent".into()), title: "Parent".into(),
+        provider: "codex".into(), model: "gpt-5.3-codex".into(), project_id: None,
+    }, now).unwrap();
+    let start = |id: &str| svc.create_delegate(StartDelegateRequest {
+        id: Some(id.into()), parent_thread_id: "parent".into(),
+        provider: "codex".into(), model: "gpt-5.3-codex".into(),
+        prompt: "Example task".into(), ..Default::default()
+    }, now);
+    start("first").unwrap();
+    crate::estop::engage(root.path(), None, now).unwrap();
+    runner.finish_success("first", "done").unwrap();
+    assert_eq!(svc.wakeup_events()[0].state, DelegateState::Completed);
+    assert!(matches!(start("second"), Err(ServiceError::Unavailable("estop_active"))));
+    assert!(matches!(svc.get_delegate("second"), Err(ServiceError::NotFound(_))));
+    crate::estop::clear(root.path()).unwrap();
+    start("second").unwrap();
+    runner.finish_success("second", "done").unwrap();
+    assert_eq!(svc.wakeup_events().len(), 2);
+}

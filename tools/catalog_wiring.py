@@ -34,13 +34,14 @@ def authenticated(http, key, resource, method, handler):
     route = fn(http, "resource")
     method_arm = re.search(rf'{tag}\b[^=]*=> (matches!\(method, [^)]+\)|method == "\w+")', fn(http, "method_allowed"))
     pre = fn(http, "preflight_head")
-    guarded = re.search(r'else if !matches!\( res, (.*?)\) && \(matches!\( res, (.*?)\) && token.is_none\(\)'
+    exempt = fn(http, "is_auth_exempt")
+    guarded = re.search(r'else if !is_auth_exempt\(res\) && \(matches!\( res, (.*?)\) && token.is_none\(\)'
                         r' \|\| token.is_some_and\(\|token\| !authorized\(head, token, web_host_cookie_auth\)\)\)'
                         r' \{ return Err\(error\(401, "unauthorized"\)\)', pre)
     full = fn(http, "route_full")
     if not (re.search(rf'\b{key}\b[^=,]*=> Some\({tag}\)', route)
             and method_arm and f'"{method}"' in method_arm[1]
-            and guarded and tag not in guarded[1] and re.search(rf'{tag}\b', guarded[2])
+            and exempt and tag not in exempt and guarded and re.search(rf'{tag}\b', guarded[1])
             and 'token.authorizes(head.authorization)' in fn(http, "authorized")
             and has(pre, "worktree_routes::request_resource(head)", "if !method_allowed(res, head.method)")
             and has(full, "match preflight_head(", "Ok(res) =>", "respond_preflighted(")):
@@ -115,8 +116,9 @@ def scheduler(daemon):
                 and ("schedule_access .service() .map(|service| "
                      "SchedulerWorker::spawn(Arc::clone(service)" in runtime
                      or "if let Some(service) = schedule_access.service() { "
-                        "Some(SchedulerWorker::spawn( Arc::clone(service)," in runtime)
-                and has(fn(worker, "spawn"), "let worker_service = Arc::clone(&service)", "worker_service.tick("))
+                        "Some(SchedulerWorker::spawn_gated( Arc::clone(service)," in runtime)
+                and has(fn(worker, "spawn_gated"), "let worker_service = Arc::clone(&service)",
+                        "worker_service.tick("))
     due, tick = fn(service, "collect_due_catalog_loops"), fn(service, "tick")
     prompt = (has(due, "due.push(DueScheduleRun {", "let mut loop_prompt = entry .prompt",
                  "loop_prompt_header(&entry.name, &entry.id), loop_prompt,", "loop_dispatch_prompt(&entry)")
@@ -125,9 +127,10 @@ def scheduler(daemon):
         catalog = daemon("schedules/service/catalog")
         prompt = ("prompt: dispatch_prompt(store, entry)" in fn(catalog, "catalog_run")
                   and "entry.prompt.as_str()" in fn(catalog, "dispatch_prompt"))
-    collected = (prompt and has(due, "modular_choices.resolved_catalog(None)", "for entry in catalog.loops",
-                                "if !entry.opted_in || !entry.enabled {", "states.remove(&entry.id); continue;",
-                                "if state.next_run_at_ms > now_ms { continue;", "Ok(due)")
+    iterates_catalog = ("for entry in catalog.loops {" in due or "for (index, entry) in catalog.loops.into_iter().enumerate() {" in due)
+    collected = (prompt and iterates_catalog and has(due, "modular_choices.resolved_catalog(None)",
+                         "if !entry.opted_in || !entry.enabled {", "states.remove(&entry.id); continue;",
+                         "if state.next_run_at_ms > now_ms { continue;", "Ok(due)")
                  and has(tick, "self.collect_due_catalog_loops( modular_choices,",
                          "Ok(loop_runs) => runs.extend(loop_runs)", "self.dispatch_runs(runs,"))
     # The sibling RecordOnlyDispatcher branch never establishes execution.
@@ -163,10 +166,12 @@ def scheduler(daemon):
         and has(
             fn(daemon("schedule_output"), "dispatch_runs"),
             "for run in &runs",
-            "self.dispatcher.dispatch(run)",
+            "self.dispatcher.dispatch_observed(run)",
         )
         and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
-        and has(fn(runner, "dispatch"), "run.prompt.clone()", "self.executor.execute(&req)")
+        and "self.run_schedule(run, &evidence)" in fn(runner, "dispatch_observed")
+        and has(fn(runner, "run_schedule"), "run.prompt.clone()", "evidence.execute(&self.executor, &req)")
+        and "executor.execute_with_trace_and_handoff(request, &self.trace," in daemon("schedule_tool_evidence")
     )
     return {"scheduler attachment": attached, "opted-in due collection and prompt delivery": collected,
             "executing prompt dispatcher": executing}
@@ -230,7 +235,7 @@ def loops(daemon, page, scripts):
 
 
 # Independent expectations prevent an incorrect registration from certifying itself.
-OPTIONAL_CONFIG_MODES = ("lesson_prompt_inject", "rag_inject", "handoff_snapshot")
+OPTIONAL_CONFIG_MODES = ("lesson_prompt_inject", "rag_inject", "handoff_snapshot", "child_checkpoint", "post_build_hygiene")
 CONFIG_MODES = frozenset({"usage_hook", "usage_statusline", "auto_refill", "dispatch_gate_hook"})
 CONFIG_FILE = "config.json"
 HOOKS_CONFIG_FILE = "hooks-config.json"
@@ -244,14 +249,18 @@ GUARD_EVALUATORS = {
 EVENTS = {
     "guard_paths": "PreToolUse", "guard_commands": "PreToolUse", "guard_protected_branches": "PreToolUse",
     "prompt_cache_guard": "PreToolUse UserPromptSubmit", "surgical_read_guard": "PreToolUse",
+    "write_security_scan": "PreToolUse",
     "usage_hook": "UserPromptSubmit SessionStart PostToolUse", "usage_statusline": "statusLine",
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
-    "lesson_prompt_inject": "UserPromptSubmit", "handoff_snapshot": "Stop UserPromptSubmit",
+    "post_build_hygiene": "PostToolUse",
+    "lesson_prompt_inject": "UserPromptSubmit",
+    "handoff_snapshot": "Stop UserPromptSubmit PreCompact PostToolUse SessionStart",
+    "child_checkpoint": "SessionStart UserPromptSubmit PostToolUse",
 }
 
 
 def registrations(cli, registry, aliases):
-    install = fn(cli, "install")
+    install = fn(cli, "install_with") if "install_with(args," in fn(cli, "install") else fn(cli, "install")
     result = {}
     if not registry:
         arms = install.partition("match module {")[2].partition("_ =>")[0]
@@ -265,21 +274,55 @@ def registrations(cli, registry, aliases):
                     result[key] = ({event}, guard == "true")
         return result
     apply = fn(cli, "apply")
-    if not (has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
-            and "write_private(&temp, &bytes)" in fn(cli, "commit")
-            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)", "quoted_command(req.mode.name, flag,",
-                    "apply(&mut doc, &req, &entry, &managed)", "commit(&root, &path, exists, &original, &doc, &plan)")
-            and "{SHIM_BINARY} --module {module} {flag}" in fn(cli, "quoted_command")
-            and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"', 'HOOK_MODES.iter().find(|m| m.name == name)')
-            and "client.events().contains(e)" in fn(registry, "supported_events")
+    supported_events = fn(registry, "supported_events")
+    shim = has(
+        fn(cli, "shim_command"),
+        'format!("{SHIM_BINARY}{}"', "quoted_path(&shim)", "Ok(SHIM_BINARY.into())",
+    ) and has(
+        fn(cli, "quoted_path"),
+        "std::path::absolute(target)?", "UNSAFE_PATH_CHARS.contains(c)",
+    )
+    antigravity = has(
+        supported_events,
+        "(Client::Antigravity, USER_PROMPT_SUBMIT) => PRE_INVOCATION",
+    ) and has(
+        apply, "req.client == Client::Antigravity",
+        "register_antigravity(doc, req.mode.name, &events, entry, managed)",
+    ) and has(
+        fn(cli, "register_antigravity"),
+        'format!("fleet-watch:{module}")', 'json!({"enabled": true})',
+        "for event in events", "pack.entry(*event)", "handlers(entry)",
+        'json!([command])', 'json!([{"matcher":"*", "hooks":[command]}])',
+    )
+    if not (shim and antigravity
+            and has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
+            and has(fn(cli, "commit"), 'write_unique_private(path, "tmp", &bytes)') and has(fn(cli, "write_unique_private"), "write_private(&sidecar, bytes)")
+            and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)",
+                    '"--module {} {flag} {}", req.mode.name, quoted_path(&target)?',
+                    '"{} {args}", shim_command(&req.skill)?', '"command":command',
+                    "apply(&mut doc, &req, &entry, &managed)",
+                    "commit(&path, exists, &original, &doc, &plan)")
+            and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"',
+                    'HOOK_MODES.iter().find(|m| m.name == name)')
+            and "client.events().contains(e)" in supported_events
             and "req.mode.supported_events(req.client)" in apply):
         return result
     values = dict(re.findall(r'const (\w+): &str = "(\w+)"', registry))
     modes = registry.partition("const HOOK_MODES:")[2].partition("];")[0]
-    supported = re.search(r'Client::Claude => &\[([^]]+)]', fn(registry, "events"))
+    events_fn = fn(registry, "events")
+    supported = re.search(r'Client::Claude => &\[([^]]+)]', events_fn)
+    codex_events = re.search(r'Client::Codex => &\[([^]]+)]', events_fn)
+    agy_events = re.search(r'Client::Antigravity => &\[([^]]+)]', events_fn)
+    if not (supported and codex_events and agy_events):
+        return result
+    codex_allowed = set(re.findall(r'\w+', codex_events[1]))
+    agy_allowed = set(re.findall(r'\w+', agy_events[1]))
+    if not (codex_allowed and agy_allowed and "PRE_INVOCATION" in agy_allowed
+            and "STATUS_LINE" not in codex_allowed and "STATUS_LINE" not in agy_allowed):
+        return result
     for entry in re.split(r'(?m)^    (?=guard\(|independent\(|HookMode \{)', modes)[1:]:
         call = re.search(r'(guard|independent)\(\s*("[\w]+"|[\w:]+),', entry)
-        if not call or not supported:
+        if not call:
             continue
         key = aliases.get(call[2], call[2].strip('"'))
         guard = call[1] == "guard"
@@ -290,7 +333,8 @@ def registrations(cli, registry, aliases):
         if key == "usage_statusline":
             ok = "claude_only: true" in entry and "doc[STATUS_LINE] = entry.clone()" in apply
         else:
-            ok = (has(apply, "for event in &events", ".entry(*event)", "register_event(list, &entry, managed, req.mode.name)")
+            ok = (has(apply, "for event in &events", ".entry(*event)",
+                      "register_event(list, entry, managed, req.mode.name)")
                   and 'list.push(json!({"hooks":[entry]}))' in fn(cli, "register_event"))
         if ok:
             allowed = re.findall(r'\w+', supported[1])
@@ -301,9 +345,9 @@ def registrations(cli, registry, aliases):
 def consumer(name, guard, cli, registry, hook):
     if guard:
         guards = hook("guards")
-        if "mod desktop;" in guards:
-            guards += "\n" + hook("guards/desktop")
+        guards += "\n" + hook("guards/desktop") if "mod desktop;" in guards else ""
         switch = fn(guards, "load") or fn(guards, "installed_switch")
+        switch += " " + fn(guards, "daemon_dir") if "= daemon_dir(cli)?" in switch else ""
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
@@ -313,7 +357,9 @@ def consumer(name, guard, cli, registry, hook):
             path = (f'("--config", skill.join("{HOOKS_CONFIG_FILE}"))' in fn(cli, "install")
                     and has(switch, f'"{HOOKS_CONFIG_FILE}"', f'bounded_read("{TOGGLES_FILE}",'))
         return (path and ('.get(module)' in switch or '.get(&cli.module)' in switch)
-                and has(fn(guards, "run_with_reader"), "desktop::load(cli)",
+                and "run_with_reader(cli, io::stdin().lock())" in fn(guards, "run")
+                and "unwinding(|| read_guard(cli, reader, &mut data))" in fn(guards, "run_with_reader")
+                and has(fn(guards, "read_guard"), "desktop::load(cli)",
                         "config_with_switch(&doc, &cli.module, overlay.enabled)", "evaluate(&cli.module, &cfg, &event)")
                 and "m.get(module)" in fn(guards, "config_with_switch"))
     path = (has(registry, 'ShimArg::SkillDir => "--skill-dir"', "ShimArg::SkillDir => skill_dir.to_path_buf()")
@@ -391,10 +437,12 @@ def config_handler(name, daemon):
             and has(handler, "match req.hook.as_str()", "atomic(&path, &encoded, None)"))
 
 
-def hooks(hook, cli, daemon, page, scripts, cli_connected):
+def hooks(hook, cli, daemon, page, scripts, cli_connected, flag_source):
     main, guards, registry = hook("main"), hook("guards"), hook("registry")
     parse, run = fn(hook("cli"), "parse_cli"), fn(main, "main")
-    parses_mode = ("pub mod cli;" in hook("lib") and "use fw_hooks::cli::{Mode, parse_cli};" in main
+    flags = fn(flag_source, "parse_flags")
+    parses_mode = ("fw_core::context_precedence::hook_command::parse_flags(args)?" in parse
+                   and "pub mod cli;" in hook("lib") and "use fw_hooks::cli::{Mode, parse_cli};" in main
                    and "Some((module, mode))" in parse and "match parse_cli(args).map(|(_, mode)| mode)" in run)
     aliases = dict(re.findall(r'const (\w+): &str = "(\w+)"', guards))
     aliases.update({"guards::" + k: v for k, v in aliases.items()})
@@ -424,7 +472,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     result = {}
     for name in sorted(set(EVENTS) | modes.keys() | registered.keys()):
         mode = modes.get(name)
-        guard = name.startswith("guard_") or name.endswith("_guard")
+        guard = name.startswith("guard_") or name.endswith("_guard") or name == "write_security_scan"
         module = "guards" if guard else name
         method = HOOK_METHODS.get(name, "run")
         arm = run.partition(f"Some(Mode::{mode}")[2].partition("Some(Mode::")[0]
@@ -438,7 +486,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
         if name in OPTIONAL_CONFIG_MODES:
             expected_arg = "config.as_deref(), skill_dir.as_deref()"
         checks = {
-            "shim parse and dispatch": (mode and has(parse, '"--module"', '"--config"' if guard else '"--skill-dir"')
+            "shim parse and dispatch": (mode and has(flags, '"--module"', '"--config"' if guard else '"--skill-dir"')
                                         and parses_mode and f"{module}::{method}({expected_arg}" in arm
                                         and fn(hook(module), method)),
             "compatible CLI event registration": (cli_connected and name in EVENTS and events == set(EVENTS[name].split())

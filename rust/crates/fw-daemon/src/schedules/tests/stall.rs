@@ -1,6 +1,50 @@
 use super::*;
 use fw_core::policy_eval::compute::{ComputeContext, REPLAN_STALL_COUNT, RESCUE_STALL_COUNT};
 
+#[test]
+fn repeated_bounded_failure_cannot_pause_a_completed_schedule() {
+    let store = ScheduleStore::in_memory();
+    let mut request = interval_req("bounded", OUTCOME_TEST_INTERVAL_SECS);
+    request.category = Some(ScheduleCategory::CustomLoopAutopilot);
+    request.max_iterations = Some(2);
+    let id = store.create(request, OUTCOME_TEST_START_MS).unwrap().id;
+    let fail = |occurrence_id: &str| {
+        store.record_occurrence_outcome(
+            &id,
+            occurrence_id,
+            OccurrenceOutcome {
+                status: OccurrenceStatus::Failed,
+                finished_at_ms: OUTCOME_TEST_START_MS,
+                summary: Some("bounded_failed".into()),
+            },
+        )
+    };
+    let (_, first) = store.run_now(&id, OUTCOME_TEST_START_MS).unwrap();
+    fail(&first.occurrence_id).unwrap();
+    let (_, last) = store.run_now(&id, OUTCOME_TEST_START_MS).unwrap();
+    let completed = store.get(&id).unwrap().unwrap();
+    assert_eq!(completed.status, ScheduleStatus::Completed);
+    assert!(matches!(
+        fail(&last.occurrence_id).unwrap(),
+        OccurrenceOutcomeDisposition::Recorded { .. }
+    ));
+    assert!(matches!(
+        fail(&last.occurrence_id).unwrap(),
+        OccurrenceOutcomeDisposition::Duplicate
+    ));
+    let saved = store.get(&id).unwrap().unwrap();
+    assert_eq!(saved.status, ScheduleStatus::Completed);
+    assert_eq!(saved.last_outcome, completed.last_outcome);
+    assert_eq!(saved.next_run_at_ms, None);
+
+    store.delete(&id).unwrap();
+    assert!(matches!(
+        fail(&last.occurrence_id),
+        Err(ScheduleError::NotFound(_))
+    ));
+    assert!(store.get(&id).unwrap().is_none());
+}
+
 fn create(store: &ScheduleStore) -> String {
     let mut request = interval_req("compute", OUTCOME_TEST_INTERVAL_SECS);
     request.provider = Some("auto".into());
@@ -11,6 +55,8 @@ fn create(store: &ScheduleStore) -> String {
 fn finish(store: &ScheduleStore, id: &str, status: OccurrenceStatus, text: &str) -> u32 {
     let (_, run) = store.run_now(id, OUTCOME_TEST_START_MS).unwrap();
     let receipt = DispatchedOccurrenceOutcome {
+        tool_calls_attempted: None,
+        no_change: false,
         schedule_id: id.into(),
         occurrence_id: run.occurrence_id,
         status,

@@ -32,6 +32,12 @@ pub struct ScheduleRunRecord {
     pub status: OccurrenceStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Fired by hand, not by the cadence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+    /// Tool calls the run made. Absent means unknown, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_attempted: Option<u64>,
 }
 
 /// Terminal result reported for one fired occurrence.
@@ -67,17 +73,43 @@ pub fn occurrence_id_for(schedule_id: &str, run_number: u64, scheduled_for_ms: i
     )
 }
 
-/// Parse a canonical occurrence token into `(schedule_id, run_number)`.
-pub(super) fn parse_occurrence_id(raw: &str) -> Option<(&str, u64)> {
+/// Cross-host wire encoding: u64 BE byte length, UTF-8 ID, i64 BE due slot.
+/// Include owner and slot in the envelope so artifact paths remain verifiable.
+pub(super) fn fleet_once_id(schedule_id: &str, due_slot_ms: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update((schedule_id.len() as u64).to_be_bytes())
+        .chain_update(schedule_id.as_bytes())
+        .chain_update(due_slot_ms.to_be_bytes())
+        .finalize();
+    format!(
+        "fleet_once:{schedule_id}:{}:{due_slot_ms}",
+        hex::encode(digest)
+    )
+}
+
+pub(super) fn valid_artifact_stem(stem: &str) -> bool {
+    stem.parse::<u64>()
+        .is_ok_and(|n| n != 0 && n.to_string() == stem)
+        || (stem.len() == 64
+            && stem
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+}
+
+/// Return the owner and a safe artifact stem (legacy number or full digest).
+pub(super) fn parse_occurrence_id(raw: &str) -> Option<(&str, &str)> {
     let mut parts = raw.rsplitn(3, OCCURRENCE_ID_SEPARATOR);
-    let scheduled_for_ms: i64 = parts.next()?.parse().ok()?;
-    let run_number: u64 = parts.next()?.parse().ok()?;
-    let schedule_id = parts
-        .next()?
+    let slot = parts.next()?.parse().ok()?;
+    let stem = parts.next()?;
+    let owner = parts.next()?;
+    if let Some(id) = owner.strip_prefix("fleet_once:") {
+        return (fleet_once_id(id, slot) == raw).then_some((id, stem));
+    }
+    let id = owner
         .strip_prefix(OCCURRENCE_ID_PREFIX)?
         .strip_prefix(OCCURRENCE_ID_SEPARATOR)?;
-    (occurrence_id_for(schedule_id, run_number, scheduled_for_ms) == raw)
-        .then_some((schedule_id, run_number))
+    (occurrence_id_for(id, stem.parse().ok()?, slot) == raw).then_some((id, stem))
 }
 
 /// Classify a token that matches no entry in `record.run_history`.
@@ -85,18 +117,26 @@ pub(super) fn classify_unbound_occurrence(
     record: &ScheduleRecord,
     occurrence_id: &str,
 ) -> OccurrenceOutcomeDisposition {
-    match parse_occurrence_id(occurrence_id) {
-        Some((schedule_id, run_number))
-            if schedule_id == record.id
-                && (1..=record.run_count).contains(&run_number)
-                && !record
-                    .run_history
-                    .iter()
-                    .any(|run| run.run_number == run_number) =>
-        {
-            OccurrenceOutcomeDisposition::Stale
-        }
-        _ => OccurrenceOutcomeDisposition::Mismatched,
+    let Some((_, stem)) = parse_occurrence_id(occurrence_id).filter(|(id, _)| *id == record.id)
+    else {
+        return OccurrenceOutcomeDisposition::Mismatched;
+    };
+    let evicted = if occurrence_id.starts_with("fleet_once:") {
+        record.run_count > record.run_history.len() as u64
+            && occurrence_id
+                .rsplit_once(':')
+                .and_then(|(_, slot)| slot.parse::<i64>().ok())
+                .is_some_and(|slot| record.run_history.iter().all(|r| r.scheduled_for_ms > slot))
+    } else {
+        stem.parse::<u64>().is_ok_and(|number| {
+            (1..=record.run_count).contains(&number)
+                && !record.run_history.iter().any(|r| r.run_number == number)
+        })
+    };
+    if evicted {
+        OccurrenceOutcomeDisposition::Stale
+    } else {
+        OccurrenceOutcomeDisposition::Mismatched
     }
 }
 

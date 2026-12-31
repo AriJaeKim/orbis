@@ -65,6 +65,12 @@
   overflow-wrap: anywhere;
 }
 
+.provider-pacing-reserve-warn {
+  margin-block: 0.5rem 0;
+  font-size: 0.875rem;
+  color: var(--warn, currentColor);
+}
+
 .provider-pacing-errors {
   margin-block: 0.5rem;
 }

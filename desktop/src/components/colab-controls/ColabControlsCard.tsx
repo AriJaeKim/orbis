@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useOnReshow } from "../../KeepAlive";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isLiveTauri } from "../../api";
 import { isBrowserDaemonActive } from "../../browserDaemonTransport";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import {
@@ -24,6 +26,8 @@ export interface ColabControlsCardProps {
   initialStatus?: ColabStatusSnapshot;
   fetchImpl?: FetchLike;
 }
+
+type Action = "refresh" | "start" | "stop" | "settings";
 
 function formatCu(value: number | null): string {
   return value === null ? "Unknown" : `${value.toFixed(1)} CU`;
@@ -52,71 +56,43 @@ export function ColabControlsCard({
   const [selectedTier, setSelectedTier] = useState<ColabGpuTier>(
     initialStatus?.gpu_tier ?? DEFAULT_COLAB_GPU_TIER,
   );
-  const [busy, setBusy] = useState<"refresh" | "start" | "stop" | "settings" | null>(null);
+  const [busy, setBusy] = useState<Action | null>(null);
+  const pending = useRef<{ action: Action } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setBusy("refresh");
+  const run = useCallback(async (action: Action, request: () => Promise<ColabStatusSnapshot>) => {
+    // A mutation returns its own snapshot. Only reads may be superseded on reshow.
+    if (pending.current && pending.current.action !== "refresh") return;
+    const owner = { action };
+    pending.current = owner;
+    setBusy(action);
     setError(null);
     try {
-      const next = await fetchColabStatus(fetchImpl);
+      const next = await request();
+      if (pending.current !== owner) return;
       setStatus(next);
-      if (next.gpu_tier) setSelectedTier(next.gpu_tier);
+      if (action === "refresh" && next.gpu_tier) setSelectedTier(next.gpu_tier);
     } catch (err) {
-      setError(unwrapDaemonError(err));
+      if (pending.current === owner) setError(unwrapDaemonError(err));
     } finally {
-      setBusy(null);
+      if (pending.current === owner) {
+        pending.current = null;
+        setBusy(null);
+      }
     }
-  }, [fetchImpl]);
+  }, []);
+
+  const refresh = useCallback(() => run("refresh", () => fetchColabStatus(fetchImpl)), [fetchImpl, run]);
 
   useEffect(() => {
     if (initialStatus) return;
-    if (!fetchImpl && !isBrowserDaemonActive()) return;
-    if (typeof fetch !== "function" && !fetchImpl) return;
+    if (!fetchImpl && !isLiveTauri() && !isBrowserDaemonActive()) return;
+    if (!fetchImpl && !isLiveTauri() && typeof fetch !== "function") return;
     void refresh();
   }, [fetchImpl, initialStatus, refresh]);
-
-  const handleStart = useCallback(async () => {
-    setBusy("start");
-    setError(null);
-    try {
-      const next = await startColabRuntime(selectedTier, fetchImpl);
-      setStatus(next);
-    } catch (err) {
-      setError(unwrapDaemonError(err));
-    } finally {
-      setBusy(null);
-    }
-  }, [fetchImpl, selectedTier]);
-
-  const handleStop = useCallback(async () => {
-    setBusy("stop");
-    setError(null);
-    try {
-      const next = await stopColabRuntime(fetchImpl);
-      setStatus(next);
-    } catch (err) {
-      setError(unwrapDaemonError(err));
-    } finally {
-      setBusy(null);
-    }
-  }, [fetchImpl]);
-
-  const handleToggleAlwaysActive = useCallback(
-    async (checked: boolean) => {
-      setBusy("settings");
-      setError(null);
-      try {
-        const next = await updateColabAlwaysActive(checked, fetchImpl);
-        setStatus(next);
-      } catch (err) {
-        setError(unwrapDaemonError(err));
-      } finally {
-        setBusy(null);
-      }
-    },
-    [fetchImpl],
-  );
+  useOnReshow(() => {
+    if (!initialStatus && (fetchImpl || isLiveTauri() || isBrowserDaemonActive())) void refresh();
+  });
 
   const stateBadgeClass =
     status.status === "running"
@@ -125,7 +101,9 @@ export function ColabControlsCard({
         ? "badge health-degraded"
         : "badge health-unknown";
 
-  const summary = `${status.status.toUpperCase()} · ${status.gpu_tier ? COLAB_GPU_TIER_LABELS[status.gpu_tier] : COLAB_GPU_TIER_LABELS[selectedTier]} · 24/7 ${status.always_active ? "On" : "Off"}`;
+  const activeTierLabel = status.gpu_tier ? COLAB_GPU_TIER_LABELS[status.gpu_tier] : "Unknown";
+  const alwaysActiveLabel = status.always_active === null ? "Unknown" : status.always_active ? "On" : "Off";
+  const summary = `${status.status.toUpperCase()} · GPU ${activeTierLabel} · 24/7 ${alwaysActiveLabel}`;
 
   return (
     <CollapsibleCard
@@ -159,7 +137,7 @@ export function ColabControlsCard({
               type="button"
               className="btn"
               disabled={busy !== null}
-              onClick={() => void handleStart()}
+              onClick={() => void run("start", () => startColabRuntime(selectedTier, fetchImpl))}
             >
               {busy === "start" ? "Starting…" : "Start"}
             </button>
@@ -167,7 +145,7 @@ export function ColabControlsCard({
               type="button"
               className="btn"
               disabled={busy !== null}
-              onClick={() => void handleStop()}
+              onClick={() => void run("stop", () => stopColabRuntime(fetchImpl))}
             >
               {busy === "stop" ? "Stopping…" : "Stop"}
             </button>
@@ -185,15 +163,20 @@ export function ColabControlsCard({
         <label className="fw-colab-toggle">
           <input
             type="checkbox"
-            checked={status.always_active}
+            checked={status.always_active === true}
+            ref={(node) => {
+              if (node) node.indeterminate = status.always_active === null;
+            }}
             disabled={busy !== null}
-            onChange={(e) => void handleToggleAlwaysActive(e.target.checked)}
+            onChange={(e) => void run("settings", () => updateColabAlwaysActive(e.target.checked, fetchImpl))}
           />
-          <span>24/7 Always Active</span>
+          <span>24/7 Always Active{status.always_active === null ? " (Unknown)" : ""}</span>
           <span className="muted small">(keeps runtime warm while under daily CU cap)</span>
         </label>
 
         <dl className="facts fw-colab-facts">
+          <dt>Active GPU tier</dt>
+          <dd className="mono">{activeTierLabel}</dd>
           <dt>Model</dt>
           <dd className="mono">{status.model ?? "Unknown"}</dd>
           <dt>Daily CU</dt>

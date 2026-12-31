@@ -1,6 +1,6 @@
 //! DFlash2 is a managed llama-server launch option, never a chat request field.
 use super::*;
-use crate::native_harness::{DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, DEFAULT_QWEN4_LOCAL_MODEL};
+use crate::ports::models::{DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, DEFAULT_QWEN4_LOCAL_MODEL};
 use std::io::Read;
 
 const HELP_TIMEOUT: Duration = Duration::from_secs(3);

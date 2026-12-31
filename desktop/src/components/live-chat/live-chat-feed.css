@@ -65,7 +65,7 @@
   height: 100%;
   background: linear-gradient(90deg, var(--accent, #38d39f), var(--info, #5aa9ff));
   border-radius: 999px;
-  transition: width 160ms ease;
+  transition: none;
 }
 
 .lc-context-track.lc-unknown {

@@ -1,0 +1,30 @@
+{
+  "items": [
+    { "id": "go-chats", "label": "Go to Chats", "aliases": ["chats"], "description": "Open the conversation list" },
+    { "id": "new-chat", "label": "Start New Chat", "aliases": ["new"], "description": "Begin a fresh conversation" },
+    { "id": "settings", "label": "Open Settings", "aliases": ["preferences"], "description": "Change theme and providers" },
+    { "id": "theme", "label": "Toggle Theme", "aliases": ["dark", "light"], "description": "Switch dark or light appearance" },
+    { "id": "go-monitor", "label": "Go to Monitor", "aliases": ["usage"], "description": "Queues and devices" }
+  ],
+  "cases": [
+    { "name": "empty query is untouched", "query": "  ", "expected": ["go-chats", "new-chat", "settings", "theme", "go-monitor"] },
+    { "name": "exact alias beats everything", "query": "new", "expected": ["new-chat"] },
+    { "name": "leading slash is ignored", "query": "/SETTINGS", "expected": ["settings"] },
+    { "name": "label prefix keeps item order on ties", "query": "go to", "expected": ["go-chats", "go-monitor"] },
+    { "name": "name matches before subsequence matches", "query": "chat", "expected": ["go-chats", "new-chat", "settings", "theme"] },
+    { "name": "names rank above description words", "query": "theme", "expected": ["theme", "settings"] },
+    { "name": "description word prefix", "query": "conv", "expected": ["go-chats", "new-chat"] },
+    { "name": "subsequence is last", "query": "tgth", "expected": ["settings", "theme"] },
+    { "name": "no match", "query": "compact", "expected": [] }
+  ],
+  "tiers": [
+    { "id": "theme", "query": "dark", "tier": 0 },
+    { "id": "theme", "query": "toggle", "tier": 1 },
+    { "id": "theme", "query": "ggle", "tier": 2 },
+    { "id": "theme", "query": "appearance", "tier": 3 },
+    { "id": "theme", "query": "appear", "tier": 4 },
+    { "id": "theme", "query": "earance", "tier": 5 },
+    { "id": "theme", "query": "tgth", "tier": 6 },
+    { "id": "theme", "query": "zzz", "tier": null }
+  ]
+}

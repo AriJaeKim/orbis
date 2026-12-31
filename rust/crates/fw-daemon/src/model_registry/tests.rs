@@ -95,6 +95,26 @@ const PROBE: &str = "/v1/models/registry/probe";
 const SELECT: &str = r#"{"model_id":"gpt-6.3-astra"}"#;
 
 #[test]
+fn completion_updates_only_the_executing_catalog_provider() {
+    let r = store().registry;
+    for provider in ["claudeAgent", "antigravity"] {
+        r.ingest_discovered_models(provider, [("claude-fable-5-2", Capabilities::default())], now()).unwrap();
+    }
+    r.record_completion("claude", "claude-fable-5-2", None, now()).unwrap();
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].probe_status, Status::Observed);
+    assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    assert_eq!(rows[1].probe_status, Status::Pending);
+    r.record_completion("codex", ID, Some(&json!({"input_tokens": 10, "output_tokens": 3})), now()).unwrap();
+    let row = r.list().unwrap().pop().unwrap();
+    assert_eq!(row.probe_status, Status::Observed);
+    assert_eq!(row.efficiency_profile.sample_count, 1);
+    assert_eq!(row.efficiency_profile.cache_hit_rate, None);
+    assert_eq!(row.efficiency_profile.ttft_ms_p50, None);
+}
+
+#[test]
 fn discovery_is_idempotent_scoped_and_conservative() {
     let r = store().registry;
     assert_eq!(seed_astra(&r), 1);
@@ -284,6 +304,10 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                 fetched_at: now(),
                 live: refresh,
                 models: vec![DiscoveredModel {
+                    sundowned: false, superseded_by: None,
+                    capabilities: Default::default(),
+                    option_keys: Vec::new(),
+                    raw_observed_efforts: None,
                     id: ID.into(),
                     label: ID.into(),
                     supported_effort_levels: vec![],
@@ -509,6 +533,7 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
             history: vec![],
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         })
         .unwrap();
     assert_eq!(output.reply, "works");
@@ -522,4 +547,63 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
     assert!(monitor.tick(due, || Some(state)).is_none());
     assert!(monitor.tick(due, || panic!("disarmed")).is_none());
     server.join().unwrap();
+}
+
+#[test]
+fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
+    let registry = store().registry;
+    let caps = Capabilities { supports_tools: Some(true), ..Default::default() };
+    let batch = [
+        ("first", ID, Capabilities::default()),
+        ("second", ID, Capabilities::default()),
+        ("first", ID, caps),
+    ];
+    assert_eq!(registry.ingest_catalog(batch, now()).unwrap(), 2);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
+    }
+}
+
+#[test]
+fn registry_reconciles_successors_only_within_each_instance() {
+    let registry = store().registry;
+    for provider in ["claudeAgent","other-instance"] {
+        registry.ingest_discovered_models(provider,
+            [("claude-opus-5-5",Capabilities::default())],now()).unwrap();
+    }
+    registry.ingest_discovered_models("claudeAgent",
+        [("claude-opus-5-6",Capabilities::default())],now()).unwrap();
+    for model in registry.list().unwrap() {
+        let old = model.provider_id=="claudeAgent" && model.model_id=="claude-opus-5-5";
+        assert_eq!(model.sundowned,old);
+        assert_eq!(model.superseded_by.as_deref(),old.then_some("claude-opus-5-6"));
+    }
+}
+
+#[test]
+fn sundown_fields_are_served_but_never_saved() {
+    let registry = store().registry;
+    registry.ingest_discovered_models("claudeAgent",
+        ["claude-opus-5-5","claude-opus-5-6"].map(|id| (id,Capabilities::default())),now()).unwrap();
+    let path = registry.dir.join(FILE);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("sundowned") && !saved.contains("superseded_by"), "{saved}");
+    let check = || {
+        let views: Vec<_> = registry.list().unwrap().iter().map(Model::view).collect();
+        assert_eq!(views[0]["sundowned"], true);
+        assert_eq!(views[0]["superseded_by"], "claude-opus-5-6");
+        assert_eq!(views[1]["sundowned"], false);
+        assert!(views[1]["superseded_by"].is_null());
+    };
+    check();
+    // A file written by an earlier 0.8.1 build has the keys. It loads, and the next save drops them.
+    let mut old: Value = serde_json::from_str(&saved).unwrap();
+    old["models"][0]["sundowned"] = json!(true);
+    old["models"][0]["superseded_by"] = json!("claude-opus-5-6");
+    std::fs::write(&path, old.to_string()).unwrap();
+    check();
+    registry.ingest_discovered_models("claudeAgent",[("claude-haiku-5-5",Capabilities::default())],now()).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("sundowned"));
 }

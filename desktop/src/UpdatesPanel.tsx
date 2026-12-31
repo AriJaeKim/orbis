@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useOnReshow } from "./KeepAlive";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isLiveTauri } from "./api";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import { bytes, UNKNOWN } from "./format";
@@ -88,6 +89,7 @@ function AutoUpdater() {
   }, []);
 
   useEffect(() => { void request(); }, [request]);
+  useOnReshow(() => { if (!busy) void request(); });
 
   return (
     <article className="card">
@@ -223,6 +225,8 @@ export function UpdatesPanel({ embedded = false }: { embedded?: boolean } = {}) 
   const [airgap, setAirgap] = useState(DEFAULT_AIRGAP);
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<CheckState | null>(null);
+  const checkGeneration = useRef(0);
+  useOnReshow(() => { void loadUpdateStatus(null, !isLiveTauri()).then(setStatus); });
 
   useEffect(() => {
     let live = true;
@@ -233,15 +237,19 @@ export function UpdatesPanel({ embedded = false }: { embedded?: boolean } = {}) 
   }, []);
 
   const onCheck = useCallback(async () => {
+    const generation = ++checkGeneration.current;
     setChecking(true);
     try {
-      setResult(await runUpdateCheck(path, channel, airgap, !isLiveTauri()));
+      const next = await runUpdateCheck(path, channel, airgap, !isLiveTauri());
+      if (generation === checkGeneration.current) setResult(next);
     } finally {
-      setChecking(false);
+      if (generation === checkGeneration.current) setChecking(false);
     }
   }, [path, channel, airgap]);
 
   const clear = <T,>(set: (v: T) => void) => (v: T) => {
+    checkGeneration.current += 1;
+    setChecking(false);
     set(v);
     setResult(null);
   };

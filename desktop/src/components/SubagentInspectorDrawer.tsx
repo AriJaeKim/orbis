@@ -1,7 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { redactLogStream } from "./live-chat/redactLogStream";
+import { ChatRoute } from "./live-chat/ChatTarget";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { HostBadge } from "../HostBadge";
 import { formatCompactThreadLabel } from "../threadLabel";
 import { FLEET_ORCHESTRATOR_ID } from "./subagentTreeAdapter";
 import "./subagentInspectorDrawer.css";
+import { startVisibleInterval } from "../useIdlePreload";
 
 export type SubagentStatus = "working" | "completed" | "failed" | "waiting";
 
@@ -18,6 +22,7 @@ export interface SubagentNode {
   status: SubagentStatus;
   model: string;
   provider?: string;
+  hostName?: string;
   effort?: string;
   canStop?: boolean;
   elapsedMs?: number;
@@ -37,6 +42,8 @@ export interface SubagentInspectorDrawerProps {
   onClose: () => void;
   onBack?: () => void;
   onStop?: (nodeId: string) => Promise<void> | void;
+  /** Extra detail for the selected agent, such as its messages. */
+  renderDetail?: (nodeId: string) => ReactNode;
   disableEscape?: boolean;
   maxDepth?: number;
   title?: string;
@@ -111,29 +118,7 @@ export function formatDiffStat(diffStat?: string | SubagentDiffStat): string | n
   return `${diffStat.files} files, +${diffStat.insertions} / -${diffStat.deletions}`;
 }
 
-export function redactLogStream(logs?: string | readonly string[]): string {
-  if (!logs) return "";
-  const raw = typeof logs === "string" ? logs : logs.join("\n");
-  if (!raw) return "";
-  return raw
-    .replace(/-----BEGIN(?:\s+[A-Z0-9]+)*\s+PRIVATE\s+KEY-----/gi, "[REDACTED]")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/(Authorization\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9+/=-]+/gi, "$1[REDACTED]")
-    .replace(
-      /\b(Basic\s+)(?=[A-Za-z0-9+/]*(?:[a-z][A-Z]|[A-Z]{2,}[a-z]|[0-9+/=]))[A-Za-z0-9+/]{4,}={0,2}\b/g,
-      "$1[REDACTED]",
-    )
-    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/@:]+:[^\s/@]+@)/g, "$1[REDACTED]@")
-    .replace(
-      /(\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,)"'}\]]+)/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED]")
-    .replace(
-      /\b(sk-[A-Za-z0-9_-]{8,}|gh[pours]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|dp\.[a-z0-9_-]+\.[A-Za-z0-9._-]{8,})\b/g,
-      "[REDACTED]",
-    );
-}
+export { redactLogStream };
 
 function findNodeById(
   node: SubagentNode | null,
@@ -222,6 +207,7 @@ function TreeBranch({
         </span>
         <span className="fw-subagent-tree-meta">
           <span className="fw-mono-meta">{node.model}</span>
+          <HostBadge name={node.hostName} />
           <span className="fw-mono-meta fw-tabular">{formatElapsedMs(elapsedMs)}</span>
         </span>
       </button>
@@ -259,6 +245,7 @@ export function SubagentInspectorDrawer({
   onClose,
   onBack,
   onStop,
+  renderDetail,
   disableEscape = false,
   maxDepth = DEFAULT_MAX_DEPTH,
   title = "Agents",
@@ -268,7 +255,12 @@ export function SubagentInspectorDrawer({
   const isControlled = selectedId !== undefined;
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
   const [pendingStops, setPendingStops] = useState<ReadonlySet<string>>(new Set());
-  const [stopError, setStopError] = useState("");
+  const [stopErrors, setStopErrors] = useState<ReadonlyMap<string, string>>(new Map());
+  const dismiss = (id: string) => setStopErrors(previous => {
+    const next = new Map(previous);
+    next.delete(id);
+    return next;
+  });
   const stopInFlight = useRef(new Set<string>());
   const rowDescriptionPrefix = useId();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -294,8 +286,7 @@ export function SubagentInspectorDrawer({
   useEffect(() => {
     if (!shouldTick) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), MS_PER_SECOND);
-    return () => window.clearInterval(timer);
+    return startVisibleInterval(() => setNowMs(Date.now()), MS_PER_SECOND);
   }, [shouldTick]);
 
   const activeId = isControlled ? selectedId : internalSelectedId;
@@ -326,16 +317,25 @@ export function SubagentInspectorDrawer({
     if (!onStop || stopInFlight.current.has(node.id) || !window.confirm(`Stop ${node.name}?`)) return;
     stopInFlight.current.add(node.id);
     setPendingStops(new Set(stopInFlight.current));
-    setStopError("");
+    dismiss(node.id);
     try {
       await onStop(node.id);
     } catch {
-      setStopError("Could not stop the agent. Try again.");
+      setStopErrors(previous => new Map(previous).set(node.id, node.name));
     } finally {
       stopInFlight.current.delete(node.id);
       setPendingStops(new Set(stopInFlight.current));
     }
   };
+
+  const stopButton = (node: SubagentNode) => node.status === "working" && node.canStop && onStop ? (
+      <button type="button" className="fw-agent-stop" aria-label={`Stop ${node.name}`}
+        disabled={pendingStops.has(node.id)} onClick={() => void handleStop(node)}>
+        <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+          <rect x="3" y="3" width="8" height="8" rx="1" fill="currentColor" />
+        </svg>
+      </button>
+    ) : null;
 
   return (
     <aside
@@ -370,6 +370,12 @@ export function SubagentInspectorDrawer({
         ) : null}
       </header>
 
+      {Array.from(stopErrors, ([id, name]) => (
+        <p key={id} className="fw-subagent-stop-error" role="alert">
+          Could not stop {redactLogStream(name)} ({redactLogStream(id)}). Try again.
+          <button type="button" className="btn" onClick={() => dismiss(id)}>Dismiss</button>
+        </p>
+      ))}
       {root && selectedNode ? (
         <div className="fw-subagent-drawer-body">
           <section className="fw-subagent-tree-section" aria-label="Subagent execution tree">
@@ -396,10 +402,11 @@ export function SubagentInspectorDrawer({
                     aria-hidden="true"
                   />
                   <h3 className="fw-subagent-detail-name">{selectedNode.name}</h3>
+                  {stopButton(selectedNode)}
                 </div>
                 <div className="fw-subagent-detail-meta-row">
                   <span className="fw-mono-meta">{selectedNode.status}</span>
-                  <span className="fw-mono-meta">{agentMetadata(selectedNode).label}</span>
+                  <ChatRoute route={agentMetadata(selectedNode).label} host={selectedNode.hostName} />
                   <span className="fw-mono-meta fw-tabular">
                     {formatElapsedMs(selectedElapsedMs)}
                   </span>
@@ -421,6 +428,8 @@ export function SubagentInspectorDrawer({
                 </div>
               ) : null}
 
+              {renderDetail?.(selectedNode.id)}
+
               <div className="fw-subagent-block">
                 <h4 className="fw-subagent-section-label">Redacted Log Stream</h4>
                 <pre className="fw-subagent-logs" aria-label="Redacted log stream">
@@ -432,7 +441,6 @@ export function SubagentInspectorDrawer({
         </div>
       ) : rows.length > 0 ? (
         <div className="fw-subagent-drawer-body">
-          {stopError ? <p className="fw-subagent-stop-error" role="alert">{stopError}</p> : null}
           <ul className="fw-agent-list" aria-label="Agent runs">
             {rows.map((node) => {
               const metadata = agentMetadata(node);
@@ -454,17 +462,11 @@ export function SubagentInspectorDrawer({
                     <span className="fw-agent-meta">
                       <span className="fw-agent-provider" aria-hidden="true">{metadata.badge}</span>
                       <span className="fw-agent-metadata" id={`${descriptionId}-meta`} title={metadata.label}>{metadata.label}</span>
+                      <HostBadge name={node.hostName} />
                     </span>
                     {preview ? <span className="fw-agent-summary" id={`${descriptionId}-summary`}>{preview}</span> : null}
                   </button>
-                  {node.status === "working" && node.canStop && onStop ? (
-                    <button type="button" className="fw-agent-stop" aria-label={`Stop ${node.name}`}
-                      disabled={pendingStops.has(node.id)} onClick={() => void handleStop(node)}>
-                      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-                        <rect x="3" y="3" width="8" height="8" rx="1" fill="currentColor" />
-                      </svg>
-                    </button>
-                  ) : null}
+                  {stopButton(node)}
                 </li>
               );
             })}

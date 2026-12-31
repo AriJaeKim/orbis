@@ -30,3 +30,7 @@
   text-align: left;
   user-select: text;
 }
+.fw-media-download { min-height: 44px; margin: .25rem; vertical-align: middle; }
+.fw-media-zoom button.fw-media-download { display: inline-block; margin-right: .5rem; }
+.fw-media-zoom button:first-child { float: right; min-height: 44px; }
+.fw-media-zoom img { clear: both; }

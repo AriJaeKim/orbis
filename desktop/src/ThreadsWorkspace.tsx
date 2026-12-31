@@ -5,8 +5,12 @@
 
 import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
+import { PeerThreads } from "./components/PeerThreads";
+import { HostBadge } from "./HostBadge";
 import type { ThreadChange } from "./daemonApi";
+import { WindowedList } from "./chatViewport";
 import { ThreadActionScope } from "./ThreadActionScope";
+import { isChildLinkId } from "./threadChildLinks";
 import {
   filterThreads,
   groupThreadsByParent,
@@ -179,10 +183,30 @@ export function ThreadsWorkspaceDrawer({
     return null;
   }
 
-  const filtered = filterThreads(threads, filter, searchQuery);
-  const groups = groupThreadsByParent(
+  const query = searchQuery.trim().toLowerCase();
+  const matches = new Set(filterThreads(threads, filter, query));
+  const filtered = query ? filterThreads(threads, filter).filter(thread =>
+    matches.has(thread) || thread.hostName?.toLowerCase().includes(query)) : [...matches];
+  const ranked = groupThreadsByParent(
     filtered.map((thread) => thread.pinned ? { ...thread, parentThreadId: null } : thread),
   ).sort((a, b) => threadPinRank(b.thread) - threadPinRank(a.thread));
+  // Group after pinning and nesting. A remote child stays with its parent and keeps its own host badge.
+  const computers = new Map<string, typeof ranked>();
+  for (const group of ranked) {
+    const name = group.thread.hostName?.trim() || "";
+    const rows = computers.get(name);
+    if (rows) rows.push(group);
+    else computers.set(name, [group]);
+  }
+  const keep = new Set<string>();
+  const groups = Array.from(computers, ([name, rows]) => {
+    const selected = rows.find(g => g.thread.id === selectedThreadId || g.children.some(c => c.id === selectedThreadId));
+    if (selected) {
+      keep.add(selected.thread.id);
+      keep.add(rows[0].thread.id);
+    }
+    return rows.map((group, index) => ({ ...group, heading: index === 0 ? name || "Computer unknown" : null }));
+  }).flat();
   const hasFiltersActive = filter !== "all" || searchQuery.trim().length > 0;
   const selectedThread = selectedThreadId
     ? (threads.find((thread) => thread.id === selectedThreadId) ?? null)
@@ -203,7 +227,8 @@ export function ThreadsWorkspaceDrawer({
           {hasFiltersActive ? "No threads match your current filter." : "No threads yet."}
         </div>
       ) : (
-        <ul
+        <WindowedList
+          keep={keep}
           role="list"
           aria-label="Threads"
           className="threads-list"
@@ -213,6 +238,9 @@ export function ThreadsWorkspaceDrawer({
         >
           {groups.map((group) => (
             <li key={group.thread.id} data-thread-group={group.thread.id}>
+              {group.heading && <h3 style={{ margin: "6px 0", fontSize: "13px", overflowWrap: "anywhere" }}>
+                {group.heading}
+              </h3>}
               <ThreadRow
                 thread={group.thread}
                 selected={group.thread.id === selectedThreadId}
@@ -224,7 +252,9 @@ export function ThreadsWorkspaceDrawer({
                 customLayout={customLayout}
               />
               {group.children.length > 0 && (
-                <ul
+                <WindowedList
+                  step={30}
+                  keep={new Set(selectedThreadId ? [selectedThreadId] : [])}
                   role="list"
                   aria-label={`Child threads of ${group.thread.title}`}
                   data-child-list-for={group.thread.id}
@@ -233,7 +263,7 @@ export function ThreadsWorkspaceDrawer({
                 >
                   {group.children.map((child) => {
                     const cancellable =
-                      Boolean(onCancelDelegate) &&
+                      Boolean(onCancelDelegate) && !isChildLinkId(child.id) &&
                       (child.runState === "starting" || child.runState === "working" || child.runState === "waiting");
                     return (
                       <li key={child.id}>
@@ -267,11 +297,11 @@ export function ThreadsWorkspaceDrawer({
                       </li>
                     );
                   })}
-                </ul>
+                </WindowedList>
               )}
             </li>
           ))}
-        </ul>
+        </WindowedList>
       )}
     </>
   );
@@ -334,7 +364,7 @@ export function ThreadsWorkspaceDrawer({
           <input
             type="search"
             aria-label="Search threads"
-            placeholder="Filter by title, provider, model, or category…"
+            placeholder="Filter by computer, title, provider, model, or category…"
             className="threads-search"
             value={searchQuery}
             onChange={(event) => onSearchChange(event.target.value)}
@@ -348,6 +378,8 @@ export function ThreadsWorkspaceDrawer({
           />
         </div>
       )}
+
+      {filter !== "archived" && <PeerThreads filter={filter} search={searchQuery} />}
 
       {statusText && (
         <div className="muted threads-status-text" role="status" style={{ fontSize: "12px" }}>
@@ -370,7 +402,7 @@ export function ThreadsWorkspaceDrawer({
               data-delegate-parent-id={selectedThreadId}
               style={{ fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
             >
-              {`Target: ${selectedThread.title}`}
+              {`Target: ${selectedThread.title} `}<HostBadge name={selectedThread.hostName} />
             </div>
           )}
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>

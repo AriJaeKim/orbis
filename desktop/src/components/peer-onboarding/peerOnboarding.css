@@ -1,0 +1,14 @@
+.po-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.po-stack h3:focus-visible, .po-stack h4:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 3px; }
+.po-group { margin: 0; padding: 12px; border: 1px solid var(--line, #243049); border-radius: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.po-group legend { padding: 0 6px; font-size: 13px; font-weight: 650; }
+.po-choice { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.po-choice input { margin-top: 3px; flex-shrink: 0; }
+.po-choice small { display: block; color: var(--muted, #8b97ad); }
+.po-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.po-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 12.5px; }
+.po-facts dt { color: var(--muted, #8b97ad); }
+.po-facts dd { margin: 0; overflow-wrap: anywhere; }
+.po-list { margin: 0; padding-left: 18px; font-size: 12.5px; overflow-wrap: anywhere; }
+.po-models { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.po-remove { color: var(--warn, #ffb454); }

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 const read = name => fs.readFileSync(path.join(__dirname, "../web", name), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(a, b) {
   const start = html.indexOf(a), end = html.indexOf(b, start);
   assert.ok(start >= 0 && end > start);
@@ -54,7 +54,7 @@ test("working trace replaces provider, model and effort on fallback", () => {
     "const latestWorkSnapshot = null, fwViewedTurnKey = () => 1, cModel = {}; let fwResolvedRoute;",
     section("const FW_PROVIDER_LABELS =", "// Replace the pre-route guess"),
     'const kind = "status", title = "", detail = "";',
-    section("const executedRoute = typeof fwRouteFromTraceEvent", 'if (kind === "done")'),
+    section("const executedRoute = typeof fwRouteFromTraceEvent", 'const terminal = kind === "done"'),
     "return cModel.textContent;"
   ].join("\n"));
   const turn = { key: 1 };
@@ -90,7 +90,7 @@ test("T3, native delegates and Ad-Hoc flow through one live strip and worker lis
   const doc = { createElement() { return { children: [], append(...items) { this.children.push(...items); },
     appendChild(child) { this.children.push(child); }, addEventListener() {} }; } };
   const strip = { ...doc.createElement(), replaceChildren() { this.children = []; } };
-  const ctx = vm.createContext({ window, document: doc, allDelegates, orchSubStrip: strip,
+  const ctx = vm.createContext({ window, document: doc, DELEGATE_LIST_URL: "/v1/delegates?limit=100", allDelegates, orchSubStrip: strip,
     orchFloatAgents: null, orchFloatQueue: null, orchThreadsLastActive: 0, orchThreadsLastCount: 0, syncOrchThreadsVisibility() {},
     fwTimedRequest: (_, fn) => fn(), adhocIso: () => "", normStatus: t => t.status,
     fwPanelRead: async url => ({ data: url.includes("delegates") ? { delegates: allDelegates } : { threads: [] } }),

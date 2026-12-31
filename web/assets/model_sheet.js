@@ -114,7 +114,7 @@
     effortRow.replaceChildren();
     const item = selProvider === "Auto" || selModel === "Auto" ? null : findCatalogItem(selProvider, selModel);
     const efforts = item && Array.isArray(item.efforts) && item.efforts.length
-      ? (window.fwPromptEfforts?.(item.efforts) || item.efforts).map(fmtEff)
+      ? (window.fwPromptEfforts?.(item.efforts, item.id) || item.efforts).map(fmtEff)
       : (typeof window.fwModelEfforts === "function" ? window.fwModelEfforts(selProvider, selModel) : ["Auto"]);
     if (!efforts.includes(selEffort)) {
       selEffort = item && item.default_effort ? fmtEff(item.default_effort) : efforts[0];
@@ -442,6 +442,7 @@
     if (e.target === sheet) closeModelSheet();
   });
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape" && sheet.classList.contains("is-open") && !e.defaultPrevented && !window.__fwLayerOccluded?.(sheet)) {
       e.preventDefault();
       closeModelSheet();

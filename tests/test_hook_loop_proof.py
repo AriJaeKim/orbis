@@ -89,19 +89,30 @@ class HookLoopProofTests(unittest.TestCase):
         self.assertEqual(result["guard_paths"], reality.LIVE, reasons)
         for file, remove, reason, isolated in (
             ("fw-hooks/src/cli", "| COMMANDS", "shim", True),
+            ("fw-hooks/src/cli", "parse_flags(args)?", "shim", False),
+            ("fw-core/src/context_precedence/hook_command", '"--config"', "shim", False),
             (main, "parse_cli(args)", "shim", False),
             (main, "guards::run(&cli)", "shim", False),
+            (cli, "shim_command(&req.skill)?", "CLI event", False),
+            (cli, "quoted_path(&target)?", "CLI event", False),
+            (cli, "register_event(list, entry, managed, req.mode.name)", "CLI event", False),
+            (cli, "register_antigravity(doc, req.mode.name, &events, entry, managed)", "CLI event", False),
+            (cli, 'format!("fleet-watch:{module}")', "CLI event", False),
             ("fw-hooks/src/registry", "guards::COMMANDS,", "CLI event", True),
             ("fw-hooks/src/registry", "events: &[PRE_TOOL_USE],", "CLI event", False),
             (guards, "COMMANDS => {", "config consumer", True),
             (guards, "commands::evaluate(", "config consumer", True),
+            (guards, "run_with_reader(cli, io::stdin().lock())", "config consumer", False),
+            (guards, "read_guard(cli, reader, &mut data)", "config consumer", False),
             (guards, "desktop::load(cli)", "config consumer", False),
+            (guards, "config_with_switch(&doc, &cli.module, overlay.enabled)", "config consumer", False),
+            (guards, "evaluate(&cli.module, &cfg, &event)", "config consumer", False),
             (toggle, "fw_hooks::guards::COMMANDS,", "mode handler", True),
             (toggle, "(fw_dir.or(skill_dir), hook_registry::CANONICAL_CONFIG_FILE)", "mode handler", False),
-            ("http", "return respond_hooks_toggle(", "mode handler", False),
+            ("http/preflighted_dispatch", "return respond_hooks_toggle(", "mode handler", False),
             ("web", 'fetch(V1_ROUTES.postHookModulesToggle', "mounted hook editor", False),
             ("web", 'apiJson("/v1/hooks/config"', "mounted hook editor", False),
-            ("http", "return respond_hooks_config(", "mode handler", False),
+            ("http/preflighted_dispatch", "return respond_hooks_config(", "mode handler", False),
             ("web", 'apiJson("/v1/hooks/custom"', "custom hook creation", False),
             (toggle, "store.create(hook)", "custom hook creation", False),
         ):
@@ -117,6 +128,8 @@ class HookLoopProofTests(unittest.TestCase):
         service, runtime = "schedules/service", "runtime/daemon_loop"
         ready = []
         result, reasons = self.classify("Curated loops", ready)
+        self.assertTrue(result)
+        self.assertEqual(set(result.values()), {reality.LIVE}, reasons)
         for item in (name, peer):
             self.assertEqual(result[item], reality.LIVE, reasons)
         for file, remove, reason in (
@@ -125,7 +138,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("modular_choices/store", "entry.enabled = Some(enabled);", "opt-in"),
             ("modular_choices", "let opted_in = ov.and_then(|o| o.enabled) == Some(true);", "opt-in"),
             ("modular_choices/api", "store.toggle_loop(&edit,", "toggle handler"),
-            ("http", "return respond_loops_catalog(", "catalog handler"),
+            ("http/preflighted_dispatch", "return respond_loops_catalog(", "catalog handler"),
             ("http/preflight", "token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth))", "handler"),
             ("page", 'id="fwLoopEditForm"', "mounted loop editor"),
             ("web", "const sources = [pending, nativeSched, live,", "mounted loop editor"),
@@ -137,21 +150,27 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", "category: toDaemonScheduleCategory(opts.category)", "custom loop creation"),
             (runtime, ".with_schedules(schedule_access.clone())", "scheduler attachment"),
             ("http/server", "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))", "scheduler attachment"),
-            (runtime, "SchedulerWorker::spawn(", "scheduler attachment"),
+            (runtime, "SchedulerWorker::spawn_gated(", "scheduler attachment"),
             ("schedules/service/worker", ".with_modular_choices(", "scheduler attachment"),
             ("schedules/service/worker", "worker_service.tick(", "scheduler attachment"),
             (service, "            dispatcher,", "scheduler attachment"),
+            (service, "catalog.loops.into_iter().enumerate()", "due collection"),
             (service, "!entry.opted_in || ", "due collection"),
             (service, "self.collect_due_catalog_loops(", "due collection"),
             (service, "runs.extend(loop_runs)", "due collection"),
             (service, "self.dispatch_runs(runs,", "due collection"),
-            ("schedule_output", "self.dispatcher.dispatch(run)", "executing prompt dispatcher"),
+            ("schedule_output", "self.dispatcher.dispatch_observed(run)", "executing prompt dispatcher"),
             (runtime, "        open_schedules()\n", "executing prompt dispatcher"),
             (runtime, "PromptExecutorScheduleDispatcher::for_harness", "executing prompt dispatcher"),
-            ("schedule_runner", "self.executor.execute(&req)", "executing prompt dispatcher"),
+            ("schedule_runner", "self.run_schedule(run, &evidence)", "executing prompt dispatcher"),
+            ("schedule_runner", "evidence.execute(&self.executor, &req)", "executing prompt dispatcher"),
+            ("schedule_tool_evidence", "executor.execute_with_trace_and_handoff(request, &self.trace,",
+             "executing prompt dispatcher"),
         ):
             with self.subTest(remove=remove):
                 replacement = "RecordOnlyDispatcher" if file == runtime else ""
+                if remove == "catalog.loops.into_iter().enumerate()":
+                    replacement = "catalog.loops.into_iter().take(0).enumerate()"
                 if remove == "AUDITOR_PROMPT,":
                     replacement = "POLYMATH_PROMPT,"
                 result, reasons = self.classify("Curated loops", [*ready, (file, remove, replacement)])

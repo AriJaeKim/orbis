@@ -60,11 +60,21 @@ fn read_http_head(reader: &mut BufReader<TcpStream>) -> String {
         assert!(n > 0, "unexpected EOF while reading HTTP response headers");
         head.push_str(&line);
         if line == "\r\n" {
-            return head;
+            break;
         }
     }
+    // An accepted stream opens with the reconnect delay, before any event.
+    if head.starts_with("HTTP/1.1 200 ") && head.contains("text/event-stream") {
+        let mut retry = String::new();
+        for _ in 0..2 {
+            reader.read_line(&mut retry).unwrap();
+        }
+        assert_eq!(retry, "retry: 3000\n\n");
+    }
+    head
 }
 
+/// Next bus frame. Skips `open_requests`, which `sse_replay.rs` covers.
 fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> Option<String> {
     let mut frame = String::new();
     loop {
@@ -75,6 +85,10 @@ fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> Option<String> {
         }
         frame.push_str(&line);
         if line == "\n" {
+            if frame.starts_with("event: open_requests\n") {
+                frame.clear();
+                continue;
+            }
             return Some(frame);
         }
     }
@@ -93,6 +107,35 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "condition timed out");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn idle_disconnect_releases_the_only_slot_before_heartbeat() {
+    let bus = EventBus::with_config(BusConfig {
+        max_subscribers: 1,
+        ..BusConfig::default()
+    })
+    .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let sub = bus.subscribe(None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        tx.send(serve_sse_stream(server, sub, StreamConfig::default(), None))
+            .unwrap();
+    });
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.read_exact(&mut [0; 1]).unwrap();
+    assert!(bus.subscribe(None).is_err());
+    drop(client);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        StreamExit::IoError
+    );
+    worker.join().unwrap();
+    assert_eq!(bus.subscriber_count(), 0);
+    assert!(bus.subscribe(None).is_ok());
 }
 
 #[test]
@@ -398,6 +441,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
             replay_capacity: 8,
             subscriber_queue_capacity: 2,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let sub = bus.subscribe(None).unwrap();
@@ -436,7 +480,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
         assert!(received.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(
             received
-                .contains("\r\n\r\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
+                .contains("\r\n\r\nretry: 3000\n\nevent: lagged\ndata: {\"reason\":\"subscriber_lagged\"}\n\n"),
             "lagged subscriber must receive terminal lagged frame and disconnect: {received:?}"
         );
         assert!(
@@ -452,6 +496,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
         replay_capacity: 8,
         subscriber_queue_capacity: 2,
         max_subscribers: 4,
+        ..BusConfig::default()
     })
     .unwrap();
     let cfg = StreamConfig {
@@ -561,6 +606,7 @@ fn tcp_sse_enforces_max_subscribers_with_503() {
         replay_capacity: 8,
         subscriber_queue_capacity: 8,
         max_subscribers: 1,
+        ..BusConfig::default()
     })
     .unwrap();
     let cfg = StreamConfig {
@@ -798,6 +844,7 @@ fn tcp_sse_emits_stream_reset_on_epoch_mismatch_future_id_and_evicted_ring_gap()
             replay_capacity: 2,
             subscriber_queue_capacity: 8,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let epoch = bus.epoch().to_owned();

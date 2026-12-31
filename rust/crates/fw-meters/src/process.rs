@@ -19,7 +19,7 @@ pub(crate) fn codex(
 ) -> Result<(Vec<u8>, Duration), MeterError> {
     let start = Instant::now();
     let deadline = deadline(start, timeout)?;
-    let mut child = spawn(executable, &["app-server"], Stdio::piped(), codex_home)?;
+    let mut child = spawn(executable, &["app-server"], Stdio::piped(), fw_core::child_env::Child::Codex, codex_home)?;
     let mut input = child.child.stdin.take().ok_or(MeterError::Unavailable)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(4);
@@ -140,7 +140,7 @@ pub(crate) fn antigravity(
             "json",
         ]
     };
-    let mut child = spawn(executable, args, Stdio::null(), None)?;
+    let mut child = spawn(executable, args, Stdio::null(), fw_core::child_env::Child::Agy, None)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(1);
     thread::Builder::new()
@@ -191,7 +191,7 @@ fn deadline(start: Instant, timeout: Duration) -> Result<Instant, MeterError> {
     start.checked_add(timeout).ok_or(MeterError::InvalidClock)
 }
 
-fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Path>) -> Result<ChildGuard, MeterError> {
+fn spawn(executable: &Path, args: &[&str], stdin: Stdio, child: fw_core::child_env::Child, codex_home: Option<&Path>) -> Result<ChildGuard, MeterError> {
     // Use explicit native binaries. A Windows batch wrapper would require a shell.
     if !executable.is_absolute()
         || (cfg!(windows)
@@ -202,7 +202,7 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
     {
         return Err(MeterError::Unavailable);
     }
-    let mut cmd = Command::new(executable);
+    let mut cmd = fw_core::child_env::command(executable, child);
     if let Some(home) = codex_home {
         cmd.env("CODEX_HOME", home);
     }
@@ -213,8 +213,12 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
     ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| MeterError::Unavailable)
 }
 
+#[cfg(unix)]
+mod group;
 #[cfg(windows)]
 mod job;
+mod sandbox;
+pub mod stop;
 
 /// Owns a spawned child and reaps its process tree on explicit termination or drop.
 ///
@@ -225,15 +229,15 @@ mod job;
 /// [`Self::new`] wraps an already-running child and falls back to `Child::kill()` if
 /// assignment fails. [`Self::spawn_in_tree`] requires containment before execution.
 ///
-/// On Unix, children spawned via [`Self::spawn_in_tree`] are placed in their own process
-/// group (`process_group(0)`), and [`Self::terminate_tree`] / [`Drop`] sends `SIGKILL` to
-/// the entire process group before falling back to `Child::kill()`.
+/// On Unix, [`Self::spawn_in_tree`] gives the child its own process group, and
+/// [`Self::terminate_tree`] / [`Drop`] sends `SIGKILL` to it before `Child::kill()`.
 pub struct ChildGuard {
     child: Child,
     #[cfg(windows)]
     job: Option<job::Job>,
     #[cfg(unix)]
     kill_process_group: bool,
+    bounded_kill_attempted: bool,
 }
 
 impl ChildGuard {
@@ -243,6 +247,7 @@ impl ChildGuard {
             job: job::Job::for_child(&child),
             #[cfg(unix)]
             kill_process_group: false,
+            bounded_kill_attempted: false,
             child,
         }
     }
@@ -266,6 +271,7 @@ impl ChildGuard {
                 child: cmd.spawn()?,
                 #[cfg(unix)]
                 kill_process_group: true,
+                bounded_kill_attempted: false,
             })
         }
     }
@@ -289,6 +295,7 @@ impl ChildGuard {
         Ok(Self {
             child: cmd.spawn()?,
             kill_process_group: true,
+            bounded_kill_attempted: false,
         })
     }
 
@@ -308,6 +315,7 @@ impl ChildGuard {
                 .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
                 .spawn()?,
             job: None,
+            bounded_kill_attempted: false,
         };
         // On either error the guard kills and reaps the child before returning.
         assign(&job, &guard.child)?;
@@ -447,9 +455,17 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        if self.bounded_kill_attempted {
+            self.terminate_tree();
+            let _ = self.child.try_wait();
+        } else {
+            self.kill_and_wait();
+        }
     }
 }
+
+#[cfg(test)]
+mod child_env_tests;
 
 #[cfg(test)]
 mod tests {
@@ -458,7 +474,7 @@ mod tests {
     #[test]
     fn meter_spawn_requires_tree_containment() {
         let exe = std::env::current_exe().unwrap();
-        let mut guard = spawn(&exe, &["--list"], Stdio::null(), None).unwrap();
+        let mut guard = spawn(&exe, &["--list"], Stdio::null(), fw_core::child_env::Child::Tool, None).unwrap();
         #[cfg(windows)]
         assert!(guard.job.is_some());
         #[cfg(unix)]
@@ -672,7 +688,11 @@ mod windows_job_tests {
         // The fallback for a child already running when it is wrapped.
         let child = spawn_quiet("ping.exe", &["-n", PING_COUNT, "127.0.0.1"]);
         let waitable = Waitable::open(child.id()).expect("open child");
-        drop(ChildGuard { child, job: None });
+        drop(ChildGuard {
+            child,
+            job: None,
+            bounded_kill_attempted: false,
+        });
         assert!(waitable.exited(), "child survived fallback kill");
     }
 

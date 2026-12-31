@@ -110,6 +110,7 @@ fn lineage_packet_and_receipt_survive_restart() {
             delegation_depth: MAX_DELEGATION_DEPTH,
             capability_grant: CapabilityGrant::WORKER_DEFAULT,
             task_packet: Some(packet()),
+            checkpoint: None,
         };
         // Invalid lineage is refused before anything is written.
         let deep = DelegateLineage { delegation_depth: MAX_DELEGATION_DEPTH + 1, ..lineage.clone() };
@@ -139,6 +140,7 @@ fn lineage_packet_and_receipt_survive_restart() {
             delegation_depth: MAX_DELEGATION_DEPTH,
             capability_grant: CapabilityGrant::WORKER_DEFAULT,
             task_packet: None,
+            checkpoint: None,
         };
         let own = store.create_delegate_with_lineage(input("del-8"), Some(rootless), t1).unwrap();
         assert_eq!(own.root_task_id.as_deref(), Some("del-8"), "root falls back to the run id");

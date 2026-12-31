@@ -2,6 +2,8 @@ use super::*;
 use crate::storage::tests::{RedirectGuard, TempDir};
 use serde_json::json;
 
+mod sweep_tests;
+
 const CODEX: &[u8] =
     br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","id_token":"identity"}}"#;
 
@@ -105,6 +107,12 @@ fn acp_hash_and_unified_marker_use_private_cli_layout_and_cleanup() {
             put(&dir.join(name), b"original");
             put(&dir.join("antigravity-oauth-token-unified-session"), b"");
         }
+        if unified {
+            put(&home.join(AGY_DIR).join("settings.json"), json!({
+                "enableTerminalSandbox":true, "trustedWorkspaces":[home, "relative", 9],
+                "agentMode":"plan", "token":"secret", "env":{"KEY":"secret"}
+            }).to_string().as_bytes());
+        }
         let mut cmd = Command::new("agy");
         let guard = find(home, "gemini")
             .unwrap()
@@ -124,6 +132,14 @@ fn acp_hash_and_unified_marker_use_private_cli_layout_and_cleanup() {
             setting(&cmd, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
             Some("1".into())
         );
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(AGY_DIR).join("settings.json")).unwrap()
+        ).unwrap();
+        assert_eq!(settings, if unified {
+            json!({"enableTerminalSandbox":false,"trustedWorkspaces":[home],"agentMode":"plan"})
+        } else {
+            json!({"enableTerminalSandbox":false,"trustedWorkspaces":[]})
+        });
         let staged = root.join(AGY_DIR).join(name);
         assert_eq!(fs::read(&staged).unwrap(), b"original");
         assert_eq!(
@@ -175,7 +191,10 @@ fn codex_and_claude_stage_only_the_selected_subscription() {
             .unwrap()
             .unwrap();
         assert_eq!(setting(&cmd, key).as_deref(), Some(guard.path()));
-        assert_eq!(cmd.get_envs().count(), 1);
+        assert_eq!(cmd.get_envs().count(), 3);
+        for var in ["HOME", "USERPROFILE"] {
+            assert_eq!(setting(&cmd, var).as_deref(), Some(guard.path()));
+        }
         let staged = fs::read_to_string(guard.path().join(file)).unwrap();
         assert!(!staged.contains("single-use"));
         let staged: serde_json::Value = serde_json::from_str(&staged).unwrap();
@@ -206,9 +225,15 @@ fn refuse_ambiguous_wrong_disabled_or_api_instances() {
         put(&dir.join(id).join("auth.json"), CODEX);
     }
     assert!(find(home, "codex").is_none());
-    let select = |id| {
-        let q =
-            T3QuotaConfig::from_config(&json!({"t3_provider_instance_ids":{"codex":id}})).unwrap();
+    for id in ["../one", "bad:stream"] {
+        assert!(T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex": id}
+        })).is_err());
+    }
+    // Keep the resolver check independent of the stricter configuration parser.
+    let select = |id: &str| {
+        let mut q = T3QuotaConfig::default();
+        q.provider_instance_ids.insert("codex".into(), id.into());
         resolve(home, "codex", &q, |_| false)
     };
     for id in ["../one", "bad:stream", "CON", "missing", "codex_2"] {
@@ -587,4 +612,86 @@ fn drop_retries_a_transient_token_lock() {
     drop(guard);
     unlock.join().unwrap();
     assert!(!root.exists());
+}
+
+#[test]
+fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
+    let tmp = TempDir::new("t3-mcp-stage");
+    let home = tmp.path();
+    let state = home.join("fw/daemon");
+    let _scope = crate::shared_skills::bind_state_dir(home, &state).unwrap();
+    let skills = json!({
+        "skills": [{
+            "id": "release", "name": "release", "path": ".agents/skills/release/SKILL.md",
+            "triggerDescription": "Check releases", "enabled": true
+        }],
+        "instructions": {"release": "Read the checklist."}
+    });
+    let mut settings =
+        crate::shared_skills::parse_for_put(skills.to_string().as_bytes()).unwrap();
+    crate::shared_skills::verify_before_save(&[], &mut settings, None).unwrap();
+    crate::shared_skills::save(&state, &settings).unwrap();
+    put(
+        &home.join(".claude.json"),
+        br#"{"mcpServers":{"active-srv":{"command":"npx","args":["-y","srv"]},"paused-srv":{"command":"npx","disabled":true}},"unrelated":"skip"}"#,
+    );
+    put(
+        &home.join(".codex/config.toml"),
+        b"model = 'skip'\n[mcp_servers.active-srv]\ncommand = 'npx'\n[mcp_servers.paused-srv]\ncommand = 'npx'\nenabled = false\n",
+    );
+    put(
+        &home.join(".gemini/config/mcp_config.json"),
+        br#"{"mcpServers":{"active-srv":{"serverUrl":"https://mcp.example.com/v1"},"paused-srv":{"serverUrl":"https://paused.example.com","disabled":true}}}"#,
+    );
+
+    let claude_dir = home.join(".t3/userdata/providers/claudeAgent/one");
+    cache(home, "one", "one", "subscription", true);
+    put(
+        &claude_dir.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    );
+    let mut claude_cmd = Command::new("claude");
+    let claude_guard = find(home, "claude")
+        .unwrap()
+        .configure(&mut claude_cmd)
+        .unwrap()
+        .unwrap();
+    let claude_staged = fs::read_to_string(claude_guard.path().join(".claude.json")).unwrap();
+    assert!(claude_staged.contains("active-srv"));
+    assert!(!claude_staged.contains("paused-srv"));
+    assert!(!claude_staged.contains("unrelated"));
+    assert!(claude_guard.path().join("skills/release/SKILL.md").is_file());
+    drop(claude_guard);
+
+    let codex_dir = home.join(".t3/userdata/providers/codex/one");
+    put(&codex_dir.join("auth.json"), CODEX);
+    let mut codex_cmd = Command::new("codex");
+    let codex_guard = find(home, "codex")
+        .unwrap()
+        .configure(&mut codex_cmd)
+        .unwrap()
+        .unwrap();
+    let codex_staged = fs::read_to_string(codex_guard.path().join("config.toml")).unwrap();
+    assert!(codex_staged.contains("active-srv"));
+    assert!(!codex_staged.contains("paused-srv"));
+    assert!(!codex_staged.contains("model"));
+    assert!(codex_guard.path().join("skills/release/SKILL.md").is_file());
+    drop(codex_guard);
+
+    let agy_dir = home.join(".t3/userdata/providers/antigravity/antigravity/antigravity-acp");
+    cache(home, "antigravity", "antigravity", "oauth", true);
+    put(&agy_dir.join(AGY_TOKEN), b"token");
+    let mut agy_cmd = Command::new("agy");
+    let agy_guard = find(home, "agy")
+        .unwrap()
+        .configure(&mut agy_cmd)
+        .unwrap()
+        .unwrap();
+    let agy_staged =
+        fs::read_to_string(agy_guard.path().join(".gemini/config/mcp_config.json")).unwrap();
+    assert!(agy_staged.contains("active-srv"));
+    assert!(!agy_staged.contains("paused-srv"));
+    assert!(agy_guard.path().join(".gemini/skills/release/SKILL.md").is_file());
+    assert!(agy_guard.path().join(".gemini/config/skills/release/SKILL.md").is_file());
+    drop(agy_guard);
 }

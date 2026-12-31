@@ -81,6 +81,12 @@ pub const DEFAULT_RECOVERY_CONFIRM_SAMPLES: u32 = 5;
 pub const DEFAULT_MIN_STATE_DWELL_SECS: u64 = 300;
 /// Smallest gap required between an enter and its exit threshold.
 pub const MIN_HYSTERESIS_GAP: f64 = 0.05;
+/// Rounding slack for the gap check: 0.70 - 0.65 is slightly below 0.05 in binary floats.
+const HYSTERESIS_GAP_TOLERANCE: f64 = 1e-9;
+
+fn gap_is_wide_enough(low: f64, high: f64) -> bool {
+    high - low >= MIN_HYSTERESIS_GAP - HYSTERESIS_GAP_TOLERANCE
+}
 /// Largest dwell a user may configure (1 day).
 pub const MAX_STATE_DWELL_SECS: u64 = 24 * 3600;
 /// Largest recovery confirmation run a user may configure.
@@ -142,22 +148,41 @@ pub struct DriftConfigPatch {
     pub throttled_exit_error_rate: Option<f64>,
     pub recovery_confirm_samples: Option<u32>,
     pub min_state_dwell_secs: Option<u64>,
+    #[serde(default)]
+    pub catalog_drift_webhook_url: Option<String>,
 }
 
 impl DriftConfigPatch {
+    /// True when the patch modifies at least one base `DriftConfig` field.
+    #[must_use]
+    pub fn has_base_fields(&self) -> bool {
+        self.enabled.is_some()
+            || self.canaries_enabled.is_some()
+            || self.canary_cooldown_secs.is_some()
+            || self.max_canaries_per_day.is_some()
+            || self.degraded_enter_health.is_some()
+            || self.degraded_exit_health.is_some()
+            || self.throttled_enter_error_rate.is_some()
+            || self.throttled_exit_error_rate.is_some()
+            || self.recovery_confirm_samples.is_some()
+            || self.min_state_dwell_secs.is_some()
+    }
+
     /// True when the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.enabled.is_none()
-            && self.canaries_enabled.is_none()
-            && self.canary_cooldown_secs.is_none()
-            && self.max_canaries_per_day.is_none()
-            && self.degraded_enter_health.is_none()
-            && self.degraded_exit_health.is_none()
-            && self.throttled_enter_error_rate.is_none()
-            && self.throttled_exit_error_rate.is_none()
-            && self.recovery_confirm_samples.is_none()
-            && self.min_state_dwell_secs.is_none()
+        !self.has_base_fields() && self.catalog_drift_webhook_url.is_none()
+    }
+
+    /// Validate and normalize any `catalog_drift_webhook_url` update in this patch.
+    /// Returns `Ok(None)` when untouched, `Ok(Some(None))` when cleared, or
+    /// `Ok(Some(Some(url)))` when set to a validated loopback webhook URL.
+    pub(crate) fn parsed_webhook_url(&self) -> Result<Option<Option<String>>, DriftError> {
+        match self.catalog_drift_webhook_url.as_deref() {
+            None => Ok(None),
+            Some(raw) if raw.trim().is_empty() => Ok(Some(None)),
+            Some(raw) => Ok(Some(Some(super::catalog::validate_webhook_url(raw)?))),
+        }
     }
 }
 
@@ -201,13 +226,16 @@ impl DriftConfig {
         if !unit(self.degraded_enter_health) || !unit(self.degraded_exit_health) {
             return Err(DriftError::InvalidInput("invalid_health_threshold"));
         }
-        if self.degraded_exit_health - self.degraded_enter_health < MIN_HYSTERESIS_GAP {
+        if !gap_is_wide_enough(self.degraded_enter_health, self.degraded_exit_health) {
             return Err(DriftError::InvalidInput("hysteresis_gap_too_small"));
         }
         if !unit(self.throttled_enter_error_rate) || !unit(self.throttled_exit_error_rate) {
             return Err(DriftError::InvalidInput("invalid_error_rate_threshold"));
         }
-        if self.throttled_enter_error_rate - self.throttled_exit_error_rate < MIN_HYSTERESIS_GAP {
+        if !gap_is_wide_enough(
+            self.throttled_exit_error_rate,
+            self.throttled_enter_error_rate,
+        ) {
             return Err(DriftError::InvalidInput("hysteresis_gap_too_small"));
         }
         if !(1..=MAX_RECOVERY_CONFIRM_SAMPLES).contains(&self.recovery_confirm_samples) {

@@ -121,7 +121,6 @@ export interface MaximizeUsageLeverDef {
   index: number;
   label: string;
   description: string;
-  gain: number;
 }
 
 export type MaximizeUsageModules = Record<MaximizeUsageLeverKey, boolean>;
@@ -134,16 +133,17 @@ export interface MaximizeUsageState {
 
 export type MaximizeUsageMode = "ON" | "OFF" | "HOLD";
 
+/** Why the mode is held: a reading is unknown, or no metered provider has a window to pace. */
+export type MaximizeUsageHoldReason = "telemetry_unknown" | "unmetered_only";
+
 export interface MaximizeUsageProjection {
   mode: MaximizeUsageMode;
+  /** Set only while mode is HOLD. */
+  holdReason: MaximizeUsageHoldReason | null;
   telemetryUnknown: boolean;
   enabled: boolean;
   activeCount: number;
   total: number;
-  baseline: number;
-  gain: number;
-  /** Null when telemetry is unknown (fail-closed: never coerced to 0). */
-  projected: number | null;
 }
 
 export interface ProviderQuotaPill {
@@ -162,6 +162,7 @@ export interface StorageLike {
 }
 
 export interface MaximizeUsageControlProps {
+  connected?: boolean;
   providers?: ProviderQuotaPill[];
   /** External fail-closed unknown signal (e.g. stale daemon or missing meter probe). */
   telemetryUnknown?: boolean;
@@ -170,7 +171,7 @@ export interface MaximizeUsageControlProps {
   storage?: StorageLike | null;
   initialState?: Partial<MaximizeUsageState>;
   spilloverRouteLabel?: string;
-  allowTelemetryUnknownToggle?: boolean;
+  demo?: boolean;
   onStateChange?: (state: MaximizeUsageState, projection: MaximizeUsageProjection) => void;
   /** Optional extra quota breakdown content rendered inside the expanded <details> body. */
   children?: ReactNode;

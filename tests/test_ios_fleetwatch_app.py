@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import struct
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tests.support.web_page import dashboard_source  # noqa: E402
+
 IOS_DIR = ROOT / "ios"
 IOS_APP = IOS_DIR / "FleetWatchApp"
 EXPECTED_FILES = (
@@ -39,6 +44,23 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         self.assertIn("Sources", spec)
         self.assertIn("Assets.xcassets", spec)
         self.assertIn("ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon", spec)
+
+    def test_bundle_versions_follow_orbis_release(self) -> None:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        spec = (IOS_APP / "project.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'^ +MARKETING_VERSION: "([^"]+)"$', spec, re.M), [version])
+        builds = re.findall(r'^ +CURRENT_PROJECT_VERSION: "([0-9]+)"$', spec, re.M)
+        self.assertEqual(len(builds), 1)
+        self.assertGreater(int(builds[0]), 6)  # 0.7.0 used build 6.
+        plist = plistlib.loads((IOS_APP / "Info.plist").read_bytes())
+        self.assertEqual(plist["CFBundleShortVersionString"], "$(MARKETING_VERSION)")
+        self.assertEqual(plist["CFBundleVersion"], "$(CURRENT_PROJECT_VERSION)")
+
+    def test_remote_guide_distinguishes_ios_app_from_offline_sample(self) -> None:
+        guide = (ROOT / "docs" / "REMOTE.md").read_text(encoding="utf-8")
+        self.assertIn("../ios/FleetWatchApp/", guide)
+        self.assertIn("FWDashboardSample.swift", guide)
+        self.assertNotIn("would require an app project", " ".join(guide.split()))
 
     def test_app_icon_asset_catalog_and_opaque_1024_png(self) -> None:
         icon_set = IOS_APP / "Assets.xcassets" / "AppIcon.appiconset"
@@ -95,7 +117,7 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         # the web Settings sheet's Close button; the page must tell the shell instead.
         content_swift = (IOS_APP / "Sources" / "ContentView.swift").read_text(encoding="utf-8")
         webview_swift = (IOS_APP / "Sources" / "WebView.swift").read_text(encoding="utf-8")
-        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        index_html = dashboard_source()
 
         self.assertIn('static let chromeMessageName = "fwChrome"', webview_swift)
         self.assertIn("WeakScriptMessageHandler(target: context.coordinator)", webview_swift)

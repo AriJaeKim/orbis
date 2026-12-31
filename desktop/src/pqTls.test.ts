@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 it("saves native TLS policy and reports only verified groups", async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  const html: string = fs.readFileSync("../web/index.html", "utf8");
+  const html: string = dashboardHtml;
   document.body.innerHTML = html.match(/<details [^>]*id="settingsTls"[\s\S]*?<\/details>/)![0];
   const script = html.match(/<script id="pqTlsSettings">([\s\S]*?)<\/script>/)![1];
   const fetcher = vi.fn().mockResolvedValueOnce({

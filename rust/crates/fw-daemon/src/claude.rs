@@ -1,5 +1,6 @@
 //! Headless Claude control requests. Never sends a user turn.
 use crate::{clock::epoch_now, meters, storage};
+#[cfg(test)]
 use chrono::DateTime;
 use fw_core::json::{Limits, parse_strict};
 use serde_json::{Map, Value, json};
@@ -49,15 +50,20 @@ impl Poller {
         }
     }
 
-    pub(crate) fn tick(&mut self) -> io::Result<()> {
+    /// `stage_home` points the probe at the provider's own login. What it returns is kept until
+    /// the probe has ended.
+    pub(crate) fn tick<Home>(
+        &mut self,
+        stage_home: impl FnOnce(&mut Command, Option<&crate::t3_quota::T3QuotaConfig>) -> io::Result<Home>,
+    ) -> io::Result<()> {
         let claude = self.claude.clone();
         let skill = self.dir.parent().map(Path::to_path_buf);
         self.refresh(epoch_now(), Instant::now(), || {
             let exe = executable(claude.as_deref())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Claude CLI unavailable"))?;
-            let mut command = Command::new(exe);
+            let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Claude);
             let quota = skill.as_deref().and_then(|dir| crate::t3_quota::T3QuotaConfig::load(dir).ok());
-            let _home = crate::t3_provider::configure(&mut command, "claude", quota.as_ref())?;
+            let _home = stage_home(&mut command, quota.as_ref())?;
             let dir = env::temp_dir().join(format!("fw-meter-probe-{}", storage::nonce()?));
             let builder = fs::DirBuilder::new();
             #[cfg(unix)]
@@ -325,38 +331,16 @@ fn probe(mut command: Command, timeout: Duration) -> io::Result<(Value, f64)> {
 }
 
 fn limits(body: &Value, now: f64) -> io::Result<Map<String, Value>> {
-    let data = body["rate_limits"]
-        .as_object()
-        .ok_or_else(|| storage::invalid("missing Claude rate limits"))?;
+    let windows = fw_meters::claude_usage_limits::probe_windows(body, now)
+        .map_err(storage::invalid)?;
     let mut normalized = Map::new();
-    for (key, span) in [("five_hour", 5.0 * 3600.0), ("seven_day", 7.0 * 86400.0)] {
-        let window = data
-            .get(key)
-            .ok_or_else(|| storage::invalid("missing Claude usage window"))?;
-        let pct = window.get("utilization");
-        let reset = window.get("resets_at");
-        if key == "five_hour"
-            && (window.is_null()
-                || (reset.is_some_and(Value::is_null)
-                    && pct.is_some_and(|p| p.is_null() || p.as_f64() == Some(0.0))))
-        {
+    for (key, window) in windows {
+        let Some((pct, reset)) = window else {
             continue;
-        }
-        let pct = pct
-            .and_then(Value::as_f64)
-            .filter(|n| (0.0..=100.0).contains(n))
-            .ok_or_else(|| storage::invalid("invalid Claude utilization"))?;
-        let reset = reset
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .filter(|t| {
-                (now - 3600.0..=now + span + 3600.0)
-                    .contains(&(t.timestamp_millis() as f64 / 1000.0))
-            })
-            .ok_or_else(|| storage::invalid("invalid Claude reset timestamp"))?;
+        };
         normalized.insert(
             key.into(),
-            json!({"used_percentage": pct, "resets_at": reset.timestamp()}),
+            json!({"used_percentage": pct, "resets_at": reset}),
         );
     }
     Ok(normalized)
@@ -395,6 +379,19 @@ mod tests {
             cadence(json!({"meter_poll":true,"meter_poll_min":0})),
             Some(Duration::from_secs(60))
         );
+    }
+
+    #[test]
+    fn probe_rejects_out_of_range_usage_and_out_of_span_resets() {
+        let now = epoch_now();
+        let mut reply = body(now);
+        reply["rate_limits"]["seven_day"]["utilization"] = json!(100.01);
+        assert!(limits(&reply, now).is_err());
+        let mut reply = body(now);
+        reply["rate_limits"]["five_hour"]["resets_at"] = json!(
+            DateTime::from_timestamp(now as i64 + 86400, 0).unwrap().to_rfc3339()
+        );
+        assert!(limits(&reply, now).is_err());
     }
 
     #[test]

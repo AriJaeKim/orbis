@@ -12,7 +12,9 @@ pub(super) fn parse_stream_json_object(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+    let tool_event = obj.get("event").and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "tool_call" | "tool_use" | "tool_result"));
+    if let Some(ty) = tool_event.or_else(|| obj.get("type").and_then(Value::as_str)) {
         match ty {
             "turn_context" => {
                 let Some(payload) = obj.get("payload") else { return vec![] };
@@ -76,15 +78,13 @@ pub(super) fn parse_stream_json_object(
                                 }
                             }
                             "tool_use" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool");
-                                out.push(format_tool_call_event(
-                                    name,
-                                    block.get("input"),
-                                    elapsed_ms,
-                                ));
+                                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let event =
+                                    format_tool_call_event(name, block.get("input"), elapsed_ms);
+                                out.push(match block.as_object() {
+                                    Some(source) => event.with_tool(source, Some(name)),
+                                    None => event,
+                                });
                             }
                             "text" => {
                                 let text = block
@@ -115,7 +115,7 @@ pub(super) fn parse_stream_json_object(
                     .and_then(Value::as_array);
                 if let Some(blocks) = blocks {
                     let mut out = Vec::new();
-                    for block in blocks {
+                    for block in blocks.iter().filter_map(Value::as_object) {
                         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
                             let is_error = block
                                 .get("is_error")
@@ -128,13 +128,14 @@ pub(super) fn parse_stream_json_object(
                                 &detail,
                                 if is_error { "error" } else { "ok" },
                                 elapsed_ms,
-                            ));
+                            )
+                            .with_tool(block, None));
                         }
                     }
                     return out;
                 }
             }
-            "stream_event" if depth < 2 => {
+            "stream_event" if depth < MAX_STREAM_EVENT_DEPTH => {
                 if let Some(inner) = obj.get("event").and_then(Value::as_object) {
                     return parse_stream_json_object(inner, depth + 1);
                 }
@@ -156,15 +157,11 @@ pub(super) fn parse_stream_json_object(
                             )]
                         }
                         Some("tool_use") => {
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
-                            vec![format_tool_call_event(
-                                name,
-                                block.get("input"),
-                                elapsed_ms,
-                            )]
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            vec![
+                                format_tool_call_event(name, block.get("input"), elapsed_ms)
+                                    .with_tool(block, Some(name)),
+                            ]
                         }
                         Some("text") => {
                             let text = block
@@ -314,11 +311,13 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        "command_execution" => {
-                            let cmd = item
+                        "command_execution" | "local_shell" => {
+                            let cmd_owned = item
                                 .get("command")
-                                .and_then(Value::as_str)
+                                .or_else(|| item.get("action").and_then(|a| a.get("command")))
+                                .map(compact_json_or_str)
                                 .unwrap_or_default();
+                            let cmd = cmd_owned.as_str();
                             if !is_completed {
                                 return vec![PromptTraceEvent::new(
                                     "tool_call",
@@ -326,7 +325,8 @@ pub(super) fn parse_stream_json_object(
                                     cmd,
                                     "running",
                                     elapsed_ms,
-                                )];
+                                )
+                                .with_tool(item, Some(item_type))];
                             }
                             let exit_code = item.get("exit_code").and_then(Value::as_i64);
                             let failed = exit_code.is_some_and(|c| c != 0)
@@ -347,7 +347,8 @@ pub(super) fn parse_stream_json_object(
                                 detail,
                                 if failed { "error" } else { "ok" },
                                 elapsed_ms,
-                            )];
+                            )
+                            .with_tool(item, Some(item_type))];
                         }
                         "file_change" => {
                             let changes = item
@@ -364,19 +365,25 @@ pub(super) fn parse_stream_json_object(
                                 &changes,
                                 if is_completed { "ok" } else { "running" },
                                 elapsed_ms,
-                            )];
+                            )
+                            .with_tool(item, Some(item_type))];
                         }
-                        "mcp_tool_call" | "web_search" | "tool_call" => {
-                            let tool = item
-                                .get("tool")
-                                .or_else(|| item.get("name"))
+                        "mcp_tool_call" | "web_search" | "tool_call" | "collab_tool_call"
+                        | "sub_agent_activity" => {
+                            let name = item.get("tool").or_else(|| item.get("name"));
+                            let tool = name
+                                // A web search has an object here, which is not a title.
+                                .or_else(|| item.get("action").filter(|v| v.is_string()))
                                 .or_else(|| item.get("query"))
                                 .and_then(Value::as_str)
                                 .unwrap_or(item_type);
+                            // A query is input, so it is never used as the name.
+                            let name = name.and_then(Value::as_str).unwrap_or(item_type);
                             if !is_completed {
                                 let args = item
                                     .get("arguments")
                                     .or_else(|| item.get("input"))
+                                    .or_else(|| item.get("prompt"))
                                     .map(compact_json_or_str)
                                     .unwrap_or_default();
                                 return vec![PromptTraceEvent::new(
@@ -385,13 +392,15 @@ pub(super) fn parse_stream_json_object(
                                     &args,
                                     "running",
                                     elapsed_ms,
-                                )];
+                                )
+                                .with_tool(item, Some(name))];
                             }
                             let err_val = item.get("error").filter(|v| !v.is_null());
                             let failed = err_val.is_some()
                                 || item.get("status").and_then(Value::as_str) == Some("failed");
                             let detail = err_val
                                 .or_else(|| item.get("result"))
+                                .or_else(|| item.get("output"))
                                 .map(compact_json_or_str)
                                 .unwrap_or_default();
                             return vec![PromptTraceEvent::new(
@@ -400,7 +409,8 @@ pub(super) fn parse_stream_json_object(
                                 &detail,
                                 if failed { "error" } else { "ok" },
                                 elapsed_ms,
-                            )];
+                            )
+                            .with_tool(item, Some(name))];
                         }
                         "agent_message" => {
                             let text = item
@@ -428,9 +438,10 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        _ => {}
+                        _ => return Vec::new(),
                     }
                 }
+                return Vec::new();
             }
             // Agy `--output-format stream-json` & generic stream-json events
             "thinking" | "thought" => {
@@ -459,7 +470,9 @@ pub(super) fn parse_stream_json_object(
                     .get("input")
                     .or_else(|| obj.get("arguments"))
                     .or_else(|| obj.get("args"));
-                return vec![format_tool_call_event(name, input, elapsed_ms)];
+                return vec![
+                    format_tool_call_event(name, input, elapsed_ms).with_tool(obj, Some(name)),
+                ];
             }
             "tool_result" => {
                 let err_val = obj.get("error").filter(|v| !v.is_null());
@@ -471,8 +484,7 @@ pub(super) fn parse_stream_json_object(
                 let name = obj
                     .get("name")
                     .or_else(|| obj.get("tool"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Tool result");
+                    .and_then(Value::as_str);
                 let detail = err_val
                     .or_else(|| obj.get("output"))
                     .or_else(|| obj.get("result"))
@@ -481,11 +493,12 @@ pub(super) fn parse_stream_json_object(
                     .unwrap_or_default();
                 return vec![PromptTraceEvent::new(
                     "tool_result",
-                    if is_err { "Tool error" } else { name },
+                    if is_err { "Tool error" } else { name.unwrap_or("Tool result") },
                     &detail,
                     if is_err { "error" } else { "ok" },
                     elapsed_ms,
-                )];
+                )
+                .with_tool(obj, name)];
             }
             "delta" | "text" | "message" => {
                 let text = extract_result_text_from_obj(obj);
@@ -596,15 +609,6 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        if step_state.eq_ignore_ascii_case("DONE") {
-                            return vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                "Planning next step",
-                                "running",
-                                elapsed_ms,
-                            )];
-                        }
                         return Vec::new();
                     }
                     "thinking" | "thought" | "planner_thought" => {
@@ -646,26 +650,24 @@ pub(super) fn parse_stream_json_object(
                                 step_state.to_ascii_uppercase().as_str(),
                                 "FAILED" | "ERROR"
                             );
-                            let dur_detail = step_obj
-                                .get("duration_seconds")
-                                .and_then(Value::as_f64)
-                                .filter(|s| s.is_finite() && *s >= 0.0)
-                                .map(|s| format!("{s:.2}s"))
-                                .unwrap_or_default();
                             return vec![PromptTraceEvent::new(
                                 "tool_result",
                                 if is_err { "Tool error" } else { name },
-                                &dur_detail,
+                                &agy_tool_result_detail(step_obj, tool_info),
                                 if is_err { "error" } else { "ok" },
                                 elapsed_ms,
-                            )];
+                            )
+                            .with_agy_tool(step_obj, Some(name))];
                         }
                         let input = tool_info
                             .and_then(|t| t.get("parameters"))
                             .or_else(|| step_obj.get("input"))
                             .or_else(|| step_obj.get("arguments"))
                             .or_else(|| step_obj.get("args"));
-                        return vec![format_tool_call_event(name, input, elapsed_ms)];
+                        return vec![
+                            format_tool_call_event(name, input, elapsed_ms)
+                                .with_agy_tool(step_obj, Some(name)),
+                        ];
                     }
                     "tool_result" => {
                         let err_val = step_obj.get("error").filter(|v| !v.is_null());
@@ -677,8 +679,7 @@ pub(super) fn parse_stream_json_object(
                         let name = step_obj
                             .get("tool_name")
                             .or_else(|| step_obj.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Tool result");
+                            .and_then(Value::as_str);
                         let detail = err_val
                             .or_else(|| step_obj.get("output"))
                             .or_else(|| step_obj.get("result"))
@@ -686,11 +687,12 @@ pub(super) fn parse_stream_json_object(
                             .unwrap_or_default();
                         return vec![PromptTraceEvent::new(
                             "tool_result",
-                            if is_err { "Tool error" } else { name },
+                            if is_err { "Tool error" } else { name.unwrap_or("Tool result") },
                             &detail,
                             if is_err { "error" } else { "ok" },
                             elapsed_ms,
-                        )];
+                        )
+                        .with_agy_tool(step_obj, name)];
                     }
                     _ => return Vec::new(),
                 }
@@ -707,11 +709,10 @@ pub(super) fn parse_stream_json_object(
                         .map(|s| (s * 1000.0) as u64)
                         .unwrap_or(0)
                 };
-                let is_err = inner
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR"));
-                let text = extract_result_text_from_obj(obj);
+                let failure = cli_runner_io::agy_result_error(obj);
+                let is_err = failure.is_some();
+                let text = failure.map(|err| err.to_string())
+                    .unwrap_or_else(|| agy_reply_text(obj).unwrap_or_default().to_owned());
                 return vec![PromptTraceEvent::new(
                     if is_err { "error" } else { "done" },
                     if is_err { "Error" } else { "Done" },

@@ -11,14 +11,17 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { App } from "../App";
+import { createDefaultThemeStudioState } from "../components/theme-studio/themeStudioState";
 import { INITIAL_STATE, LicenseDiagnosticsView } from "../LicenseDiagnosticsPanel";
 import {
   SettingsAdvancedSection,
   SettingsSectionNav,
   type SettingsSectionItem,
 } from "../SettingsPrimitives";
+import { createDefaultProEnvelope } from "../shellState";
 import { demoUpdateCheck, demoUpdateStatus } from "../updatesApi";
 import { UpdatesView } from "../UpdatesPanel";
+import { FleetSettingsView } from "./FleetSettingsView";
 import { ProvidersSettingsSection } from "./ProvidersSettingsSection";
 
 afterEach(() => {
@@ -118,6 +121,37 @@ describe("Consolidated Fleet & Settings view", () => {
     fireEvent.click(profileBtn);
     const shellMain = document.querySelector(".shell-main") as (HTMLDivElement & { inert?: boolean }) | null;
     expect(shellMain?.inert).toBe(true);
+  });
+
+  it("switches active section on requestedSection seq change without remounting FleetSettingsView", () => {
+    const baseProps = {
+      envelope: createDefaultProEnvelope(),
+      minimized: {},
+      onToggleMinimize: () => undefined,
+      themeState: createDefaultThemeStudioState(),
+      onThemeChange: () => undefined,
+      modeLabel: "Pro",
+      onOpenOnboarding: () => undefined,
+      fleetEnvelopeCard: <div data-testid="fleet-envelope-probe">Envelope</div>,
+    };
+    const { container, rerender } = render(
+      <FleetSettingsView {...baseProps} requestedSection={{ section: "all", seq: 1 }} />,
+    );
+    const rootEl = container.querySelector(".fw-fleet-settings");
+    const envelopeEl = screen.getByTestId("fleet-envelope-probe");
+    expect(rootEl).not.toBeNull();
+    expect(container.querySelectorAll("[data-settings-group]").length).toBe(4);
+
+    rerender(<FleetSettingsView {...baseProps} requestedSection={{ section: "fleet", seq: 2 }} />);
+    expect(container.querySelector(".fw-fleet-settings")).toBe(rootEl);
+    expect(container.querySelectorAll("[data-settings-group]").length).toBe(1);
+    expect(container.querySelector('[data-settings-group="fleet"]')).not.toBeNull();
+    expect(screen.getByTestId("fleet-envelope-probe")).toBe(envelopeEl);
+
+    rerender(<FleetSettingsView {...baseProps} requestedSection={{ section: "all", seq: 3 }} />);
+    expect(container.querySelector(".fw-fleet-settings")).toBe(rootEl);
+    expect(container.querySelectorAll("[data-settings-group]").length).toBe(4);
+    expect(screen.getByTestId("fleet-envelope-probe")).toBe(envelopeEl);
   });
 });
 

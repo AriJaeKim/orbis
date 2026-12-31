@@ -10,6 +10,9 @@ import {
   OPEN_PR_CAP_PRESETS, PARALLEL_RUNS_PRESETS, PRO_HOOK_DEFS, RAM_GATE_PRESETS,
   type ExperienceMode, type ProHookKey, type ProOperatorEnvelope,
 } from "./shellState";
+import { CheckComputerCard, FirstProjectCard } from "./components/onboarding/ReadinessCards";
+import { FirstRunSetupCard } from "./components/peer-onboarding/SetUpComputerCard";
+import { focusModalOnOpen, handleModalKeyDown, restoreModalFocus, type FocusableElementLike } from "./modalFocus";
 
 export type GateField = "ramGatePct" | "cpuGatePct" | "diskFreeGb" | "maxParallelRuns" | "openPrQueueCap";
 export type GateDrafts = Record<GateField, string>;
@@ -173,86 +176,10 @@ export function gateEditorReducer(state: GateEditorState, action: GateEditorActi
     case "setTailscaleEnabled":
       return { ...state, envelope: { ...state.envelope, tailscaleEnabled: action.value } };
     case "setTailscaleHosts":
-      return { ...state, envelope: { ...state.envelope, tailscaleHosts: action.value } };
+      return { ...state, envelope: { ...state.envelope, tailscaleHosts: action.value.slice(0, 240) } };
     case "setTailscalePhoneBridge":
       return { ...state, envelope: { ...state.envelope, tailscalePhoneBridge: action.value } };
   }
-}
-
-export const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-export interface FocusableElementLike {
-  focus: () => void;
-  isConnected?: boolean;
-}
-
-export interface ModalContainerLike extends FocusableElementLike {
-  querySelectorAll(selector: string): Iterable<FocusableElementLike> | ArrayLike<FocusableElementLike>;
-  contains?(node: unknown): boolean;
-}
-
-export function getFocusableElements(container: ModalContainerLike | null): FocusableElementLike[] {
-  if (!container) return [];
-  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
-}
-
-export function focusModalOnOpen(container: ModalContainerLike | null): FocusableElementLike | null {
-  if (!container) return null;
-  const focusables = getFocusableElements(container);
-  const target = focusables[0] ?? container;
-  target.focus();
-  return target;
-}
-
-export function restoreModalFocus(
-  returnFocusEl: FocusableElementLike | null,
-  fallbackEl: FocusableElementLike | null,
-): FocusableElementLike | null {
-  const target = returnFocusEl && returnFocusEl.isConnected !== false
-    ? returnFocusEl
-    : fallbackEl && fallbackEl.isConnected !== false
-      ? fallbackEl
-      : null;
-  if (target) target.focus();
-  return target;
-}
-
-export function handleModalKeyDown(
-  e: { key: string; shiftKey?: boolean; preventDefault: () => void },
-  container: ModalContainerLike | null,
-  activeElement: unknown,
-  onClose: () => void,
-): "escape" | "trap" | "none" {
-  if (e.key === "Escape") {
-    e.preventDefault();
-    onClose();
-    return "escape";
-  }
-  if (e.key !== "Tab" || !container) return "none";
-  const focusables = getFocusableElements(container);
-  if (focusables.length === 0) {
-    e.preventDefault();
-    container.focus();
-    return "trap";
-  }
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  const inside = container.contains
-    ? container.contains(activeElement)
-    : focusables.includes(activeElement as FocusableElementLike);
-  if (e.shiftKey) {
-    if (!inside || activeElement === first) {
-      e.preventDefault();
-      last.focus();
-      return "trap";
-    }
-  } else if (!inside || activeElement === last) {
-    e.preventDefault();
-    first.focus();
-    return "trap";
-  }
-  return "none";
 }
 
 export interface OnboardingModalProps {
@@ -265,24 +192,23 @@ export interface OnboardingModalProps {
   onComplete: (mode: ExperienceMode, proEnvelope: ProOperatorEnvelope) => void;
   onSkip: () => void;
   onCancel?: () => void;
+  /** Saves a first project in the picked folder and opens its thread; resolves to an error line or null. */
+  onStartProject?: (workspace: string) => Promise<string | null>;
 }
 
-export function OnboardingModal(props: OnboardingModalProps) {
-  const {
-    open,
-    isReopen = false,
-    initialMode,
-    initialEnvelope,
-    initialStep = 1,
-    returnFocusRef,
-    onComplete,
-    onSkip,
-    onCancel,
-  } = props;
+export function OnboardingModal({
+  open, isReopen = false, initialMode, initialEnvelope, initialStep = 1,
+  returnFocusRef, onComplete, onSkip, onCancel, onStartProject,
+}: OnboardingModalProps) {
   const [selectedMode, setSelectedMode] = useState<ExperienceMode>(initialMode);
   const [step, setStep] = useState<1 | 2>(initialStep);
-  const [gateState, dispatch] = useReducer(gateEditorReducer, initialEnvelope, createGateEditorState);
+  const [gateState, rawDispatch] = useReducer(gateEditorReducer, initialEnvelope, createGateEditorState);
   const { envelope, drafts } = gateState;
+  const dirtyRef = useRef(false);
+  const dispatch = (action: GateEditorAction) => {
+    dirtyRef.current = action.type !== "reset";
+    rawDispatch(action);
+  };
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<FocusableElementLike | null>(null);
@@ -292,16 +218,19 @@ export function OnboardingModal(props: OnboardingModalProps) {
   const cancelRef = useRef(handleCancel);
   cancelRef.current = handleCancel;
 
-  // Sync draft state when opening, move focus into the modal, and restore focus on close.
+  // Sync draft state when opening (or when daemon hydration lands before editing), and manage focus.
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setSelectedMode(initialMode);
       setStep(initialStep);
-      dispatch({ type: "reset", envelope: initialEnvelope });
+      dirtyRef.current = false;
+      rawDispatch({ type: "reset", envelope: initialEnvelope });
       if (typeof document !== "undefined") {
         previousFocusRef.current = document.activeElement as FocusableElementLike | null;
       }
       focusModalOnOpen(modalRef.current);
+    } else if (open && wasOpenRef.current && !dirtyRef.current) {
+      rawDispatch({ type: "reset", envelope: initialEnvelope });
     } else if (!open && wasOpenRef.current) {
       restoreModalFocus(returnFocusRef?.current ?? null, previousFocusRef.current);
       previousFocusRef.current = null;
@@ -406,6 +335,13 @@ export function OnboardingModal(props: OnboardingModalProps) {
                     </button>
                   );
                 })}
+              </div>
+            )}
+            {step === 1 && (
+              <div className="ob-pro-stack">
+                <CheckComputerCard />
+                <FirstRunSetupCard />
+                {onStartProject && <FirstProjectCard onStart={onStartProject} />}
               </div>
             )}
 
@@ -665,6 +601,7 @@ export function OnboardingModal(props: OnboardingModalProps) {
                     <input
                       id="ob-tailscale-hosts"
                       type="text"
+                      maxLength={240}
                       value={envelope.tailscaleHosts}
                       placeholder="workstation.tailnet.example, ci-node.tailnet.example"
                       onChange={(e) => dispatch({ type: "setTailscaleHosts", value: e.target.value })}

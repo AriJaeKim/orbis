@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(from, to) {
   const i = html.indexOf(from), j = html.indexOf(to, i);
   assert.ok(i >= 0 && j > i, from);
@@ -40,7 +40,9 @@ async function open(routes) {
 
 test("Activity & Controls only uses canonical endpoints and the project composer", () => {
   assert.doesNotMatch(sheet + projects, /Sample Web App|API Service|KNOWN_PROJECTS|\/api\/|https?:|localhost|demo|requestSubmit/i);
-  for (const path of ["threads", "projects", "toggles", "colab/settings", "prompt"])
+  assert.match(sheet, /window\.fwColabSettings\.patch\(/);
+  assert.match(html, /window\.fwColabSettings = \{\s*path: "\/v1\/colab\/settings"/);
+  for (const path of ["threads", "projects", "toggles", "prompt"])
     assert.ok((sheet + projectRequest).includes("/v1/" + path));
 });
 
@@ -95,7 +97,7 @@ test("inspector uses generated routes and supports the native thread detail fall
   ctx.V1_ROUTES = (await import("../web/assets/generated/v1-routes.js")).V1_ROUTES;
   vm.runInContext(
     section("async function fwReadThread(", "const fwPanelReads").replace(/const \{ V1_ROUTES \} = await import\(.*\);/, "") +
-    section("async function readActivityThread(", "async function openThreadInFullChatById("), ctx);
+    section("async function readActivityThread(", "async function openThreadInFullChat("), ctx);
   const thread = await ctx.readActivityThread("a:b");
   assert.deepEqual(calls, ["/v1/thread-output?id=a%3Ab", "/v1/threads/a%3Ab"]);
   assert.equal(thread.messages[0].content, "saved");

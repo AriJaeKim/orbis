@@ -8,10 +8,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { App } from "../App";
+import { ONBOARDING_STORAGE_KEY } from "../shellState";
 import { CommandPalette, fuzzyMatchScore, type CommandPaletteAction } from "./CommandPalette";
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(ONBOARDING_STORAGE_KEY);
 });
 
 function buildActions(): { actions: CommandPaletteAction[]; spies: Record<string, ReturnType<typeof vi.fn>> } {
@@ -67,7 +69,8 @@ describe("fuzzyMatchScore", () => {
 });
 
 describe("CommandPalette", () => {
-  it.each(["ctrlKey", "metaKey"])("opens on %s+K in App and closes on Esc", (modifier) => {
+  it.each(["ctrlKey", "metaKey"])("opens on %s+K after onboarding and closes on Esc", (modifier) => {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ completed: true }));
     render(<App />);
     expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
 

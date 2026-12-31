@@ -23,7 +23,7 @@
     ["3d", "Orbit 3D"],
     ["flashy", "Orbit 3D Flashy"],
     ["2d", "Orbit 2D"],
-    ["graph", "Obsidian Graph"]
+    ["graph", "Topology"]
   ];
   const RANGES = [["24h", "24hr"], ["3d", "3d"], ["7d", "7d"], ["30d", "30d"], ["all_time", "All Time"]];
   const PROVS = [["all", "All"], ["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
@@ -166,6 +166,7 @@
 
   /* ═════════ Visualizer shell + mode switcher ═════════ */
   let mount = null;
+  let requested = initialViz;
   function initViz() {
     const wrap = $("orb-stage-wrap");
     const shell = $("orbStageShell");
@@ -180,9 +181,6 @@
     mount = document.createElement("div");
     mount.className = "fwx-viz-mount";
     mount.id = "fwxVizMount";
-    mount.innerHTML =
-      '<div class="fwx-viz-pane" data-pane="graph"><svg class="fwx-graph" id="fwxGraphSvg" role="img" aria-label="Live fleet graph"><g class="fwx-graph-vp"></g></svg>' +
-      '<div class="fwx-viz-caption" id="fwxGraphCaption"></div><div class="fwx-graph-legend" id="fwxGraphLegend"></div></div>';
     wrap.appendChild(mount);
     bar.addEventListener("click", (ev) => {
       const b = ev.target.closest("[data-fwx-viz]");
@@ -190,8 +188,9 @@
     });
     bar.addEventListener("keydown", (ev) => {
       if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
-      const i = VIZ_MODES.findIndex((m) => m[0] === state.viz);
-      const n = VIZ_MODES[(i + (ev.key === "ArrowRight" ? 1 : VIZ_MODES.length - 1)) % VIZ_MODES.length][0];
+      const modes = VIZ_MODES.filter(([id]) => effectiveMode(id) === id);
+      const index = modes.findIndex(([id]) => id === state.viz);
+      const n = modes[(index + (ev.key === "ArrowRight" ? 1 : modes.length - 1)) % modes.length][0];
       setViz(n, true);
       const btn = bar.querySelector('[data-fwx-viz="' + n + '"]');
       if (btn) btn.focus();
@@ -199,18 +198,18 @@
     // Keep in sync when the legacy Orbis controls change mode.
     document.querySelectorAll("[data-orb-mode]").forEach((b) => b.addEventListener("click", () => {
       if (state.syncing) return;
-      const m = b.dataset.orbMode;
-      setViz((m === "3d" || m === "flashy" || m === "2d") ? m : CFG.defaultViz, true);
+      setViz(b.dataset.orbMode, true);
     }));
     const dimSel = $("orb-dim-select");
-    if (dimSel) dimSel.addEventListener("change", () => {
-      if (state.syncing) return;
-      const m = dimSel.value;
-      setViz((m === "3d" || m === "flashy" || m === "2d") ? m : CFG.defaultViz, true);
-    });
+    dimSel?.addEventListener("change", () => setViz(dimSel.value, true));
+    const header = $("orb-title-bar");
+    if (header && !syncMapSelect() && typeof MutationObserver !== "undefined") {
+      const ready = new MutationObserver(() => { if (syncMapSelect()) ready.disconnect(); });
+      ready.observe(header, { childList: true, subtree: true });
+    }
     let graphResizeRafId = 0;
     const onGraphResize = () => {
-      if (graphResizeRafId) return;
+      if (graphResizeRafId || state.viz !== "graph") return;
       graphResizeRafId = requestAnimationFrame(() => {
         graphResizeRafId = 0;
         graph.sized = false;
@@ -218,8 +217,20 @@
       });
     };
     document.addEventListener("click", (ev) => { if (ev.target.closest && ev.target.closest("[data-tab]")) setTimeout(kick, 0); });
-    window.addEventListener("fw-tab-change", kick);
-    document.addEventListener("visibilitychange", kick);
+    window.addEventListener("fw-tab-change", () => {
+      if (state.viz === "graph") window.__fwOrbit?.setActive(false);
+      renderViz();
+    });
+    const sync = () => setViz(requested, false);
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").addEventListener?.("change", sync);
+    const fallback = $("orb-svg-fallback-stage");
+    if (fallback && typeof MutationObserver !== "undefined") {
+      new MutationObserver(() => {
+        if (effectiveMode(requested) !== state.viz) sync();
+        else syncMapSelect();
+      }).observe(fallback, { attributes: true, attributeFilter: ["class"] });
+    }
+    document.addEventListener("visibilitychange", renderViz);
     window.addEventListener("resize", onGraphResize, { passive: true });
     setViz(state.viz, false);
   }
@@ -229,27 +240,50 @@
     state.syncing = true;
     try { b.click(); } finally { state.syncing = false; }
   }
-  function isFlowchartOn() { const w = $("orb-stage-wrap"); return !!(w && w.classList.contains("is-flowchart")); }
+  function syncMapSelect() {
+    const select = $("fw5VizModeSelect");
+    if (!select) return false;
+    select.setAttribute("aria-label", "Map mode");
+    for (const option of select.options) {
+      if (option.value === "graph") option.textContent = "Topology";
+      option.disabled = effectiveMode(option.value) !== option.value;
+    }
+    return true;
+  }
+  function effectiveMode(mode) {
+    const flat = reducedMotion() || window.__fwOrbit?.isFallbackVisible?.();
+    return flat && (mode === "3d" || mode === "flashy") ? "2d" : mode;
+  }
   function setViz(mode, persist) {
-    if (!VIZ_MODES.some((m) => m[0] === mode)) mode = CFG.defaultViz;
+    // The tile store can restore a temporary 2D fallback. Prefer an explicit pick.
+    if (persist || store.get(CFG.vizKey, null) == null) {
+      requested = pick(VIZ_MODES, mode, CFG.defaultViz);
+      if (persist) store.set(CFG.vizKey, requested);
+    }
+    mode = effectiveMode(requested);
+    const leavingGraph = state.viz === "graph" && mode !== "graph";
     state.viz = mode;
-    if (persist) store.set(CFG.vizKey, mode);
     document.querySelectorAll("[data-fwx-viz]").forEach((b) => {
       const on = b.dataset.fwxViz === mode;
+      b.disabled = effectiveMode(b.dataset.fwxViz) !== b.dataset.fwxViz;
       b.classList.toggle("is-active", on);
       b.setAttribute("aria-selected", String(on));
       b.tabIndex = on ? 0 : -1;
     });
-    if (mode === "3d" || mode === "flashy" || mode === "2d") {
-      legacyClick("orb-mode-" + mode);
-    }
+    syncMapSelect();
+    if (mode !== "graph") legacyClick("orb-mode-" + mode);
     if (!mount) return;
     const custom = mode === "graph";
+    if (custom) window.__fwOrbit?.setActive(false);
+    else if (leavingGraph && $("tab-constellation")?.classList.contains("is-active")) {
+      window.__fwOrbit?.setActive(true);
+    }
+    if (custom && !$("fwxGraphSvg")) mountTopology(mount);
+    if (custom) graph.sized = false;
     mount.classList.toggle("is-on", custom);
     mount.dataset.mode = mode;
     mount.querySelectorAll(".fwx-viz-pane").forEach((p) => { p.hidden = p.dataset.pane !== mode; });
     renderViz();
-    kick();
     fw5Notify("mode", mode);
   }
   function vizVisible() {
@@ -259,16 +293,16 @@
     return mount.offsetParent !== null;
   }
   function renderViz() {
-    if (!mount) return;
-    if (state.viz === "graph") renderGraph();
+    if (rafId && (!vizVisible() || reducedMotion())) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (state.viz === "graph" && vizVisible()) renderGraph();
   }
   let rafId = 0;
   function kick() {
-    if (!vizVisible()) {
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-      return;
-    }
-    if (reducedMotion()) { renderViz(); return; }
+    if (!vizVisible()) return;
+    if (reducedMotion()) return renderGraph();
     if (rafId) return;
     rafId = requestAnimationFrame(loop);
   }
@@ -281,7 +315,7 @@
     if (more && !reducedMotion() && vizVisible()) rafId = requestAnimationFrame(loop);
   }
 
-  const { graph, spotlight, buildGraphModel, renderGraph, stepGraph, metrics, rangeEntry } = createFleetGraph({
+  const { mountTopology, graph, spotlight, buildGraphModel, renderGraph, stepGraph, metrics, rangeEntry } = createFleetGraph({
     $, esc, num, unknown, reducedMotion, kick, getMount: () => mount,
     CFG, KIND_LABEL, KIND_COLOR, FWX_W3_DEMO, state
   });
@@ -388,6 +422,7 @@
     const thr = hist.map((b) => (num(b.cached_input) == null && num(b.uncached_and_output) == null ? null : (b.cached_input || 0) + (b.uncached_and_output || 0)));
     const hit = hist.map((b) => { const c = num(b.cached_input), r = num(b.uncached_and_output); return c == null || r == null || c + r === 0 ? null : c / (c + r) * 100; });
     const conc = state.samples.map((s) => s.concurrency);
+    const measured = conc.filter((v) => num(v) != null).length;
     const m = d ? metrics(d) : {};
     const unit = br && br.window && br.window.resolution === "hour" ? "hour" : "day";
     const rlabel = br ? (RANGES.find((r) => r[0] === br.range) || [0, br.range])[1] : "";
@@ -397,7 +432,7 @@
       card("Throughput", m.throughput == null ? "unknown" : fmtTok(m.throughput) + " tok/min",
         hist.length ? "Processed tokens per " + unit + " · " + rlabel + " · " + hist.length + " buckets" : "No token buckets reported", sparkSvg(thr, "#38bdf8", fmtTok)) +
       card("Concurrency", m.concurrency == null ? "unknown" : String(m.concurrency),
-        "Active agents + running gates · " + conc.length + " live sample" + (conc.length === 1 ? "" : "s"), sparkSvg(conc, "#34d399", (v) => String(Math.round(v)))) +
+        "Active agents + running gates · " + measured + " live sample" + (measured === 1 ? "" : "s"), sparkSvg(conc, "#34d399", (v) => String(Math.round(v)))) +
       card("Cache hit ratio", m.cacheHit == null ? "unknown" : fmtPct(m.cacheHit),
         hist.length ? "Cached input share per " + unit + " · " + rlabel : "No token buckets reported", sparkSvg(hit, "#10b981", fmtPct));
   }
@@ -434,7 +469,7 @@
     state.samples.push({ t: Date.now(), concurrency: m.concurrency, throughput: m.throughput, cacheHit: m.cacheHit });
     if (state.samples.length > CFG.sampleMax) state.samples.splice(0, state.samples.length - CFG.sampleMax);
     // Legacy renderers run after this hook inside hydrate; re-assert our views afterwards.
-    setTimeout(() => { renderViz(); kick(); fw5Notify("live", d); }, 0);
+    setTimeout(() => { renderViz(); fw5Notify("live", d); }, 0);
   }
   function hook() {
     const ux5 = window.fwUx5;

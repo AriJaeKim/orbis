@@ -2,7 +2,69 @@
 
 use super::*;
 
+pub(super) mod live;
+mod pipes;
+pub(crate) mod warm;
+use pipes::{NonWsTracker, confirm_input, pump_stdout_pipe, record_cli_stream_outcome, write_input};
+
+fn cold_launch_trace(cmd: &mut Command) -> fw_core::trace_context::Span {
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Delegate);
+    trace.set_success(false);
+    cmd.env("TRACEPARENT", trace.context().traceparent())
+        .env("TRACESTATE", trace.context().tracestate());
+    trace
+}
+
 impl StdCliPromptRunner {
+    /// Environment used to find the provider's own config files.
+    fn config_env(&self, key: &str) -> Option<OsString> {
+        #[cfg(test)]
+        if let Some(home) = &self.home_override {
+            return matches!(key, "HOME" | "USERPROFILE").then(|| home.clone().into_os_string());
+        }
+        std::env::var_os(key)
+    }
+
+    /// Directory the CLI starts in, or `None` for the daemon's own.
+    fn working_dir(
+        &self,
+        program: &str,
+        request: &ResolvedPromptRequest,
+        has_api_key: bool,
+    ) -> Result<Option<PathBuf>, PromptError> {
+        // Image references for providers without a native image flag are relative to
+        // the upload directory. Attachment preparation stores them in one directory.
+        let upload_dir = if request.provider == "codex" || has_api_key {
+            None
+        } else {
+            let paths = cli_image_paths(request)?;
+            let mut parents = paths.iter().map(|path| {
+                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
+            });
+            let parent = parents.next().flatten();
+            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
+                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
+            }
+            parent.map(Path::to_path_buf)
+        };
+        if self.scheduled && program == "claude" {
+            let configured = self.workspace_dir_override.clone().or_else(|| {
+                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            });
+            return scheduled_claude_workspace(
+                configured.as_deref(),
+                default_user_home_dir().as_deref(),
+            )
+            .map(Some);
+        }
+        Ok(upload_dir
+            .or_else(|| self.workspace_dir_override.clone())
+            .or_else(resolve_cli_workspace_dir))
+    }
+
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
         let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
             (Some(_), _) => None,
@@ -52,6 +114,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         trace_store: Option<&PromptTraceStore>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        let launch = self.launch_request(request)?;
+        let request = &launch;
         let path_var = self
             .path_override
             .clone()
@@ -71,8 +135,11 @@ impl CliPromptRunner for StdCliPromptRunner {
         let program;
         let mut resolved_model_override: Option<String> = None;
 
+        let live = live::current(request, effective_trace);
         let mut api_key = None;
         let mut auth = None;
+        // Set when the Codex config check needed the directory first, so both use the same one.
+        let mut codex_working_dir = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
             fw_core::providers::codex_api_id(&request.provider)
         {
@@ -87,14 +154,15 @@ impl CliPromptRunner for StdCliPromptRunner {
                 resolved_model_override = cli_request.model.clone();
             }
             let (provider_program, mut args, prompt) =
-                build_cli_stdin_command_spec_for_mode(&cli_request, stream_json)?;
+                build_cli_stdin_command_spec_for_runner(self, &cli_request, stream_json)?;
             program = provider_program;
             // Keep the prompt on stdin, including for native executables. It must
             // never be parsed as an override of the endpoint or auth mode.
             // Place overrides immediately after "exec". Pin both HTTP and WebSocket
             // Responses to the selected endpoint, even when the CLI ignores the env URL.
-            const AFTER_EXEC: usize = 1;
-            args.splice(AFTER_EXEC..AFTER_EXEC, [
+            let after_exec = args.iter().position(|arg| arg == "exec").map(|exec| exec + 1)
+                .ok_or_else(|| PromptError::Backend("codex_exec_missing".into()))?;
+            args.splice(after_exec..after_exec, [
                 "--ephemeral".into(), "--ignore-user-config".into(),
                 "-c".into(), "forced_login_method=api".into(),
                 "-c".into(), "cli_auth_credentials_store=file".into(),
@@ -104,18 +172,18 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .ok_or_else(|| PromptError::Unavailable("cli_not_found".into()))?;
             let mut cmd = match target {
                 ResolvedCliTarget::Direct(exe) => {
-                    let mut cmd = Command::new(exe);
+                    let mut cmd = cli_command(exe, program);
                     cmd.args(&args);
                     cmd
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::NodeScript { node_exe, script } => {
-                    let mut cmd = Command::new(node_exe);
+                    let mut cmd = cli_command(node_exe, program);
                     cmd.arg(script).args(&args);
                     cmd
                 }
                 #[cfg(windows)]
-                ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args)?,
+                ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args, program)?,
             };
             api_key = Some(profile.configure(dir, id, &mut cmd)
                 .map_err(|code| PromptError::Unavailable(code.into()))?);
@@ -135,119 +203,133 @@ impl CliPromptRunner for StdCliPromptRunner {
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
-                let mut cmd = Command::new(exe);
+                let mut cmd = cli_command(exe, program);
                 auth = Some(home_dir);
                 cmd.args(&agy_args).stdin(Stdio::null());
                 (cmd, None)
             } else {
                 let (provider_program, direct_args) =
-                    build_cli_command_spec_for_mode(request, stream_json)?;
+                    build_cli_command_spec_for_runner(self, request, stream_json)?;
                 program = provider_program;
                 let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                     return Err(PromptError::Unavailable("cli_not_found".into()));
                 };
                 match target {
                     ResolvedCliTarget::Direct(exe) => {
-                        let mut cmd = Command::new(exe);
+                        let mut cmd = cli_command(exe, program);
                         cmd.args(&direct_args).stdin(Stdio::null());
                         (cmd, None)
                     }
                     #[cfg(windows)]
                     ResolvedCliTarget::NodeScript { node_exe, script } => {
-                        let mut cmd = Command::new(node_exe);
+                        let mut cmd = cli_command(node_exe, program);
                         cmd.arg(script).args(&direct_args).stdin(Stdio::null());
                         (cmd, None)
                     }
                     #[cfg(windows)]
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
-                            build_cli_stdin_command_spec_for_mode(request, stream_json)?;
-                        let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                            build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
+                        let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                         cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
                     }
                 }
             }
         } else {
-            let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
+            let (provider_program, mut direct_args) = build_cli_command_spec_for_runner(self, request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
-            let scheduled_claude = self.scheduled && program == "claude";
-            if scheduled_claude {
-                // Check once before selecting direct, Node, or Windows stdin shim arguments.
-                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
-                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-                schedule_runner::admission::check_scheduled_mode(program, policy.as_ref())
-                    .map_err(|code| PromptError::Unavailable(code.into()))?;
-                direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+            if live.is_some() {
+                direct_args = vec!["app-server".to_owned()];
+            }
+            let codex_mcp_args = if program == "codex" && auth.is_none() {
+                codex_working_dir = self
+                    .working_dir(program, request, false)?
+                    .or_else(|| std::env::current_dir().ok());
+                crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
+                    |key| self.config_env(key),
+                    codex_working_dir.as_deref(),
+                    effective_cli_permission_mode(program, request),
+                )
+                .map_err(|code| PromptError::Unavailable(code.into()))?
+            } else {
+                Vec::new()
+            };
+            if !codex_mcp_args.is_empty() {
+                direct_args.splice(..0, codex_mcp_args.iter().cloned());
             }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                 return Err(PromptError::Unavailable("cli_not_found".into()));
             };
             match target {
                 ResolvedCliTarget::Direct(exe) => {
-                    let mut cmd = Command::new(exe);
+                    let mut cmd = cli_command(exe, program);
                     cmd.args(&direct_args).stdin(Stdio::null());
                     (cmd, None)
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::NodeScript { node_exe, script } => {
-                    let mut cmd = Command::new(node_exe);
+                    let mut cmd = cli_command(node_exe, program);
                     cmd.arg(script).args(&direct_args).stdin(Stdio::null());
                     (cmd, None)
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
-                        build_cli_stdin_command_spec_for_mode(request, stream_json)?;
-                    if scheduled_claude {
-                        stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+                        build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
+                    if live.is_some() {
+                        stdin_args = direct_args;
+                    } else if !codex_mcp_args.is_empty() {
+                        stdin_args.splice(..0, codex_mcp_args.iter().cloned());
                     }
-                    let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                    let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                     cmd.stdin(Stdio::piped());
                     (cmd, Some(stdin_prompt))
                 }
             }
         };
 
-        prompt_budget::validate(&cmd, stdin_prompt.as_deref())?;
-
-        // Image references for providers without a native image flag are relative to
-        // the upload directory. Attachment preparation stores them in one directory.
-        let upload_dir = if request.provider == "codex" || api_key.is_some() {
-            None
-        } else {
-            let paths = cli_image_paths(request)?;
-            let mut parents = paths.iter().map(|path| {
-                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
-            });
-            let parent = parents.next().flatten();
-            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
-                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
-            }
-            parent.map(Path::to_path_buf)
-        };
-        if self.scheduled && program == "claude" {
-            let configured = self.workspace_dir_override.clone().or_else(|| {
-                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
-                    .filter(|dir| !dir.is_empty())
-                    .map(PathBuf::from)
-            });
-            cmd.current_dir(scheduled_claude_workspace(
-                configured.as_deref(),
-                default_user_home_dir().as_deref(),
-            )?);
-        } else if let Some(working_dir) = upload_dir
-            .or_else(|| self.workspace_dir_override.clone())
-            .or_else(resolve_cli_workspace_dir)
-        {
-            cmd.current_dir(working_dir);
+        let live_prompt = live.as_ref().map(|_| format_cli_prompt_with_history(&request.prompt, &request.history));
+        prompt_budget::validate(&cmd, live_prompt.as_deref().or(stdin_prompt.as_deref()))?;
+        if live.is_some() {
+            cmd.stdin(Stdio::piped());
         }
 
+        let working_dir = match codex_working_dir {
+            Some(dir) => Some(dir),
+            None => self.working_dir(program, request, api_key.is_some())?,
+        };
+        if let Some(dir) = &working_dir {
+            cmd.current_dir(dir);
+        }
+
+        let effective_mode = effective_cli_permission_mode(program, request);
+        cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
+        let tool_profile = crate::runner::mcp_tool_profile(effective_mode);
+        if tool_profile != fw_contract::tool_profile::IMPLEMENTATION {
+            debug_assert_eq!(
+                fw_contract::tool_profile::TOOL_PROFILE_ENV,
+                "FW_MCP_TOOL_PROFILE"
+            );
+            cmd.env("FW_MCP_TOOL_PROFILE", tool_profile);
+        }
+        crate::mcp_manager::validate_standalone_json_mcp(
+            program,
+            auth.as_ref(),
+            working_dir.or_else(|| std::env::current_dir().ok()).as_deref(),
+            |key| self.config_env(key),
+            effective_mode,
+        )
+        .map_err(|code| PromptError::Unavailable(code.into()))?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
+            // Node and agy expect a readable handle even with an argv prompt.
+            if matches!(program, "agy" | "gemini") && stdin_prompt.is_none() {
+                cmd.stdin(Stdio::piped());
+            }
         }
 
         let push_trace = |ev: PromptTraceEvent| {
@@ -259,7 +341,18 @@ impl CliPromptRunner for StdCliPromptRunner {
         if thread_prompt_interrupted() {
             return Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
-        let _private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose()
+        let warm_turn = trace_prompt_id.as_deref().zip(effective_trace).filter(|_| is_agy_json)
+            .map(|(prompt_id, store)| warm::Turn {
+                runner: self, request, cmd: &cmd, auth: auth.as_ref(), store, prompt_id, started,
+                model: resolved_model_override.as_deref().unwrap_or_default(),
+            });
+        let warm = warm_turn.as_ref().and_then(warm::Plan::new);
+        if let Some((plan, turn)) = warm.as_ref().zip(warm_turn.as_ref())
+            && let Some(result) = plan.run(turn, handoff)
+        {
+            return result;
+        }
+        let private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose().map(Option::flatten)
             .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))?;
         // API profiles run with a private CODEX_HOME set by profile.configure.
         let image_base = if stream_json && program == "codex" {
@@ -271,6 +364,11 @@ impl CliPromptRunner for StdCliPromptRunner {
         } else {
             None
         };
+        let outputs = generated_media::Outputs::new(
+            program, image_base, private_home.as_ref().map(|h| h.path()),
+        );
+        // Per-turn IDs must never enter the reusable warm session key.
+        let mut launch_trace = cold_launch_trace(&mut cmd);
         let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -296,9 +394,13 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
+        // Only these CLIs report every tool start as its own stream event.
+        let reports_tools = stream_json && api_key.is_none() && matches!(program, "claude" | "codex");
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
-        if stdin_prompt.is_none() {
+        if live.is_none() && stdin_prompt.is_none() {
+            // Deliver EOF immediately, before waiting for provider output.
+            drop(child.child_mut().stdin.take());
             handoff();
         }
 
@@ -311,7 +413,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             args.find(|arg| *arg == "--effort")
                 .and_then(|_| normalize_agy_effort(args.next()?.to_str()))
         } else if matches!(request.provider.as_str(), "codex" | "claude") || api_key.is_some() {
-            request.effort.as_deref().filter(|s| valid_effort(s) && *s != "auto")
+            request.effort.as_deref().filter(|s| super::request_validation::model_effort(request.model.as_deref(), s) && *s != "auto")
         } else {
             None
         };
@@ -321,7 +423,13 @@ impl CliPromptRunner for StdCliPromptRunner {
         push_trace(PromptTraceEvent::new(
             "status", &format!("Running {} CLI", request.provider), "", "running", 0,
         ).with_execution(route));
+        if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
+            store.cli_started(pid);
+        }
 
+        if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
+            return session.run(self, &mut child, request, prompt, store, started, handoff, outputs);
+        }
         let input = if let Some(prompt) = stdin_prompt {
             Some(write_input(child.child_mut().stdin.take(), prompt, handoff)?)
         } else {
@@ -339,39 +447,55 @@ impl CliPromptRunner for StdCliPromptRunner {
         let saw_terminal = AtomicBool::new(false);
         // API replies are scrubbed after assembling deltas so even a key split
         // across events cannot be replayed from the trace.
-        let streaming = api_key.is_none() && trace_prompt_id.is_some() && effective_trace.is_some();
+        let streaming = trace_prompt_id.is_some() && effective_trace.is_some();
         let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Detached reader threads report over channels so a descendant that keeps the pipes
         // open can never stall the caller past the deadline (no unbounded `join`).
-        let (out_tx, out_rx) = mpsc::channel::<StdoutMsg>();
+        let saw_stdout_non_ws = Arc::new(AtomicBool::new(false));
+        let saw_stderr_auth = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = pipes::stdout_channel();
         let out_activity = Arc::clone(&last_activity_ms);
+        let out_non_ws = Arc::clone(&saw_stdout_non_ws);
         thread::spawn(move || {
-            let mut send_line = |line: &[u8]| {
-                let _ = out_tx.send(StdoutMsg::Line(line.to_vec()));
-            };
-            let on_line: Option<&mut LineSink<'_>> =
-                if streaming { Some(&mut send_line) } else { None };
-            let report_repetition = || {
-                let _ = out_tx.send(StdoutMsg::Repetition);
-            };
-            let capture = read_and_stream_stdout(
-                stdout, max_out, stream_json, on_line, report_repetition, started, &out_activity,
-            );
-            let _ = out_tx.send(StdoutMsg::Done(capture));
+            let reader = NonWsTracker { inner: stdout, flag: out_non_ws };
+            pump_stdout_pipe(reader, max_out, stream_json, streaming, started, &out_activity, &out_tx);
         });
-        let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
-        let err_activity = Arc::clone(&last_activity_ms);
+        let (err_tx, err_rx) = mpsc::sync_channel::<(Vec<u8>, bool, bool)>(1);
+        // Background server diagnostics do not constitute interactive Gemini progress.
+        let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
+        let err_activity = if interactive_gemini {
+            Arc::default()
+        } else {
+            Arc::clone(&last_activity_ms)
+        };
+        let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
-            let _ = err_tx.send(read_bounded_pipe_with_activity(
-                stderr,
-                MAX_CLI_STDERR_BYTES,
-                started,
-                &err_activity,
-            ));
+            let (mut out, mut cut) = (Vec::with_capacity(MAX_CLI_STDERR_BYTES), false);
+            let clean_eof = drain_cli_pipe(stderr, started, &err_activity, |bytes| {
+                let kept = bytes.len().min(MAX_CLI_STDERR_BYTES - out.len());
+                cut |= kept < bytes.len();
+                out.extend_from_slice(&bytes[..kept]);
+                if is_agy_json && !err_auth.load(Ordering::Relaxed) && stderr_indicates_auth_prompt(&out) {
+                    err_auth.store(true, Ordering::Release);
+                }
+            });
+            let _ = err_tx.send((out, cut || !clean_eof, clean_eof));
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
-                emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
+                if line.is_empty() {
+                    store.block_replay(pid);
+                } else if api_key.is_none() {
+                    emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
+                } else {
+                    let (events, unknown) =
+                        stream_json::parse_cli_stream_line_observed(&String::from_utf8_lossy(line));
+                    if unknown || events.iter()
+                        .any(|ev| matches!(ev.kind.as_str(), "tool_call" | "tool_result"))
+                    {
+                        store.block_replay(pid);
+                    }
+                }
             }
         };
         let emit_repetition = || {
@@ -383,9 +507,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 elapsed_millis_u64(started),
             ));
         };
-        let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
+        let idle_timeout = self.output_timeout(program);
         let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
-        let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
+        let hard_deadline = activity_deadline(started, idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
@@ -396,8 +520,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             ));
             PromptError::Timeout(code.into())
         };
-        let (out_bytes, images) = (|| -> Result<CliCapture, PromptError> {
-            let mut stdout_done: Option<CliCapture> = None;
+        let (out_bytes, images, _) = (|| -> Result<CliCapture, PromptError> {
+            let mut stdout_done: Option<(CliCapture, bool)> = None;
+            let mut auth_detected_at: Option<Instant> = None;
             let status = loop {
                 if thread_prompt_interrupted() {
                     return Err(PromptError::InvalidInput("prompt_interrupted".into()));
@@ -406,21 +531,33 @@ impl CliPromptRunner for StdCliPromptRunner {
                     match msg {
                         StdoutMsg::Repetition => emit_repetition(),
                         StdoutMsg::Line(l) => emit_line(&l),
-                        StdoutMsg::Done(b) => stdout_done = Some(b),
+                        StdoutMsg::Done(b) => stdout_done = Some((b, true)),
+                        StdoutMsg::ReadError(b) => stdout_done = Some((b, false)),
                     }
                 }
                 match child.try_wait_exited() {
                     Ok(Some(status)) => {
                         child.kill_and_wait();
-                        break status;
+                        break Some(status);
                     }
                     Ok(None) => {
+                        // Never hang 60s if non-interactive `agy` blocks on an OAuth prompt.
+                        if is_agy_json
+                            && saw_stderr_auth.load(Ordering::Acquire)
+                            && !saw_stdout_non_ws.load(Ordering::Acquire)
+                        {
+                            let first = *auth_detected_at.get_or_insert_with(Instant::now);
+                            if first.elapsed() >= Duration::from_millis(250) {
+                                child.kill_and_wait();
+                                break None;
+                            }
+                        }
                         let now_ms = elapsed_millis_u64(started);
                         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
-                        if idle_ms >= idle_timeout_ms {
+                        if hard_deadline.is_some() && idle_ms >= idle_timeout_ms {
                             return Err(timeout_err("cli_idle_timeout"));
                         }
-                        if Instant::now() >= hard_deadline {
+                        if hard_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             return Err(timeout_err("cli_timeout"));
                         }
                         thread::sleep(Duration::from_millis(20));
@@ -433,12 +570,20 @@ impl CliPromptRunner for StdCliPromptRunner {
                             "error",
                             elapsed_millis_u64(started),
                         ));
+                        // The reader may still hold undelivered tool starts.
+                        if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
+                            store.block_replay(pid);
+                        }
                         return Err(PromptError::Backend("cli_wait_failed".into()));
                     }
                 }
             };
 
+            // Bound pipe cleanup after process exit even for unlimited turns.
             let remaining_wait = || -> Option<(&'static str, Duration)> {
+                let Some(hard_deadline) = hard_deadline else {
+                    return Some(("cli_timeout", GEMINI_PIPE_DRAIN_TIMEOUT));
+                };
                 let now_ms = elapsed_millis_u64(started);
                 let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
                 if idle_ms >= idle_timeout_ms {
@@ -456,8 +601,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            let (out_bytes, images) = match stdout_done {
-                Some(b) => b,
+            let ((out_bytes, images, out_cut), stdout_complete) = match stdout_done {
+                Some(done) => done,
                 None => loop {
                     let Some((timeout_code, wait_dur)) = remaining_wait() else {
                         return Err(timeout_err("cli_idle_timeout"));
@@ -465,7 +610,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                     match out_rx.recv_timeout(wait_dur) {
                         Ok(StdoutMsg::Repetition) => emit_repetition(),
                         Ok(StdoutMsg::Line(l)) => emit_line(&l),
-                        Ok(StdoutMsg::Done(b)) => break b,
+                        Ok(StdoutMsg::Done(b)) => break (b, true),
+                        Ok(StdoutMsg::ReadError(b)) => break (b, false),
                         Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(PromptError::Backend("cli_stdout_read_failed".into()));
@@ -473,21 +619,35 @@ impl CliPromptRunner for StdCliPromptRunner {
                     }
                 },
             };
-            let err_bytes = {
+            let (err_bytes, err_cut, stderr_complete) = {
                 let Some((timeout_code, wait_dur)) = remaining_wait() else {
                     return Err(timeout_err("cli_idle_timeout"));
                 };
                 match err_rx.recv_timeout(wait_dur) {
-                    Ok(b) => b,
+                    Ok(done) => done,
                     Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), true, false),
                 }
             };
+            record_cli_stream_outcome(
+                trace_prompt_id.as_deref().zip(effective_trace),
+                reports_tools, stdout_complete, stderr_complete,
+            );
+            if !stdout_complete {
+                push_trace(PromptTraceEvent::new(
+                    "error", "CLI stdout read failed", "cli_stdout_read_failed",
+                    "error", elapsed_millis_u64(started),
+                ));
+                return Err(PromptError::Backend("cli_stdout_read_failed".into()));
+            }
 
-            if !status.success() {
-                let error = cli_exit_failure(
-                    program, status.code(), &err_bytes, &out_bytes,
-                );
+            let blocked = trace_prompt_id.as_deref().zip(effective_trace)
+                .is_some_and(|(pid, store)| store.replay_blocked(pid));
+            let complete = !(out_cut || err_cut || blocked);
+            if let Some(error) = cli_runner_io::prompt_exit_error(
+                (program, is_agy_json), status, &err_bytes, &out_bytes, complete,
+            ) {
+                cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&err_bytes, &out_bytes), Some(&error));
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
@@ -501,7 +661,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let Some(input) = input
                 && let Err(err) = confirm_input(input, remaining_wait, timeout_err)
             {
-                if matches!(err, PromptError::Backend(_)) {
+                if matches!(err, PromptError::Backend(_) | PromptError::ProviderOutage(_)) {
                     push_trace(PromptTraceEvent::new(
                         "error",
                         "CLI input incomplete",
@@ -524,7 +684,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
-            Ok((out_bytes, images))
+            Ok((out_bytes, images, out_cut))
         })()?;
 
         let raw_out = String::from_utf8_lossy(&out_bytes);
@@ -532,11 +692,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let reply = if stream_json {
             let counters = api_key.is_some().then_some(&mut api_usage);
             let parsed = extract_cli_stream_reply_with_usage(&raw_out, counters);
-            let parsed = if let (Some(base), Some(state)) = (image_base, self.media_state.as_deref()) {
-                super::generated_media::merge(parsed, &images, &base, state)
-            } else {
-                parsed
-            };
+            let parsed = outputs.merge(parsed, &images, self.media_state.as_deref());
             match parsed {
                 Ok(text) => text,
                 Err(_) if api_key.is_some() => {
@@ -557,16 +713,20 @@ impl CliPromptRunner for StdCliPromptRunner {
                     return Err(err);
                 }
             }
-        } else if is_agy_json {
-            parse_agy_json_reply(&raw_out)?
         } else {
-            let redacted = secrets::redact_string(raw_out.trim());
-            if redacted.is_empty() {
-                return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
-            }
-            redacted
+            let parsed = if is_agy_json {
+                parse_agy_json_reply(&raw_out)
+            } else {
+                let redacted = secrets::redact_string(raw_out.trim());
+                if redacted.is_empty() {
+                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+                } else {
+                    Ok(redacted)
+                }
+            };
+            outputs.merge(parsed, &images, self.media_state.as_deref())?
         };
-        let reply = match api_key {
+        let reply = match &api_key {
             Some(key) => reply.replace(key.expose(), secrets::REDACTED),
             None => reply,
         };
@@ -590,6 +750,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             ).with_execution(api_usage));
         }
 
+        cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&[], &[]), None);
+        if let Some(plan) = &warm {
+            plan.remember_cold(request, &raw_out, &reply);
+        }
+        launch_trace.set_success(true);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),
@@ -599,125 +764,9 @@ impl CliPromptRunner for StdCliPromptRunner {
     }
 }
 
-fn write_input(
-    stdin: Option<impl Write + Send + 'static>,
-    prompt: String,
-    handoff: &mut dyn FnMut(),
-) -> Result<mpsc::Receiver<io::Result<()>>, PromptError> {
-    let mut stdin = stdin.ok_or_else(|| PromptError::Backend("cli_stdin_unavailable".into()))?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .spawn(move || {
-            let result = stdin.write_all(prompt.as_bytes());
-            drop(stdin);
-            let _ = tx.send(result);
-        })
-        .map_err(|_| PromptError::Backend("cli_stdin_write_failed".into()))?;
-    handoff();
-    Ok(rx)
-}
-
-fn confirm_input(
-    input: mpsc::Receiver<io::Result<()>>,
-    remaining_wait: impl Fn() -> Option<(&'static str, Duration)>,
-    timeout_err: impl Fn(&'static str) -> PromptError,
-) -> Result<(), PromptError> {
-    loop {
-        if thread_prompt_interrupted() {
-            return Err(PromptError::InvalidInput("prompt_interrupted".into()));
-        }
-        let Some((code, remaining)) = remaining_wait() else {
-            return Err(timeout_err("cli_idle_timeout"));
-        };
-        let interval = remaining.min(Duration::from_millis(20));
-        match input.recv_timeout(interval) {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(PromptError::Backend("cli_stdin_write_failed".into()));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if interval == remaining => {
-                return Err(timeout_err(code));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
+fn activity_deadline(started: Instant, idle: Duration) -> Option<Instant> {
+    (!idle.is_zero()).then(|| started + cli_activity_hard_ceiling(idle))
 }
 
 #[cfg(test)]
-mod input_tests {
-    use super::*;
-
-    fn timeout(code: &'static str) -> PromptError {
-        PromptError::Timeout(code.into())
-    }
-
-    #[test]
-    fn missing_stdin_does_not_take_ownership() {
-        let result = write_input(None::<io::Sink>, "prompt".into(), &mut || panic!("no writer"));
-        assert!(matches!(result, Err(PromptError::Backend(code)) if code == "cli_stdin_unavailable"));
-    }
-
-    #[test]
-    fn partial_write_then_broken_pipe_cannot_report_success() {
-        struct ShortPipe(bool);
-        impl Write for ShortPipe {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                if std::mem::replace(&mut self.0, true) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                Ok(1)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let wait = || Some(("cli_timeout", Duration::from_secs(2)));
-        let mut handed_off = false;
-        let input = write_input(Some(ShortPipe(false)), "complete prompt".into(), &mut || {
-            handed_off = true;
-        }).unwrap();
-        assert!(handed_off);
-        assert!(matches!(confirm_input(input, wait, timeout),
-            Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));
-        let input = write_input(Some(io::sink()), "complete prompt".into(), &mut || {}).unwrap();
-        assert!(confirm_input(input, wait, timeout).is_ok());
-    }
-
-    #[test]
-    fn zero_exit_and_nonempty_output_do_not_hide_closed_stdin() {
-        // The test harness prints help and exits without reading stdin. No provider runs.
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd
-            .arg("--help")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        assert!(!output.stdout.is_empty());
-        let input = write_input(Some(stdin), "unread".into(), &mut || {}).unwrap();
-        let wait = || Some(("cli_timeout", Duration::from_secs(2)));
-        assert!(matches!(confirm_input(input, wait, timeout),
-            Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));
-    }
-
-    #[test]
-    fn input_confirmation_obeys_deadline_and_interrupt() {
-        let (_tx, rx) = mpsc::sync_channel(1);
-        assert!(matches!(confirm_input(rx, || None, timeout),
-            Err(PromptError::Timeout(code)) if code == "cli_idle_timeout"));
-        let cfg = WebHostConfig::new();
-        let _active = cfg.begin_thread_prompt("interrupt").unwrap();
-        assert_eq!(cfg.interrupt_thread_prompt("interrupt").status, 202);
-        let (_tx, rx) = mpsc::sync_channel(1);
-        assert!(matches!(confirm_input(rx, || None, timeout),
-            Err(PromptError::InvalidInput(code)) if code == "prompt_interrupted"));
-    }
-}
+mod input_tests;

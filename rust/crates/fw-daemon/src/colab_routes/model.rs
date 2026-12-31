@@ -26,6 +26,15 @@ pub enum GpuTier {
 }
 
 impl GpuTier {
+    /// A100 and G4 retain the previous 50 CU fallback alongside H100.
+    pub const fn runtime_cap(self) -> f64 {
+        match self {
+            Self::T4 => crate::colab_pacing::DEFAULT_T4_CAP_CU,
+            Self::L4 => 25.0,
+            Self::A100 | Self::G4 | Self::H100 => 50.0,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::T4 => "t4",
@@ -43,6 +52,12 @@ impl GpuTier {
 /// (JSON `null`) and are never coerced to `0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColabStatus {
+    #[serde(default)]
+    pub lock_held: bool,
+    #[serde(default)]
+    pub per_runtime_cu_cap: Option<f64>,
+    #[serde(default)]
+    pub fleet: Option<RuntimeFleet>,
     pub status: ColabRuntimeState,
     pub gpu_tier: Option<GpuTier>,
     pub model: Option<String>,
@@ -61,6 +76,9 @@ impl ColabStatus {
     /// Fail-safe unknown status. Leaves CU fields `None` (never `0.0`).
     pub const fn unknown() -> Self {
         Self {
+            lock_held: false,
+            per_runtime_cu_cap: None,
+            fleet: None,
             status: ColabRuntimeState::Unknown,
             gpu_tier: None,
             model: None,
@@ -168,6 +186,14 @@ pub struct ColabStartRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColabSettingsRequest {
+    #[serde(
+        default,
+        deserialize_with = "crate::toggles::deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_runtime_cu_cap: Option<Option<f64>>,
+    #[serde(default)]
+    pub max_concurrent_runtimes: Option<u8>,
     #[serde(default)]
     pub always_active: Option<bool>,
     #[serde(default)]
@@ -179,7 +205,24 @@ pub struct ColabSettingsRequest {
 /// Requires at least one setting to be present and enforces `daily_cu_cap`
 /// to be strictly finite and `> 0.0` when supplied.
 pub fn validate_settings_request(req: &ColabSettingsRequest) -> Result<(), &'static str> {
-    if req.always_active.is_none() && req.daily_cu_cap.is_none() {
+    if req
+        .max_concurrent_runtimes
+        .is_some_and(|n| !(1..=5).contains(&n))
+    {
+        return Err("invalid_max_concurrent_runtimes");
+    }
+    if req
+        .per_runtime_cu_cap
+        .flatten()
+        .is_some_and(|n| !validate_local_daily_cu_cap(n))
+    {
+        return Err("invalid_per_runtime_cu_cap");
+    }
+    if req.always_active.is_none()
+        && req.per_runtime_cu_cap.is_none()
+        && req.daily_cu_cap.is_none()
+        && req.max_concurrent_runtimes.is_none()
+    {
         return Err("invalid_request");
     }
     if let Some(cap) = req.daily_cu_cap
@@ -211,6 +254,10 @@ pub enum ColabError {
 
 /// Injectable controller backing the `/v1/colab/*` control routes.
 pub trait ColabController: Send + Sync {
+    /// Daemon state for ESTOP when the controller is the only configured service.
+    fn state_dir(&self) -> Option<&Path> {
+        None
+    }
     /// Fetch the live Colab runtime status.
     fn status(&self) -> Result<ColabStatus, ColabError>;
     /// Check the same budget sources at HTTP preflight and under the start lock.
@@ -221,6 +268,9 @@ pub trait ColabController: Send + Sync {
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError>;
     /// Trigger clean Colab runtime shutdown.
     fn stop(&self) -> Result<ColabStatus, ColabError>;
+    fn stop_runtime(&self, _id: &str, _lease: &str) -> Result<ColabStatus, ColabError> {
+        Err(ColabError::Conflict("targeted stop unavailable".into()))
+    }
     /// Update persistent Colab runtime settings (e.g. `always_active`).
     fn update_settings(&self, req: &ColabSettingsRequest) -> Result<ColabStatus, ColabError>;
     /// Clear a stale admission/teardown lock and `last_error`; `Conflict` while a runner is live.
@@ -267,6 +317,11 @@ pub struct ColabCommandOutput {
 
 /// Injectable subprocess runner for [`LocalColabController::start`] / `stop`.
 pub trait ColabProcessRunner: Send + Sync {
+    /// Unknown remote state must never authorize clearing a managed lease.
+    fn idle_balance(&self, _python: &str) -> Option<f64> {
+        None
+    }
+
     /// Explicit cap the runner enforces when initializing a ledger in this profile root.
     /// Runners without a matching budget contract cannot bootstrap from balance alone.
     fn first_start_cap(&self, _fw_dir: &Path) -> Option<f64> {
@@ -276,6 +331,23 @@ pub trait ColabProcessRunner: Send + Sync {
     /// The controller supplies the daily ceiling from its locked admission snapshot
     /// on start only. Runners that can allocate must enforce it before spending.
     /// Keep the seven allowlisted spec arguments independent of transport details.
+    fn run_multi(
+        &self,
+        spec: &ColabCommandSpec,
+        cap: f64,
+        limit: u8,
+        runtime_cap: f64,
+        job: Option<&str>,
+    ) -> Result<ColabCommandOutput, ColabError> {
+        if limit == 1 && spec.action == ColabAction::Start {
+            return self.run_with_daily_cap(spec, Some(cap));
+        }
+        let _ = (runtime_cap, job);
+        Err(ColabError::Unavailable(
+            "runner lacks managed runtime support".into(),
+        ))
+    }
+
     fn run_with_daily_cap(
         &self,
         spec: &ColabCommandSpec,

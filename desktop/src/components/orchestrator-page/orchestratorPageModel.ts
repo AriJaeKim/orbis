@@ -1,5 +1,5 @@
 /** Pure model for the full-screen Orchestrator page. No DOM, no network. */
-import type { TranscriptStep } from "../../threadTranscript";
+import type { TranscriptMedia, TranscriptStep } from "../../threadTranscript";
 import type { RagTraceData } from "../rag-trace";
 import {
   COMPACT_ELLIPSIS,
@@ -49,13 +49,14 @@ export interface OrchestratorState {
   ctxPct?: number;
 }
 
-export interface StreamEntry {
+export interface StreamEntry extends TranscriptMedia {
   seq: number;
   replyId?: string;
   streaming?: boolean;
   kind: StreamEntryKind;
   text: string;
   agent?: string;
+  model?: string;
   status?: string;
   createdAt?: string;
   partial?: boolean;
@@ -109,6 +110,17 @@ export interface DelegateSetting {
 export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8, "unlimited"] as const;
 
 export interface PromptRequest {
+  /** Reconcile this confirmed request only. Never upload, create a thread, or post a prompt. */
+  refreshReceipt?: string;
+  /** Pin follow-ups to the thread that received the original turn. */
+  targetThreadId?: string;
+  files?: readonly File[];
+  /** Move an attachment draft when the first send creates its destination. */
+  onThreadCreated?: (threadId: string) => void;
+  /** Stable client_request_id immediately before the recorded prompt is posted. */
+  onRequestId?: (id: string) => void;
+  /** The host accepted the turn. Only history synchronization remains. */
+  onRecorded?: () => void;
   model?: string;
   effort?: string;
   text: string;
@@ -163,8 +175,8 @@ export function shouldSendOnKey(e: { key: string; shiftKey?: boolean; isComposin
   return e.key === "Enter" && !e.shiftKey && !e.isComposing;
 }
 
-export function canSend(text: string, readOnly: boolean, sending: boolean): boolean {
-  return !readOnly && !sending && text.trim().length > 0;
+export function canSend(text: string, readOnly: boolean, sending: boolean, fileCount = 0): boolean {
+  return !readOnly && !sending && (text.trim().length > 0 || fileCount > 0);
 }
 
 interface StorageLike {

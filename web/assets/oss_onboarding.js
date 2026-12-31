@@ -177,6 +177,8 @@
       win?.fwPanelReadsInvalidate?.(livePath);
       active = true;
       if (doc.documentElement) doc.documentElement.dataset.fwDemoMode = "true";
+      try { win?.__fwDelegateEventStream?.close?.(); } catch (_) {}
+      if (win) win.__fwDelegateEventStream = null;
       const banner = ensureBanner();
       banner.hidden = false;
       banner.style.display = "flex";
@@ -235,6 +237,7 @@
         banner.style.display = "none";
       }
       updateBrandBadge(false);
+      win?.__fwConnectDelegateEventStream?.();
       return { active: false };
     }
 
@@ -326,8 +329,112 @@
       }
     }
 
+    // Use only the daemon's inventory. Selections are draft intent, never proof of consent.
+    function setupChoices(ui, facts, draft, step) {
+      const { line, action, check, field, recheck, quick, sync } = ui;
+      const yes = value => value == null ? "unknown" : value ? "yes" : "no";
+      const list = values => values.join(", ") || "none";
+      if (step === 1) {
+        line("Connection · " + ui.connection);
+        line("Linked identities · " + (facts.identities.map(i => i.node_id).join(", ") || "none"));
+        line("Config sync · " + sync);
+        line("Incoming consent · " + (facts.state === "active" ? yes(facts.incoming?.allow) : facts.state));
+        if (facts.incoming) {
+          const i = facts.incoming;
+          line("Saved senders · " + list(i.senders) + " · Providers · " + list(i.providers) + " · Roots · " + list(i.roots));
+          line("Portable · " + yes(i.portable) + " · Schedules · " + yes(i.schedules));
+        }
+        line("Runnable capacity · " + list(facts.providers.filter(p => p.local_eligible && p.admitted).map(p => p.provider)));
+        facts.reasons.forEach(reason => line(reason));
+        line("Saved role · " + (facts.role || "none") + " · Policy · " + facts.state);
+        line("Choose a role. Existing settings stay in effect until you apply a reviewed plan.");
+        const roles = { local_only: "Local only", peer_only: "Peer only (sync settings)",
+          send_only: "Send only", receive_read_only: "Receive read-only", send_and_receive: "Both" };
+        for (const [value, label] of Object.entries(roles)) {
+          const input = check(label, value === draft.role, () => { draft.role = value; });
+          input.type = "radio";
+          input.name = "peer-setup-role";
+        }
+      } else if (step === 2) {
+        action("Quick Connect", quick);
+        action("Recheck", () => recheck(false));
+        action("Refresh", () => recheck(true));
+        line("Refresh probes pending models and may contact providers. Choose exact models to offer.");
+        for (const p of facts.providers) {
+          const runner = facts.runners.find(r => r.id === p.provider);
+          const age = Date.now() - Date.parse(p.catalog_fetched_at);
+          line(p.provider + " · " + p.instance + " · installed " + yes(p.installed) +
+            " · enabled " + yes(runner?.enabled) + " · authenticated " + yes(p.authenticated) +
+            " · held " + yes(p.admitted == null ? null : !p.admitted));
+          line("Local " + yes(p.local_eligible) + " · Remote " + yes(p.remote_eligible) + " · " + list(p.reasons));
+          line("Catalog cache · " + p.catalog_id + " · " + (Number.isFinite(age)
+            ? Math.max(0, Math.floor(age / 60000)) + " min old" : "age unknown"));
+          for (const m of p.models) {
+            const key = JSON.stringify([p.provider, p.instance, m.id]);
+            check(m.id + (m.retired ? " (retired)" : ""), draft.models.has(key),
+              on => on ? draft.models.add(key) : draft.models.delete(key)).disabled = m.retired;
+          }
+        }
+        for (const r of facts.runners.filter(r => r.kind !== "builtin")) {
+          line(r.name + " · installed " + yes(r.installed) + " · enabled " + yes(r.enabled) + " · " + list(r.reasons));
+        }
+      } else if (step === 3) {
+        line("Registered projects");
+        for (const p of facts.projects) {
+          line([p.name, p.id, p.root, p.repo_tag, p.archived && "archived", p.shared && "shared"].filter(Boolean).join(" · "));
+        }
+        line("Approved roots · select projects to register and share when receiving");
+        for (const root of facts.roots) {
+          line([root.name, root.repo, ...root.reasons].filter(Boolean).join(" · "));
+          if (!root.repo) continue;
+          const p = facts.projects.find(p => p.id === root.project_id);
+          const project = draft.projects.get(root.name) || { root: root.name, repo: root.repo, preferred_id: p?.id || root.name, name: p?.name || root.name };
+          check("Use " + root.name, draft.projects.has(root.name),
+            on => on ? draft.projects.set(root.name, project) : draft.projects.delete(root.name));
+          if (!p) field("Project ID for " + root.name, project.preferred_id, value => {
+            project.preferred_id = value;
+            if (draft.projects.has(root.name)) draft.projects.set(root.name, project);
+          });
+        }
+        line("Missing a root? Preview a manual addition to the workspace_roots object in config.json. Keep existing entries. No paths are sent or saved.");
+        const update = () => {
+          const absolute = /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(path.value);
+          diff.textContent = name.value.trim() && absolute && !facts.roots.some(r => r.name === name.value)
+            ? "+ " + JSON.stringify(name.value) + ": " + JSON.stringify(path.value) : "Enter a new name and absolute path.";
+        };
+        const name = field("New root name", "", update);
+        const path = field("Local path", "", update);
+        const diff = line("");
+        action("Recheck", () => recheck(false));
+      } else if (["receive_read_only", "send_and_receive"].includes(draft.role)) {
+        line("Trusted senders · select only linked computers you trust");
+        line("They can send read-only prompts to the chosen models and receive results. Select at least one sender, model and project or task scope.");
+        for (const i of facts.identities) {
+          check(i.node_id + " · pinned " + yes(i.pinned) + " · " + list(i.reasons), draft.senders.has(i.node_id),
+            on => on ? draft.senders.add(i.node_id) : draft.senders.delete(i.node_id)).disabled = !i.eligible;
+        }
+        check("Include portable tasks without a project", draft.portable, value => { draft.portable = value; });
+        check("Include schedules and failover leases", draft.schedules, value => { draft.schedules = value; });
+      } else line("Incoming work will be disabled.");
+    }
+
+    function setupDesired(facts, draft) {
+      const runners = [];
+      for (const {provider, instance, models} of facts.providers) {
+        const ids = models.filter(m => !m.retired && draft.models.has(JSON.stringify([provider, instance, m.id]))).map(m => m.id);
+        if (ids.length) runners.push({provider, instance, models: ids});
+      }
+      const projects = [...draft.projects.values()];
+      const allow = ["receive_read_only", "send_and_receive"].includes(draft.role);
+      const incoming = allow ? {
+        allow, senders: [...draft.senders], providers: runners.map(r => r.provider),
+        roots: projects.map(p => p.root), portable: draft.portable, schedules: draft.schedules,
+      } : {allow: false};
+      return {schema_version: 1, role: draft.role, runners, projects, incoming};
+    }
+
     return {
-      DEMO_BANNER_TEXT,
+      setupChoices, setupDesired, DEMO_BANNER_TEXT,
       DEMO_BADGE_TEXT,
       DEMO_NOTICE_TEXT,
       PRIVACY_DISCLOSURE,

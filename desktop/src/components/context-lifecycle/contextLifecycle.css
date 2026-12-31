@@ -1,0 +1,124 @@
+.cl-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  color: var(--text, #e6ebf5);
+}
+
+.cl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  background: var(--panel, #121826);
+  border: 1px solid var(--line, #243049);
+  border-radius: var(--radius, 12px);
+  padding: 14px 16px;
+}
+
+.cl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cl-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.cl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+}
+
+.cl-badge-ml {
+  border-color: rgba(242, 104, 107, 0.5);
+  color: var(--bad, #f2686b);
+}
+
+.cl-form {
+  display: grid;
+  gap: 10px;
+}
+
+.cl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.cl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.cl-field-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.cl-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #182032);
+  color: var(--text, #e6ebf5);
+  font-size: 13px;
+}
+
+.cl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cl-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--panel-2, #182032);
+  border: 1px solid var(--line, #243049);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cl-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(242, 104, 107, 0.5);
+  background: rgba(242, 104, 107, 0.08);
+  color: var(--bad, #f2686b);
+  font-size: 12.5px;
+}
+
+.cl-status {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted, #8b97ad);
+}
+
+.cl-overridden {
+  font-size: 11px;
+  color: var(--accent, #5eead4);
+  margin-left: 4px;
+}

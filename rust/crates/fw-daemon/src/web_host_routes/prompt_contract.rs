@@ -1,11 +1,27 @@
 //! Prompt execution contracts and sanitized backend errors.
 
 use super::*;
+use crate::runner::PermissionModeExt;
+
+/// How to deliver a prompt when its thread is already running a turn. When the thread
+/// is idle, both modes start a normal turn.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDeliveryMode {
+    /// Add the text to the running turn, or queue it when the agent cannot read it yet.
+    Steer,
+    /// Stop the running turn, then start a new one with this prompt.
+    Interrupt,
+}
 
 /// Raw JSON payload accepted by `POST /v1/prompt`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default)]
+    pub target_node: Option<String>,
+    #[serde(default, rename = "async")]
+    pub asynchronous: bool,
     #[serde(default, deserialize_with = "crate::http::client_request_id")]
     pub client_request_id: Option<String>,
     #[serde(default)]
@@ -41,6 +57,10 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Create this thread and send the prompt to it. Excludes `thread_id`. A retry
+    /// with the same thread id, or the same request id, reuses the thread.
+    #[serde(default)]
+    pub(crate) create_thread: Option<crate::http::CreateThreadBody>,
     /// Dispatch using the stored thread's settings/history and save the turn there.
     #[serde(default)]
     pub record_in_thread: bool,
@@ -67,6 +87,64 @@ pub struct PromptRequest {
     pub delegate_mode: Option<String>,
     #[serde(default)]
     pub max_agents: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: Option<PromptDeliveryMode>,
+}
+
+/// Permission a provider CLI gets when nobody can answer an approval prompt.
+///
+/// Every task type and provider starts at full access. A thread or managed limit
+/// lowers it, and an explicit Plan or read-only request always wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessMode {
+    /// Antigravity's own `--mode`, which stays separate from the access level.
+    pub(crate) mode: AgyMode,
+    pub(crate) access: PermissionMode,
+}
+
+impl Default for HeadlessMode {
+    /// For requests that never start a provider CLI. It can edit files but not
+    /// skip permission checks.
+    fn default() -> Self {
+        Self::resolve(None, false, Some(RuntimeMode::AutoAcceptEdits))
+    }
+}
+
+impl HeadlessMode {
+    pub(crate) fn resolve(
+        requested: Option<&str>,
+        read_only: bool,
+        ceiling: Option<RuntimeMode>,
+    ) -> Self {
+        let plan = AgyMode::resolve(requested, read_only, None) == AgyMode::Plan;
+        Self {
+            mode: AgyMode::resolve(requested, read_only, ceiling),
+            access: if plan {
+                PermissionMode::ReadOnly
+            } else {
+                PermissionMode::from_ceiling(ceiling)
+            },
+        }
+    }
+
+    /// Lower this to `limit`. It can never raise access.
+    pub(crate) fn limit(self, limit: PermissionMode) -> Self {
+        let access = self.access.min(limit);
+        let ceiling = Some(access.dispatch_modes().runtime_mode);
+        Self {
+            mode: AgyMode::resolve(Some(self.mode.as_str()), false, ceiling),
+            access,
+        }
+    }
+
+    /// Apply managed policy as it reads at launch.
+    pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
+        self.limit(PermissionMode::from_ceiling(ceiling))
+    }
+
+    pub(crate) fn skip_permissions(self) -> bool {
+        self.access == PermissionMode::FullAccess && self.mode != AgyMode::Plan
+    }
 }
 
 /// Validated, provider-resolved prompt request passed to [`PromptExecutor`].
@@ -80,8 +158,12 @@ pub struct ResolvedPromptRequest {
     pub attachments: Vec<Value>,
     pub history: Vec<ChatMessage>,
     pub prompt_id: Option<String>,
-    /// Validated non-default Claude permission mode; `None` adds no CLI flag.
+    /// Extra limit for Claude only, from the request or [`CLAUDE_PERMISSION_MODE_ENV`].
+    /// It is kept across fallbacks and can lower [`Self::agy_mode`] but not raise it.
     pub permission_mode: Option<ClaudePermissionMode>,
+    /// Permission for whichever provider runs, including after a fallback. The field
+    /// keeps its original name although it now covers every provider.
+    pub agy_mode: HeadlessMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.
@@ -116,6 +198,8 @@ pub enum PromptError {
     Busy(String),
     Unavailable(String),
     Timeout(String),
+    /// The provider answered with an HTTP 5xx/529 or reported that it is overloaded.
+    ProviderOutage(String),
     Backend(String),
 }
 
@@ -128,6 +212,7 @@ impl fmt::Display for PromptError {
             | Self::Busy(msg)
             | Self::Unavailable(msg)
             | Self::Timeout(msg)
+            | Self::ProviderOutage(msg)
             | Self::Backend(msg) => f.write_str(msg),
         }
     }
@@ -138,11 +223,25 @@ impl std::error::Error for PromptError {}
 /// Fixed, prompt-free text for retry trace events (never raw provider stderr).
 pub(super) fn retry_trace_detail(err: &PromptError) -> String {
     match err {
+        PromptError::InvalidInput(msg) if msg == "protected_context_too_large" => msg.clone(),
+        PromptError::InvalidInput(msg)
+            if msg == crate::custom_harnesses::CUSTOM_HARNESS_PERMISSION_ERROR =>
+        {
+            "custom_harness_requires_full_access: Custom harnesses cannot enforce permission limits below full_access or plan mode.".to_owned()
+        }
         PromptError::InvalidInput(msg) if msg == "prompt_interrupted" => {
             "prompt_interrupted: The prompt was interrupted.".to_owned()
         }
         PromptError::ForbiddenModel(_) => "forbidden_model: The provider rejected the model.".to_owned(),
         PromptError::Backend(raw) => {
+            if let Some(exit) = CliExit::parse(raw)
+                && let Some(msg) = exit.actionable_message()
+            {
+                return format!("cli_failed: {msg}");
+            }
+            if cli_runner_io::known_agy_status(raw) {
+                return raw.clone();
+            }
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
         }
@@ -153,6 +252,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
         }
         PromptError::Busy(_) => "busy: The provider is busy.".to_owned(),
         PromptError::Timeout(_) => "timeout: The provider timed out.".to_owned(),
+        PromptError::ProviderOutage(_) => {
+            "provider_outage: The provider is temporarily unavailable.".to_owned()
+        }
         _ => "error: The provider returned an error.".to_owned(),
     }
 }
@@ -162,7 +264,7 @@ impl PromptError {
         match self {
             Self::Unavailable(_) => true,
             Self::Busy(_) => is_auto,
-            Self::Timeout(_) => primary_is_cloud,
+            Self::Timeout(_) | Self::ProviderOutage(_) => primary_is_cloud,
             Self::Backend(reason) => {
                 primary_is_cloud
                     && BackendFailure::classify(reason).permits_cloud_to_loopback_retry()
@@ -172,6 +274,8 @@ impl PromptError {
     }
 }
 
+pub(super) const AGY_NEEDS_PERMISSION: &str = "agy_status_needs_permission";
+
 /// Stable, user-safe classification of a [`PromptError::Backend`] message.
 ///
 /// Backend messages can carry redacted provider stderr, so the HTTP layer never echoes them.
@@ -179,6 +283,8 @@ impl PromptError {
 /// clients (including the mobile chat) explain *why* a prompt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackendFailure {
+    /// Replaying the initial request would discard an acknowledged mid-turn correction.
+    SteeredTurnFailed,
     /// The provider finished but produced no reply text.
     EmptyReply,
     /// The cloud CLI exited unsuccessfully (non-zero exit or error on stderr).
@@ -189,6 +295,8 @@ pub(super) enum BackendFailure {
     CliError,
     /// The cloud CLI produced more output than the daemon accepts.
     OutputTooLarge,
+    /// A headless tool call needed interactive approval.
+    AgyNeedsPermission,
     /// The Antigravity CLI returned malformed JSON or an error status.
     AgyError,
     /// The local model returned an error.
@@ -203,6 +311,7 @@ impl BackendFailure {
     pub(super) fn classify(msg: &str) -> Self {
         match msg {
             CLI_EMPTY_OUTPUT | AGY_EMPTY_OUTPUT | AGY_EMPTY_REPLY => Self::EmptyReply,
+            "steered_turn_failed" => Self::SteeredTurnFailed,
             "cli_output_too_large" => Self::OutputTooLarge,
             "cli_wait_failed"
             | "cli_stdout_unavailable"
@@ -213,6 +322,7 @@ impl BackendFailure {
             "missing content in harness response" => Self::HarnessResponse,
             m if m.starts_with("cli_failed") => Self::CliFailed,
             m if m.starts_with("cli_status_") || m.starts_with("cli_error") => Self::CliError,
+            AGY_NEEDS_PERMISSION => Self::AgyNeedsPermission,
             m if m.starts_with("agy_") => Self::AgyError,
             m if m.starts_with("invalid harness response") => Self::HarnessResponse,
             _ => Self::Unknown,
@@ -221,11 +331,13 @@ impl BackendFailure {
 
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::SteeredTurnFailed => "steered_turn_failed",
             Self::EmptyReply => "empty_reply",
             Self::CliFailed => "cli_failed",
             Self::CliIo => "cli_io_error",
             Self::CliError => "cli_error",
             Self::OutputTooLarge => "output_too_large",
+            Self::AgyNeedsPermission => AGY_NEEDS_PERMISSION,
             Self::AgyError => "agy_error",
             Self::LocalModel => "local_model_error",
             Self::HarnessResponse => "harness_bad_response",
@@ -235,6 +347,9 @@ impl BackendFailure {
 
     pub(super) fn message(self) -> &'static str {
         match self {
+            Self::SteeredTurnFailed => {
+                "The turn failed after accepting your correction. Check the thread before retrying. The original prompt was not resent."
+            }
             Self::EmptyReply => {
                 "The model finished without a reply. Try again or pick another model."
             }
@@ -248,6 +363,9 @@ impl BackendFailure {
                 "The provider reported an error for this prompt. Try again or pick another model."
             }
             Self::OutputTooLarge => "The reply was too large to return. Ask for a shorter answer.",
+            Self::AgyNeedsPermission => {
+                "Antigravity blocked a tool because it could not ask for permission in this session. Try again in an interactive session."
+            }
             Self::AgyError => {
                 "The Antigravity provider returned an error. Try again or pick another model."
             }
@@ -280,6 +398,9 @@ pub(super) fn prompt_backend_error_response(raw: &str) -> Response {
     let mut error = json!({
         "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
     });
+    if cli_runner_io::known_agy_status(raw) {
+        error["detail"] = json!(raw);
+    }
     if matches!(failure, BackendFailure::CliFailed)
         && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
         && is_cli_failure_detail(detail)
@@ -293,22 +414,30 @@ pub(super) fn cli_error_response(status: u16, mut error: Value, raw: &str) -> Re
     if let Some(exit) = CliExit::parse(raw) {
         if status == 502 {
             error["detail"] = json!(exit.failure_category);
+            if let Some(msg) = exit.actionable_message() {
+                error["message"] = json!(msg);
+            }
         }
         if let (Some(fields), Value::Object(receipt)) = (error.as_object_mut(), json!(exit)) {
             fields.extend(receipt);
         }
     }
-    json_response(status, &json!({"schema_version": SCHEMA_VERSION, "error": error}))
+    json_response(
+        status,
+        &json!({"schema_version": SCHEMA_VERSION, "error": error}),
+    )
 }
 
 pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
     use BackendFailure::*;
     [
+        SteeredTurnFailed,
         EmptyReply,
         CliFailed,
         CliIo,
         CliError,
         OutputTooLarge,
+        AgyNeedsPermission,
         AgyError,
         LocalModel,
         HarnessResponse,
@@ -331,75 +460,4 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
     )
 }
 
-/// Injectable backend that executes validated prompts for `POST /v1/prompt`.
-pub trait PromptExecutor: Send + Sync {
-    /// Apply once before policy evaluation so retries use the same rule snapshot.
-    fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
-
-    fn execute(
-        &self,
-        request: &ResolvedPromptRequest,
-    ) -> Result<PromptExecutionOutput, PromptError>;
-
-    /// Execute a validated prompt while optionally emitting real-time [`PromptTraceEvent`]
-    /// entries into `trace_store` when `request.prompt_id` is set.
-    fn execute_with_trace(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let _ = trace_store;
-        self.execute(request)
-    }
-
-    /// Execute a validated `"auto"` prompt honoring [`AutoRoutePolicy`] constraints.
-    /// Defaults to [`PromptExecutor::execute_with_trace`] for custom/mock executors.
-    fn execute_auto_with_context(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace_store: Option<&PromptTraceStore>,
-        auto_policy: &AutoRoutePolicy,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let _ = auto_policy;
-        self.execute_with_trace(request, trace_store)
-    }
-
-    /// Report submission only after local admission. Opaque executors are treated
-    /// conservatively: once called, a transport failure may have followed delivery.
-    fn execute_with_handoff(
-        &self,
-        request: &ResolvedPromptRequest,
-        trace: Option<&PromptTraceStore>,
-        policy: Option<&AutoRoutePolicy>,
-        handoff: &mut dyn FnMut(),
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        handoff();
-        match policy {
-            Some(policy) => self.execute_auto_with_context(request, trace, policy),
-            None => self.execute_with_trace(request, trace),
-        }
-    }
-
-    /// Whether this executor supports direct `"auto"` loopback fallback when cloud
-    /// quota evaluation yields no eligible cloud provider (e.g. unconfigured or all
-    /// cloud providers capped/held). Defaults to `false` so generic/cloud executors
-    /// fail closed with `503 no_eligible_provider`.
-    fn supports_local_auto_fallback(&self) -> bool {
-        false
-    }
-
-    /// Probe only after a failed Auto attempt.
-    fn loopback_retry_available(&self, _policy: &AutoRoutePolicy, _model: Option<&str>) -> bool {
-        self.supports_local_auto_fallback()
-    }
-
-    /// Whether this executor can dispatch an image to the selected cloud provider.
-    fn vision_provider_available(&self, provider: &str) -> bool {
-        is_vision_provider(provider)
-    }
-
-    /// Optional live snapshot of per-provider work-slot occupancy for `/v1/status` diagnostics.
-    fn provider_slot_snapshot(&self) -> Option<ProviderSlotSnapshot> {
-        None
-    }
-}
+include!("prompt_contract/executor.rs");

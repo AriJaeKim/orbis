@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import chatThreadSelection from "./chat_thread_selection.cjs";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "../web/index.html");
 
 function extractEnsureConversationThreadSource() {
-  const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+  const html = dashboardPage();
   const start = html.indexOf("async function ensureConversationThread(");
   assert.notEqual(start, -1, "ensureConversationThread must exist in web/index.html");
   const end = html.indexOf("window.__fwEnsureConversationThread = ensureConversationThread;", start);

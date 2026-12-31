@@ -1,4 +1,4 @@
-//! Pull-request watch tools (`pr_watch`, `pr_unwatch`, `pr_list`, `ci_logs`, `ci_rerun`).
+//! Pull-request watches and CI tools, including legacy pr_watch and pr_unwatch.
 //!
 //! Thin, strictly validated clients for the loopback fw-daemon `/v1/prs` routes. The daemon
 //! owns GitHub access (`gh`), persistence, and the background tick that wakes the watching
@@ -18,7 +18,20 @@ pub const PR_UNWATCH: &str = "pr_unwatch";
 pub const PR_LIST: &str = "pr_list";
 pub const CI_LOGS: &str = "ci_logs";
 pub const CI_RERUN: &str = "ci_rerun";
-pub const TOOL_NAMES: [&str; 5] = [PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN];
+pub const WATCH_PULL_REQUEST: &str = "watch_pull_request";
+pub const UNWATCH_PULL_REQUEST: &str = "unwatch_pull_request";
+pub const LINK_PULL_REQUEST: &str = "link_pull_request";
+pub const UNLINK_PULL_REQUEST: &str = "unlink_pull_request";
+/// Canonical PR tool names advertised in `tools/list` (`pr_watch`/`pr_unwatch` are server-side aliases).
+pub const CANONICAL_TOOL_NAMES: [&str; 7] = [
+    PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST, LINK_PULL_REQUEST,
+    UNLINK_PULL_REQUEST,
+];
+/// All accepted PR tool names including legacy `pr_watch` and `pr_unwatch` aliases.
+pub const TOOL_NAMES: [&str; 9] = [
+    PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST,
+    LINK_PULL_REQUEST, UNLINK_PULL_REQUEST,
+];
 
 /// `config.json` block that opts the tools in.
 pub const CONFIG_KEY: &str = "pr_watch";
@@ -72,39 +85,48 @@ fn run_id_schema(description: &str) -> Value {
     json!({"type": "integer", "minimum": 1, "description": description})
 }
 
-/// Compact `tools/list` descriptors for the five PR tools.
+fn watch_descriptor(name: &str, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": "Watch a GitHub PR per thread. Wake on check results, conflicts, reviews, merge or closure. Merged and closed PRs are unwatched automatically.",
+        "annotations": mutating_annotations(false, true, true),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_URL_BYTES,
+                    "description": "https URL of the pull request."
+                },
+                "thread_id": id_schema("Thread to wake on updates.")
+            }
+        }
+    })
+}
+
+fn unwatch_descriptor(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": "Stop watching a pull request by watch id.",
+        "annotations": mutating_annotations(true, true, false),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {"id": id_schema("Watch id from watch_pull_request, pr_watch or pr_list.")}
+        }
+    })
+}
+
+/// Compact `tools/list` descriptors for the 7 canonical PR tools (legacy `pr_watch` and
+/// `pr_unwatch` remain callable aliases via [`descriptor_for`] and [`build_request`]).
 pub fn descriptors() -> Vec<Value> {
+    let watch = watch_descriptor;
+    let unwatch = unwatch_descriptor;
     vec![
-        json!({
-            "name": PR_WATCH,
-            "description": "Watch a GitHub pull request. fw-daemon polls it in the background and wakes the thread when checks finish, reviews change, or it merges or closes (merged/closed PRs are unwatched automatically). Idempotent per PR and thread.",
-            "annotations": mutating_annotations(false, true, true),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["url"],
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": MAX_URL_BYTES,
-                        "description": "https URL of the pull request."
-                    },
-                    "thread_id": id_schema("Thread to wake on updates.")
-                }
-            }
-        }),
-        json!({
-            "name": PR_UNWATCH,
-            "description": "Stop watching a pull request by watch id.",
-            "annotations": mutating_annotations(true, true, false),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {"id": id_schema("Watch id from pr_watch or pr_list.")}
-            }
-        }),
         json!({
             "name": PR_LIST,
             "description": "List watched pull requests with their last observed checks, review and lifecycle state.",
@@ -127,6 +149,10 @@ pub fn descriptors() -> Vec<Value> {
                 "properties": {
                     "id": id_schema("Watch id."),
                     "run_id": run_id_schema("Only this workflow run (default: every failed run)."),
+                    "view": {
+                        "type": "string", "enum": ["full", "diagnostic"],
+                        "description": "diagnostic returns up to 2 KiB of failure evidence and next actions. Default full returns redacted logs."
+                    },
                     "max_bytes": {
                         "type": "integer",
                         "minimum": MIN_LOG_BYTES,
@@ -150,7 +176,43 @@ pub fn descriptors() -> Vec<Value> {
                 }
             }
         }),
+        watch(WATCH_PULL_REQUEST, &["url", "thread_id"]),
+        unwatch(UNWATCH_PULL_REQUEST),
+        json!({
+            "name": LINK_PULL_REQUEST,
+            "description": "Link a GitHub PR to a thread without polling. The link stays listed in pr_list after unwatch or merge.",
+            "annotations": mutating_annotations(false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "thread_id"],
+                "properties": {
+                    "url": {"type": "string", "minLength": 1, "maxLength": MAX_URL_BYTES, "description": "https URL of the pull request."},
+                    "thread_id": id_schema("Thread that owns the link.")
+                }
+            }
+        }),
+        json!({
+            "name": UNLINK_PULL_REQUEST,
+            "description": "Remove a thread PR link by link id. Any watch on the PR is unchanged.",
+            "annotations": mutating_annotations(true, true, false),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id"],
+                "properties": {"id": id_schema("Link id (prl_...) from pr_list or link_pull_request.")}
+            }
+        }),
     ]
+}
+
+/// Resolve the raw descriptor for any canonical PR tool or legacy alias (`pr_watch` / `pr_unwatch`).
+pub fn descriptor_for(name: &str) -> Option<Value> {
+    match name {
+        PR_WATCH => Some(watch_descriptor(PR_WATCH, &["url"])),
+        PR_UNWATCH => Some(unwatch_descriptor(PR_UNWATCH)),
+        _ => descriptors().into_iter().find(|desc| desc["name"] == name),
+    }
 }
 
 /// One validated daemon request.
@@ -209,7 +271,7 @@ fn optional_u64(
 /// Validate arguments for `name` and build the daemon request.
 pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest, BadArguments> {
     match name {
-        PR_WATCH => {
+        PR_WATCH | WATCH_PULL_REQUEST | LINK_PULL_REQUEST => {
             reject_unknown(args, &["url", "thread_id"])?;
             let url = args
                 .get("url")
@@ -223,8 +285,8 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             let mut body = Map::new();
             body.insert("url".into(), json!(url));
             match args.get("thread_id") {
-                None | Some(Value::Null) => {}
-                Some(_) => {
+                None | Some(Value::Null) if name == PR_WATCH => {}
+                _ => {
                     let thread = required_id(
                         args,
                         "thread_id",
@@ -233,19 +295,30 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
                     body.insert("thread_id".into(), json!(thread));
                 }
             }
+            let link = name == LINK_PULL_REQUEST;
             Ok(PrRequest {
                 method: "POST",
-                route: "/v1/prs/watch".into(),
+                route: if link { "/v1/prs/links" } else { "/v1/prs/watch" }.into(),
                 body: Value::Object(body).to_string(),
-                timeout: GH_TIMEOUT,
+                timeout: if link { LOCAL_TIMEOUT } else { GH_TIMEOUT },
             })
         }
-        PR_UNWATCH => {
+        PR_UNWATCH | UNWATCH_PULL_REQUEST => {
             reject_unknown(args, &["id"])?;
             let id = required_id(args, "id", "id must be a watch id")?;
             Ok(PrRequest {
                 method: "DELETE",
                 route: format!("/v1/prs/watch/{id}"),
+                body: String::new(),
+                timeout: LOCAL_TIMEOUT,
+            })
+        }
+        UNLINK_PULL_REQUEST => {
+            reject_unknown(args, &["id"])?;
+            let id = required_id(args, "id", "id must be a link id")?;
+            Ok(PrRequest {
+                method: "DELETE",
+                route: format!("/v1/prs/links/{id}"),
                 body: String::new(),
                 timeout: LOCAL_TIMEOUT,
             })
@@ -260,7 +333,7 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             })
         }
         CI_LOGS => {
-            reject_unknown(args, &["id", "run_id", "max_bytes"])?;
+            reject_unknown(args, &["id", "run_id", "max_bytes", "view"])?;
             let id = required_id(args, "id", "id must be a watch id")?;
             let run_id = optional_u64(args, "run_id", 1..=u64::MAX, "run_id must be a positive integer")?;
             let max_bytes = optional_u64(
@@ -273,6 +346,11 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             let mut route = format!("/v1/prs/{id}/ci-logs?max_bytes={max_bytes}");
             if let Some(run) = run_id {
                 route.push_str(&format!("&run_id={run}"));
+            }
+            match args.get("view").map(Value::as_str) {
+                None | Some(Some("full")) => {}
+                Some(Some("diagnostic")) => route.push_str("&view=diagnostic"),
+                _ => return Err(bad("view must be full or diagnostic")),
             }
             Ok(PrRequest {
                 method: "GET",
@@ -438,17 +516,43 @@ mod tests {
     fn descriptors_are_strict_and_named() {
         let tools = descriptors();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, TOOL_NAMES);
+        assert_eq!(names, CANONICAL_TOOL_NAMES);
+        assert!(!names.contains(&PR_WATCH) && !names.contains(&PR_UNWATCH));
         for tool in &tools {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
         }
-        assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[3]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
-        assert_eq!(tools[4]["annotations"]["idempotentHint"], false);
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[1]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[2]["annotations"]["idempotentHint"], false);
+        assert_eq!(tools[4]["annotations"]["destructiveHint"], true);
         assert!(TOOL_NAMES.iter().all(|n| is_pr_tool(n)));
+        assert!(TOOL_NAMES.iter().all(|n| descriptor_for(n).is_some()));
         assert!(!is_pr_tool("rag_search"));
+    }
+
+    #[test]
+    fn named_watches_require_an_owner_and_share_legacy_routes() {
+        let url = "https://github.com/a/b/pull/1";
+        for input in [json!({"url":url}), json!({"url":url,"thread_id":null})] {
+            assert!(build_request(WATCH_PULL_REQUEST, &args(input)).is_err());
+        }
+        let input = args(json!({"url":url,"thread_id":"thr_1"}));
+        assert_eq!(build_request(WATCH_PULL_REQUEST, &input).unwrap(),
+                   build_request(PR_WATCH, &input).unwrap());
+        let id = args(json!({"id":"pr_1"}));
+        assert_eq!(build_request(UNWATCH_PULL_REQUEST, &id).unwrap(),
+                   build_request(PR_UNWATCH, &id).unwrap());
+        assert_eq!(descriptors()[3]["inputSchema"]["required"], json!(["url","thread_id"]));
+        assert_eq!(descriptor_for(PR_WATCH).unwrap()["inputSchema"]["required"], json!(["url"]));
+        let url_only = args(json!({"url":url}));
+        assert!(build_request(LINK_PULL_REQUEST, &url_only).is_err(), "links need an owning thread");
+        let link = build_request(LINK_PULL_REQUEST, &input).unwrap();
+        assert_eq!((link.method, link.route.as_str(), link.timeout), ("POST", "/v1/prs/links", LOCAL_TIMEOUT));
+        let unlink = build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"prl_0123456789ab"}))).unwrap();
+        assert_eq!((unlink.method, unlink.route.as_str()), ("DELETE", "/v1/prs/links/prl_0123456789ab"));
+        assert!(build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"../x"}))).is_err());
+        assert_eq!(descriptors()[6]["annotations"]["destructiveHint"], true);
     }
 
     #[test]
@@ -476,6 +580,12 @@ mod tests {
 
         let logs = build_request(CI_LOGS, &args(json!({"id": "pr_1"}))).unwrap();
         assert_eq!(logs.route, "/v1/prs/pr_1/ci-logs?max_bytes=32768");
+        let view = |v: Value| build_request(CI_LOGS, &args(json!({"id":"pr_1","view":v})));
+        assert_eq!(view(json!("full")).unwrap().route, logs.route);
+        assert_eq!(view(json!("diagnostic")).unwrap().route, format!("{}&view=diagnostic", logs.route));
+        for bad in [json!("both"), json!(true), Value::Null] {
+            assert!(view(bad).is_err());
+        }
         let logs = build_request(CI_LOGS, &args(json!({"id": "pr_1", "run_id": 99, "max_bytes": 1024}))).unwrap();
         assert_eq!(logs.route, "/v1/prs/pr_1/ci-logs?max_bytes=1024&run_id=99");
 

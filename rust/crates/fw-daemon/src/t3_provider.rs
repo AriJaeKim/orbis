@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! T3 owns the source profiles. A CLI can rotate tokens and write sessions even on
 //! a read-only probe, so never give a child a writable home inside T3.
 use crate::{storage, t3_quota::T3QuotaConfig, threads::validate_id};
@@ -10,17 +11,9 @@ use std::{
 
 const MAX_AUTH_BYTES: usize = 256 * 1024;
 const AGY_TOKEN: &str = "antigravity-oauth-token";
-const AGY_DIR: &str = ".gemini/antigravity-cli";
+pub(crate) const AGY_DIR: &str = ".gemini/antigravity-cli";
 
-pub(crate) enum Auth {
-    ExplicitAgy,
-    StandaloneAgy(PathBuf),
-    T3 {
-        home: PathBuf,
-        source: PathBuf,
-        provider: &'static str,
-    },
-}
+pub(crate) use crate::ports::provider::Auth;
 
 /// The Windows handle check compares the exact verbatim path. Format it without
 /// canonicalizing through a junction or accepting a remote/verbatim input.
@@ -39,7 +32,11 @@ pub(crate) fn open_source(path: &Path) -> io::Result<fs::File> {
 }
 
 pub(crate) fn native_oauth_ready(provider: &str) -> bool {
-    let dir = |key: &str| env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = |key: &str| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -169,7 +166,7 @@ fn eligible_cache(provider: &str, path: &Path, id: &str) -> bool {
 }
 
 mod environment;
-pub(crate) use environment::{configure_delegate, discover};
+pub(crate) use environment::{discover, resolve_delegate_env};
 
 fn resolve(
     home: &Path,
@@ -275,9 +272,25 @@ fn resolve(
 }
 
 mod staging;
-pub(crate) use staging::{PrivateHome, sweep_stale};
+#[cfg(test)]
+pub(crate) use staging::sweep_stale;
+pub(crate) use staging::{PrivateHome, SWEEP_EVERY, sweep_periodically};
 
 impl Auth {
+    /// Changes when another account signs in or the credential file is replaced.
+    pub(crate) fn fingerprint(&self) -> String {
+        let (label, file) = match self {
+            Self::ExplicitAgy => return "explicit".into(),
+            Self::StandaloneAgy(home) => ("standalone", agy_token(&home.join(AGY_DIR))),
+            Self::T3 { source, .. } => ("t3", Some(source.clone())),
+        };
+        let stamp = file
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|meta| (meta.len(), meta.modified().ok()));
+        format!("{label}:{file:?}:{stamp:?}")
+    }
+
     pub(crate) fn configure(&self, cmd: &mut Command) -> io::Result<Option<PrivateHome>> {
         match self {
             Self::ExplicitAgy => Ok(None),
@@ -331,6 +344,7 @@ impl Auth {
             "gemini" => {
                 let dir = root.join(AGY_DIR);
                 storage::ensure_dir_no_reparse(&dir)?;
+                staging::agy_settings(home, &dir)?;
                 if file != AGY_TOKEN {
                     storage::atomic_private_local(
                         &dir.join("antigravity-oauth-token-unified-session"),
@@ -343,6 +357,8 @@ impl Auth {
             _ => return Err(storage::invalid("unknown provider")),
         };
         storage::atomic_private_local(&target, &bytes)?;
+        crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
+        guard.stage_skills(home)?;
         Ok(guard)
     }
 }

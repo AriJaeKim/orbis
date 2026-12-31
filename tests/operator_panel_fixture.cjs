@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const asset = name => fs.readFileSync("web/assets/" + name, "utf8");
 
 async function openPanel(t, id, script, respond) {
@@ -31,7 +31,7 @@ async function openPanel(t, id, script, respond) {
   root.getClientRects = () => [true];
   win.routes = await import("data:text/javascript;base64," + Buffer.from(asset("generated/v1-routes.js")).toString("base64"));
   for (const name of ["operator_panel.js", script]) {
-    assert.ok(html.includes('src="assets/' + name + '"'));
+    assert.ok(html.includes('src="/assets/' + name + '"'));
     win.eval(asset(name).replace('import("./generated/v1-routes.js")', "Promise.resolve(window.routes)"));
   }
   assert.equal(calls.length, 0);

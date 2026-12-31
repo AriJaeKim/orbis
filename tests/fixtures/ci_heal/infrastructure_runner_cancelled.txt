@@ -1,0 +1,4 @@
+2026-12-25T10:12:01.412Z ##[group]Run cargo test --manifest-path rust/Cargo.toml
+2026-12-25T10:12:01.415Z   Compiling fw-core v0.7.0 (/workspace/orbis/rust/crates/fw-core)
+2026-12-25T10:19:44.001Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-12-25T10:19:44.008Z ##[error]The operation was canceled.

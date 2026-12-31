@@ -6,7 +6,7 @@
  * WCAG 2.1 contrast-ratio validator and contrast guard.
  */
 
-export const INTERFACE_STYLES = ["glass", "solid"] as const;
+export const INTERFACE_STYLES = ["glass", "solid", "instrument", "material", "gallery"] as const;
 export type InterfaceStyle = (typeof INTERFACE_STYLES)[number];
 export const DEFAULT_INTERFACE_STYLE: InterfaceStyle = "glass";
 
@@ -701,14 +701,13 @@ export function resolveGlassCssVariables(
   };
 }
 
-/**
- * Standard HTML data attributes that bind `glassTokens.css` selectors.
- */
+/** Canonical theme and v0.8 compatibility mirror. */
 export function createGlassThemeAttributes(
   mode: GlassThemeMode = DEFAULT_GLASS_THEME_MODE,
   style: InterfaceStyle = DEFAULT_INTERFACE_STYLE,
 ): Record<string, string> {
   return {
+    "data-design-theme": style,
     "data-interface-style": style,
     "data-theme-mode": mode,
   };

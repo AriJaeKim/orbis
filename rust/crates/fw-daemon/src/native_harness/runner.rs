@@ -148,28 +148,40 @@ impl NativeHarnessRunner {
             .iter()
             .take_while(|m| m.role == ChatRole::System)
             .count();
-        // Bound metadata independently of the byte budget (many tiny messages).
-        if count + request.tools.len() > 1024 {
-            return None;
-        }
-        let messages = payload["messages"].as_array()?;
-        let system_messages = messages.get(..count)?;
-        let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
-        let tools: Vec<_> = request.tools.iter().map(fingerprint).collect();
-        let mut hash = Sha256::new();
-        hash.update(b"v1");
-        hash.update(window.as_bytes());
-        hash.update((count as u64).to_be_bytes());
-        for h in system.iter().chain(&tools) {
-            hash.update(h);
-        }
-        let digest = format!("v1:{:x}", hash.finalize());
-        let mut frame = json!({"window":window, "digest":digest});
-        let previous = self.prefixes.lock().ok()?.get(&window).cloned();
-        if let Some(old) = previous.filter(|s| s.digest == receipt) {
-            frame["base"] = json!(receipt);
-            frame["system"] = positional_patch(&old.system, &system, system_messages);
-            frame["tools"] = positional_patch(&old.tools, &tools, &request.tools);
+        let (digest, system, tools, frame, is_delta) = {
+            let payload_tools: &[Value] = payload
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice);
+            // Bound metadata independently of the byte budget (many tiny messages).
+            if count + payload_tools.len() > 1024 {
+                return None;
+            }
+            let messages = payload["messages"].as_array()?;
+            let system_messages = messages.get(..count)?;
+            let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
+            let tools: Vec<_> = payload_tools.iter().map(fingerprint).collect();
+            let mut hash = Sha256::new();
+            hash.update(b"v1");
+            hash.update(window.as_bytes());
+            hash.update((count as u64).to_be_bytes());
+            for h in system.iter().chain(&tools) {
+                hash.update(h);
+            }
+            let digest = format!("v1:{:x}", hash.finalize());
+            let mut frame = json!({"window":window, "digest":digest});
+            let previous = self.prefixes.lock().ok()?.get(&window).cloned();
+            let is_delta = if let Some(old) = previous.filter(|s| s.digest == receipt) {
+                frame["base"] = json!(receipt);
+                frame["system"] = positional_patch(&old.system, &system, system_messages);
+                frame["tools"] = positional_patch(&old.tools, &tools, payload_tools);
+                true
+            } else {
+                false
+            };
+            (digest, system, tools, frame, is_delta)
+        };
+        if is_delta {
             payload["messages"].as_array_mut()?.drain(..count);
             payload.as_object_mut()?.remove("tools");
         }

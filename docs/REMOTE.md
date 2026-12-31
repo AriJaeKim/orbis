@@ -159,10 +159,7 @@ an active Remote Desktop one. Each time one starts, it alerts "Remote desktop se
 
 A small Android app with one **Remote into desktop** button. You build it on your PC and install it yourself.
 The mobile source is in the Fleet Watch source repository, not in the release zip.
-Build instructions are in `android/README.md` in the source checkout. The checkout also contains an
-offline SwiftUI dashboard sample described in `ios/README.md`. It renders fixed rows. A production iOS
-companion would require an app project, a reviewed data and access design, build and signing work,
-and device acceptance.
+Build instructions are in [android/README.md](../android/README.md).
 
 - It opens Windows App with your PC's `rdp://` link. The link is stored only on the phone. Fleet Watch never logs, backs
   up or sends it, each tap hands it to Windows App only, and the app has no internet permission.
@@ -176,6 +173,13 @@ and device acceptance.
   your PC there; that works even with no link saved.
 - Screenshots and the Recents preview of the app stay blank.
 - The phone won't show the PC's status (on, locked, ready) in the first version.
+
+### On iPhone
+
+The [iOS companion](../ios/FleetWatchApp/) displays the Orbis web dashboard in a SwiftUI web view.
+It has no **Remote into desktop** button. To control your PC, open Windows App directly.
+See the [iOS guide](../ios/README.md) for build and signing instructions.
+[FWDashboardSample.swift](../ios/FWDashboardSample.swift) is a separate offline sample with fixed rows.
 
 ## If you lose your phone
 

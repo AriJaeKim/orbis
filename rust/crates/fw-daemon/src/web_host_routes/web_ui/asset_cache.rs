@@ -29,6 +29,13 @@ impl Representation {
             self.tag.clone(),
         )
     }
+    pub(super) fn cache_control(
+        &self,
+        version: Option<&str>,
+        unversioned: &'static str,
+    ) -> &'static str {
+        super::asset_versions::cache_control(version, &self.digest, unversioned)
+    }
     fn bytes(&self) -> usize {
         self.encoded.as_ref().map_or(0, Vec::capacity)
     }

@@ -145,6 +145,10 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
     let make_records = |count: usize| -> PersistedSchedules {
         let items = (0..count)
             .map(|i| ScheduleRecord {
+                monitor: None,
+                retry: None,
+                free_runs: 0,
+                read_only: false, target_node: None,
                 auto_retire: false,
                 stall: None,
                 route: Default::default(),
@@ -177,6 +181,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
             .collect();
         PersistedSchedules {
             version: SCHEDULES_FILE_VERSION,
+            max_fence_epoch: 0,
             orphan_retries: BTreeMap::new(),
             items,
         }

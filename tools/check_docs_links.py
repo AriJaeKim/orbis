@@ -10,6 +10,7 @@ must resolve. Exit status 1 when any link is broken.
 import argparse
 import json
 import re
+import string
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -18,8 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 TOP_LEVEL = ("README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-INLINE_CODE = re.compile(r"(`+)(.+?)\1")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*(<[^>]*>|[^)\s]*)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)*")
+LIST_ITEM = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)")
+TABLE_DIVIDER = re.compile(r"\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*")
+BLOCK_RULE = re.compile(r"^[ \t]*(?:=+|-+|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})[ \t]*$")
+# Consume escaped backslashes and backticks before considering an opening run.
+INLINE_CODE = re.compile(r"\\[\\`]|(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
+INLINE_LINK = re.compile(r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*")
+LINK_END = re.compile(r"""(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""")
 REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
 HTML_ANCHOR = re.compile(r"""<a\s[^>]*?(?:id|name)\s*=\s*["']([^"']+)["']""", re.I)
 SKIP_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")  # http:, https:, mailto:, etc.
@@ -87,9 +95,89 @@ def strip_code(lines):
         yield no, line
 
 
+def code_spans(text, *, keep_text=False):
+    def replace(match):
+        if not match[1]:
+            return match[0]
+        return match[2] if keep_text else "\n" * match[0].count("\n")
+
+    return INLINE_CODE.sub(replace, text)
+
+
+def markdown_lines(text):
+    """Keep original headings and line numbers while masking code spans within a paragraph."""
+    block = []
+    previous, quote_depth = 0, 0
+    table = False
+
+    def scrub():
+        paragraph = "\n".join(line for _, line in block)
+        clean = code_spans(paragraph)
+        for (no, line), visible in zip(block, clean.split("\n")):
+            yield no, line, visible
+
+    for no, line in strip_code(text.splitlines()):
+        prefix = QUOTE_PREFIX.match(line)[0]
+        depth = prefix.count(">")
+        content = line[len(prefix):]
+        standalone = HEADING.match(content) or BLOCK_RULE.match(content)
+        boundary = (no != previous + 1 or not content.strip() or standalone
+                    or depth != quote_depth or LIST_ITEM.match(content))
+        if boundary:
+            table = False
+        elif block and "|" in content and TABLE_DIVIDER.fullmatch(content):
+            # A table row is its own inline context, even without outer pipes.
+            table = True
+        if block and (boundary or table):
+            yield from scrub()
+            block.clear()
+        previous, quote_depth = no, depth
+        if standalone or table:
+            yield no, line, code_spans(line)
+        elif content.strip():
+            block.append((no, line))
+    if block:
+        yield from scrub()
+
+
+def inline_links(line):
+    """Yield the opening match, end offset and complete destination of each link or image."""
+    pos = 0
+    while match := INLINE_LINK.search(line, pos):
+        pos = start = match.end()
+        if line.startswith("<", start):
+            end = line.find(">", start) + 1
+            if not end:
+                continue
+        else:
+            depth = 0
+            end = start
+            while end < len(line) and not line[end].isspace():
+                if escape := ESCAPE.match(line, end):
+                    end = escape.end()
+                    continue
+                if line[end] == "(":
+                    depth += 1
+                elif line[end] == ")":
+                    if not depth:
+                        break
+                    depth -= 1
+                end += 1
+            if depth:
+                continue
+        if closing := LINK_END.match(line, end):
+            pos = closing.end()
+            yield match, pos, line[start:end]
+
+
 def slugify(text):
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links/images -> text
-    text = INLINE_CODE.sub(r"\2", text)
+    parts = []
+    pos = 0
+    for match, end, _ in inline_links(text):
+        parts.extend((text[pos:match.start()], match[1]))
+        pos = end
+    text = "".join(parts) + text[pos:]
+    text = code_spans(text, keep_text=True)
     text = re.sub(r"<[^>]+>", "", text)
     text = text.replace("*", "").replace("~", "")
     text = text.strip().lower()
@@ -106,14 +194,14 @@ def anchors_of(path, cache):
         cache[path] = None
         return None
     seen, found = {}, set()
-    for _, line in strip_code(text.splitlines()):
+    for _, line, visible in markdown_lines(text):
         m = HEADING.match(line)
         if m:
             slug = slugify(m.group(2))
             n = seen.get(slug, 0)
             seen[slug] = n + 1
             found.add(slug if n == 0 else f"{slug}-{n}")
-        found.update(HTML_ANCHOR.findall(line))
+        found.update(HTML_ANCHOR.findall(visible))
     cache[path] = found
     return found
 
@@ -121,14 +209,15 @@ def anchors_of(path, cache):
 def extract_links(path):
     out = []
     text = path.read_text(encoding="utf-8")
-    for no, line in strip_code(text.splitlines()):
-        scrubbed = INLINE_CODE.sub("", line)
-        targets = [m.group(1) for m in INLINE_LINK.finditer(scrubbed)]
+    for no, _, scrubbed in markdown_lines(text):
+        targets = [target for _, _, target in inline_links(scrubbed)]
         ref = REF_DEF.match(scrubbed)
         if ref:
             targets.append(ref.group(1))
         for t in targets:
-            out.append((no, t.strip("<>")))
+            if t.startswith("<") and t.endswith(">"):
+                t = t[1:-1]
+            out.append((no, ESCAPE.sub(r"\1", t)))
     return out
 
 

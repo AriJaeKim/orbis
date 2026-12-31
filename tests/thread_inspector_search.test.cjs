@@ -2,7 +2,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function inspector() {
   const renders = [], requests = [], timers = new Map();
@@ -73,4 +73,35 @@ test("replacement invalidates the old request before debounce and empty input ca
   await last;
   assert.deepEqual(ui.renders, [["next","Local filter"],"tree"]);
   assert.equal(ui.timers.size, 0);
+});
+
+test("Agents Scheduled matches tagged titles, fallback names and schedule metadata", () => {
+  const start = html.indexOf("function isScheduledNode(");
+  const matches = vm.runInNewContext("(" + html.slice(start, html.indexOf("function renderSubNode(", start)) + ")");
+  for (const node of [{title: "[Sched] Review"}, {name: " [sched] Check"}, {schedule_id: "s"}, {title: "Daily review"}]) {
+    assert.equal(matches(node), true);
+  }
+  assert.equal(matches({title: "Discuss [Sched] filter"}), false);
+  assert.equal(matches({title: "Main orchestrator"}), false);
+});
+
+test("thread and message timestamps reuse the two local formats", () => {
+  let created = 0;
+  const start = html.indexOf("let threadClock, threadDay;");
+  const ctx = { Intl: { DateTimeFormat: class extends Intl.DateTimeFormat {
+    constructor(...args) { super(...args); created++; }
+  } } };
+  vm.runInNewContext(html.slice(start, html.indexOf("function isScheduledNode(", start)), ctx);
+  assert.equal(ctx.fmtTime("invalid"), "");
+  assert.equal(ctx.fmtThreadTime({}), "");
+  assert.equal(created, 0);
+  const today = new Date();
+  const clock = d => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  assert.equal(ctx.fmtThreadTime({ updated_at: today }), clock(today));
+  for (const d of [new Date(2001, 0, 1, 0, 5), new Date(2001, 6, 4, 15, 23)]) {
+    const day = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    assert.equal(ctx.fmtTime(d.toISOString()), clock(d));
+    assert.equal(ctx.fmtThreadTime({ created_at: d }), day + " \u00b7 " + clock(d));
+  }
+  assert.equal(created, 2);
 });

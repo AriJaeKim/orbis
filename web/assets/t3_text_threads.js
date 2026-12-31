@@ -226,6 +226,8 @@
 
     function decorateRow(row, nowMs, openTid) {
       const tid = row.getAttribute("data-chat-tid") || "";
+      if (row.classList.contains("is-active")) row.setAttribute("aria-current", "true");
+      else row.removeAttribute("aria-current");
       const updatedMs = parseTimestampMs(row.getAttribute("data-chat-updated"));
       const line = row.querySelector(".fw-chats-thread-row1");
       if (!line) return;
@@ -291,7 +293,12 @@
 
     function toggleLayoutEditor(anchor) {
       const existing = doc.getElementById("chatsLayoutEditor");
-      if (existing) { existing.remove(); return; }
+      function closeEditor(form) {
+        form.remove();
+        anchor.setAttribute("aria-expanded", "false");
+        anchor.focus();
+      }
+      if (existing) { closeEditor(existing); return; }
       const panel = doc.createElement("form");
       panel.id = "chatsLayoutEditor";
       panel.className = "fw-t3-layout-editor";
@@ -334,7 +341,13 @@
       cancelBtn.type = "button";
       cancelBtn.className = "mini-btn";
       cancelBtn.textContent = "Cancel";
-      cancelBtn.addEventListener("click", () => panel.remove());
+      cancelBtn.addEventListener("click", () => closeEditor(panel));
+      panel.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeEditor(panel);
+      });
       panel.addEventListener("submit", (event) => {
         event.preventDefault();
         setCustomLayout({
@@ -344,10 +357,15 @@
           showUnread: unreadOpt.cb.checked,
           showMeta: metaOpt.cb.checked,
         }, true);
-        panel.remove();
+        closeEditor(panel);
       });
       panel.append(nameInput, baseSelect, ageOpt.lbl, unreadOpt.lbl, metaOpt.lbl, saveBtn, cancelBtn);
-      if (anchor && anchor.parentNode) anchor.parentNode.appendChild(panel);
+      // Keep the editor out of the single-line header action group.
+      const header = anchor.closest(".fw-chats-sb-head");
+      if (header) header.after(panel);
+      else anchor.after(panel);
+      anchor.setAttribute("aria-expanded", "true");
+      nameInput.focus();
     }
 
     function mountToggle() {
@@ -359,6 +377,7 @@
       editBtn.id = "chatsLayoutEditBtn";
       editBtn.className = "mini-btn fw-t3-layout-edit";
       editBtn.textContent = "Layout";
+      editBtn.setAttribute("aria-expanded", "false");
       editBtn.setAttribute("data-action", "edit-thread-layout");
       editBtn.setAttribute("aria-label", "Edit custom thread layout");
       editBtn.addEventListener("click", () => toggleLayoutEditor(editBtn));

@@ -15,6 +15,11 @@ struct Evaluation {
     prompt: String,
     #[serde(default)]
     text_only: bool,
+    #[serde(default)]
+    stall_count: u32,
+    /// Counts the worker against this project's pool. See `slot_refill.project_pools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
     #[serde(flatten)]
@@ -35,13 +40,22 @@ enum Action {
 struct DispatchPlan {
     schema_version: u8,
     action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oss_reuse_check: Option<Value>,
     worker_role: &'static str,
     model_family: Option<ModelFamily>,
     model_id: Option<String>,
+    /// Configured model overrides, including resolved legacy IDs. These are
+    /// preferences only. The provider burn plan still controls admissions.
+    model_burn_modes: Value,
     isolation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
     review_panel: Vec<ModelFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::workload_balancer::BalanceDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_budget: Option<fw_core::elastic_pools::ProjectBudget>,
     reason_codes: Vec<String>,
     policy_revision: i64,
     #[serde(flatten)]
@@ -100,18 +114,48 @@ impl DispatchPlan {
             };
         Self {
             schema_version: SCHEMA_VERSION,
+            model_burn_modes: Value::Null,
             action,
             worker_role,
+            oss_reuse_check: None,
             loopback_endpoint: None,
             model_family: decision.provider.map(family),
             model_id: decision.model.clone(),
             isolation: if writes { "worktree" } else { "none" },
             review_panel,
+            placement: None,
+            project_budget: None,
             reason_codes,
             policy_revision: policy.revision,
             decision,
         }
     }
+}
+
+pub(super) fn explicit_loopback(
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    provider: &str,
+    requested: Option<&str>,
+    scheduled: Option<crate::web_host_routes::HarnessPromptExecutor>,
+) -> Result<(crate::web_host_routes::HarnessPromptExecutor, String), Response> {
+    let (kind, unavailable) = match provider {
+        "qwen4" => (Some(ProviderKind::Qwen4), "qwen4_unavailable"),
+        "bonsai" => (Some(ProviderKind::Bonsai), "bonsai_unavailable"),
+        _ => (None, "colab_unavailable"),
+    };
+    let requested = requested.filter(|id| !id.eq_ignore_ascii_case("auto"));
+    let allowed = |model: &str| kind.is_none_or(|kind| {
+        crate::dispatch_eval::catalog_allows(snap.providers, kind, model, None)
+    });
+    if scheduled.is_some() && requested.is_none() {
+        return Err(error(400, "invalid_request"));
+    }
+    // Bind the checked endpoint so execution cannot select a different default.
+    let (exec, model) = scheduled.as_ref().or(svc.loopback_executor.as_deref())
+        .and_then(|exec| exec.delegate_endpoint(provider, requested, allowed))
+        .ok_or_else(|| error(503, unavailable))?;
+    Ok((exec, model))
 }
 
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
@@ -137,13 +181,29 @@ pub(super) fn preferred_loopback(
     {
         return None;
     }
-    svc.loopback_executor
-        .as_ref()?
-        .preferred_text_delegate(policy, |name| {
+    let pin = rule.pinned_provider(snap.providers);
+    let executor = svc.loopback_executor.as_ref()?;
+    let offload = rule.offload_target().and_then(|id| executor.text_offload_target(id));
+    executor
+        .preferred_text_delegate(policy, |name, model| {
+            if let Some(target) = offload
+                && (orchestrator || policy.is_high_risk
+                    || !(target.eq_ignore_ascii_case(name) || target.eq_ignore_ascii_case(model))
+                    || crate::model_catalog_routes::is_denied_model(model)
+                    || !policy.is_candidate_capable(name, model))
+            {
+                return false;
+            }
+            if rule.is_pinned()
+                && (pin.is_none_or(|p| p.as_str() != name) || !rule.model.eq_ignore_ascii_case(model))
+            {
+                return false;
+            }
             if matches!(name, "qwen4" | "bonsai") {
                 let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
                 if crate::dispatch_eval::provider_is_disabled(snap.providers, local)
+                    || !crate::dispatch_eval::catalog_allows(snap.providers, local, model, None)
                     || ram.is_none_or(|pct| pct >= ceiling)
                     || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
                         && crate::dispatch_eval::check_local_online(
@@ -189,10 +249,11 @@ pub(super) fn respond_dispatch_evaluate(
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
     store: Option<&AutoPolicyStore>,
-    toggles: Option<&ToggleStore>,
-    sessions: Option<&SessionService>,
-    live: Option<&crate::live_routes::LiveServices>,
+    services: &crate::slot_refill_publisher::live::pools::Services<'_>,
 ) -> Response {
+    let &crate::slot_refill_publisher::live::pools::Services {
+        toggles, sessions, live, balancer, telemetry, ..
+    } = services;
     if head.method != "POST" {
         return error_with_allow(
             405,
@@ -202,7 +263,7 @@ pub(super) fn respond_dispatch_evaluate(
     }
     let reserve = |provider: &str| {
         let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
-        delegate_guards::reserve(toggles, svc, live, snap.status, provider, false, now)
+        delegate_guards::reserve(toggles, svc, live, telemetry, snap.status, provider, false, now)
     };
     let evaluate = |input: Evaluation| -> Result<DispatchPlan, Response> {
         let mut task = input.task;
@@ -223,17 +284,24 @@ pub(super) fn respond_dispatch_evaluate(
         ) {
             return Err(error(400, "invalid_text_only"));
         }
+        if input.project_id.as_deref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > fw_core::elastic_pools::MAX_PROJECT_ID_BYTES
+                || id.chars().any(char::is_control)
+        }) {
+            return Err(error(400, "invalid_project_id"));
+        }
         let admitted = match store.map(AutoPolicyStore::load).transpose() {
             Ok(policy) => policy.unwrap_or_default(),
             Err(_) => return Err(error(503, "auto_policy_unavailable")),
         };
-        let classified = admitted.classify_for_auto(store, &input.prompt, task.paths());
+        let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
+        let classified = admitted.classify_for_dispatch(store, &input.prompt, &risk_text, task.paths());
         let classification = classified.response.clone();
         let mut policy = AutoRoutePolicy::from_classification(&admitted, classified, None);
         if let Some(store) = store {
             match store
                 .frozen_security_flags()
-                .requires_confirmation(&input.prompt, task.paths())
+                .requires_confirmation(&risk_text, task.paths())
             {
                 Ok(confirm) => policy.requires_action_confirmation |= confirm,
                 Err((status, code)) => return Err(error(status, code)),
@@ -252,15 +320,19 @@ pub(super) fn respond_dispatch_evaluate(
         let ml = task.has_ml_context();
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
-        let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
-                (state.auto_routing_rules, state.prefer_local_colab_mesh_delegates)
-            }
-            Ok(None) => (crate::auto_task_routing::default_rules(), false),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
-        };
-        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
+        let mut status = snap.status.clone();
+        let settings = toggles.map(ToggleStore::load).transpose()
+            .map_err(|_| error(503, "auto_routing_unavailable"))?.unwrap_or_default();
+        if toggles.is_some() {
+            crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, &Value::Null, &settings);
+        }
+        let snap = &Snapshot { status: &status, providers: snap.providers };
+        let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
+        policy.claude_ml_context_isolation = settings.safety_guardrails.claude_ml_context_isolation;
+        let guard = delegate_guards::host_guard(&settings, live, telemetry);
+        let rules = &settings.auto_routing_rules;
+        let prefer = settings.prefer_local_colab_mesh_delegates;
+        let rule = crate::auto_task_routing::resolve_task(rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
             host_memory,
@@ -273,11 +345,17 @@ pub(super) fn respond_dispatch_evaluate(
             },
             false,
         );
+        crate::slot_refill_publisher::live::step_down::apply(
+            &mut decision, &settings, snap, &rule, &policy, now,
+        );
         let admission = store
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
             .and_then(|_| sessions.ok_or_else(|| error(503, "sessions_unavailable")))
             .and_then(|svc| {
-                delegate_guards::admit(&admitted, &classification, svc, live, now)
+                // A guarded computer starts nothing, so its own RAM limit does not stop a peer.
+                delegate_guards::admit_placement(
+                    &admitted, &classification, svc, live, now, false, guard.is_some(),
+                )
                     .map(|(_, ram)| (svc, ram))
             });
         let mut endpoint = None;
@@ -309,12 +387,18 @@ pub(super) fn respond_dispatch_evaluate(
             }
         }
         let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
+        plan.model_burn_modes = snap.status["model_burn_modes"].clone();
+        plan.oss_reuse_check = reuse;
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
             plan.hold_for(&denial);
         }
-        if input.text_only && endpoint.is_none() {
-            if matches!(plan.action, Action::Delegate) {
+        let replan = input.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT;
+        if replan || (input.text_only && endpoint.is_none()) {
+            if replan {
+                plan.hold("replan_required");
+                plan.loopback_endpoint = None;
+            } else if matches!(plan.action, Action::Delegate) {
                 plan.hold("invalid_text_only");
             }
             plan.decision.shadow = None;
@@ -325,6 +409,37 @@ pub(super) fn respond_dispatch_evaluate(
             plan.model_id = None;
             plan.decision.fallback = None;
             plan.decision.eligible_fallbacks.clear();
+        }
+        let project = input.project_id.as_deref().and_then(|id| services.check_dispatch(snap, id));
+        if let Some(project) = &project {
+            plan.project_budget = project.budget.clone();
+            if matches!(plan.action, Action::Delegate) && let Some(reason) = project.hold {
+                plan.hold(reason);
+            }
+        }
+        let project_local = project.as_ref().is_none_or(|p| p.runs_locally());
+        let local_allowed = project_local && guard.is_none();
+        if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
+            && endpoint.is_none() && plan.isolation == "none"
+            && !input.task_packet.as_ref().is_some_and(|p| p.requires_worktree())
+            && admitted.auto_delegate_mode == AutoDelegateMode::FullFleet
+            && let Some(b) = balancer.filter(|b| b.linked())
+            && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
+        {
+            use crate::workload_balancer::{linked, PlacementScope};
+            let provider = peers::provider_key(provider.as_str());
+            let requirements = delegate_requirements(&[], provider)?;
+            let scope = if local_allowed { PlacementScope::Fleet } else { PlacementScope::Peers };
+            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, scope,
+                &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
+                    && project.as_ref().is_none_or(|p| p.allows_peer(name))
+                    && report.supports(provider, model))?.decision);
+        }
+        // Without a peer placement the caller would start the worker on this computer.
+        if !local_allowed && matches!(plan.action, Action::Delegate)
+            && !matches!(plan.placement, Some(crate::workload_balancer::BalanceDecision::Selected { .. }))
+        {
+            plan.hold(guard.filter(|_| project_local).unwrap_or("project_host_unavailable"));
         }
         Ok(plan)
     };
@@ -347,6 +462,13 @@ pub(super) fn respond_dispatch_evaluate(
                 }
             }
             let mut response = json!(plan);
+            let plan_for_provider = plan.loopback_endpoint
+                .or_else(|| plan.decision.provider.map(|kind| kind.as_str()))
+                .filter(|_| matches!(plan.action, Action::Delegate))
+                .and_then(|name| snap.status["burn_plan"].get(name));
+            response["burn_plan"] = plan_for_provider.cloned().unwrap_or_else(||
+                json!(fw_core::pacing::burn_plan::BurnPlan::hold("dispatch_unavailable")));
+
             if let Some(endpoint) = plan.loopback_endpoint {
                 // Colab shares a Qwen family but has its own launch id and budget.
                 response["provider"] = json!(endpoint);
@@ -361,7 +483,44 @@ pub(super) fn respond_dispatch_evaluate(
 
 #[cfg(test)]
 #[test]
-fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+fn offload_text_delegate_obeys_target_and_provider_gates() {
+    let root = crate::storage::tests::temp_root("dispatch-offload");
+    let store = crate::threads::ThreadStore::open(&root).unwrap();
+    let mut svc = SessionService::new(store, std::sync::Arc::new(crate::runner::StubAgentRunner::new()));
+    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
+    let policy = AutoRoutePolicy {
+        task: Some(DispatchEvalRequest::inferred("", &[])),
+        ..Default::default()
+    };
+    let select = |target: &str, providers: &Value| {
+        let row = serde_json::from_value(json!({
+            "name":"Docs","id":"docs","enabled":true,"priority":10,
+            "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
+            "offload":target
+        })).unwrap();
+        let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
+        preferred_loopback(
+            &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
+            Some(40.), Utc::now(), false, |_| true,
+        ).map(|(name, _, _)| name)
+    };
+    let bonsai = crate::native_harness::DEFAULT_BONSAI_MODEL;
+    assert_eq!(select(bonsai, &json!({})), Some("bonsai"));
+    assert_eq!(select(bonsai, &json!({"bonsai":{"enabled":false}})), None);
+    assert_eq!(select("bonsai", &json!({})), Some("bonsai"));
+    assert_eq!(select("bonsai", &json!({"bonsai":{"enabled":false}})), None);
+    for alias in ["local", "Colibri", "qwen4_local"] {
+        assert_eq!(select(alias, &json!({})), Some("qwen4"));
+        assert_eq!(select(alias, &json!({"qwen4":{"enabled":false}})), None);
+    }
+    for alias in ["qwen4_colab", "colab_t4"] {
+        assert_eq!(select(alias, &json!({})), Some("colab"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
     use crate::storage::tests::temp_root;
     use chrono::TimeZone;
     let dir = temp_root("dispatch-ml");
@@ -382,8 +541,32 @@ fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
         );
         let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
         assert_eq!(resp.status, 200);
-        let value: Value = serde_json::from_slice(&resp.body).unwrap();
-        value["considered_providers"]
+        serde_json::from_slice::<Value>(&resp.body).unwrap()
+    };
+    let result = evaluate(r#""stall_count":0"#);
+    let plan = serde_json::from_value::<fw_core::pacing::burn_plan::BurnPlan>(
+        result["burn_plan"].clone(),
+    ).unwrap();
+    assert_eq!(json!(plan), result["burn_plan"]);
+    assert_eq!(plan.new_admissions, 0);
+    let patch = serde_json::from_value(json!({"burn_mode_models":{"claude-opus-5-5":true}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    let report = evaluate(r#""stall_count":0"#);
+    assert_eq!(report["model_burn_modes"]["claude-opus-5-6"], true);
+    let codex_reason = || {
+        evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
+            .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
+    };
+    assert_ne!(codex_reason(), "provider_pacing_hold");
+    let patch = serde_json::from_value(json!({"provider_pacing":{"openai":{"mode":"hold"}}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    assert_eq!(codex_reason(), "provider_pacing_hold");
+    let stalled = evaluate(r#""stall_count":2"#);
+    assert_eq!(stalled["reason"], "replan_required");
+    assert_eq!(stalled["allowed"], false);
+    assert_ne!(evaluate(r#""stall_count":1"#)["reason"], "replan_required");
+    let evaluate = |extra: &str| {
+        evaluate(extra)["considered_providers"]
             .as_array()
             .unwrap()
             .iter()
@@ -396,7 +579,7 @@ fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
         r#""prompt_context":"LLM""#,
         r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
     ] {
-        assert_eq!(evaluate(extra), "claude_ml_context_excluded");
+        assert_eq!(evaluate(extra), "eligible");
     }
     store
         .apply_patch(
@@ -407,6 +590,6 @@ fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // The optional Claude guard cannot disable the worker model allowlist.
-    assert_eq!(evaluate(r#""touches_ml":true"#), "tier_mismatch");
+    // Current Claude models are also eligible without the ML allowlist.
+    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

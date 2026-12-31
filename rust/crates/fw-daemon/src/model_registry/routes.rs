@@ -1,6 +1,6 @@
 use super::*;
-use crate::http::{Head, Response, error, json_response};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, error, json_response};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,9 +125,9 @@ fn handle(head: &Head, registry: &ModelRegistry, now: DateTime<Utc>) -> Result<V
                 if doc.index(&m.model_id, Some(&m.provider_id)).is_ok() {
                     return Err(Error::Conflict);
                 }
-                let v = m.view();
                 doc.models.push(m);
-                Ok(v)
+                doc.mark_sundowned();
+                Ok(doc.models[doc.models.len() - 1].view())
             })
         }
         "PUT" | "DELETE" => {

@@ -3,7 +3,7 @@
 .orbit-panel {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--fw-space-4);
 }
 
 .orbit-header {
@@ -42,7 +42,7 @@
   background: var(--panel-2, #182032);
   border: 1px solid var(--line, #243049);
   border-radius: 8px;
-  padding: 6px 10px;
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
   font-size: 12.5px;
   color: var(--text, #e6ebf5);
   cursor: pointer;
@@ -62,7 +62,7 @@
 .orbit-btn.active {
   background: var(--panel, #121826);
   border-color: var(--accent, #38d39f);
-  color: var(--accent, #38d39f);
+  color: var(--text, #e6ebf5);
   font-weight: 600;
 }
 
@@ -133,7 +133,7 @@
 .orbit-route-idle {
   stroke: var(--muted, #8b97ad);
   stroke-width: 1.25;
-  opacity: 0.28;
+  opacity: 0.9;
 }
 
 .orbit-route-blocked {
@@ -209,7 +209,7 @@
 }
 
 .orbit-label-bg {
-  fill: rgba(11, 15, 23, 0.86);
+  fill: var(--panel, #121826);
   stroke: var(--line, #243049);
   stroke-width: 0.8;
 }
@@ -232,7 +232,7 @@
   background: var(--panel, #121826);
   border: 1px solid var(--line, #243049);
   border-radius: var(--radius, 12px);
-  padding: 14px 16px;
+  padding: var(--fw-space-3) var(--fw-space-4);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -349,7 +349,7 @@
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--fw-space-4);
   color: var(--text, #e6ebf5);
 }
 

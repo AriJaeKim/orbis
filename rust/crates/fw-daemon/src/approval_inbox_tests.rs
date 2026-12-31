@@ -21,7 +21,7 @@ fn new_approval(risk: ApprovalRisk, title: &str) -> NewApproval {
 fn decide_body(decision: &str, revision: &str, attempt: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "decision": decision, "revision": revision, "attemptId": attempt,
-        "actor": "ariel", "note": "looks good",
+        "actor": "owner-example", "note": "looks good",
     }))
     .unwrap()
 }
@@ -79,7 +79,7 @@ fn approve_confirms_and_removes_from_pending() {
     assert_eq!(body["revision"], rec.revision.as_str());
     assert!(s.list_pending().unwrap().is_empty());
     let stored = s.get(&rec.id).unwrap().decided.unwrap();
-    assert_eq!(stored.actor, "ariel");
+    assert_eq!(stored.actor, "owner-example");
     assert_eq!(stored.note.as_deref(), Some("looks good"));
     assert_eq!(stored.decided_at_ms, NOW_MS + 1);
 }
@@ -102,6 +102,8 @@ fn deny_alias_and_expire_are_recorded() {
         attempt_id: "sweeper:1".into(),
         actor: "daemon".into(),
         note: None,
+        action_sha256: None,
+        response: None,
     };
     let expired = s.decide_approval(&b.id, &input, NOW_MS).unwrap();
     assert_eq!(expired.decided.unwrap().decision, ApprovalDecision::Expire);
@@ -168,8 +170,10 @@ fn persistence_survives_reload_from_a_new_store() {
         decision: ApprovalDecision::Reject,
         revision: a.revision.clone(),
         attempt_id: "a:1".into(),
-        actor: "ariel".into(),
+        actor: "owner-example".into(),
         note: None,
+        action_sha256: None,
+        response: None,
     };
     first.decide_approval(&a.id, &input, NOW_MS).unwrap();
     assert_eq!(first.path(), dir.join(APPROVAL_INBOX_FILE_NAME));
@@ -287,8 +291,9 @@ fn capacity_rows(s: &ApprovalInboxStore, count: usize, pending: usize) -> Vec<Ap
                 row.decided = Some(DecisionRecord {
                     decision: ApprovalDecision::Approve,
                     attempt_id: format!("attempt-{i}"),
-                    actor: "ariel".into(),
+                    actor: "owner-example".into(),
                     note: Some("looks good".into()),
+                    response: None,
                     decided_at_ms: if i == pending { NOW_MS + 3 } else { NOW_MS + 2 },
                 });
             }
@@ -326,7 +331,7 @@ fn full_inbox_compacts_for_multibyte_decision_and_replays_after_restart() {
     let before = s.load().unwrap();
     let body = serde_json::to_vec(&json!({
         "decision": "approve", "revision": before[0].revision, "attemptId": "lost",
-        "actor": "ariel", "note": "\u{1f680}".repeat(MAX_APPROVAL_NOTE_LEN)
+        "actor": "owner-example", "note": "\u{1f680}".repeat(MAX_APPROVAL_NOTE_LEN)
     }))
     .unwrap();
     assert_eq!(decide(&s, "apr-0", &body).status, HTTP_OK);
@@ -397,4 +402,20 @@ fn no_eligible_receipts_returns_capacity_without_overwriting_pending() {
     assert_eq!(response.status, HTTP_TOO_MANY_REQUESTS);
     assert_eq!(body_json(&response)["error"]["code"], "approval_queue_full");
     assert_eq!(std::fs::read(s.path()).unwrap(), original);
+}
+
+#[test]
+fn concurrent_peer_decision_and_enqueue_survive_reload() {
+    let a = store("approval-peer");
+    let b = a.clone();
+    let rec = a.enqueue_approval(new_approval(ApprovalRisk::High, "First"), NOW_MS).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let body = decide_body("approve", &rec.revision, "a:1");
+            assert_eq!(decide(&a, &rec.id, &body).status, HTTP_OK);
+        });
+        b.enqueue_approval(new_approval(ApprovalRisk::High, "Second"), NOW_MS).unwrap();
+    });
+    assert!(a.get(&rec.id).unwrap().decided.is_some());
+    assert_eq!(b.list_pending().unwrap()[0].title, "Second");
 }

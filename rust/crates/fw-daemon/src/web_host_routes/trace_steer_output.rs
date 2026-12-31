@@ -88,6 +88,7 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
             rag: None,
             rag_trace: None,
             attempts: Vec::new(),
+            accounting: None,
         },
     };
     let mut payload = json!({
@@ -99,6 +100,18 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         "events": snap.events,
         "next_index": snap.next_index,
     });
+    if let Some(mut turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+        // The journal gets the marks when the turn ends. Until then they are live here.
+        if durable_turn::open_status(&turn["status"])
+            && let Some(marks) = config.and_then(|cfg| cfg.prompt_trace_store.marks(parsed.id))
+        {
+            marks.write(&mut turn);
+        }
+        payload["found"] = json!(true);
+        payload["done"] = json!(!durable_turn::open_status(&turn["status"]));
+        payload["status"] = turn["status"].clone();
+        payload["turn"] = turn;
+    }
     if !snap.attempts.is_empty()
         && let Some(obj) = payload.as_object_mut()
         && let Ok(attempts_val) = serde_json::to_value(&snap.attempts)
@@ -130,6 +143,10 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
             );
         }
     }
+    if let Some(accounting) = snap.accounting {
+        payload["cache_divergence"] = json!(accounting.cache_divergence);
+        payload["usage_anchor"] = json!(accounting.usage_anchor);
+    }
     json_response(200, &payload)
 }
 
@@ -148,8 +165,12 @@ pub(super) struct PromptSteerRequest {
     pub(super) prompt: Option<String>,
     #[serde(default)]
     pub(super) text: Option<String>,
+    #[serde(default, deserialize_with = "crate::http::client_request_id")]
+    pub(super) client_request_id: Option<String>,
     #[serde(rename = "requestId")]
     pub(super) request_id: Option<String>,
+    #[serde(default, rename = "expectedRequestId", deserialize_with = "crate::http::client_request_id")]
+    pub(super) expected_request_id: Option<String>,
     pub(super) ack_ids: Option<Vec<String>>,
     #[serde(default, rename = "whenIdle")]
     pub(super) when_idle: IdleDispatchMode,
@@ -237,10 +258,14 @@ pub fn respond_prompt_steer(
                 Err(code) => return error(400, code),
             };
             let drain = drain && method == "GET";
-            let steers = if drain {
-                cfg.prompt_steer_queue.claim(target_id)
+            let result = if drain {
+                cfg.prompt_steer_queue.try_claim(target_id)
             } else {
-                cfg.prompt_steer_queue.list(target_id)
+                cfg.prompt_steer_queue.try_list(target_id)
+            };
+            let steers = match result {
+                Ok(items) => items,
+                Err((status, code)) => return error(status, code),
             };
             json_response(
                 200,
@@ -273,6 +298,8 @@ pub fn respond_prompt_steer(
                 Ok(v) => v,
                 Err(_) => return error(400, "invalid_json"),
             };
+            let hash = parsed_value.get("client_request_id").or_else(|| parsed_value.get("requestId"))
+                .map(|_| durable_turn::payload_sha256(&parsed_value));
             let req: PromptSteerRequest = match serde_json::from_value(parsed_value) {
                 Ok(v) => v,
                 Err(_) => return error(400, "invalid_request"),
@@ -289,6 +316,10 @@ pub fn respond_prompt_steer(
                 Ok(id) => id,
                 Err((status, code)) => return error(status, code),
             };
+            if req.client_request_id.is_some() && (req.request_id.is_some() || req.ack_ids.is_some()) {
+                return error(400, "invalid_request");
+            }
+            let request_id = req.client_request_id.as_deref().or(req.request_id.as_deref());
             if let Some(ids) = req.ack_ids {
                 if !is_valid_thread_output_id(target_id)
                     || ids.is_empty()
@@ -300,11 +331,15 @@ pub fn respond_prompt_steer(
                     || req.prompt.is_some()
                     || req.text.is_some()
                     || req.request_id.is_some()
+                    || req.expected_request_id.is_some()
                     || req.when_idle != IdleDispatchMode::Queue
                 {
                     return error(400, "invalid_steer_ack");
                 }
-                let acknowledged = cfg.prompt_steer_queue.acknowledge(target_id, &ids);
+                let acknowledged = match cfg.prompt_steer_queue.try_acknowledge(target_id, &ids) {
+                    Ok(count) => count,
+                    Err((status, code)) => return error(status, code),
+                };
                 return json_response(
                     200,
                     &json!({
@@ -326,6 +361,9 @@ pub fn respond_prompt_steer(
                 Err((status, code)) => return error(status, code),
             };
             let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
+            if req.expected_request_id.is_some() && (!reject_when_idle || request_id.is_none()) {
+                return error(400, "invalid_request");
+            }
             if reject_when_idle
                 && req
                     .thread_id
@@ -334,12 +372,55 @@ pub fn respond_prompt_steer(
             {
                 return error(400, "thread_id_required_for_when_idle");
             }
+            // A finished prompt never reads its queue again. Refuse rather than strand
+            // the steer, and point the caller at the thread whose next turn would.
+            if req.thread_id.is_none()
+                && let Some(row) = cfg.journal.as_ref().and_then(|j| j.lookup(target_id))
+                && !durable_turn::open_status(&row["status"])
+            {
+                return json_response(
+                    409,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION, "ok": false,
+                        "error": {"code": "run_finished"},
+                        "id": target_id, "status": row["status"], "thread_id": row["thread_id"],
+                    }),
+                );
+            }
+            let claim = if let Some((key, hash)) = request_id.zip(hash) {
+                if validate_id(key).is_err() {
+                    return error(400, "invalid_request_id");
+                }
+                let Ok(dir) = cfg.prompt_state_dir() else {
+                    return error(503, "idempotency_receipts_unavailable");
+                };
+                let scope = format!("prompt/steer/{target_id}");
+                match dir.or_else(|| cfg.core_dir.clone()) {
+                    Some(dir) => match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &hash) {
+                        Ok(claim) => Some(claim),
+                        Err(mut response) => {
+                            // Mobile expects a projected steer object and its original requestId.
+                            if response.status == 200
+                                && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
+                            {
+                                crate::idempotency_receipts::project_steer(&mut data, key, target_id);
+                                response.replace_json(&data);
+                            }
+                            return response;
+                        }
+                    },
+                    None if req.client_request_id.is_none() => None, // Legacy in-memory queue.
+                    None => return error(503, "idempotency_receipts_unavailable"),
+                }
+            } else {
+                None
+            };
             let enqueue = |target_active| {
                 cfg.prompt_steer_queue.enqueue_submission(
                     target_id,
                     raw_message,
                     now,
-                    req.request_id.as_deref(),
+                    request_id,
                     req.when_idle,
                     target_active,
                 )
@@ -351,27 +432,33 @@ pub fn respond_prompt_steer(
                     .active_thread_prompts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let running = active
-                    .get(target_id)
-                    .is_some_and(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
-                enqueue(running)
+                let running = active.get(target_id)
+                    .filter(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
+                let mismatch = running.is_some_and(|state| req.expected_request_id.as_deref()
+                    .is_some_and(|expected| state.client_request_id.as_deref() != Some(expected)));
+                // Keep deduplication ahead of rejection. Otherwise a repeated
+                // request after a turn changed could start a second prompt.
+                match enqueue(running.is_some() && !mismatch) {
+                    Err((409, "thread_idle")) if mismatch => Err((409, "steer_turn_mismatch")),
+                    other => other,
+                }
             } else {
                 enqueue(false)
             };
             let (item, queued_count) = match submit {
                 Ok(res) => res,
-                Err((status, code)) => return error(status, code),
+                Err((status, code)) => {
+                    if let Some(claim) = claim && let Err(response) = claim.release() {
+                        return response;
+                    }
+                    return error(status, code);
+                }
             };
             // `after: usize::MAX` checks the trace's state without cloning its events.
             let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
             let target_active = reject_when_idle
                 || cfg.is_thread_prompt_active(target_id)
                 || (trace.found && !trace.done);
-            let delivery = if target_active {
-                STEER_DELIVERY_ACTIVE_TURN
-            } else {
-                STEER_DELIVERY_NEXT_TURN
-            };
             if trace.found {
                 cfg.prompt_trace_store.push_event(
                     target_id,
@@ -384,23 +471,17 @@ pub fn respond_prompt_steer(
                     ),
                 );
             }
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "schema_version": SCHEMA_VERSION,
-                    "steer": item,
-                    "queued_count": queued_count,
-                    "target_active": target_active,
-                    "delivery": delivery,
-                }),
-            )
+            let response = prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active);
+            if let Some(claim) = claim && claim.finish_prompt(&response, None).is_err() {
+                eprintln!("queued steer receipt persistence failed");
+            }
+            response
         }
         _ => error(405, "method_not_allowed"),
     }
 }
 
-pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'static str> {
+pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<String, &'static str> {
     let query = query.unwrap_or_default();
     if query.is_empty() {
         return Err("missing_thread_id");
@@ -420,7 +501,8 @@ pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'s
     let Some(id) = thread_id else {
         return Err("missing_thread_id");
     };
-    if !is_valid_thread_output_id(id) {
+    let id = crate::http::decode_query_component(id)?;
+    if !is_valid_thread_output_id(&id) {
         return Err("invalid_thread_id");
     }
     Ok(id)
@@ -453,7 +535,7 @@ pub(super) fn redact_and_bound_messages(
     kept
 }
 
-/// Handle `GET /v1/thread-output?id=<thread_id>` and legacy `/api/thread-output` (or `HEAD`).
+/// Handle `GET /v1/thread-output?id=<thread_id>` (or `HEAD`).
 pub fn respond_thread_output(
     query: Option<&str>,
     config: Option<&WebHostConfig>,
@@ -463,6 +545,7 @@ pub fn respond_thread_output(
         Ok(id) => id,
         Err(code) => return error(400, code),
     };
+    let thread_id = thread_id.as_str();
     let messages = if let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) {
         match reader.read_thread_output(
             thread_id,
@@ -507,4 +590,53 @@ pub fn respond_thread_output(
             "messages": bounded,
         }),
     )
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn thread_output_decodes_exactly_one_id_before_validation() {
+        for id in ["id=t3:abc.1", "id=t3%3Aabc.1", "id=t3%3aabc%2E1"] {
+            assert_eq!(parse_thread_output_query(Some(id)).unwrap(), "t3:abc.1");
+        }
+        for id in ["id=a%253Ab", "id=a%2Fb", "id=a%00b", "id=a%26id%3Db",
+                   "id=a%2eb%2e%2e", "id=a%ZZ", "id=a&id=b", "id=t%FF", "id=a%2"] {
+            assert!(parse_thread_output_query(Some(id)).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn steer_requires_the_matching_admitted_parent_but_duplicates_take_precedence() {
+        let cfg = WebHostConfig::new();
+        let post = |parent: Value, id: &str, when: &str| {
+            let body = json!({"thread_id":"thread", "message":"correction", "requestId":id,
+                "whenIdle":when, "expectedRequestId": parent});
+            let response = respond_prompt_steer(
+                "POST", None, body.to_string().as_bytes(), Some(&cfg), Utc::now(),
+            );
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "thread_idle");
+        let remote = cfg.begin_thread_prompt("thread").unwrap();
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "steer_turn_mismatch");
+        remote.bind_request(Some("other".into()), None);
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "steer_turn_mismatch");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+        drop(remote);
+        let mine = cfg.begin_thread_prompt("thread").unwrap();
+        mine.bind_request(Some("my-parent".into()), None);
+        for invalid in [json!(""), json!("abc/xyz"), Value::Null] {
+            assert_eq!(post(invalid, "item", "reject")["error"]["code"], "invalid_request");
+        }
+        assert_eq!(post(json!("my-parent"), "item", "queue")["error"]["code"], "invalid_request");
+        assert_eq!(post(json!("my-parent"), "item", "reject")["ok"], true);
+        assert_eq!(cfg.prompt_steer_queue.drain("thread").len(), 1);
+        drop(mine);
+        let next = cfg.begin_thread_prompt("thread").unwrap();
+        next.bind_request(Some("different".into()), None);
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "duplicate_request_id");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+    }
 }

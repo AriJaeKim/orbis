@@ -1,7 +1,7 @@
 //! Manual runs, outcome binding and atomic collection of due schedules.
 
 use super::*;
-use crate::schedules::occurrence::classify_unbound_occurrence;
+use crate::schedules::occurrence::{classify_unbound_occurrence, fleet_once_id};
 use std::{collections::BTreeSet, io, path::PathBuf};
 
 /// Removes a freshly created `.started` claim marker if `persist_locked` fails
@@ -131,10 +131,11 @@ impl ScheduleStore {
             record.last_run_at_ms = Some(now_ms);
             if record
                 .max_iterations
-                .is_some_and(|max| record.run_count >= max)
+                .is_some_and(|max| record.counted_runs() >= max)
             {
                 record.status = ScheduleStatus::Completed;
                 record.next_run_at_ms = None;
+                record.retry = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
             record.run_history.push(ScheduleRunRecord {
@@ -145,6 +146,8 @@ impl ScheduleStore {
                 finished_at_ms: None,
                 status: OccurrenceStatus::Pending,
                 summary: None,
+                manual: true,
+                tool_calls_attempted: None,
             });
             let run = DueScheduleRun {
                 core_id: record.core_id.clone(),
@@ -154,7 +157,10 @@ impl ScheduleStore {
                 prompt: schedule_prompt(record),
                 legacy_target: record.legacy_target,
                 execution_mode: record.execution_mode,
-                routing: ScheduleRouting::of(record),
+                routing: ScheduleRouting {
+                    fence_epoch: self.fleet_epoch().unwrap_or_default(),
+                    ..ScheduleRouting::of(record)
+                },
                 use_schedule_provider: record.use_schedule_provider,
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
@@ -204,13 +210,14 @@ impl ScheduleStore {
         &self,
         now_ms: i64,
         owned: &BTreeSet<&String>,
+        self_held: &BTreeSet<String>,
         expired: &mut BTreeSet<String>,
         report: &mut ScheduleTickReport,
     ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
         self.settle_pending(
             now_ms,
             |id| !owned.contains(id),
-            &BTreeSet::new(),
+            self_held,
             expired,
             "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
             report,
@@ -299,15 +306,25 @@ impl ScheduleStore {
                     }
                     let entry = &mut record.run_history[index];
                     let reason = if is_expired {
-                        "error: timed out waiting for console admission"
+                        if record.execution_mode == ExecutionMode::Console
+                            && record.core_id.is_none() && record.route != RunRoute::Backlog
+                        {
+                            "error: timed out waiting for console admission"
+                        } else {
+                            "error: timed out waiting for schedule admission"
+                        }
                     } else {
                         fallback_reason
                     };
                     entry.status = OccurrenceStatus::Failed;
                     entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
                     entry.summary = Some(reason.into());
-                    if entry.run_number == record.run_count {
-                        record.last_outcome = entry.summary.clone();
+                    let is_manual = entry.manual;
+                    let run_number = entry.run_number;
+                    let summary = entry.summary.clone();
+                    record.drop_retry_after(is_manual, run_number);
+                    if run_number == record.run_count {
+                        record.last_outcome = summary;
                     }
                     failed += 1;
                 }
@@ -349,7 +366,10 @@ impl ScheduleStore {
                 entry.status = OccurrenceStatus::Failed;
                 entry.finished_at_ms = Some(now_ms);
                 entry.summary = Some(reason.clone());
-                if record.run_count == entry.run_number {
+                let is_manual = entry.manual;
+                let run_number = entry.run_number;
+                record.drop_retry_after(is_manual, run_number);
+                if record.run_count == run_number {
                     record.last_outcome = Some(reason);
                 }
                 return Ok((true, None));
@@ -414,6 +434,13 @@ impl ScheduleStore {
             run.summary = summary;
             let run = run.clone();
             stall::terminal(record, run.run_number, run.status, run.summary.as_deref().unwrap_or_default());
+            retry_ladder::terminal(record, retry_ladder::Finished {
+                run_number: run.run_number,
+                status: run.status,
+                finished_at_ms: outcome.finished_at_ms,
+                tool_calls_attempted: None,
+                no_change: false,
+            });
             Ok((
                 true,
                 OccurrenceOutcomeDisposition::Recorded { run },
@@ -505,6 +532,8 @@ impl ScheduleStore {
                     record.execution_role(),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
+                    // The booked rung no longer names the next fire.
+                    record.retry = None;
                     changed = true;
                     continue;
                 }
@@ -514,9 +543,18 @@ impl ScheduleStore {
                     .run_history
                     .iter()
                     .any(|entry| entry.run_number == next_run_count);
-                let (next_status, next_run_at_ms) = if record
+                let epoch = self.fleet_epoch();
+                let occurrence_id = if epoch.is_some() {
+                    fleet_once_id(&record.id, scheduled_for_ms)
+                } else {
+                    occurrence_id_for(&record.id, next_run_count, scheduled_for_ms)
+                };
+                // A duplicate consumes no iteration, even at the iteration limit.
+                let duplicate = epoch.is_some()
+                    && record.run_history.iter().any(|run| run.occurrence_id == occurrence_id);
+                let (next_status, next_run_at_ms) = if !duplicate && record
                     .max_iterations
-                    .is_some_and(|max| next_run_count >= max)
+                    .is_some_and(|max| next_run_count.saturating_sub(record.free_runs) >= max)
                 {
                     (ScheduleStatus::Completed, None)
                 } else {
@@ -525,6 +563,7 @@ impl ScheduleStore {
                         Err(err) => {
                             record.status = ScheduleStatus::Paused;
                             record.next_run_at_ms = None;
+                            record.retry = None;
                             record.last_outcome = Some(format_error_outcome(&err));
                             changed = true;
                             continue;
@@ -541,7 +580,13 @@ impl ScheduleStore {
                 {
                     continue;
                 }
-                let occurrence_id = occurrence_id_for(&record.id, next_run_count, scheduled_for_ms);
+                // A clock rewind or a restored deadline must not reissue a slot.
+                if duplicate {
+                    record.next_run_at_ms = next_run_at_ms;
+                    record.retry = None;
+                    changed = true;
+                    continue;
+                }
                 if let Err(err) = self.prepare_occurrence_claim(
                     &record.id,
                     &occurrence_id,
@@ -569,6 +614,8 @@ impl ScheduleStore {
                     finished_at_ms: None,
                     status: OccurrenceStatus::Pending,
                     summary: None,
+                    manual: false,
+                    tool_calls_attempted: None,
                 });
                 changed = true;
                 due.push(DueScheduleRun {
@@ -579,7 +626,10 @@ impl ScheduleStore {
                     prompt: schedule_prompt(record),
                     legacy_target: record.legacy_target,
                     execution_mode: record.execution_mode,
-                    routing: ScheduleRouting::of(record),
+                    routing: ScheduleRouting {
+                        fence_epoch: epoch.unwrap_or_default(),
+                        ..ScheduleRouting::of(record)
+                    },
                     use_schedule_provider: record.use_schedule_provider,
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),

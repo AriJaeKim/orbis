@@ -1,0 +1,3 @@
+2026-12-25T11:00:00.001Z ##[group]Run custom deployment preflight
+2026-12-25T11:00:02.400Z verifier exited with unexpected status 42: opaque internal invariant mismatch
+2026-12-25T11:00:02.405Z ##[error]Process completed with exit code 42.

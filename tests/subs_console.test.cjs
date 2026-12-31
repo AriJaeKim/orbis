@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function between(start, end) {
   const from = html.indexOf(start);
@@ -26,7 +26,7 @@ test("Subs scroll arrow follows the threshold and scrolls the active list smooth
   const stream = Object.assign(element(), { scrollHeight: 900, clientHeight: 300, scrollTop: 48,
     scrollTo(options) { this.options = options; } });
   const window = { ...element(), __fwActiveChatThreadId: "subs-console" };
-  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, orchStream: stream };
+  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, chatsMessageStream: stream };
   new Function("window", "document", between("(function initFwPolishBatch10Items()", "</script>"))(
     window, { getElementById: id => nodes[id] });
   assert.equal(top.hidden, true);
@@ -69,7 +69,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
       { threads: url === "/v1/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
   });
   new Function("window", "document", "fetch", "loadThread", "streamEl", [
-    'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [];',
+    'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [], DELEGATE_LIST_URL = "/v1/delegates?limit=100";',
     between("function classifySubStatus", "</script>"),
     between("function collectSubagentEntries", "function findSubagentById"),
     between("function renderSubsConsoleStream", "window.__fwRefreshSubsConsole ="),
@@ -91,7 +91,8 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
 
 test("Ad-Hoc details never claim running without status and surface errors without falling through to saved threads", async () => {
   const open = new Function("fetch", "tsDirect", "document", "window", `return async tid => {
-    const activeThreadId = tid, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    const activeThreadId = tid, restore = null, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    const ctrl = new AbortController();
     ${between("const adhocViewKey", "async function loadThread")}
     ${between("const adhocErrText", "function mergeAdhocThreads")}
     ${between('if (String(tid).startsWith("adhoc_"))', 'if (String(tid).startsWith("t3del_")')}
@@ -124,7 +125,7 @@ for (const [state, label, tone] of [
       between("function classifySubStatus", "</script>"),
       between("let agentTimes = new Map()", "function renderRagHits"),
       between("function statusTone(st)", "function fmtTime(iso)"),
-      between("function agentStatus(node)", "async function openThreadInFullChatById"),
+      between("function agentStatus(node)", "async function openThreadInFullChat("),
       `const filterBar = null, currentFilter = "completed";
        const agents = collectAgentRows([{ thread_id: "other", status: "working" }], [window.run]);
        renderTree();
@@ -145,3 +146,62 @@ for (const [state, label, tone] of [
     assert.equal(summary.textContent, "Final result");
   });
 }
+test("bottom button follows docking with no optional Subs button", () => {
+  const node = () => ({ addEventListener(name, handler) { this[name] = handler; },
+    scrollHeight: 700, clientHeight: 200, scrollTop: 0 });
+  let docked = false;
+  const nodes = { orchPage: { classList: { contains: () => docked } },
+    orchStream: node(), chatsMessageStream: node(), fwScrollBottomBtn: node() };
+  const win = { ...node(), setTimeout(fn) { fn(); } };
+  new Function("window", "document", between("function getActiveStream()", "if (document.readyState") + "initScrollBottom();")(
+    win, { getElementById: id => nodes[id] });
+  const click = () => nodes.fwScrollBottomBtn.click({ preventDefault() {} });
+  click();
+  assert.equal(nodes.chatsMessageStream.scrollTop, 700);
+  assert.equal(nodes.orchStream.scrollTop, 0);
+  assert.equal(nodes.fwScrollBottomBtn.hidden, true);
+  docked = true;
+  win.__fwSyncScrollBottomBtn();
+  assert.equal(nodes.fwScrollBottomBtn.hidden, false);
+  click();
+  assert.equal(nodes.orchStream.scrollTop, 700);
+});
+
+test("concurrent Web stops retain independent errors and clear only the retried agent", async () => {
+  const element = () => ({
+    children: [], setAttribute() {}, addEventListener(type, fn) { this[type] = fn; },
+    append(...nodes) { this.children.push(...nodes); }, appendChild(node) { this.append(node); },
+    replaceChildren(...nodes) { this.children = nodes; }, querySelector() { return true; },
+  });
+  const body = element(), pending = [];
+  new Function("document", "body", "window", "fetch", [
+    between("let agentTimes = new Map()", "function renderRagHits"),
+    between("function agentStatus(node)", "async function openThreadInFullChat("),
+    `const filterBar = null, currentFilter = "all", dlg = { open: true };
+     let inspectorVersion;
+     const fwVisibleInterval = () => null, fwPanelReadsInvalidate = () => {};
+     const agents = ["one", "two"].map(delegate_id => ({ delegate_id, status: "working" }));
+     renderTree();`,
+  ].join("\n"))({ createElement: element }, body, { confirm: () => true },
+    () => new Promise(resolve => pending.push(resolve)));
+  const stop = i => body.children.at(-1).children[i].children[1].click();
+  const alerts = () => body.children.slice(0, -1).map(el => el.textContent);
+  const first = stop(0), second = stop(1);
+  pending[1]({ ok: false });
+  await second;
+  pending[0]({ ok: false });
+  await first;
+  assert.deepEqual(alerts(), ["two: Could not stop the agent. Try again.", "one: Could not stop the agent. Try again."]);
+  const retry = stop(0);
+  pending[2]({ ok: true, json: async () => ({ delegate: { id: "one", state: "cancelled" } }) });
+  await retry;
+  assert.deepEqual(alerts(), ["two: Could not stop the agent. Try again."]);
+});
+
+test("inspector redacts complete and truncated PGP private key blocks", () => {
+  const redact = new Function(between("function redactAgentPreview(value)", "window.redactAgentPreview =") +
+    "return redactAgentPreview;")();
+  const key = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSYNTHETIC_PRIVATE_MATERIAL";
+  assert.equal(redact(key), "[REDACTED]");
+  assert.equal(redact(key + "\n-----END PGP PRIVATE KEY BLOCK-----\nafter"), "[REDACTED]\nafter");
+});

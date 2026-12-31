@@ -78,7 +78,7 @@ for (const value of [false, true]) {
 }
 assert.deepEqual(calls, ["browser reload", "reload", "server", "update", "settings", false, true]);
 
-const index = fs.readFileSync(path.join(__dirname, "../../web/index.html"), "utf8");
+const index = require("../support/web_page.cjs").dashboardPage();
 const card = index.split('id="fwPhoneSettingsGroup"')[1].split('id="fwPhoneBubblesRow"')[0];
 assert.match(card, /<button[^>]*id="fwPhoneAndroidSettingsBtn"[^>]*>Open Android Settings<\/button>/);
 assert.match(card, /id="fwPhonePipRow"/);

@@ -1,6 +1,7 @@
 // "Diagnostics & License": offline license status and activation, and the redacted diagnostics export.
 // The container owns state and IPC; LicenseDiagnosticsView is a pure render of that state (unit-tested directly).
 
+import { useOnReshow } from "./KeepAlive";
 import { useCallback, useEffect, useState } from "react";
 import { isLiveTauri } from "./api";
 import { applyLoadResult, type LoadState } from "./App";
@@ -18,6 +19,12 @@ export interface TokenState {
   activated: boolean;
   demo: boolean;
 }
+
+import { TraceInspectorCard } from "./components/TraceInspectorCard";
+import { apiJson } from "./panelWorkbench/panelFeeds";
+import { V1_ROUTES } from "./generated/v1-client";
+
+const loadSpans = () => apiJson("GET", V1_ROUTES.getTracesId.replace("{id}", "spans"));
 
 export interface LicenseDiagnosticsState {
   details: LoadState<LicenseDetails> | null;
@@ -74,6 +81,7 @@ export function LicenseDiagnosticsPanel({ embedded = false }: { embedded?: boole
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useOnReshow(() => { void refresh(); });
 
   const runToken = async (mode: "verify" | "activate") => {
     const token = state.token.trim();
@@ -148,6 +156,7 @@ export function LicenseDiagnosticsView(props: { state: LicenseDiagnosticsState; 
         <LicenseStatusCard details={state.details} />
         <ActivationCard state={state} onTokenChange={onTokenChange} onVerify={onVerify} onActivate={onActivate}
                         onUseDemoToken={onUseDemoToken} />
+        <TraceInspectorCard load={loadSpans} />
         <DiagnosticsCard report={state.report} error={state.reportError} busy={state.busy.export} onExport={onExport} />
       </div>
     </section>

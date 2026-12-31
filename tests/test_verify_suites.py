@@ -21,8 +21,12 @@ CORE = ["rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node"
 
 
 def success(name, argv, cwd, **kwargs):
-    return dict(name=name, argv=argv, ran=int(name not in ("docs", "desktop_npm_ci")),
-                skipped=0, failed=0, returncode=0, seconds=0.01)
+    check = dict(name=name, argv=argv, ran=int(name not in ("docs", "desktop_npm_ci")),
+                 skipped=0, failed=0, returncode=0, seconds=0.01)
+    if name == "mutation_spot_check":
+        check["report"] = dict(ok=True, enabled=True, status="MUTANT_KILLED",
+                               exit_code=0, baseline_exit_code=0, mutant_exit_code=1)
+    return check
 
 
 class VerifySuites(unittest.TestCase):
@@ -68,6 +72,45 @@ class VerifySuites(unittest.TestCase):
         self.assertEqual(inspected["suite_scope"]["core_lane"], "full_core")
         self.assertEqual(inspected["suite_totals"], report["suites"])
 
+    def test_changed_only_receipt_and_rust_argv(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=(
+                {"rust/lib/": "lib"}, {"lib": {"consumer"}, "consumer": set(), "other": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", return_value={"rust/lib/src/lib.rs"}):
+            report = self.invoke("--base-sha", "topic", "--suite", "rust")
+        self.focused(report)
+        self.assertEqual(report["changed_base"], "topic")
+        self.assertEqual(report["changed_path_count"], 1)
+        self.assertEqual(report["selected_suites"], ["rust", "python"])
+        self.assertEqual(report["checks"][0]["argv"][-5:],
+                         ["tools/verify_rust.py", "-p", "consumer", "-p", "lib"])
+        self.assertEqual(report["impact"]["skipped_crates"], ["other"])
+        self.assertIn("skipped crates: other", self.out.getvalue())
+
+    def test_python_impact_and_full_override(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=({}, {"lib": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", return_value={"tools/sample.py"}) as diff:
+            report = self.invoke("--changed-only")
+            self.focused(report)
+            self.assertEqual([c["name"] for c in report["checks"]], ["docs", "python"])
+            self.assertEqual(report["impact"]["skipped_crates"], ["lib"])
+            self.assertEqual(report["changed_base"], "origin/dev")
+            full = self.invoke("--full", "--changed-only", "--suite", "web")
+            self.assert_core_receipt(full, "passed")
+            self.assertEqual([c["name"] for c in full["checks"]], CORE)
+            self.assertEqual(full["checks"][0]["argv"][-1], "tools/verify_rust.py")
+            diff.assert_called_once()
+
+    def test_impact_fallback_and_all_checks_focused(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=(
+                {"rust/core/": "fw-core"}, {"fw-core": {"fw-cli", "fw-daemon"},
+                "fw-cli": set(), "fw-daemon": set(), "other": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", side_effect=[
+                    {"rust/core/lib.rs", "docs/guide.md"}, {"rust/Cargo.lock"}]):
+            report = self.invoke("--changed-only")
+            self.assertEqual([c["name"] for c in report["checks"]], CORE)
+            self.focused(report)
+            self.assert_core_receipt(self.invoke("--changed-only"), "passed")
+
     def test_default_and_explicit_core_accepted_by_gate(self):
         for args in ([], ["--suite", "core"], ["--suite", "core,core", "--serial"]):
             with self.subTest(args=args):
@@ -85,6 +128,54 @@ class VerifySuites(unittest.TestCase):
                                              tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
                 self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
                 self.assertTrue(gate.check_bound_receipt(self.path, expect_slot="core")["ok"])
+
+    def test_bound_core_rejects_checks_that_contradict_a_pass(self):
+        report = self.invoke()
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        checks = report["checks"]
+        web, python = checks[-1], checks[-2]
+        for label, changed in (
+            ("missing web", [*checks[:-2], dict(python, ran=2)]),
+            ("failed web", [*checks[:-1], dict(web, failed=1, returncode=1)]),
+            ("nonzero exit", [*checks[:-1], dict(web, returncode=1)]),
+            ("boolean exit", [*checks[:-1], dict(web, returncode=False)]),
+            ("failed status", [*checks[:-1], dict(web, status="failed")]),
+            ("unexecuted python", [*checks[:-2], dict(python, executed=False), web]),
+            ("no python tests", [*checks[:-2], dict(python, ran=0), dict(web, ran=2)]),
+            ("guard instead of web", [*checks[:-1], dict(web, name="mutation_spot_check")]),
+            ("duplicate", [*checks, checks[3]]),
+            ("wrong total", [*checks[:-1], dict(web, ran=2)]),
+            ("missing checks", None),
+        ):
+            with self.subTest(label=label):
+                altered = dict(report, checks=changed)
+                if changed is None:
+                    del altered["checks"]
+                self.assert_invalid_bound_report(altered, inspected)
+
+    def assert_invalid_bound_report(self, altered, inspected):
+        data = json.dumps(altered).encode()
+        self.path.write_bytes(data)
+        # Bind the passing verdict to these exact bytes, even when inspection would refuse them.
+        sidecar = gate.build_sidecar(
+            dict(inspected, receipt_sha256=gate.receipt_digest(data)), repo="owner/orbis", pr=1,
+            pr_head=OTHER_HEAD, tested_base="c" * 40, tested_merge=HEAD, slot="core", suite="core")
+        self.path.with_name(self.path.name + gate.SIDECAR_SUFFIX).write_text(json.dumps(sidecar))
+        result = gate.check_bound_receipt(self.path, expect_slot="core", require_bound=True)
+        self.assertEqual((result["ok"], result["reason"]), (False, "invalid_receipt_scope"))
+
+    def test_passing_core_cannot_hide_an_unsuccessful_preflight(self):
+        self.dependencies.rename(self.root / "unavailable")
+        report = self.invoke()
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        for changes in ({"returncode": 7}, {"returncode": False}, {"returncode": 0.0},
+                        {"executed": False}, {"failed": 1}, {"status": "failed"}, {"name": "docs"}):
+            with self.subTest(changes=changes):
+                preflight = dict(report["preflight"], **changes)
+                self.assert_invalid_bound_report(dict(report, preflight=preflight), inspected)
+        for malformed in (None, [], {}, {"name": "desktop_npm_ci"}):
+            with self.subTest(preflight=malformed):
+                self.assert_invalid_bound_report(dict(report, preflight=malformed), inspected)
 
     def test_individual_suites_and_aliases(self):
         for selection, checks in [
@@ -194,6 +285,65 @@ class VerifySuites(unittest.TestCase):
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
             guard.update(returncode=0, failed=0, ran=0, skipped=1)
             self.assert_core_receipt(self.invoke("--guardrails", expected=1), "failed")
+
+    def test_bound_guardrail_must_agree_with_its_nested_report(self):
+        guard = success("mutation_spot_check", [], self.root)
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        nested = report["checks"][-1].pop("report")
+        self.assert_invalid_bound_report(report, inspected)
+        for changes in (dict(ok=False, status="MUTANT_SURVIVED", exit_code=1), dict(ok=False),
+                        dict(enabled=False), dict(status="MUTANT_SURVIVED"), dict(exit_code=1),
+                        dict(mutant_exit_code=0), dict(baseline_exit_code=False), dict(blocked=True),
+                        dict(violations=["failure"])):
+            with self.subTest(changes=changes):
+                report["checks"][-1]["report"] = dict(nested, **changes)
+                self.assert_invalid_bound_report(report, inspected)
+
+    def test_bound_guardrail_declaration_requires_an_executed_guard(self):
+        guard = dict(success("protected_path_gate", [], self.root),
+                     report=dict(ok=True, enabled=True, violations=[]))
+        settings = {"protected_path_overlay_and_diff_gate": True}
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], settings)):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        report["checks"].pop()
+        report["checks"][CORE.index("python")]["ran"] += 1
+        self.assert_invalid_bound_report(report, inspected)
+
+    def test_signed_guard_uses_a_receipt_path_instead_of_a_nested_report(self):
+        guard = dict(success("signed_junit_receipt", [], self.root), receipt="signed.json")
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        del report["checks"][-1]["receipt"]
+        self.assert_invalid_bound_report(report, inspected)
+
+    def test_guardrail_diff_must_describe_the_tested_head(self):
+        diff = dict(ok=True, enabled=True, violations=[], base_sha=OTHER_HEAD, head_sha=HEAD)
+        guard = dict(success("sabotage_diff_gate", [], self.root), report=diff)
+        with patch.object(verify, "run_guardrail_checks", return_value=([guard], {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        inspected = gate.inspect_gate(receipt_file=self.path, include_digest=True)
+        report["checks"][-1]["report"]["head_sha"] = OTHER_HEAD
+        self.assert_invalid_bound_report(report, inspected)
+
+    def test_guardrail_skips_cannot_hide_an_all_skipped_core_check(self):
+        guards = [success("mutation_spot_check", [], self.root),
+                  verify._disabled_check("signed_junit_receipt", [])]
+        with patch.object(verify, "run_guardrail_checks", return_value=(guards, {})):
+            report = self.invoke("--guardrails")
+        self.assert_core_receipt(report, "passed")
+        # Move the skip to Python while keeping all aggregate counts identical.
+        report["checks"].pop()
+        report["checks"][CORE.index("python")]["skipped"] = 1
+        self.path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(gate.inspect_gate(receipt_file=self.path)["error"], "invalid_receipt_scope")
 
     def test_empty_web_discovery_fails_core(self):
         (self.root / "tests" / "sample.test.js").unlink()

@@ -27,20 +27,88 @@ pub(super) fn health(
     endpoint_health(tier, transport, HEALTH_TIMEOUT)
 }
 
+#[cfg(test)]
 pub(crate) fn t4_server_health() -> &'static str {
-    // Bound repeated /v1/live requests, including when the local tunnel is down.
-    static CACHE: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
-    let Ok(mut cache) = CACHE.lock() else { return "unknown" };
-    if let Some((at, result)) = *cache
-        && at.elapsed() < Duration::from_secs(5)
-    {
-        return result;
+    "unknown"
+}
+
+#[cfg(not(test))]
+pub(crate) fn t4_server_health() -> &'static str {
+    cached_runtime_health(GpuTier::T4)
+}
+
+pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
+    endpoint_health(
+        tier,
+        &crate::provider_ingest::LoopbackIngestTransport,
+        Duration::from_millis(350),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
+    "unknown"
+}
+
+#[cfg(not(test))]
+pub(crate) fn cached_runtime_health(tier: GpuTier) -> &'static str {
+    static CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<&str, Observation>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    let key = endpoint(tier);
+    let Ok(mut cache) = CACHE.lock() else {
+        return "unknown";
+    };
+    let entry = cache.entry(key).or_default();
+    let stale = entry.last.map_or("unknown", |(_, result)| result);
+    if !entry.begin() {
+        return stale;
     }
-    let result = endpoint_health(
-        GpuTier::T4, &crate::provider_ingest::LoopbackIngestTransport, Duration::from_millis(250),
-    );
-    *cache = Some((Instant::now(), result));
-    result
+    drop(cache);
+    if thread::Builder::new().name("colab-health".into()).spawn(move || {
+        let result = endpoint_health(
+            tier,
+            &crate::provider_ingest::LoopbackIngestTransport,
+            Duration::from_millis(250),
+        );
+        if let Ok(mut cache) = CACHE.lock() {
+            let entry = cache.entry(key).or_default();
+            entry.last = Some((Instant::now(), result));
+            entry.in_flight = false;
+        }
+    }).is_err() && let Ok(mut cache) = CACHE.lock() {
+        cache.entry(key).or_default().in_flight = false;
+    }
+    stale
+}
+
+#[derive(Default)]
+struct Observation {
+    last: Option<(Instant, &'static str)>,
+    in_flight: bool,
+}
+
+impl Observation {
+    fn begin(&mut self) -> bool {
+        if self.in_flight || self.last.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+}
+
+#[test]
+fn one_refresh_per_stale_observation() {
+    let mut entry = Observation::default();
+    assert!(entry.begin());
+    assert!(!entry.begin());
+    entry.in_flight = false;
+    entry.last = Some((Instant::now(), "healthy"));
+    assert!(!entry.begin());
+    entry.last = Some((Instant::now() - Duration::from_secs(6), "healthy"));
+    assert!(entry.begin());
+    assert!(!entry.begin());
+    assert_eq!(entry.last.unwrap().1, "healthy");
 }
 
 fn endpoint_health(

@@ -14,6 +14,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MONTHLY_BANKED_CU: f64 = 2974.0;
+pub(crate) const DEFAULT_T4_CAP_CU: f64 = 10.0;
 pub const AT_CAP_PCT: f64 = 98.0;
 pub const BUDGET_LABEL: &str = "fleet_watch_planning_budget";
 
@@ -36,7 +37,7 @@ impl Default for ColabPacingConfig {
     fn default() -> Self {
         Self {
             monthly_banked_cu: DEFAULT_MONTHLY_BANKED_CU,
-            per_session_cap_cu: 50.0,
+            per_session_cap_cu: DEFAULT_T4_CAP_CU,
         }
     }
 }
@@ -166,7 +167,9 @@ fn read_budget_files_with_commitments(paths: &[&Path]) -> (f64, usize, f64, bool
     )
 }
 
-const COLAB_WARM_DIRS: [&str; 9] = [
+const COLAB_WARM_DIRS: [&str; 11] = [
+    "qwen4-colab-h100-warm",
+    "qwen4-colab-g4-warm",
     "qwen4-colab-warm",
     "qwen4-colab-a100-warm",
     "qwen4-colab-t4-warm",
@@ -194,6 +197,21 @@ pub fn default_budget_paths() -> Vec<PathBuf> {
         return Vec::new();
     };
     default_budget_paths_in(&PathBuf::from(home).join(".fleet-watch"))
+}
+
+/// This month's settled and committed CU for token economics. Balances that no
+/// readable current-period ledger reports stay unknown.
+pub(crate) fn cu_attribution(paths: &[PathBuf], now: DateTime<Utc>) -> serde_json::Value {
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let snapshot = read_budget_snapshot(&refs, &period_id_utc(now));
+    let known = !snapshot.sources_included.is_empty();
+    serde_json::json!({
+        "period_id": snapshot.period_id,
+        "used_cu": known.then_some(snapshot.used_cu),
+        "committed_cu": (known && snapshot.commitment_coverage_complete)
+            .then_some(snapshot.committed_cu),
+        "coverage_complete": snapshot.coverage_complete,
+    })
 }
 
 /// Read budget files (or [`default_budget_paths`] when `paths` is `None`) and evaluate pacing.
@@ -235,6 +253,15 @@ pub fn evaluate_colab_pacing_from_paths(
 /// Missing, unreadable, undated, and out-of-period balances are excluded from `used_cu`.
 /// Missing, unreadable, or undated ledgers mark `coverage_complete = false`.
 pub fn read_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnapshot {
+    budget_snapshot(paths, period_id, false)
+}
+
+// Keep legacy undated subtotals visible without certifying current-period coverage.
+pub(crate) fn live_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnapshot {
+    budget_snapshot(paths, period_id, true)
+}
+
+fn budget_snapshot(paths: &[&Path], period_id: &str, show_undated: bool) -> ColabBudgetSnapshot {
     let mut used_cu = 0.0_f64;
     let mut committed_cu = 0.0_f64;
     let mut active_runtimes = 0_usize;
@@ -257,19 +284,24 @@ pub fn read_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnap
             sources_missing_or_unreadable.push(label);
             continue;
         };
-        let Some(file_period) = parsed
+        let file_period = parsed
             .period_id
             .as_deref()
             .map(str::trim)
-            .filter(|p| is_valid_period_id(p))
-        else {
-            sources_missing_or_unreadable.push(label);
-            continue;
-        };
-
-        if file_period != period_id {
-            sources_out_of_period.push(label);
-            continue;
+            .filter(|p| is_valid_period_id(p));
+        match file_period {
+            None if show_undated && parsed.period_id.is_none() => {
+                sources_missing_or_unreadable.push(label.clone());
+            }
+            None => {
+                sources_missing_or_unreadable.push(label);
+                continue;
+            }
+            Some(period) if period != period_id => {
+                sources_out_of_period.push(label);
+                continue;
+            }
+            Some(_) => {}
         }
 
         used_cu += spent;
@@ -306,6 +338,14 @@ pub fn read_budget_snapshot(paths: &[&Path], period_id: &str) -> ColabBudgetSnap
     }
 }
 
+/// Whether settled spend plus active reservations reaches [`AT_CAP_PCT`] of the monthly
+/// allowance. An empty allowance is always at cap; invalid inputs count as zero.
+pub(crate) fn monthly_cap_reached(used_cu: f64, committed_cu: f64, banked_cu: f64) -> bool {
+    let known = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let banked = known(banked_cu);
+    banked <= 0.0 || (known(used_cu) + known(committed_cu)) / banked * 100.0 >= AT_CAP_PCT
+}
+
 /// Compute monthly CLB pacing report at `now` for the given spent CUs and config.
 pub fn evaluate_colab_pacing(
     used_cu: f64,
@@ -333,6 +373,9 @@ pub fn evaluate_colab_pacing(
 ///
 /// When `snapshot.coverage_complete` is `false`, the known current-period subtotal is still
 /// reported, while positive/under-pace dispatch recommendations are suppressed.
+///
+/// The monthly cap counts active reservations as well as settled spend. `used_pct` and
+/// `gap_pts` stay settled-only, so a reservation holds dispatch without looking like spend.
 pub fn evaluate_colab_pacing_snapshot(
     snapshot: &ColabBudgetSnapshot,
     config: &ColabPacingConfig,
@@ -381,7 +424,7 @@ pub fn evaluate_colab_pacing_snapshot(
         planning_remaining
     };
 
-    let pace_level = if used_pct >= AT_CAP_PCT || banked <= 0.0 {
+    let pace_level = if monthly_cap_reached(used, committed, banked) {
         ColabPaceLevel::AtCap
     } else if gap_pts <= -3.0 {
         ColabPaceLevel::UnderPace
@@ -408,6 +451,12 @@ pub fn evaluate_colab_pacing_snapshot(
         )
     } else {
         match pace_level {
+            ColabPaceLevel::AtCap if !monthly_cap_reached(used, 0.0, banked) => (
+                false,
+                format!(
+                    "Settled spend plus {committed:.2} CU of active commitments reaches the {AT_CAP_PCT:.0}% monthly cap; hold new Colab dispatch until they settle."
+                ),
+            ),
             ColabPaceLevel::AtCap => (
                 false,
                 "Hold Colab dispatch until next monthly CU reset.".to_owned(),
@@ -470,12 +519,45 @@ fn active_commitment_cu(active: &serde_json::Value) -> Option<f64> {
     })
 }
 
+fn round1(v: f64) -> f64 {
+    if v.abs() <= f64::MAX / 10.0 {
+        (v * 10.0).round() / 10.0
+    } else {
+        v
+    }
+}
+
 fn round2(v: f64) -> f64 {
     if v.abs() <= f64::MAX / 100.0 {
         (v * 100.0).round() / 100.0
     } else {
         v
     }
+}
+
+/// Populate `total_cu`, `day_elapsed_pct`, `daily_used_cu`, and `daily_used_pct`
+/// on a serialized [`ColabPacingReport`] JSON object so `/v1/colab/pacing` and
+/// `/v1/live` expose identical plan/meter totals.
+pub(crate) fn insert_daily_and_total_cu_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    report: &ColabPacingReport,
+    now: DateTime<Utc>,
+) {
+    let day_elapsed_pct = round1((f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0);
+    let daily_used_cu = if report.used_cu > 0.0 {
+        round2(report.used_cu.min(report.daily_target_cu))
+    } else {
+        0.0
+    };
+    let daily_used_pct = if report.daily_target_cu > 0.0 {
+        round1(((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0))
+    } else {
+        0.0
+    };
+    obj.insert("total_cu".into(), serde_json::json!(report.banked_cu));
+    obj.insert("day_elapsed_pct".into(), serde_json::json!(day_elapsed_pct));
+    obj.insert("daily_used_cu".into(), serde_json::json!(daily_used_cu));
+    obj.insert("daily_used_pct".into(), serde_json::json!(daily_used_pct));
 }
 
 #[cfg(test)]
@@ -491,11 +573,19 @@ mod tests {
     #[test]
     fn dec7_low_usage_reports_under_pace_and_daily_target() {
         let cfg = ColabPacingConfig::default();
-        let report = evaluate_colab_pacing(1.58, 0, &cfg, utc("2026-12-07T23:26:00Z"));
+        let now = utc("2026-12-07T23:26:00Z");
+        let report = evaluate_colab_pacing(1.58, 0, &cfg, now);
         assert_eq!(report.pace_level, ColabPaceLevel::UnderPace);
         assert!(report.gap_pts < -20.0);
         assert!(report.daily_target_cu > 120.0 && report.daily_target_cu < 130.0);
         assert_eq!(report.remaining_cu, 2972.42);
+
+        let mut map = serde_json::Map::new();
+        insert_daily_and_total_cu_fields(&mut map, &report, now);
+        assert_eq!(map["total_cu"], serde_json::json!(2974.0));
+        assert_eq!(map["daily_used_cu"], serde_json::json!(1.58));
+        assert!(map["daily_used_pct"].as_f64().unwrap() > 0.0);
+        assert!(map["day_elapsed_pct"].as_f64().unwrap() > 95.0);
     }
 
     #[test]
@@ -704,6 +794,88 @@ mod tests {
         assert!(report.commitment_coverage_complete);
         assert!(0.5 > report.available_headroom_cu.unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_with(used_cu: f64, committed_cu: f64) -> ColabBudgetSnapshot {
+        ColabBudgetSnapshot {
+            period_id: "2026-04".to_owned(),
+            budget_label: BUDGET_LABEL,
+            used_cu,
+            committed_cu,
+            active_runtimes: usize::from(committed_cu > 0.0),
+            sources_included: Vec::new(),
+            sources_missing_or_unreadable: Vec::new(),
+            sources_out_of_period: Vec::new(),
+            coverage_complete: true,
+            commitment_coverage_complete: true,
+            verified_provider_balance_cu: None,
+        }
+    }
+
+    #[test]
+    fn active_commitments_count_toward_monthly_cap() {
+        let cfg = ColabPacingConfig {
+            monthly_banked_cu: 1000.0,
+            per_session_cap_cu: 50.0,
+        };
+        let now = utc("2026-04-29T00:00:00Z");
+        let eval = |used, committed| {
+            evaluate_colab_pacing_snapshot(&snapshot_with(used, committed), &cfg, now)
+        };
+
+        // Settled spend alone is under pace, so only the reservation can hold dispatch.
+        let settled = eval(900.0, 0.0);
+        assert_eq!(settled.pace_level, ColabPaceLevel::UnderPace);
+        assert!(settled.dispatch_recommended);
+
+        let below = eval(900.0, 79.0);
+        assert_eq!(below.pace_level, ColabPaceLevel::UnderPace);
+        assert!(below.dispatch_recommended);
+
+        for committed in [80.0, 90.0] {
+            let held = eval(900.0, committed);
+            assert_eq!(held.pace_level, ColabPaceLevel::AtCap, "{committed}");
+            assert!(!held.dispatch_recommended, "{committed}");
+            assert!(held.available_headroom_cu.unwrap() > 0.0);
+            assert!(held.recommended_action.contains("active commitments"));
+            // Reservations never masquerade as settled spend.
+            assert_eq!(held.used_cu, 900.0);
+            assert_eq!(held.used_pct, 90.0);
+            assert_eq!(held.gap_pts, settled.gap_pts);
+        }
+
+        let spent = eval(980.0, 5.0);
+        assert_eq!(spent.pace_level, ColabPaceLevel::AtCap);
+        assert!(spent.recommended_action.contains("next monthly CU reset"));
+    }
+
+    #[test]
+    fn concurrent_lease_ledgers_sum_toward_monthly_cap() {
+        let dir = std::env::temp_dir().join("fw-colab-concurrent-lease-cap-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.json"), dir.join("b.json")];
+        for path in &paths {
+            fs::write(
+                path,
+                r#"{"period_id":"2026-04","spent":450.0,"active":{"committed_cu":40.0}}"#,
+            )
+            .unwrap();
+        }
+        let cfg = ColabPacingConfig {
+            monthly_banked_cu: 1000.0,
+            per_session_cap_cu: 50.0,
+        };
+        let eval = |refs: &[&Path]| {
+            let snapshot = read_budget_snapshot(refs, "2026-04");
+            evaluate_colab_pacing_snapshot(&snapshot, &cfg, utc("2026-04-29T00:00:00Z"))
+        };
+        assert!(eval(&[paths[0].as_path()]).dispatch_recommended);
+        let both = eval(&[paths[0].as_path(), paths[1].as_path()]);
+        assert_eq!(both.committed_cu, 80.0);
+        assert_eq!(both.pace_level, ColabPaceLevel::AtCap);
+        assert!(!both.dispatch_recommended);
         let _ = fs::remove_dir_all(&dir);
     }
 

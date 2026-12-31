@@ -13,9 +13,9 @@
 //! is projected from those local files.
 #![forbid(unsafe_code)]
 
-use crate::http::{Response, SCHEMA_VERSION, error, json_response};
 use crate::t3_quota::T3QuotaConfig;
 use chrono::{DateTime, Utc};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -55,10 +55,20 @@ const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A single allowed, live-discovered model projected into the catalog response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
+    #[serde(default)]
+    pub sundowned: bool,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
     pub id: String,
     pub label: String,
     pub supported_effort_levels: Vec<String>,
     pub tier: Option<String>,
+    #[serde(skip)]
+    pub capabilities: crate::model_registry::Capabilities,
+    #[serde(skip)]
+    pub option_keys: Vec<String>,
+    #[serde(skip)]
+    pub raw_observed_efforts: Option<Vec<String>>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -115,7 +125,8 @@ impl LocalProbe {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".t3")),
             codex_home: std::env::var_os("CODEX_HOME")
-                .filter(|v| !v.is_empty()).map(PathBuf::from)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
         })
     }
@@ -146,6 +157,7 @@ pub fn is_denied_model(id: &str) -> bool {
 }
 
 fn build_model(
+    item: &Value,
     id: &str,
     label: &str,
     efforts: impl IntoIterator<Item = String>,
@@ -164,8 +176,25 @@ fn build_model(
             supported_effort_levels.push(trimmed.to_owned());
         }
     }
-    let label = if fw_core::direct_cli_runner::is_carbon(id) {
-        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+    let advertised = item.pointer("/capabilities/optionDescriptors").is_some();
+    let raw_observed_efforts = Some(supported_effort_levels.clone());
+    let label = if fw_core::direct_cli_runner::is_helium(id) {
+        if advertised || !supported_effort_levels.is_empty() {
+            supported_effort_levels.retain(|v| fw_core::direct_cli_runner::HELIUM_EFFORTS.contains(&v.as_str()));
+        } else {
+            supported_effort_levels = fw_core::direct_cli_runner::HELIUM_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
+        "Gemini Helium"
+    } else if fw_core::direct_cli_runner::is_carbon(id) {
+        if advertised || !supported_effort_levels.is_empty() {
+            supported_effort_levels.retain(|v| fw_core::direct_cli_runner::CARBON_EFFORTS.contains(&v.as_str()));
+        } else {
+            supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
         "Gemini 4 Carbon"
     } else {
         label
@@ -174,27 +203,53 @@ fn build_model(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let mut option_keys = Vec::new();
+    if let Some(descriptors) = item
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)
+    {
+        for desc in descriptors {
+            if let Some(opt_id) = desc["id"].as_str().map(str::trim)
+                && !opt_id.is_empty()
+                && !option_keys.iter().any(|existing| existing == opt_id)
+            {
+                option_keys.push(opt_id.to_owned());
+            }
+        }
+    }
+    if item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        && !option_keys.iter().any(|k| k == "reasoningEffort")
+    {
+        option_keys.push("reasoningEffort".to_owned());
+    }
     Some(DiscoveredModel {
+        sundowned: false,
+        superseded_by: None,
         id: id.to_owned(),
         label: label.to_owned(),
         supported_effort_levels,
         tier,
+        capabilities: crate::provider_ingest::catalog_capabilities(item),
+        option_keys,
+        raw_observed_efforts,
     })
 }
 
 pub(crate) fn ready(record: &Value) -> bool {
-    record["enabled"] == true
-        && record["installed"] == true
-        && record["status"] == "ready"
-        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+    fw_core::t3_instances::t3_cache_ready(record)
 }
 
+mod model_sundown;
+pub(crate) use model_sundown::{reconcile, successors};
 fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
     if !ready(record) {
         return None;
     }
     let fetched_at = record["checkedAt"].as_str()?.parse().ok()?;
-    let models = record["models"]
+    let mut models: Vec<_> = record["models"]
         .as_array()?
         .iter()
         .filter_map(|m| {
@@ -205,16 +260,18 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
                 .into_iter()
                 .flatten()
                 .filter(|o| {
-                    matches!(
-                        o["id"].as_str(),
-                        Some("effort" | "reasoningEffort" | "thought_level")
-                    )
+                    let key = o["id"].as_str();
+                    if id.starts_with("gemini-") { key == Some("thought_level") }
+                    else if id.starts_with("claude-") { key == Some("effort") }
+                    else if id.starts_with("gpt-") { key == Some("reasoningEffort") }
+                    else { matches!(key, Some("effort" | "reasoningEffort" | "thought_level")) }
                 })
                 .filter_map(|o| o["options"].as_array())
                 .flatten()
                 .filter_map(|o| o["id"].as_str())
                 .map(str::to_owned);
             build_model(
+                m,
                 id,
                 m["name"].as_str().unwrap_or(id),
                 efforts,
@@ -222,6 +279,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
             )
         })
         .collect();
+    reconcile(&mut models);
     Some(ProviderDiscovery {
         models,
         fetched_at,
@@ -232,6 +290,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
 // The CLI can fall back to bundled models. Accept only its on-disk
 // authenticated discovery receipt and only mark an advanced timestamp as live.
 fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDiscovery> {
+    use fw_core::child_env::{self, Child};
     const ARGS: [&str; 2] = ["debug", "models"];
     #[cfg(windows)]
     let mut cmd = {
@@ -239,17 +298,18 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
 
         match resolve_cli_target("codex", std::env::var_os("PATH").as_deref()) {
             Some(ResolvedCliTarget::Direct(exe)) => {
-                let mut command = Command::new(exe);
+                let mut command = child_env::command(exe, Child::Codex);
                 command.args(ARGS);
                 command
             }
             Some(ResolvedCliTarget::NodeScript { node_exe, script }) => {
-                let mut command = Command::new(node_exe);
+                let mut command = child_env::command(node_exe, Child::Codex);
                 command.arg(script).args(ARGS);
                 command
             }
             Some(ResolvedCliTarget::CmdShim(shim)) => {
-                let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS) else {
+                let Ok(command) = crate::windows_spawn::batch_command(&shim, &ARGS, Child::Codex)
+                else {
                     return None;
                 };
                 command
@@ -259,7 +319,7 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
     };
     #[cfg(not(windows))]
     let mut cmd = {
-        let mut command = Command::new("codex");
+        let mut command = child_env::command("codex", Child::Codex);
         command.args(ARGS);
         command
     };
@@ -275,7 +335,9 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
     if !refresh_succeeded(&mut cmd, REFRESH_PROBE_TIMEOUT) {
         return None;
     }
-    let path = private.as_ref().map(|home| home.path().join("models_cache.json"));
+    let path = private
+        .as_ref()
+        .map(|home| home.path().join("models_cache.json"));
     codex_catalog(path.as_deref().unwrap_or(fallback))
 }
 
@@ -301,7 +363,7 @@ fn refresh_succeeded(cmd: &mut Command, timeout: Duration) -> bool {
 fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
     let data = read_json(path)?;
     let fetched_at = data["fetched_at"].as_str()?.parse().ok()?;
-    let models = data["models"]
+    let mut models: Vec<_> = data["models"]
         .as_array()?
         .iter()
         .filter(|m| m["visibility"] == "list")
@@ -314,6 +376,7 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
                 .filter_map(|e| e["effort"].as_str())
                 .map(str::to_owned);
             build_model(
+                m,
                 id,
                 m["display_name"].as_str().unwrap_or(id),
                 levels,
@@ -321,6 +384,7 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
             )
         })
         .collect();
+    reconcile(&mut models);
     Some(ProviderDiscovery {
         models,
         fetched_at,
@@ -373,7 +437,7 @@ fn runtime_models(data: &Value) -> Vec<DiscoveredModel> {
         .flatten()
         .filter_map(|m| {
             let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
-            build_model(id, id, [], None)
+            build_model(m, id, id, [], None)
         })
         .collect()
 }
@@ -403,212 +467,7 @@ fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
     })
 }
 
-impl ModelCatalogProbe for LocalProbe {
-    fn providers(&self) -> Vec<String> {
-        let mut ids: Vec<_> = PROVIDERS.iter().map(|id| (*id).to_owned()).collect();
-        ids.extend(
-            self.runtimes
-                .keys()
-                .filter(|id| !PROVIDERS.contains(&id.as_str()))
-                .cloned(),
-        );
-        let mut extra = Vec::new();
-        let caches = self.t3_home.join("caches");
-        if crate::storage::verify_dir_no_reparse(&caches).is_err() {
-            return ids;
-        }
-        for entry in std::fs::read_dir(caches)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if path.extension().is_none_or(|ext| ext != "json")
-                || ids.iter().any(|p| p == id)
-                || id.is_empty()
-                || id.contains(['/', '\\', ':'])
-                || self.t3_quota.codex_api_instance_id() == Some(id)
-            {
-                continue;
-            }
-            if let Some(record) = read_json(&path)
-                && record["instanceId"] == id
-                && project_t3(&record).is_some()
-            {
-                extra.push(id.to_owned());
-            }
-        }
-        extra.sort();
-        ids.extend(extra);
-        ids
-    }
-
-    fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
-        if let Some(url) = self.runtimes.get(provider) {
-            return local_catalog(url);
-        }
-        let cache_id = match provider {
-            fw_core::providers::CODEX_API => self.t3_quota.codex_api_instance_id()?,
-            "codex" => self.t3_quota.provider_instance_id("codex"),
-            "claudeAgent" => self.t3_quota.provider_instance_id("claude"),
-            "antigravity" => self.t3_quota.provider_instance_id("gemini"),
-            _ => provider,
-        };
-        // Instance IDs are configuration values, never paths or alternate streams.
-        if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
-            return None;
-        }
-        let record = read_json(&self.t3_home.join("caches").join(format!("{cache_id}.json")))?;
-        if record.get("instanceId").is_some_and(|id| id != cache_id) {
-            return None;
-        }
-        let cached = project_t3(&record)?;
-        if provider != "codex" {
-            return Some(cached);
-        }
-        let path = self.codex_home.join("models_cache.json");
-        let previous = codex_catalog(&path);
-        if refresh
-            && let Some(mut updated) = refresh_codex(&self.t3_quota, &path)
-            && previous
-                .as_ref()
-                .is_none_or(|old| old.fetched_at < updated.fetched_at)
-        {
-            updated.live = true;
-            return Some(updated);
-        }
-        Some(
-            previous
-                .filter(|p| p.fetched_at > cached.fetched_at)
-                .unwrap_or(cached),
-        )
-    }
-}
-
-/// Handle `GET /v1/models/catalog` (`refresh = false`) or
-/// `POST /v1/models/refresh` (`refresh = true`) using an injectable probe.
-pub fn handle_request(probe: &impl ModelCatalogProbe, refresh: bool, body: &[u8]) -> Response {
-    discover(probe, refresh, body, None, Utc::now())
-}
-
-pub(crate) fn discover(
-    probe: &impl ModelCatalogProbe,
-    refresh: bool,
-    body: &[u8],
-    models: Option<&crate::model_registry::ModelRegistry>,
-    now: DateTime<Utc>,
-) -> Response {
-    let ids = probe.providers();
-    let mut selected = None;
-    if refresh && !body.is_empty() {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields, untagged)]
-        enum Selection {
-            One { provider: String },
-            All {},
-        }
-        match serde_json::from_slice::<Selection>(body) {
-            Ok(Selection::All {}) => (),
-            Ok(Selection::One { provider }) if ids.contains(&provider) => {
-                selected = Some(provider);
-            }
-            _ => return error(400, "invalid_request"),
-        }
-    }
-    let mut failed = false;
-    let providers: Vec<Value> = ids
-        .iter()
-        .map(|provider| {
-            let should_refresh = refresh && selected.as_ref().is_none_or(|id| id == provider);
-            match probe.discover(provider, should_refresh) {
-                Some(d) => {
-                    let allowed_models: Vec<DiscoveredModel> = d
-                        .models
-                        .into_iter()
-                        .filter(|m| !is_denied_model(&m.id))
-                        .collect();
-                    if let Some(store) = models
-                        && !allowed_models.is_empty()
-                    {
-                        failed |= store
-                            .ingest_discovered_models(
-                                provider,
-                                allowed_models.iter().map(|m| {
-                                    (
-                                        m.id.as_str(),
-                                        crate::model_registry::Capabilities {
-                                            supports_reasoning_effort: (!m
-                                                .supported_effort_levels
-                                                .is_empty())
-                                            .then_some(true),
-                                            ..Default::default()
-                                        },
-                                    )
-                                }),
-                                now,
-                            )
-                            .is_err();
-                    }
-                    json!({
-                        "provider": provider,
-                        "available": true,
-                        "source": if d.live { "live_probe" } else { "cached" },
-                        "fetched_at": d.fetched_at,
-                        "models": allowed_models.iter().map(|model| {
-                            let mut row = json!(model);
-                            crate::model_registry::apply_model_options(&model.id, &mut row);
-                            row
-                        }).collect::<Vec<_>>(),
-                    })
-                }
-                None => json!({
-                    "provider": provider,
-                    "available": false,
-                    "source": "unavailable",
-                    "fetched_at": null,
-                    "models": [],
-                }),
-            }
-        })
-        .collect();
-    if failed {
-        return error(503, "model_registry_unavailable");
-    }
-    // Refresh can spend at most one registry probe. Cached GETs never invoke
-    // a runner. Probe failures leave evidence pending and the catalog usable.
-    if refresh && let Some(store) = models {
-        let _ = store.probe_pending(selected.as_deref(), now);
-    }
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "providers": providers,
-        }),
-    )
-}
-
-pub(crate) fn respond(
-    refresh: bool,
-    body: &[u8],
-    t3_quota: &T3QuotaConfig,
-    registry: &Value,
-    models: Option<&crate::model_registry::ModelRegistry>,
-    now: DateTime<Utc>,
-) -> Response {
-    let Some(mut probe) = LocalProbe::from_env() else {
-        return error(503, "home_unavailable");
-    };
-    probe.t3_quota = t3_quota.clone();
-    probe.runtimes = runtime_urls(registry);
-    discover(&probe, refresh, body, models, now)
-}
-
 #[cfg(test)]
 mod tests;
+
+include!("model_catalog_routes/discovery.rs");

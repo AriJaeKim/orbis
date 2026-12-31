@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use fw_core::pacing::quota::{codex_five_hour, quota_window, CodexFiveHour};
 use serde_json::{json, Map, Value};
 
 use crate::json_strict::{self, finite_f64};
@@ -328,27 +329,6 @@ pub(crate) fn window_value(win: &Map<String, Value>, now_epoch: f64) -> Option<f
     Some(pct)
 }
 
-pub(crate) fn codex_window(
-    entry: &Map<String, Value>,
-    minutes: f64,
-) -> Option<&Map<String, Value>> {
-    let mut matched = None;
-    let mut count = 0usize;
-    for key in ["primary", "secondary"] {
-        if let Some(Value::Object(win)) = entry.get(key) {
-            if win.get("window_min").and_then(finite_f64) == Some(minutes) {
-                matched = Some(win);
-                count += 1;
-            }
-        }
-    }
-    if count == 1 {
-        matched
-    } else {
-        None
-    }
-}
-
 fn first_window<'a>(entry: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Map<String, Value>> {
     for key in keys {
         if let Some(Value::Object(win)) = entry.get(*key) {
@@ -442,6 +422,8 @@ fn meter_rows(
         };
 
         let mut fresh = meter_fresh(entry, status, source, now_epoch);
+        let five_hour = (source == "codex").then(|| codex_five_hour(entry));
+        let weekly_only = fresh && five_hour == Some(CodexFiveHour::NotApplicable);
         let (five_pct, week_pct, five_raw_pct, week_raw_pct, resets_at) =
             if let (true, Some(claude_map)) = (source == "claude", claude) {
                 let (current, five_w, week_w) = claude_windows(claude_map, now_epoch);
@@ -454,7 +436,10 @@ fn meter_rows(
                 (five_w.value, week_w.value, five_w.pct, week_w.pct, reset_iso)
             } else {
                 let (five_obj, week_obj) = if source == "codex" {
-                    (codex_window(entry, 300.0), codex_window(entry, 10080.0))
+                    (
+                        quota_window(entry, 300.0).filter(|_| five_hour == Some(CodexFiveHour::Expected)),
+                        quota_window(entry, 10080.0),
+                    )
                 } else {
                     (
                         first_window(entry, &["five_hour", "primary"]),
@@ -465,7 +450,9 @@ fn meter_rows(
                 let w_pct = week_obj.and_then(|w| window_value(w, now_epoch));
                 let f_raw = five_obj.and_then(|w| w.get("pct")).and_then(finite_f64);
                 let w_raw = week_obj.and_then(|w| w.get("pct")).and_then(finite_f64);
-                let reset_iso = if f_pct.is_some() {
+                let reset_iso = if weekly_only && w_pct.is_some() {
+                    week_obj.and_then(window_reset).and_then(|e| format_epoch_iso(Some(e)))
+                } else if f_pct.is_some() {
                     five_obj.and_then(window_reset).and_then(|e| format_epoch_iso(Some(e)))
                 } else {
                     None
@@ -517,7 +504,7 @@ fn meter_rows(
             .map(|v| redact::scrub_json_value(&v, None))
             .unwrap_or(Value::Null);
 
-        rows.push(json!({
+        let mut row = json!({
             "as_of": as_of,
             "five_hour": five_pct,
             "live": live,
@@ -526,7 +513,11 @@ fn meter_rows(
             "resets_at": resets_at,
             "source": source,
             "week": week_pct,
-        }));
+        });
+        if weekly_only {
+            row["five_hour_applicable"] = json!(false);
+        }
+        rows.push(row);
     }
     rows
 }
@@ -621,7 +612,11 @@ fn render_status_text(snap: &Value, health: Option<HealthState>) -> String {
             };
             table.push([
                 col0,
-                fmt_pct(finite_f64(&r["five_hour"])),
+                if r["five_hour_applicable"] == false {
+                    "n/a".to_owned()
+                } else {
+                    fmt_pct(finite_f64(&r["five_hour"]))
+                },
                 fmt_pct(finite_f64(&r["week"])),
                 r["resets_at"].as_str().unwrap_or("").to_owned(),
                 r["note"].as_str().unwrap_or("").to_owned(),

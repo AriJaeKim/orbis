@@ -57,6 +57,7 @@ fn request() -> StartDelegateRequest {
         worktree: None,
         permission_mode: None,
         parent_permission_ceiling: None,
+        output_schema: None,
     }
 }
 
@@ -241,21 +242,22 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
         [
-            "--ask-for-approval",
-            "never",
+            "-c",
+            "approval_policy=\"never\"",
             "exec",
             "--json",
             "--model",
             "gpt-5.3-codex",
             "--sandbox",
             "read-only",
+            "--skip-git-repo-check",
             "-"
         ]
     );
     assert!(
         command
             .get_envs()
-            .all(|(_, value)| !value.unwrap().to_string_lossy().contains(prefix))
+            .all(|(_, value)| value.is_none_or(|v| !v.to_string_lossy().contains(prefix)))
     );
     let packet = plan.stdin_prompt.as_deref().unwrap();
     assert!(packet.starts_with("Worker only."));
@@ -286,7 +288,7 @@ fn oversized_unicode_start_error_returns_structured_failure_and_persists_termina
 
     let error = service.create_delegate(request(), now).unwrap_err();
     assert!(
-        matches!(&error, ServiceError::Runner(RunnerError::ExecutionFailed(actual)) if actual == &message)
+        matches!(&error, ServiceError::Runner(RunnerError::StartRejected(actual)) if actual == &message)
     );
     assert!(!error.to_string().contains(SECRET));
     assert!(stub.recorded_runs().is_empty());

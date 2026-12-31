@@ -1,14 +1,20 @@
 //! The published schema is also the runtime field registry.
-use crate::{
-    http::{Head, Response, error, json_response, parse_json_body_with_limit},
-    storage::{
-        atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow, verify_dir_no_reparse,
-    },
+use crate::storage::{
+    atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow, verify_dir_no_reparse,
 };
+use fw_http_proto::{Head, Response, error, json_response, parse_json_body_with_limit};
 use serde_json::{Value, json};
-use std::{path::Path, sync::LazyLock};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    io::{self, Read},
+    path::Path,
+    sync::LazyLock,
+};
 pub(crate) const LIMIT: usize = 65536;
 pub(crate) const VERIFY_LIMIT: usize = 4096;
+/// Largest binary hashed for an `expected_sha256` check.
+const MAX_CORE_HASH_BYTES: u64 = 512 * 1024 * 1024;
 const MAX: usize = 64;
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../docs/custom-core.schema.json")).unwrap()
@@ -161,7 +167,9 @@ pub(crate) fn respond(h: &Head<'_>, dir: Option<&Path>) -> Response {
 }
 fn local_endpoint(path: &Path) -> bool {
     if !path.is_absolute()
-        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return false;
     }
@@ -174,20 +182,28 @@ fn local_endpoint(path: &Path) -> bool {
 }
 
 /// Checks a local core endpoint without running it: an absolute binary path must be an
-/// executable regular file, and a `unix://` socket must accept a connection.
+/// executable regular file, and a `unix://` socket must accept a connection. An optional
+/// `expected_sha256` also compares the binary's content.
 fn verify_endpoint(body: &[u8]) -> Response {
     let bad = || error(400, "invalid_endpoint");
     let patch: Value = match parse_json_body_with_limit(body, VERIFY_LIMIT) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let Some(endpoint) = patch
-        .as_object()
-        .filter(|o| o.len() == 1)
-        .and_then(|o| o.get("endpoint"))
-        .and_then(Value::as_str)
-    else {
+    let known = |o: &&serde_json::Map<String, Value>| {
+        o.keys()
+            .all(|k| matches!(k.as_str(), "endpoint" | "expected_sha256"))
+    };
+    let Some(request) = patch.as_object().filter(known) else {
         return bad();
+    };
+    let Some(endpoint) = request.get("endpoint").and_then(Value::as_str) else {
+        return bad();
+    };
+    let expected = match request.get("expected_sha256").map(Value::as_str) {
+        None => None,
+        Some(Some(digest)) if is_sha256(digest) => Some(digest),
+        Some(_) => return error(400, "invalid_expected_sha256"),
     };
     if endpoint.is_empty()
         || endpoint.len() > 1024
@@ -201,9 +217,13 @@ fn verify_endpoint(body: &[u8]) -> Response {
         Some(rest) => ("unix_socket", rest),
         None => ("binary", endpoint),
     };
+    if kind == "unix_socket" && expected.is_some() {
+        return error(400, "digest_needs_binary");
+    }
     if raw.starts_with("//")
         || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
-        || raw.ends_with(['/', '\\']) {
+        || raw.ends_with(['/', '\\'])
+    {
         return bad();
     }
     let path = Path::new(raw);
@@ -225,8 +245,11 @@ fn verify_endpoint(body: &[u8]) -> Response {
         }
         step("exists", true);
         if kind == "binary" {
-            let _ =
-                step("regular_file", meta.is_file()) && step("executable", executable(path, &meta));
+            let regular = step("regular_file", meta.is_file());
+            let _ = regular && step("executable", executable(path, &meta));
+            if let Some(expected) = expected.filter(|_| regular) {
+                checks.push(digest_check(path, expected, MAX_CORE_HASH_BYTES));
+            }
         } else {
             let _ = step("socket", is_socket(&meta))
                 && step("accepts_connection", socket_connects(path));
@@ -237,6 +260,29 @@ fn verify_endpoint(body: &[u8]) -> Response {
         200,
         &json!({"ok": ok, "kind": kind, "executed": false, "checks": checks}),
     )
+}
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+/// Hash through one no-follow handle, so the bytes come from a single opened file.
+fn digest_check(path: &Path, expected: &str, limit: u64) -> Value {
+    let hash = || -> io::Result<Option<String>> {
+        let (file, meta) = crate::storage::regular(path, OpenOptions::new().read(true))?;
+        if meta.len() > limit {
+            return Ok(None);
+        }
+        let mut hasher = Sha256::new();
+        // The file can grow after the size check, so the read is capped too.
+        let copied = io::copy(&mut file.take(limit + 1), &mut hasher)?;
+        Ok((copied <= limit).then(|| hex::encode(hasher.finalize())))
+    };
+    let reason = match hash() {
+        Ok(Some(actual)) if actual == expected => return json!({"check": "sha256", "ok": true}),
+        Ok(Some(_)) => "mismatch",
+        Ok(None) => "too_large",
+        Err(_) => "unreadable",
+    };
+    json!({"check": "sha256", "ok": false, "reason": reason})
 }
 #[cfg(unix)]
 fn executable(_: &Path, meta: &std::fs::Metadata) -> bool {
@@ -340,136 +386,4 @@ pub(crate) fn apply(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn published_contract_matches_runtime() {
-        let spec = template();
-        assert!(TEMPLATE.starts_with(&format!("# Custom Core v{}", spec["version"])));
-        assert_eq!(
-            SCHEMA["$id"],
-            format!("urn:orbis:custom-core:{}", spec["version"])
-        );
-        assert_eq!(spec["template"], TEMPLATE);
-        assert_eq!(spec["examples"].as_array().unwrap().len(), 2);
-        let fields = &SCHEMA["properties"];
-        assert_eq!(fields["id"]["pattern"], ID);
-        for key in ["model", "provider", "harness"] {
-            assert_eq!(fields[key]["pattern"], TARGET);
-        }
-        assert_eq!(fields["profile"]["enum"], json!(["inherit", "local-only"]));
-        assert_eq!(fields["verification"]["enum"], json!(["none", "evidence"]));
-        assert_eq!(SCHEMA["additionalProperties"], false);
-        assert_eq!(
-            SCHEMA["required"],
-            json!([
-                "id",
-                "name",
-                "description",
-                "instructions",
-                "model",
-                "provider",
-                "harness",
-                "trigger",
-                "profile",
-                "verification",
-                "enabled"
-            ])
-        );
-        assert_eq!(
-            fields.as_object().unwrap().len(),
-            SCHEMA["required"].as_array().unwrap().len()
-        );
-        for ex in spec["examples"].as_array().unwrap() {
-            assert!(valid(ex));
-            for k in SCHEMA["required"].as_array().unwrap() {
-                let key = k.as_str().unwrap();
-                let f = &fields[key];
-                assert!(f["description"].is_string());
-                let mut v = ex.clone();
-                v.as_object_mut().unwrap().remove(key);
-                assert!(!valid(&v));
-                if let Some(n) = f["maxLength"].as_u64() {
-                    v[key] = json!("a".repeat(n as usize + 1));
-                    assert!(!valid(&v));
-                }
-            }
-        }
-        for id in [
-            "user-",
-            "user--bad",
-            "review",
-            "user-x/",
-            "user-X",
-            "user-x-",
-        ] {
-            assert!(!valid_slug(id))
-        }
-        assert!(!verified("Evidence:   "));
-        assert!(verified("Result\nEvidence: checked"));
-    }
-    fn verify_body(endpoint: &str) -> Value {
-        let body = serde_json::to_vec(&json!({ "endpoint": endpoint })).unwrap();
-        let res = verify_endpoint(&body);
-        assert_eq!(res.status, 200);
-        serde_json::from_slice(&res.body).unwrap()
-    }
-    #[test]
-    fn verify_refuses_network_device_and_redirected_paths() {
-        let fixture = crate::storage::tests::RedirectFixture::new("core-redirect");
-        for endpoint in [
-            r"\\host\share\core.exe",
-            r"\\?\UNC\host\share\core.exe",
-            r"\\.\pipe\core",
-            r"\\?\GLOBALROOT\Device\core",
-            "//host/share/core",
-            "unix:////host/share/socket",
-            fixture.link.to_str().unwrap(),
-            fixture.link.join("core.exe").to_str().unwrap(),
-        ] {
-            let body = serde_json::to_vec(&json!({ "endpoint": endpoint })).unwrap();
-            assert_eq!(verify_endpoint(&body).status, 400, "{endpoint}");
-        }
-    }
-
-    #[test]
-    fn verify_checks_local_binaries_without_running_them() {
-        let dir = crate::storage::tests::temp_root("fw-core-verify");
-        let name = if cfg!(unix) { "fw-core" } else { "fw-core.exe" };
-        let bin = dir.join(name);
-        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let ok = verify_body(bin.to_str().unwrap());
-        assert_eq!(ok["ok"], true);
-        assert_eq!(ok["kind"], "binary");
-        assert_eq!(ok["executed"], false);
-        assert_eq!(ok["checks"].as_array().unwrap().len(), 3);
-        let missing = verify_body(dir.join("absent").to_str().unwrap());
-        assert_eq!(missing["ok"], false);
-        assert_eq!(missing["checks"], json!([{"check": "exists", "ok": false}]));
-        let folder = verify_body(dir.to_str().unwrap());
-        assert_eq!(
-            folder["checks"][1],
-            json!({"check": "regular_file", "ok": false})
-        );
-        let sock = verify_body("unix:///definitely/not/a/fw.sock");
-        assert_eq!(sock["ok"], false);
-        assert_eq!(sock["kind"], "unix_socket");
-        for body in [
-            json!({"endpoint": "relative/fw-core"}),
-            json!({"endpoint": "/a/../b"}),
-            json!({"endpoint": "/a b"}),
-            json!({"endpoint": ""}),
-            json!({"endpoint": 7}),
-            json!({"endpoint": "/x", "extra": 1}),
-        ] {
-            let res = verify_endpoint(&serde_json::to_vec(&body).unwrap());
-            assert_eq!(res.status, 400, "{body}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

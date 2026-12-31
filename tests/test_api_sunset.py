@@ -103,9 +103,14 @@ class ApiFreezeTests(TempDirTest):
         self.assertEqual(
             sorted(listed - served), [],
             "Remove routes the daemon no longer serves from docs/api_sunset.json.")
-        self.assertIn("/api/thread", served)
-        self.assertIn("/api/hooks/toggle", served)
-        self.assertTrue(served.isdisjoint({"/api/prompt", "/api/status", "/api/threads/", "/api/threads"}))
+        self.assertEqual(served, set())
+        self.assertTrue(served.isdisjoint({
+            "/api/hooks/", "/api/hooks/toggle",
+            "/api/local-llm/config", "/api/local-llm/start",
+            "/api/local-llm/status", "/api/local-llm/stop",
+            "/api/prompt", "/api/status", "/api/thread", "/api/thread-output",
+            "/api/threads/", "/api/threads",
+        }))
 
     def test_successor_live_matches_the_served_v1_routes(self):
         canonical = set(gates.route_literals(SOURCE, "v1"))
@@ -164,6 +169,17 @@ class ApiFreezeTests(TempDirTest):
         with self.assertRaisesRegex(release.Stop, r"frozen.*/api/after/, /api/brand-new$"):
             gates.check_sunset(registry(entry()), "0.1.0", gates.legacy_routes(self.root))
 
+    def test_t3_ticket_client_paths_do_not_exempt_other_auth_routes(self):
+        self.write("t3_chat/ws/client.rs", (
+            'const TICKET_PATHS: [&str; 2] =\n'
+            '    ["/api/auth/websocket-ticket/rpc", "/api/auth/websocket-ticket"];\n'))
+        self.assertEqual(gates.legacy_routes(self.root), [])
+        self.write("t3_chat/ws/route.rs", (
+            'const NEW: [&str; 3] =\n'
+            '    ["/api/auth/login", "/api/auth/websocket-ticket/", "/api/auth/websocket-ticket/new"];\n'))
+        self.assertEqual(gates.legacy_routes(self.root), [
+            "/api/auth/login", "/api/auth/websocket-ticket/", "/api/auth/websocket-ticket/new"])
+
 
 class DeprecationHeaderTests(unittest.TestCase):
     def test_deprecation_header_is_an_rfc9745_date_before_every_sunset(self):
@@ -201,7 +217,7 @@ class SunsetGateTests(unittest.TestCase):
     def test_the_checked_in_registry_allows_the_current_version(self):
         count = gates.check_sunset(REGISTRY, VERSION, gates.legacy_routes(SOURCE))
         self.assertEqual(count, len(REGISTRY["routes"]))
-        self.assertGreater(count, 0)
+        self.assertEqual(count, 0)
 
 
 class DebtGateTests(unittest.TestCase):

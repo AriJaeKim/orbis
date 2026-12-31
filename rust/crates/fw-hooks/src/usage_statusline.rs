@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -255,9 +255,18 @@ where
             }
         }
     }
-    atomic_write_meter(&path, &Value::Object(obj))?;
+    // Statusline invocations are separate processes. Use the previous successful
+    // write as the sweep marker so frequent writes cannot postpone cleanup.
+    const SWEEP_INTERVAL_S: f64 = 3600.0;
+    let hour = |t: f64| (t / SWEEP_INTERVAL_S).floor();
+    let due = old.get("written_at").and_then(parse_number_lenient)
+        .is_none_or(|previous| hour(previous) != hour(round_ties_even(now, 3)));
+    let result = atomic_write_meter(&path, &Value::Object(obj));
     drop(_guard);
-    sweep_temps(&daemon_dir, now);
+    if due || result.is_err() {
+        sweep_temps(&daemon_dir, now);
+    }
+    result?;
     Ok(true)
 }
 
@@ -290,97 +299,6 @@ fn truthy_model_name(m: Option<&Value>) -> Option<&str> {
         }
         Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod provenance_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_skill() -> PathBuf {
-        let path = env::temp_dir().join(format!(
-            "fw-statusline-provenance-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[test]
-    fn transcript_mtime_is_labeled_as_a_proxy_and_write_time_is_retained() {
-        let skill = temp_skill();
-        let transcript = skill.join("transcript.jsonl");
-        fs::write(&transcript, b"{}\n").unwrap();
-        let mtime = fs::metadata(&transcript)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let now = mtime + 45.0 * 60.0;
-        let data = serde_json::from_value::<Map<String, Value>>(json!({
-            "transcript_path": transcript,
-            "rate_limits": {"five_hour": {"used_percentage": 42}}
-        }))
-        .unwrap();
-
-        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
-        let saved = load_object(&skill.join("daemon").join(METER_FILE));
-        assert_eq!(saved["observation_provenance"], "TranscriptMtimeProxy");
-        assert!((saved["observed_at"].as_f64().unwrap() - mtime).abs() < 1.0);
-        assert!((saved["written_at"].as_f64().unwrap() - now).abs() < 1.0);
-        let _ = fs::remove_dir_all(skill);
-    }
-
-    #[test]
-    fn future_transcript_mtime_is_labeled_hook_receipt_not_proxy() {
-        let skill = temp_skill();
-        let transcript = skill.join("transcript.jsonl");
-        fs::write(&transcript, b"{}\n").unwrap();
-        let mtime = fs::metadata(&transcript)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        // Simulate now being before the transcript mtime (clock skew / future file).
-        let now = mtime - 60.0;
-        let data = serde_json::from_value::<Map<String, Value>>(json!({
-            "transcript_path": transcript,
-            "rate_limits": {"five_hour": {"used_percentage": 42}}
-        }))
-        .unwrap();
-
-        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
-        let saved = load_object(&skill.join("daemon").join(METER_FILE));
-        assert_eq!(saved["observation_provenance"], "HookReceiptTime");
-        assert!((saved["observed_at"].as_f64().unwrap() - now).abs() < 1.0);
-        assert!((saved["hook_receipt_at"].as_f64().unwrap() - now).abs() < 1.0);
-        let _ = fs::remove_dir_all(skill);
-    }
-
-    #[test]
-    fn missing_transcript_is_labeled_receipt_time_not_observed_sample() {
-        let skill = temp_skill();
-        let now = 1_800_000_000.0;
-        let data = serde_json::from_value::<Map<String, Value>>(json!({
-            "rate_limits": {"five_hour": {"used_percentage": 42}}
-        }))
-        .unwrap();
-
-        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
-        let saved = load_object(&skill.join("daemon").join(METER_FILE));
-        assert_eq!(saved["observation_provenance"], "HookReceiptTime");
-        assert_eq!(saved["observed_at"], json!(now));
-        assert_eq!(saved["hook_receipt_at"], json!(now));
-        assert_eq!(saved["written_at"], json!(now));
-        let _ = fs::remove_dir_all(skill);
     }
 }
 
@@ -447,7 +365,7 @@ fn context_full_window_pct(cw: &Map<String, Value>) -> Option<f64> {
         return None;
     }
     let used = input + cache_create + cache_read;
-    (used.is_finite() && used <= sz).then(|| 100.0 * (used / sz))
+    (used.is_finite() && used <= sz).then_some(100.0 * (used / sz))
 }
 
 /// Pair of `(auto_compact_pct, full_window_pct)` strings from `context_window`.
@@ -477,10 +395,7 @@ const LIMIT_WINDOWS: [(&str, &str, &str); 3] = [
 
 /// True when `value` is an affirmative switch (`1`, `true`, `yes`, `on`; case-insensitive).
 pub fn env_flag_truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    fw_core::env_bool::parse(value) == Some(true)
 }
 
 /// Resolve compact mode: the CLI flag wins; otherwise `FW_COMPACT_STATUSLINE` decides.
@@ -663,7 +578,7 @@ impl Drop for WinJob {
 fn taskkill_tree(pid: u32, drain_deadline: Instant) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    let Ok(mut tk) = Command::new("taskkill")
+    let Ok(mut tk) = fw_core::child_env::command(fw_core::windows_host::system_tool("taskkill.exe").unwrap_or_default(), fw_core::child_env::Child::Tool)
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -731,7 +646,7 @@ fn run_wrapped_with_limits(
     kill_drain: Duration,
 ) -> Option<Vec<u8>> {
     let (program, args) = shell_for_wrap(cmd);
-    let mut command = Command::new(program);
+    let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Operator);
     command
         .args(args)
         .stdin(Stdio::piped())
@@ -957,6 +872,113 @@ pub fn run_with(skill: &Path, quiet: bool, wrap: bool, compact: bool) {
         io::stdin().lock(),
         io::stdout().lock(),
     );
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_skill() -> PathBuf {
+        let path = env::temp_dir().join(format!(
+            "fw-statusline-provenance-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn sweep_runs_on_hour_change_only() {
+        let skill = temp_skill();
+        let data = json!({"rate_limits": {"five_hour": {"used_percentage": 42}}});
+        let save_at = |now| save_with_clock(data.as_object().unwrap(), &skill, || now, LOCK_WAIT);
+        let start = (now_unix() / 3600.0).ceil() * 3600.0 + 600.0;
+        assert!(save_at(start).unwrap());
+        let stale = skill.join("daemon").join(format!("{METER_FILE}.orphan.tmp"));
+        fs::write(&stale, b"").unwrap();
+        assert!(save_at(start + 1.0).unwrap());
+        assert!(stale.exists());
+        assert!(save_at(start + 3600.0).unwrap());
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(skill);
+    }
+
+    #[test]
+    fn transcript_mtime_is_labeled_as_a_proxy_and_write_time_is_retained() {
+        let skill = temp_skill();
+        let transcript = skill.join("transcript.jsonl");
+        fs::write(&transcript, b"{}\n").unwrap();
+        let mtime = fs::metadata(&transcript)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let now = mtime + 45.0 * 60.0;
+        let data = serde_json::from_value::<Map<String, Value>>(json!({
+            "transcript_path": transcript,
+            "rate_limits": {"five_hour": {"used_percentage": 42}}
+        }))
+        .unwrap();
+
+        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
+        let saved = load_object(&skill.join("daemon").join(METER_FILE));
+        assert_eq!(saved["observation_provenance"], "TranscriptMtimeProxy");
+        assert!((saved["observed_at"].as_f64().unwrap() - mtime).abs() < 1.0);
+        assert!((saved["written_at"].as_f64().unwrap() - now).abs() < 1.0);
+        let _ = fs::remove_dir_all(skill);
+    }
+
+    #[test]
+    fn future_transcript_mtime_is_labeled_hook_receipt_not_proxy() {
+        let skill = temp_skill();
+        let transcript = skill.join("transcript.jsonl");
+        fs::write(&transcript, b"{}\n").unwrap();
+        let mtime = fs::metadata(&transcript)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        // Simulate now being before the transcript mtime (clock skew / future file).
+        let now = mtime - 60.0;
+        let data = serde_json::from_value::<Map<String, Value>>(json!({
+            "transcript_path": transcript,
+            "rate_limits": {"five_hour": {"used_percentage": 42}}
+        }))
+        .unwrap();
+
+        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
+        let saved = load_object(&skill.join("daemon").join(METER_FILE));
+        assert_eq!(saved["observation_provenance"], "HookReceiptTime");
+        assert!((saved["observed_at"].as_f64().unwrap() - now).abs() < 1.0);
+        assert!((saved["hook_receipt_at"].as_f64().unwrap() - now).abs() < 1.0);
+        let _ = fs::remove_dir_all(skill);
+    }
+
+    #[test]
+    fn missing_transcript_is_labeled_receipt_time_not_observed_sample() {
+        let skill = temp_skill();
+        let now = 1_800_000_000.0;
+        let data = serde_json::from_value::<Map<String, Value>>(json!({
+            "rate_limits": {"five_hour": {"used_percentage": 42}}
+        }))
+        .unwrap();
+
+        assert!(save_with_clock(&data, &skill, || now, LOCK_WAIT).unwrap());
+        let saved = load_object(&skill.join("daemon").join(METER_FILE));
+        assert_eq!(saved["observation_provenance"], "HookReceiptTime");
+        assert_eq!(saved["observed_at"], json!(now));
+        assert_eq!(saved["hook_receipt_at"], json!(now));
+        assert_eq!(saved["written_at"], json!(now));
+        let _ = fs::remove_dir_all(skill);
+    }
 }
 
 #[cfg(test)]

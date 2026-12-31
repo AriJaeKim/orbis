@@ -87,6 +87,12 @@ pub(super) fn respond(
                 Admission::Busy => return Err(error(503, "execution_journal_full")),
                 Admission::New(ticket) => ticket,
             };
+            // Replay, not_started, started and complete settle existing tickets.
+            // Never leave a new journal entry behind for a paused launch.
+            if crate::estop::active(dir) {
+                ticket.release().map_err(unavailable)?;
+                return Err(error(503, crate::estop::BLOCKED));
+            }
             let mut plan = match evaluate(evaluation) {
                 Ok(plan) => plan,
                 Err(response) => {
@@ -156,17 +162,21 @@ pub(super) fn respond(
                         TaskKind::Implementation | TaskKind::Fix => "implementation",
                         TaskKind::Mechanical => "general",
                     };
-                    return Ok(json_response(
-                        200,
-                        &json!({
+                    let mut launch = json!({
                             "schema_version":SCHEMA_VERSION, "run_id": run_id, "launch":true,
                             "provider":provider, "model":model, "worktree":worktree, "recovery_probe":recovery_probe,
                             "transport":{"clientRequestId":run_id,"role":role,
                                 "isolation":if worktree {"worktree"} else {"shared"},
                                 "target":{"driverKind":driver,"model":model,"options":{(option):effort}}},
                             "policy_revision":plan.policy_revision
-                        }),
-                    ));
+                        });
+                    if model == "gemini-pro-orchestrator-neon" {
+                        launch["transport"]["target"]["options"] = json!({});
+                    }
+                    if let Some(check) = plan.oss_reuse_check {
+                        launch["oss_reuse_check"] = check;
+                    }
+                    return Ok(json_response(200, &launch));
                 }
                 if matches!(plan.action, Action::Delegate) {
                     plan.hold("recovery_probe_in_flight");

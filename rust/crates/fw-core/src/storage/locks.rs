@@ -88,7 +88,7 @@ fn pause(end: Instant, poll: Duration) -> io::Result<()> {
 fn take(dir: VerifiedDir, name: &str, end: Instant, poll: Duration) -> io::Result<SidecarLock> {
     loop {
         let acquired = (|| {
-            let file = dir.open(name, Mode::Sidecar)?;
+            let file = dir.open_file(name, Mode::Sidecar)?;
             let id = platform::id(&file, false)?;
             if HELD.with(|h| h.borrow().contains(&id)) {
                 return Err(io::Error::other("this thread already holds the sidecar"));
@@ -249,7 +249,7 @@ fn lock_contention(error: &io::Error) -> bool {
 impl Drop for ReadingsLock {
     fn drop(&mut self) {
         let _ = (|| -> io::Result<()> {
-            let file = self.sidecar.dir.open(&self.name, Mode::Cleanup)?;
+            let file = self.sidecar.dir.open_file(&self.name, Mode::Cleanup)?;
             let bytes = record_bytes(&file)?;
             if platform::id(&file, false)? == self.identity
                 && parse_record(&bytes).and_then(|r| r.token) == Some(&self.token)
@@ -262,7 +262,7 @@ impl Drop for ReadingsLock {
     }
 }
 fn recover(dir: &VerifiedDir, parent: &Path, name: &str, stale: Duration) -> io::Result<bool> {
-    let initial = dir.open(name, Mode::Read)?;
+    let initial = dir.open_file(name, Mode::Read)?;
     let before = initial.metadata()?;
     let Some(age) = SystemTime::now().duration_since(before.modified()?).ok() else {
         return Ok(false);
@@ -283,7 +283,7 @@ fn recover(dir: &VerifiedDir, parent: &Path, name: &str, stale: Duration) -> io:
         }
     }
     // Retain the initial descriptor so its file ID cannot be recycled between inspections.
-    let cleanup = dir.open(name, Mode::Cleanup)?;
+    let cleanup = dir.open_file(name, Mode::Cleanup)?;
     let after = cleanup.metadata()?;
     if platform::id(&initial, false)? != platform::id(&cleanup, false)?
         || before.len() != after.len()
@@ -313,7 +313,7 @@ pub fn lock_readings(path: &Path, wait: Duration, stale: Duration) -> io::Result
     let name = format!("{base}.lock");
     let token = unique_token()?;
     loop {
-        match dir.open(&name, Mode::Legacy) {
+        match dir.open_file(&name, Mode::Legacy) {
             Ok(mut file) => {
                 let identity = platform::id(&file, false)?;
                 let initialized = writeln!(

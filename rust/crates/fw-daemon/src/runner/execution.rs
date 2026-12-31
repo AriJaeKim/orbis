@@ -16,6 +16,9 @@ pub struct CompletionEvent {
     pub state: DelegateState,
     pub summary: Option<String>,
     pub emitted_at: String,
+    /// Structured process-tree teardown result from a subprocess run, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivors: Option<fw_meters::Survivors>,
 }
 
 /// Pipe that produced a delegate's output.
@@ -35,11 +38,15 @@ pub struct OutputChunk {
     pub text: String,
 }
 
-/// The store lock fences spawn. The per-run lock follows the live worker.
+/// The store lock fences spawn. The per-run lock follows the live worker. It is absent for a
+/// second process of the same delegate, whose first run still holds it.
 pub struct LaunchGuard {
     pub(crate) _store: std::fs::File,
-    pub(crate) live: crate::storage::FileLock,
+    pub(crate) live: Option<crate::storage::FileLock>,
 }
+
+/// The last step before a worker process starts. See [`AgentRunner::start_committed`].
+pub type LaunchCommit<'a> = &'a mut dyn FnMut() -> Result<(), RunnerError>;
 
 /// Receiver for delegate output and completion events.
 pub trait CompletionSink: Send + Sync {
@@ -61,6 +68,12 @@ pub trait CompletionSink: Send + Sync {
         Ok(None)
     }
 
+    /// The same fence for another process of delegate `id`, whose first run still holds its
+    /// live lock. It refuses a cancelled delegate and a mode that is no longer allowed.
+    fn relaunch_guard(&self, _id: &str, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        Ok(None)
+    }
+
     /// Fence argv-based launches before the child can execute.
     fn worker_launching(&self, _id: &str) -> std::io::Result<()> { Ok(()) }
 
@@ -72,6 +85,19 @@ pub trait CompletionSink: Send + Sync {
     fn emit_with_reply(&self, event: CompletionEvent, _reply: Option<&str>) {
         self.emit(event);
     }
+
+    /// Ask the runner for the whole captured reply, and for the run's slot to stay
+    /// reserved until [`Self::keep_slot`] hands it over.
+    fn wants_full_reply(&self) -> bool {
+        false
+    }
+
+    /// The provider was down before this run did anything. Called before the run's
+    /// terminal event, with the wait in milliseconds the provider asked for.
+    fn provider_outage(&self, _retry_after_ms: Option<i64>) {}
+
+    /// Receives the finished run's execution slot. Dropping the permit frees it.
+    fn keep_slot(&self, _permit: RunnerPermit) {}
 
     /// Best-effort live output. Implementations must be non-blocking (or offload
     /// slow I/O to their own bounded queue). Slow or blocking consumers can lose
@@ -155,7 +181,27 @@ pub enum RunnerError {
     NotFound(String),
     AlreadyTerminal(DelegateState),
     AtCapacity { limit: usize },
+    /// A policy guard stopped this attempt before the OS was asked to spawn.
+    LaunchRefused(&'static str),
+    /// Startup failed before the worker could execute. Generic errors carry no such proof.
+    StartRejected(String),
     ExecutionFailed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchDisposition {
+    Rejected,
+    Uncertain,
+}
+
+impl RunnerError {
+    pub(crate) fn launch_disposition(&self) -> LaunchDisposition {
+        match self {
+            Self::StartRejected(_) | Self::LaunchRefused(_) | Self::CliNotFound
+            | Self::InvalidInput(_) | Self::AtCapacity { .. } => LaunchDisposition::Rejected,
+            _ => LaunchDisposition::Uncertain,
+        }
+    }
 }
 
 impl fmt::Display for RunnerError {
@@ -168,7 +214,8 @@ impl fmt::Display for RunnerError {
                 write!(f, "delegate run is already terminal ({state})")
             }
             Self::AtCapacity { limit } => write!(f, "subprocess runner capacity reached ({limit})"),
-            Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
+            Self::LaunchRefused(code) => f.write_str(code),
+            Self::StartRejected(msg) | Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
         }
     }
 }
@@ -248,6 +295,21 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Runners without mode information conservatively count every live slot.
+    fn active_write_count(&self) -> Option<usize> {
+        self.active_delegate_count()
+    }
+
+    /// Gap between launches that share a provider route, in milliseconds. `0` is off.
+    fn prefix_stagger_ms(&self) -> u64 {
+        0
+    }
+
+    /// Context tokens at which a child hands over to a fresh one. `None` turns that off.
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        None
+    }
+
     /// Return the retained, redacted tail of a managed run, if available.
     fn log_tail(&self, _run_id: &str, _max_bytes: usize) -> Option<(String, bool)> {
         None
@@ -306,6 +368,31 @@ pub trait AgentRunner: Send + Sync {
         drop(permit);
         self.start(request, plan, sink)
     }
+
+    /// Like [`AgentRunner::start_reserved`], for a launch with a step that cannot be undone.
+    ///
+    /// `commit` runs at most once, after every check that can refuse the run and before the
+    /// worker process starts. Its error stops the launch. A runner with checks of its own must
+    /// override this, because the default calls `commit` first.
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        commit()?;
+        self.start_reserved(request, plan, sink, permit)
+    }
+
+    /// Wall-clock limit of one run. `None` means unlimited.
+    fn run_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Ask every active run to stop, without waiting for any of them.
+    fn cancel_all(&self) {}
 
     /// Request cancellation of an active delegate run.
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError>;

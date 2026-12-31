@@ -20,6 +20,9 @@ pub struct StartDelegateRequest {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub parent_permission_ceiling: Option<PermissionMode>,
+    /// JSON Schema the final reply is checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// Validated `isolation: "worktree"` options for [`super::SessionService::create_delegate_isolated`].
@@ -219,9 +222,13 @@ pub(crate) fn validate_delegate_fields(
     provider: &str,
     model: &str,
     prompt: &str,
+    ml_isolation: bool,
 ) -> Result<AgentProvider, ServiceError> {
     let provider = delegate_provider(provider)?;
-    if super::targets::ml_work(prompt, &[]) && !super::targets::ml_target(provider.as_str(), model) {
+    if ml_isolation
+        && super::targets::ml_work(prompt, &[])
+        && !super::targets::ml_target(provider.as_str(), model)
+    {
         return Err(ServiceError::InvalidInput("ml_provider_excluded".into()));
     }
     validate_model(model)?;

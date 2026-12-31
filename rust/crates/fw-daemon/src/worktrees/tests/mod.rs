@@ -21,8 +21,17 @@ use std::{
 };
 
 mod diff;
+mod fast_delete;
 mod git;
+mod git_read;
 mod review;
+
+#[test]
+fn slot_refill_test_budget_allows_git_startup_under_load() {
+    let checks = super::RefillChecks::default();
+    assert_eq!(checks.time_left, super::DEFAULT_GIT_TIMEOUT);
+    assert_eq!(checks.remaining_probes(), 8);
+}
 
 pub(crate) struct TempGitFixture {
     pub(crate) base: PathBuf,

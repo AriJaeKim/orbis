@@ -493,7 +493,7 @@ class WatchCliTest(unittest.TestCase):
         )
 
     def run_tool(self, *args):
-        cmd = [sys.executable, "-I", "-X", "utf8", str(TOOL), "--log", str(self.log)]
+        cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(TOOL), "--log", str(self.log)]
         cmd += ["--candidates", str(self.candidates), *args]
         return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
 

@@ -2,7 +2,13 @@
 //! optional vector provider is not part of `RagBackend::search_local`.
 #![forbid(unsafe_code)]
 
-use crate::modular_choices::{ModularChoicesStore, RagEngineType};
+#[cfg(test)]
+use crate::modular_choices::ModularChoicesStore;
+use crate::rag_config::RagEngineType;
+pub trait EngineReader {
+    fn read_engine(&self) -> Option<RagEngineType>;
+}
+
 use serde::Serialize;
 
 /// Implementations available to the query handler, independent of index health.
@@ -12,6 +18,10 @@ pub enum RagQueryBackend {
     Sqlite,
     TreeIndex,
     Hybrid,
+    HybridBgeSmall,
+    #[serde(rename = "binary_compact_1bit")]
+    BinaryCompact1Bit,
+    ExternalHttp,
 }
 
 /// Only a selected backend may run a query. Never expose the configured URL.
@@ -21,9 +31,6 @@ pub enum RagBackendSelection {
     Selected {
         requested_engine: RagEngineType,
         backend: RagQueryBackend,
-    },
-    Unsupported {
-        requested_engine: RagEngineType,
     },
     Disabled {
         requested_engine: RagEngineType,
@@ -47,19 +54,28 @@ pub const fn select_rag_backend(requested_engine: RagEngineType) -> RagBackendSe
             requested_engine,
             backend: RagQueryBackend::Hybrid,
         },
+        RagEngineType::HybridBgeSmall => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::HybridBgeSmall,
+        },
+        RagEngineType::BinaryCompact1Bit => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::BinaryCompact1Bit,
+        },
+        RagEngineType::ExternalHttp => RagBackendSelection::Selected {
+            requested_engine,
+            backend: RagQueryBackend::ExternalHttp,
+        },
         RagEngineType::Off => RagBackendSelection::Disabled { requested_engine },
-        RagEngineType::HybridBgeSmall
-        | RagEngineType::BinaryCompact1Bit
-        | RagEngineType::ExternalHttp => RagBackendSelection::Unsupported { requested_engine },
     }
 }
 
 /// Read the latest selection. The store supplies the default only for an absent file.
 #[must_use]
-pub fn load_rag_backend(store: &ModularChoicesStore) -> RagBackendSelection {
-    match store.load_rag_engine() {
-        Ok(config) => select_rag_backend(config.engine),
-        Err(_) => RagBackendSelection::SettingsUnavailable,
+pub fn load_rag_backend(store: &impl EngineReader) -> RagBackendSelection {
+    match store.read_engine() {
+        Some(engine) => select_rag_backend(engine),
+        None => RagBackendSelection::SettingsUnavailable,
     }
 }
 
@@ -91,15 +107,19 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_choices_identify_the_request_without_a_backend() {
-        for engine in [
-            RagEngineType::HybridBgeSmall,
-            RagEngineType::BinaryCompact1Bit,
-            RagEngineType::ExternalHttp,
+    fn all_active_engines_select_their_dedicated_backends() {
+        for (engine, expected_backend) in [
+            (RagEngineType::HybridBgeSmall, "hybrid_bge_small"),
+            (RagEngineType::BinaryCompact1Bit, "binary_compact_1bit"),
+            (RagEngineType::ExternalHttp, "external_http"),
         ] {
             assert_eq!(
                 serde_json::to_value(select_rag_backend(engine)).unwrap(),
-                json!({"status": "unsupported", "requested_engine": engine.as_id()})
+                json!({
+                    "status": "selected",
+                    "requested_engine": engine.as_id(),
+                    "backend": expected_backend,
+                })
             );
         }
     }
@@ -113,16 +133,23 @@ mod tests {
     }
 
     #[test]
-    fn absent_settings_use_the_hybrid_default_without_writing_it() {
+    fn saving_unchanged_default_keeps_sqlite_available() {
         let dir = TempDir::new(TEST_DIR);
         let store = ModularChoicesStore::new(dir.path());
-        assert_eq!(
-            load_rag_backend(&store),
-            RagBackendSelection::Unsupported {
-                requested_engine: RagEngineType::HybridBgeSmall
-            }
-        );
+        let config = store.load_rag_engine().unwrap();
+        let expected = RagBackendSelection::Selected {
+            requested_engine: RagEngineType::Fts5KeywordOnly,
+            backend: RagQueryBackend::Sqlite,
+        };
+        assert_eq!(load_rag_backend(&store), expected);
         assert!(!store.rag_engine_path().exists());
+        let update = RagEngineUpdate {
+            engine: config.engine.as_id().into(),
+            external_url: config.external_url,
+            ..Default::default()
+        };
+        store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
+        assert_eq!(load_rag_backend(&store), expected);
     }
 
     #[test]
@@ -131,7 +158,7 @@ mod tests {
         let store = ModularChoicesStore::new(dir.path());
         let mut update = RagEngineUpdate {
             engine: RagEngineType::Fts5KeywordOnly.as_id().into(),
-            external_url: None,
+            ..Default::default()
         };
         store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
         assert!(matches!(
@@ -147,7 +174,11 @@ mod tests {
         store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
         assert_eq!(
             serde_json::to_value(load_rag_backend(&store)).unwrap(),
-            json!({"status": "unsupported", "requested_engine": "external_http"})
+            json!({
+                "status": "selected",
+                "requested_engine": "external_http",
+                "backend": "external_http"
+            })
         );
     }
 

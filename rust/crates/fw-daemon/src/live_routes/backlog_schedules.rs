@@ -69,16 +69,17 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.busy_timeout(std::time::Duration::ZERO)?;
+    db.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
+    db.pragma_update(None, "trusted_schema", false)?;
     let tx = db.transaction()?;
     let count: i64 = tx.query_row(
-        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL AND status != 'proposed'",
         [],
         |r| r.get(0),
     )?;
     let mut stmt = tx.prepare(
         "SELECT id,title,status,priority,repo,source FROM backlog_items
-         WHERE terminal_receipt_json IS NULL ORDER BY priority,seq LIMIT ?",
+         WHERE terminal_receipt_json IS NULL AND status != 'proposed' ORDER BY priority,seq LIMIT ?",
     )?;
     let items = stmt.query_map([i64::try_from(MAX_BACKLOG_ITEMS)?], |row| {
         let title: String = row.get(1)?;
@@ -94,6 +95,26 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
         json!({"count":count,"queue_count":count,"staged_count":null,
         "staged_branches":[],"todo_items":items,"queue_items":items}),
     )
+}
+
+#[test]
+fn live_backlog_excludes_proposals_before_limiting_the_queue() {
+    let dir = crate::storage::tests::TempDir::new("live-backlog-intake");
+    let mut db = crate::backlog::Ledger::open(dir.path()).unwrap();
+    db.seed_review_proposal();
+    let runnable = db.upsert(&crate::backlog::Entry {
+        repo: "orbis".into(),
+        title: "Run".into(),
+        ..Default::default()
+    }).unwrap();
+    let report = live_backlog(Some(dir.path()));
+    for key in ["count", "queue_count"] {
+        assert_eq!(report[key], 1);
+    }
+    for key in ["todo_items", "queue_items"] {
+        assert_eq!(report[key].as_array().unwrap().len(), 1);
+        assert_eq!(report[key][0]["id"], runnable);
+    }
 }
 
 fn extract_backlog_status(line: &str) -> String {

@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 const script = html.match(/<script id="fwTokenEconChartsScript">([\s\S]*?)<\/script>/)[1];
 const orbisPanel = html.slice(html.indexOf('id="tab-constellation"'), html.indexOf('id="tab-constellation"') + 40000);
 
@@ -338,4 +338,66 @@ test("priced shares keep tiny, zero and unknown amounts distinct and give concre
   assert.match(legend.textContent, /\$1\.0025\.0%/);
   const guide = byClass(root, "tok-split-guide")[0].textContent;
   for (const tip of ["same order", "trim logs", "request a diff"]) assert.ok(guide.includes(tip));
+});
+
+test("token mix shows each type's share and flags uncached input above the 20% target", () => {
+  const { api } = load();
+  const scope = { totals: { processed_tokens: 1000, uncached_input_tokens: 250, cached_input_tokens: 600,
+    cache_write_tokens: 50, output_tokens: 100, cost_complete: true },
+    cost_by_type: { input: 5, cache_read: 2, cache_write: 1, output: 2, unsplit: 0 } };
+  const mix = api.tokenTypeShares(scope);
+  assert.equal(api.UNCACHED_INPUT_TARGET_PCT, 20);
+  assert.deepEqual(JSON.parse(JSON.stringify(mix.rows.map(r => [r.key, r.tokenPct, r.costPct]))),
+    [["input", 25, 50], ["cache_read", 60, 20], ["cache_write", 5, 10], ["output", 10, 20]]);
+  assert.equal(mix.overTarget, true);
+  const panel = api.tokenMixPanel(scope);
+  assert.ok(panel.classList.contains("is-over-target"));
+  const flagged = byClass(panel, "fwte-mix-row").filter(r => r.classList.contains("is-over-target"));
+  assert.deepEqual(flagged.map(r => r.dataset.type), ["input"]);
+  assert.match(byClass(panel, "fwte-mix-note")[0].textContent, /above the 20% target \(25\.0% of tokens, 50\.0% of cost\)/);
+
+  scope.totals.uncached_input_tokens = 200;
+  scope.totals.cached_input_tokens = 650;
+  scope.cost_by_type = { input: 2, cache_read: 5, cache_write: 1, output: 2, unsplit: 0 };
+  const within = api.tokenMixPanel(scope);
+  assert.equal(api.tokenTypeShares(scope).overTarget, false, "exactly 20% is within target");
+  assert.match(byClass(within, "fwte-mix-note")[0].textContent, /within the 20% target/);
+});
+
+test("token mix reports missing fields as unknown and never as 0%", () => {
+  const { api } = load();
+  const partial = api.tokenTypeShares({ totals: { processed_tokens: 1000, uncached_input_tokens: 100, output_tokens: 0,
+    cost_complete: false }, cost_by_type: null, priced_cost_by_type: { input: 1, cache_read: 1, cache_write: 1, output: 1, unsplit: 0 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(partial.rows.map(r => r.tokenPct))), [10, null, null, 0]);
+  assert.equal(partial.costScope, "partial");
+  assert.deepEqual(JSON.parse(JSON.stringify(partial.rows.map(r => r.costPct))), [25, 25, 25, 25]);
+  assert.equal(partial.overTarget, true, "a known cost share above target is flagged");
+
+  const empty = api.tokenMixPanel({ totals: { processed_tokens: 0 }, cost_by_type: { input: 1 } });
+  const cells = byClass(empty, "mono").map(n => n.textContent);
+  assert.equal(cells.length, 8);
+  assert.ok(cells.every(c => c === "unknown"), cells.join());
+  assert.equal(empty.classList.contains("is-over-target"), false);
+  assert.match(byClass(empty, "fwte-mix-note")[0].textContent, /share is unknown/);
+  assert.doesNotMatch(empty.textContent, /\b0%/);
+});
+
+test("unreported calendar days stay visible as gaps, never as zero", () => {
+  const { api, window } = load();
+  const day = (d, tok, usd) => ({ day: d, processed_tokens: tok, cache_hit_pct: 80, cost_complete: true, total_cost_usd: usd });
+  const daily = [day("2026-02-27", 100, 1), day("2026-02-28", 200, 2), day("2026-03-03", 300, 3), day("2026-03-04", 400, 4)];
+  const root = api.buildCharts({ available: true, processed_tokens: 1000, cost_complete: true, total_cost_usd: 10, daily }, "all");
+  const cols = byClass(root, "fwte-col");
+  assert.deepEqual(cols.map(c => c.dataset["day"] ?? c.getAttribute("data-day")),
+    ["2026-02-27", "2026-02-28", "2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04"]);
+  const gaps = byClass(root, "fwte-col-gap");
+  assert.equal(gaps.length, 2);
+  for (const gap of gaps) {
+    assert.match(gap.getAttribute("aria-label"), /not reported$/);
+    assert.equal(byClass(gap, "fwte-bar").length, 0);
+  }
+  assert.equal(byClass(root, "fwte-line").length, 2, "cost line breaks across the gap");
+  assert.equal(byClass(root, "fwte-unpriced-mark").length, 0, "a gap is not an unpriced day");
+  assert.match(root.textContent, /6 days \(2 not reported\)/);
+  assert.equal(window.fwTokenEconFillDayGaps(daily)[2].processed_tokens, undefined);
 });

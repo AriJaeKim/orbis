@@ -414,7 +414,7 @@ class ResearchDedupTest(unittest.TestCase):
             cand_path = Path(tmp) / "candidates.json"
             cand_path.write_text('{"items": [{"heading": "h", "action": "a"}]}', encoding="utf-8")
             res = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", str(TOOL), "--log", str(log_path), "--candidates", str(cand_path)],
+                [sys.executable, "-I", "-B", "-X", "utf8", str(TOOL), "--log", str(log_path), "--candidates", str(cand_path)],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -462,7 +462,7 @@ class ResearchDedupTest(unittest.TestCase):
             res = subprocess.run(
                 [
                     sys.executable,
-                    "-I",
+                    "-I", "-B",
                     "-X",
                     "utf8",
                     str(TOOL),
@@ -496,7 +496,7 @@ class ResearchDedupTest(unittest.TestCase):
             res_sem = subprocess.run(
                 [
                     sys.executable,
-                    "-I",
+                    "-I", "-B",
                     "-X",
                     "utf8",
                     str(TOOL),
@@ -521,7 +521,7 @@ class ResearchDedupTest(unittest.TestCase):
             res_txt = subprocess.run(
                 [
                     sys.executable,
-                    "-I",
+                    "-I", "-B",
                     "-X",
                     "utf8",
                     str(TOOL),
@@ -544,7 +544,7 @@ class ResearchDedupTest(unittest.TestCase):
             res_missing = subprocess.run(
                 [
                     sys.executable,
-                    "-I",
+                    "-I", "-B",
                     "-X",
                     "utf8",
                     str(TOOL),

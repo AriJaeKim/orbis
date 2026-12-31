@@ -281,7 +281,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     let dir = temp_root("peer-restart");
     let claim = || Ticket::begin_submitted(&dir, "delegate/parent", "client", &"edit", "child", None).unwrap();
     let Admission::New(ticket) = claim() else {panic!()};
-    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    ticket.bind_peer("worker.test.ts.net", 8444, None).unwrap();
     let writes = std::cell::Cell::new(1);
     mutate(&dir, |rows, now| {
         let row = &mut rows[0];
@@ -311,7 +311,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     assert_eq!(writes.get(),1);
     assert!(matches!(claim(),Admission::Replay(row) if row.phase == Phase::Confirmed));
 }
-fn t3_assignment(probe: bool) -> worker::Assignment {
+pub(crate) fn t3_assignment(probe: bool) -> worker::Assignment {
     worker::Assignment {
         provider: crate::dispatch_eval::ProviderKind::Codex,
         model: "gpt-6.2-sol".into(),
@@ -503,4 +503,50 @@ fn inline_unknown_overflow_preserves_replay_and_unrelated_admission() {
     std::fs::write(overflow_path(&dir, &key), b"broken").unwrap();
     assert!(reserve("original", "body").is_err());
     assert!(matches!(reserve("unrelated", "body").unwrap(), Admission::New(_)));
+}
+
+#[test]
+fn a_t3_reply_claim_outlives_the_ttl_until_t3_closes_the_request() {
+    let dir = temp_root("t3-reply-pin");
+    let (one, two) = ("one".to_owned(), "two".to_owned());
+    let reserve = |id: &str| Ticket::begin_submitted(&dir, T3_REPLY_SCOPE, id, &"body", "root", None).unwrap();
+    let phase = |id: &str, root: &str| Ticket::inspect_root(&dir, T3_REPLY_SCOPE, id, root).unwrap();
+    assert_eq!(phase("one", "root"), None);
+    assert!(!dir.join(JOURNAL).exists(), "looking creates nothing");
+
+    let Admission::New(ticket) = reserve("one") else { panic!() };
+    assert_eq!(phase("one", "root"), Some(Phase::Submitted));
+    ticket.confirm(200).unwrap();
+    let Admission::New(unsettled) = reserve("two") else { panic!() };
+    drop(unsettled);
+    let age = || mutate(&dir, |rows, now| {
+        for row in rows.iter_mut() {
+            row.prepared_ms = now - 2 * TTL_MS;
+            row.submitted_ms = Some(row.prepared_ms);
+            row.finished_ms = row.finished_ms.and(row.submitted_ms);
+            row.owner.heartbeat_ms = row.prepared_ms;
+        }
+        Ok(((), true))
+    }).unwrap();
+    age();
+    reconcile(&dir).unwrap();
+
+    assert!(matches!(reserve("one"), Admission::Replay(r) if r.phase == Phase::Confirmed));
+    assert_eq!(phase("one", "root"), Some(Phase::Confirmed));
+    assert_eq!(phase("one", "another root"), None);
+    assert_eq!(phase("three", "root"), None);
+    let phases = Ticket::phases(&dir, T3_REPLY_SCOPE, &[one.clone(), two.clone(), "three".into()]).unwrap();
+    assert_eq!((phases.len(), phases["one"]), (2, Phase::Confirmed));
+
+    // Closing both frees only the one whose outcome is known.
+    Ticket::unpin(&dir, "another scope", std::slice::from_ref(&one)).unwrap();
+    assert!(matches!(reserve("one"), Admission::Replay(_)));
+    Ticket::unpin(&dir, T3_REPLY_SCOPE, &[one, two]).unwrap();
+    age();
+    assert!(matches!(reserve("one"), Admission::New(_)));
+    assert!(matches!(reserve("two"), Admission::Replay(_)));
+
+    std::fs::write(dir.join(JOURNAL), b"damaged").unwrap();
+    assert!(Ticket::inspect_root(&dir, T3_REPLY_SCOPE, "one", "root").is_err());
+    assert!(Ticket::phases(&dir, T3_REPLY_SCOPE, &["one".into()]).is_err());
 }

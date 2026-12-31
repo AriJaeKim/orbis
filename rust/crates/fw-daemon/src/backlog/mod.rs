@@ -1,6 +1,22 @@
 #![forbid(unsafe_code)]
 
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
+mod authority;
+pub(crate) use authority::{forward, forwards, receive};
+mod distributed_claims;
+pub(crate) mod fencing;
+pub use fencing::StaleFenceEpoch;
+pub(crate) use distributed_claims::is_lease_path;
+pub(crate) mod file_scope;
+mod intake;
+#[cfg(test)]
+mod intake_tests;
+mod queue;
+pub(crate) mod replication;
+#[cfg(test)]
+pub(crate) use replication::seam;
+pub(crate) use queue::QueueSync;
+pub(crate) use replication::pending_records;
 mod routes;
 pub(crate) mod scheduled_actions;
 mod scheduled_work;
@@ -11,6 +27,7 @@ mod tests;
 pub(crate) use routes::{respond, save_prompt};
 pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
+pub(crate) use snapshot::ActiveBacklogRow;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -28,6 +45,7 @@ pub enum Error {
     Conflict,
     Missing,
     Unavailable,
+    StaleFenceEpoch(StaleFenceEpoch),
 }
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
@@ -45,6 +63,7 @@ pub use fw_contract::work::BacklogEntry as Entry;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReceipt {
+    #[serde(deserialize_with = "schema::receipt_kind")]
     pub kind: String,
     pub reference: String,
     pub at: DateTime<Utc>,
@@ -67,6 +86,7 @@ fn active(s: &str) -> bool {
         "orphan_no_pr"
             | "in_progress"
             | "in_review"
+            | "proposed"
             | "todo"
             | "blocked"
             | "pr_closed_unmerged"
@@ -87,6 +107,7 @@ const MAX_SOURCE_BYTES: usize = 256;
 const MAX_BRANCH_BYTES: usize = 512;
 const MAX_WORKTREE_BYTES: usize = 1024;
 const MAX_HEAD_SHA_BYTES: usize = 64;
+const MAX_SLICE_BYTES: usize = 128;
 const MAX_RECEIPT_NOTE_BYTES: usize = 2048;
 const MAX_RECEIPT_REFERENCE_BYTES: usize = 1024;
 const MAX_ACTIVE_BACKLOG_ITEMS: i64 = 10_000;
@@ -192,11 +213,13 @@ pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
     Ok(repo)
 }
 
-pub struct Ledger(Connection);
+pub struct Ledger(Connection, Option<u64>);
 mod slot_refill_dispatch;
-pub(crate) use slot_refill_dispatch::{refill_prompt, retry_allowed};
+pub(crate) use slot_refill_dispatch::{PeerEnd, refill_prompt, retry_allowed};
 mod refill_claims;
-pub(crate) use refill_claims::{begin_refill_launch, record_refill_worker, reconcile_refills};
+pub(crate) use refill_claims::{
+    begin_refill_launch, record_refill_worker, reconcile_refills,
+};
 impl Ledger {
     fn open_validated(path: &Path) -> Result<Self> {
         // Concurrent first opens can race the journal-mode switch before WAL is active.
@@ -212,12 +235,36 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
-        conn.execute_batch(schema::SCHEMA)?;
-        Ok(Self(conn))
+        schema::initialize(&conn)?;
+        Ok(Self(conn, None))
     }
     pub fn open(dir: &Path) -> Result<Self> {
         let path = validate_ledger_dir(dir)?;
         Self::open_validated(&path)
+    }
+    /// Bind an independent writer to its lease. Never change the epoch of a
+    /// cached shared connection on behalf of another caller.
+    pub fn open_fenced(dir: &Path, incoming_epoch: u64) -> Result<Self> {
+        let mut ledger = Self::open(dir)?;
+        ledger.1 = Some(incoming_epoch);
+        Ok(ledger)
+    }
+    pub(crate) fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        let path = dir.join("backlog.sqlite3");
+        if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Missing);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        Ok(conn)
     }
     pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
         Self::shared_in(
@@ -279,6 +326,9 @@ impl Ledger {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(epoch) = self.1 && let Some(stale) = fencing::advance(&tx, epoch)? {
+            return Err(Error::StaleFenceEpoch(stale));
+        }
         let result = action(&tx)?;
         tx.commit()?;
         Ok(result)
@@ -301,12 +351,7 @@ impl Ledger {
                 }
                 merge(tx, e, &now, "reconcile")?;
             }
-            tx.execute(
-                "INSERT INTO backlog_sync VALUES(1,?1,?2)
-                 ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
-                params![now, degraded],
-            )?;
-            Ok(())
+            record_sync(tx, &now, degraded)
         })
     }
     fn close(&mut self, id: &str, c: Close) -> Result<()> {
@@ -314,7 +359,7 @@ impl Ledger {
         if !matches!(
             (c.status.as_str(), r.kind.as_str()),
             ("done", "merged_pr" | "already_merged_history")
-                | ("dropped", "dropped_by_ariel" | "superseded_by")
+                | ("dropped", "dropped_by_owner" | "superseded_by")
         ) || blank(&r.reference)
             || r.reference.len() > MAX_RECEIPT_REFERENCE_BYTES
             || r.note.len() > MAX_RECEIPT_NOTE_BYTES
@@ -334,8 +379,9 @@ impl Ledger {
             }
             let receipt = serde_json::to_string(&r).map_err(|_| Error::Invalid)?;
             let changed = tx.execute(
-                "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3
-                 WHERE id=?4 AND terminal_receipt_json IS NULL",
+                "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3,
+                 claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL
+                 WHERE id=?4 AND terminal_receipt_json IS NULL AND status!='proposed'",
                 params![c.status, receipt, now, id],
             )?;
             if changed == 0 {
@@ -352,6 +398,14 @@ impl Ledger {
         })
     }
 }
+fn record_sync(tx: &Transaction, now: &str, degraded: Option<&str>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO backlog_sync VALUES(1,?1,?2)
+         ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
+        params![now, degraded],
+    )?;
+    Ok(())
+}
 fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     let detail = serde_json::to_string(&snapshot::item(tx, id)?).map_err(|_| Error::Unavailable)?;
     tx.execute(
@@ -360,7 +414,7 @@ fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+fn validate_entry(e: &Entry) -> Result<String> {
     let repo = normalize_repo(&e.repo)?;
     if blank(&e.title)
         || e.title.len() > MAX_TITLE_BYTES
@@ -380,26 +434,75 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         || e.priority.as_deref().is_some_and(|p| !valid_priority(p))
         || e.status.as_deref().is_some_and(|s| !active(s))
         || e.pr_number.is_some_and(|n| n <= 0)
+        || [&e.slice_id, &e.parent_id].into_iter().flatten()
+            .any(|v| blank(v) || v.trim() != v || v.len() > MAX_SLICE_BYTES || v.chars().any(char::is_control))
     {
         return Err(Error::Invalid);
     }
+    Ok(repo)
+}
+fn admit_active(tx: &Transaction) -> Result<()> {
+    // The immediate transaction serializes this count and the insert, including scheduled work.
+    let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
+    let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
+    let queued: i64 = tx.query_row(
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL AND status!='proposed'",
+        [], |row| row.get(0),
+    )?;
+    if queued >= MAX_ACTIVE_BACKLOG_ITEMS
+        || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+    // Only intake can create proposals. Generic upserts must never bypass review.
+    if e.status.as_deref() == Some("proposed") {
+        return Err(Error::Invalid);
+    }
+    merge_with_intake(tx, e, now, kind, None)
+}
+fn merge_with_intake(
+    tx: &Transaction, e: &Entry, now: &str, kind: &str, metadata: Option<&intake::Metadata>,
+) -> Result<String> {
+    let repo = validate_entry(e)?;
+    let scope = file_scope::store(&file_scope::normalize(&e.file_scope)?)?;
+    // Taking a reserved key would leave an unconfirmed completion impossible to undo.
+    if let Some(done) = replication::reserved_key(tx, &repo, e.branch.as_deref(), e.pr_number)? {
+        // A collector sees the work again on its next pass.
+        return if kind == "reconcile" { Ok(done) } else { Err(Error::Conflict) };
+    }
     let mut stmt = tx.prepare(
-        "SELECT id,pr_number FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
+        "SELECT id,pr_number,claim_lease_id IS NOT NULL,file_scope,parent_id FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
     )?;
     let mut matches = stmt.query(params![repo, e.pr_number, e.branch])?;
     let id = if let Some(row) = matches.next()? {
         let id: String = row.get(0)?;
+        if kind == "queue_added" { return Err(Error::Conflict); }
         let old: Option<i64> = row.get(1)?;
+        let (leased, old_scope, old_parent): (bool, Option<String>, Option<String>) =
+            (row.get(2)?, row.get(3)?, row.get(4)?);
         if matches.next()?.is_some() || old.zip(e.pr_number).is_some_and(|(a, b)| a != b) {
             return Err(Error::Conflict);
         }
+        // Other leases were checked against the stored scope. A new parent could form a cycle.
+        if (leased && scope.is_some() && scope != old_scope)
+            || (e.parent_id.is_some() && e.parent_id != old_parent)
+        {
+            return Err(Error::Conflict);
+        }
+        // Only the lease API reopens a leased task.
         tx.execute(
             "UPDATE backlog_items SET title=?1, priority=coalesce(?2,priority),
-             status=coalesce(?3,status), owner=coalesce(?4,owner), source=coalesce(?5,source),
+             status=CASE WHEN claim_lease_id IS NOT NULL AND ?3='todo' THEN status ELSE coalesce(?3,status) END,
+             owner=coalesce(?4,owner), source=coalesce(?5,source),
              branch=coalesce(?6,branch), worktree=coalesce(?7,worktree),
              pr_number=coalesce(?8,pr_number), head_sha=coalesce(?9,head_sha),
-             notes=coalesce(?10,notes), updated_at=?11 WHERE id=?12",
+             notes=coalesce(?10,notes), updated_at=?11,
+             slice_id=coalesce(?13,slice_id), file_scope=coalesce(?14,file_scope) WHERE id=?12",
             params![
                 e.title,
                 e.priority,
@@ -412,27 +515,30 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 e.head_sha,
                 e.notes,
                 now,
-                id
+                id,
+                e.slice_id,
+                scope
             ],
         )?;
         id
     } else {
-        // The immediate transaction serializes this count and the insert, including scheduled work.
-        let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
-        let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
-        let queued: i64 = tx.query_row(
-            "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
-            [], |row| row.get(0),
-        )?;
-        if queued >= MAX_ACTIVE_BACKLOG_ITEMS
-            || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
-        {
-            return Err(Error::Conflict);
+        if metadata.is_some() {
+            intake::admit_proposal(tx)?;
+        } else {
+            admit_active(tx)?;
+        }
+        if let Some(parent) = &e.parent_id {
+            // An active parent would be worked on twice, once by its own holder.
+            let open: Option<bool> = tx.query_row(
+                "SELECT status='todo' AND claim_lease_id IS NULL FROM backlog_items WHERE id=? AND repo=?",
+                params![parent, repo], |row| row.get(0),
+            ).optional()?;
+            if !open.ok_or(Error::Invalid)? { return Err(Error::Conflict); }
         }
         tx.query_row(
             "INSERT INTO backlog_items(repo,title,priority,status,owner,source,branch,worktree,
-             pr_number,head_sha,notes,created_at,updated_at)
-             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12)
+             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope,identity_hash,dedupe_key,tags,routine)
+             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16,?17,?18,?19)
              RETURNING id",
             params![
                 repo,
@@ -446,11 +552,24 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 e.pr_number,
                 e.head_sha,
                 e.notes,
-                now
+                now,
+                e.slice_id,
+                e.parent_id,
+                scope,
+                replication::digest(&repo, &e.title),
+                metadata.map(|m| &m.key),
+                metadata.and_then(|m| m.tags.as_ref()),
+                metadata.and_then(|m| m.routine)
             ],
             |r| r.get(0),
         )?
     };
     event(tx, &id, now, kind)?;
     Ok(id)
+}
+
+pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome {
+    crate::db_maintenance::maintain_with_opener(dir, "backlog.sqlite3", |path, flags| {
+        Connection::open_with_flags(path, flags)
+    })
 }

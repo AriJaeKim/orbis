@@ -7,7 +7,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
-    from tools.feature_reality_callers import desktop_callers, web_callers
+    from tools.feature_reality import tool_probe_callers
+    from tools.feature_reality_callers import deadline_callers, desktop_callers, peer_callers, web_callers
+    from tools.probe_callers import python_probe_callers
 finally:
     sys.path.pop(0)
 
@@ -185,12 +187,93 @@ class WebCallers(unittest.TestCase):
         self.assertFalse(web_callers("", [script.replace("v1-routes.js", "wrong.js")]))
         self.assertFalse(web_callers("", [script.replace("fetch(", "log(")]))
 
+    def test_generated_route_builder_reaches_fetch_through_thumbnail(self):
+        script = """
+            function thumbnail(parent, url) { fwPrivateFetch(url); }
+            async function show(id) {
+                const { v1Route } = await import("./assets/generated/v1-routes.js");
+                const url = v1Route("getIntegrationsT3AttachmentsId", id);
+                thumbnail(document.body, url);
+            }
+        """
+        self.assertEqual(web_callers("", [script]), {"/v1/integrations/t3/attachments/"})
+        for old, new in (("v1-routes.js", "wrong.js"), ("fwPrivateFetch(url)", "log(url)"),
+                         ('"getIntegrationsT3AttachmentsId", id', '"getIntegrationsT3AttachmentsId"'),
+                         ("getIntegrationsT3AttachmentsId", "unknownOperation")):
+            with self.subTest(old=old):
+                self.assertFalse(web_callers("", [script.replace(old, new)]))
+
+    def test_logical_or_precedence_and_empty_fallbacks(self):
+        cases = (
+            ('const base = "/v1/old"; fetch(base || fallback ? "/v1/new" : "/v1/alt");',
+             {"/v1/new", "/v1/alt"}),
+            ('fetch("" || "/v1/fallback");', {"/v1/fallback"}),
+            ('fetch((flag ? unknownA : unknownB) || "/v1/fallback");', {"/v1/fallback"}),
+            ('fetch((flag ? "/v1/a" : "") || "/v1/b");', {"/v1/a", "/v1/b"}),
+            ('fetch(unknown || "/v1/a" + "/b");', {"/v1/a/b"}),
+            ('const known = "/v1/a"; fetch(known || "/v1/b");', {"/v1/a"}),
+        )
+        for script, expected in cases:
+            with self.subTest(script=script):
+                self.assertEqual(web_callers("", [script]), expected)
+
+
+class ProbeCallers(unittest.TestCase):
+    def test_doctor_probe_ast_detection(self):
+        self.assertEqual(tool_probe_callers(), {"/v1/ready"})
+        source = read(ROOT / "tools/doctor_probe.py")
+        self.assertEqual(python_probe_callers(source), {"/v1/ready"})
+        for bad in (
+            '# urllib.request.Request("/v1/ready")\n"""urllib.request.Request("/v1/ready")"""',
+            'import urllib.request\nreq = urllib.request.Request("/v1/ready")',
+            'import urllib.request\nreq = urllib.request.Request("/v1/ready")\nreq = other\nopener.open(req)',
+            source.replace('"/v1/ready"', '"/other"'),
+            source.replace("opener.open(req,", "log(req,"),
+        ):
+            with self.subTest(snippet=bad[:40]):
+                self.assertEqual(python_probe_callers(bad), set())
+        inline = 'import urllib.request\nopener.open(urllib.request.Request("/v1/health"))\nurllib.request.urlopen("/v1/status")'
+        self.assertEqual(python_probe_callers(inline), {"/v1/health", "/v1/status"})
+
+
+class NativeCallers(unittest.TestCase):
+    def test_peer_transport_requires_owner_action_and_request(self):
+        daemon = ROOT / "rust/crates/fw-daemon/src"
+        owner = read(daemon / "http/peers.rs")
+        transport = read(daemon / "tailnet_dispatch.rs")
+        route = "/v1/peers/estop"
+        self.assertIn(route, peer_callers(owner, transport))
+        self.assertNotIn(route, peer_callers(owner.replace("tailnet_dispatch::estop(", "other("), transport))
+        self.assertNotIn(route, peer_callers(owner, transport.replace("request(store,", "other(store,")))
+        self.assertNotIn(route, peer_callers(owner.replace('("POST", None) => change(', 'removed('), transport))
+
+    def test_image_transport_requires_a_returned_route_and_its_consumer(self):
+        source = read(ROOT / "desktop/src-tauri/src/daemon_client/media.rs")
+        local = "/v1/media/local"
+        attachment = "/v1/integrations/t3/attachments/"
+        workspace = "/v1/workspace/file"
+        self.assertEqual(deadline_callers(source), {local, attachment, workspace})
+        for old, new, expected in (
+            ("&target,", "&other,", set()),
+            ("let target = image_target(", "let target = unused(", {workspace}),
+            ("exchange_with_stage_deadline(", "debug(", set()),
+            ("Ok(target)", "Ok(other)", {attachment}),
+            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local, workspace}),
+            ('/attachments/{id}"', '/attachments/old"', {local, workspace}),
+            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment, workspace}),
+            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", {workspace}),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, source)
+                self.assertEqual(deadline_callers(source.replace(old, new)), expected)
+
 
 class DesktopCallers(unittest.TestCase):
     def test_mounted_panel_and_browser_transport(self):
         graph = {file: read(file) for file in (FEEDS, CLIENT, BROWSER)}
         self.assertTrue({"/v1/backlog", "/v1/providers/auth"} <= desktop_callers(graph))
-        for broken in (graph[BROWSER].replace("fetch(url,", "log(url,"),
+        for broken in (graph[BROWSER].replace("authenticatedRequest(options)", "log(options)"),
+                       graph[BROWSER].replace("fetch(url,", "log(url,"),
                        graph[BROWSER].replace("fetchWithTimeout(", "log(", 2)):
             self.assertFalse(desktop_callers({**graph, BROWSER: broken}))
 

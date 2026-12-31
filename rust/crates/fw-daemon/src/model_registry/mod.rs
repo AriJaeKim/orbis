@@ -1,6 +1,6 @@
 //! Provider-scoped model evidence. Worker feedback is applied only after eligibility checks.
 mod worker;
-pub(crate) use worker::{Feedback, WorkerOutcome};
+pub(crate) use worker::{Feedback, WorkerOutcome, catalog_provider};
 mod probe;
 mod profile;
 mod routes;
@@ -58,6 +58,11 @@ pub enum Status {
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub model_id: String,
+    // Derived on load and never saved. v0.8.0 rejects a file with unknown fields.
+    #[serde(default, skip_serializing)]
+    pub(crate) sundowned: bool,
+    #[serde(default, skip_serializing)]
+    pub(crate) superseded_by: Option<String>,
     pub provider_id: String,
     pub family: String,
     pub discovered_at: DateTime<Utc>,
@@ -113,9 +118,19 @@ fn family(provider: &str, id: &str) -> String {
 
 pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
     use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
-    if is_carbon(id) {
+    if matches!(id, "claude-opus-5-6" | "claude-sonnet-5-6") {
+        row["option_key"] = json!("effort");
+        if row["supported_effort_levels"].is_null() {
+            row["supported_effort_levels"] = json!(["low","medium","high","xhigh","max"]);
+        }
+    } else if id == "gemini-helium" {
+        row["label"] = json!("Gemini Helium");
+        if row["supported_effort_levels"].is_null() { row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]); }
+        row["default_effort"] = json!("high");
+        row["option_key"] = json!("thought_level");
+    } else if is_carbon(id) {
         row["label"] = json!("Gemini 4 Carbon");
-        row["supported_effort_levels"] = json!(CARBON_EFFORTS);
+        if row["supported_effort_levels"].is_null() { row["supported_effort_levels"] = json!(CARBON_EFFORTS); }
         row["default_effort"] = json!(CARBON_DEFAULT);
         row["option_key"] = json!("thought_level");
     }
@@ -127,6 +142,8 @@ impl Model {
         let known = matches!(family.as_str(), "openai" | "anthropic" | "google" | "qwen");
         Self {
             model_id: id.into(),
+            sundowned: false,
+            superseded_by: None,
             provider_id: provider.into(),
             family,
             discovered_at: now,
@@ -157,12 +174,30 @@ impl Model {
     }
     fn view(&self) -> Value {
         let mut v = json!(self);
-        v.as_object_mut().unwrap().remove("samples");
+        let fields = v.as_object_mut().unwrap();
+        fields.remove("samples");
+        fields.insert("sundowned".into(), json!(self.sundowned));
+        fields.insert("superseded_by".into(), json!(self.superseded_by));
         apply_model_options(&self.model_id, &mut v);
         v
     }
 }
 impl Document {
+    /// Derive the sundown fields. A successor counts only within the same provider instance.
+    fn mark_sundowned(&mut self) {
+        let mut providers = std::collections::BTreeMap::new();
+        for model in &mut self.models {
+            providers.entry(model.provider_id.clone()).or_insert_with(Vec::new).push(model);
+        }
+        for rows in providers.into_values() {
+            let ids: Vec<_> = rows.iter().map(|m| m.model_id.clone()).collect();
+            let replacements = crate::model_catalog_routes::successors(ids.iter().map(String::as_str));
+            for row in rows {
+                row.superseded_by = replacements.get(row.model_id.as_str()).map(|id| id.to_string());
+                row.sundowned = row.superseded_by.is_some();
+            }
+        }
+    }
     fn index(&self, id: &str, provider: Option<&str>) -> Result<usize> {
         let mut found = self
             .models
@@ -218,8 +253,9 @@ impl ModelRegistry {
             });
         }
         let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
-        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
         doc.validate()?;
+        doc.mark_sundowned();
         Ok(doc)
     }
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
@@ -268,25 +304,40 @@ impl ModelRegistry {
         if !valid_id(provider) {
             return Err(Error::Invalid);
         }
+        self.ingest_catalog(models.into_iter().map(|(id, caps)| (provider, id, caps)), now)
+    }
+
+    pub(crate) fn ingest_catalog<'a, I: AsRef<str>>(
+        &self,
+        models: impl IntoIterator<Item = (&'a str, I, Capabilities)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         self.edit(|doc| {
             let before = doc.models.len();
             let mut positions: std::collections::HashMap<_, _> = doc
                 .models
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.provider_id == provider)
-                .map(|(i, m)| (m.model_id.clone(), i))
+                .map(|(i, m)| ((m.provider_id.clone(), m.model_id.clone()), i))
                 .collect();
-            for (id, caps) in models {
+            for (provider, id, caps) in models {
+                if !valid_id(provider) {
+                    return Err(Error::Invalid);
+                }
+                let id = id.as_ref();
                 if !valid_id(id) || !caps.valid() {
                     continue;
                 }
-                let i = *positions.entry(id.into()).or_insert_with(|| {
+                let i = *positions.entry((provider.into(), id.into())).or_insert_with(|| {
                     doc.models.push(Model::new(provider, id, now));
                     doc.models.len() - 1
                 });
                 let m = &mut doc.models[i];
                 if !m.efficiency_profile.pinned_by_user && m.source != Source::UserCustom {
+                    if caps != Capabilities::default() {
+                        // Catalog evidence is not a usage sample.
+                        m.probe_status = Status::Observed;
+                    }
                     m.capabilities.fill(caps);
                     m.refresh();
                 }

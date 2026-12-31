@@ -3,11 +3,13 @@ import type { DashboardSnapshot } from "../../types";
 import { PrioritizationMvpBoard } from "./PrioritizationMvpBoard";
 import { AgentWorkSwimlanes } from "./AgentWorkSwimlanes";
 import { MaximizeUsageControl, deriveTelemetryUnknownFromProviders } from "./MaximizeUsageControl";
-import { estimateActiveEta, estimateQueuedEta } from "./timelineEta";
+import { buildResetMarkers, estimateActiveEta, estimateQueuedEta } from "./timelineEta";
+import { SWIMLANE_FUTURE_MS, SWIMLANE_PAST_MS } from "../../timeline/swimlanes";
 import type {
   PrioritizationItem,
   ProviderQuotaPill,
   SwimlaneLane,
+  SwimlaneResetMarker,
   TimelinePanelProps,
 } from "./types";
 
@@ -161,6 +163,31 @@ export interface SnapshotQuotaDerivation {
   telemetryUnknown: boolean;
 }
 
+function isSnapshotUnhealthy(snapshot: DashboardSnapshot): boolean {
+  return (
+    snapshot.demo ||
+    snapshot.health === "unknown" ||
+    snapshot.health === "stale" ||
+    snapshot.watcher !== "running"
+  );
+}
+
+/** Five-hour quota resets from a healthy live snapshot; anything unverified places no marker. */
+export function buildQuotaResetMarkers(
+  snapshot: DashboardSnapshot | null | undefined,
+  nowMs: number,
+): SwimlaneResetMarker[] {
+  if (!snapshot || isSnapshotUnhealthy(snapshot)) return [];
+  return buildResetMarkers(
+    { nowMs, pastMs: SWIMLANE_PAST_MS, futureMs: SWIMLANE_FUTURE_MS },
+    snapshot.meters.flatMap((m) =>
+      m.live && m.five_hour !== null && m.resets_at !== null
+        ? [{ id: `reset-5h-${m.source || m.name}`, label: `${m.name} 5h reset`, shortTag: `${m.name} 5h`, resetsAt: m.resets_at }]
+        : [],
+    ),
+  );
+}
+
 /** Derive provider quota pills & fail-closed unknown status from a live DashboardSnapshot. */
 export function buildQuotaPillsFromSnapshot(
   snapshot: DashboardSnapshot | null | undefined,
@@ -170,7 +197,7 @@ export function buildQuotaPillsFromSnapshot(
   }
 
   const providers: ProviderQuotaPill[] = snapshot.meters.map((m) => {
-    const live = !snapshot.demo && m.live;
+    const live = !isSnapshotUnhealthy(snapshot) && m.live;
     const usedPct = live ? (m.five_hour ?? m.week ?? null) : null;
     const windowLabel = m.five_hour !== null ? "5h" : m.week !== null ? "7d" : undefined;
     return {
@@ -183,15 +210,9 @@ export function buildQuotaPillsFromSnapshot(
     };
   });
 
-  const snapshotUnhealthy =
-    snapshot.demo ||
-    snapshot.health === "unknown" ||
-    snapshot.health === "stale" ||
-    snapshot.watcher !== "running";
-
   return {
     providers,
-    telemetryUnknown: snapshotUnhealthy || deriveTelemetryUnknownFromProviders(providers),
+    telemetryUnknown: isSnapshotUnhealthy(snapshot) || deriveTelemetryUnknownFromProviders(providers),
   };
 }
 
@@ -234,12 +255,14 @@ export function TimelinePanel({
       <PrioritizationMvpBoard items={prioItems} {...prioRest} />
       <AgentWorkSwimlanes
         lanes={laneData}
-        resetMarkers={demoLanes ? undefined : []}
+        resetMarkers={demoLanes ? undefined : buildQuotaResetMarkers(snapshot, nowMs)}
         subtitle={demoLanes ? "Demo task history and estimates." : undefined}
         {...swimlaneRest}
       />
       <MaximizeUsageControl
+        key={snapshot?.demo || maximizeUsage?.demo ? "demo" : "daemon"}
         {...maximizeUsage}
+        demo={snapshot?.demo === true || maximizeUsage?.demo}
         providers={resolvedProviders}
         telemetryUnknown={resolvedUnknown}
       />

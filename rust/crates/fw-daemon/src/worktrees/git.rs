@@ -11,6 +11,7 @@ use super::{
     MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, PIPE_CHUNK_BYTES, WorktreeError,
 };
 use crate::storage::verify_dir_no_reparse;
+use fw_core::git_read::Repository;
 use fw_meters::ChildGuard;
 use std::{
     collections::BTreeSet,
@@ -191,6 +192,8 @@ pub(super) fn run_git_bounded_with_timeout(
 ) -> Result<GitOutput, WorktreeError> {
     let timeout = super::cleanup::remaining(timeout)?;
     let deadline = Instant::now() + timeout;
+    #[cfg(test)]
+    super::GIT_SPAWNS.with(|count| count.set(count.get() + 1));
     let mut guard =
         ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| WorktreeError::GitFailed {
             code: None,
@@ -243,21 +246,15 @@ pub(super) fn verify_repo_root(
 ) -> Result<(), WorktreeError> {
     let not_root =
         || WorktreeError::InvalidInput("repo_path must be the root of a git work tree".into());
-    let mut cmd = git_command(canonical_repo);
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    let out =
-        run_git_bounded_with_timeout(cmd, MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, timeout)?;
-    if !out.status.success() || out.stdout_truncated {
+    let start = Instant::now();
+    if canonical_repo.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
         return Err(not_root());
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if raw.is_empty() {
-        return Err(not_root());
+    Repository::open(canonical_repo).ok_or_else(not_root)?;
+    if start.elapsed() >= timeout {
+        return Err(git_timed_out(timeout));
     }
-    match fs::canonicalize(Path::new(&raw)) {
-        Ok(toplevel) if toplevel == canonical_repo => Ok(()),
-        _ => Err(not_root()),
-    }
+    Ok(())
 }
 
 fn max_list_bytes() -> usize {
@@ -307,23 +304,28 @@ pub(super) fn parse_worktree_list_z(
     records
 }
 
+pub(super) struct Registry {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stdout_truncated: bool,
+}
+
 pub(super) fn read_worktree_registry(
     canonical_repo: &Path,
     timeout: Duration,
-) -> Result<GitOutput, WorktreeError> {
+) -> Result<Registry, WorktreeError> {
     let cap = max_list_bytes();
     #[cfg(test)]
     WORKTREE_LIST_LAUNCHES.with(|count| count.set(count.get() + 1));
-    let mut cmd = git_command(canonical_repo);
-    cmd.args(["worktree", "list", "--porcelain", "-z"]);
-    let out = run_git_bounded_with_timeout(cmd, cap, MAX_STDERR_BYTES, timeout)?;
-    if !out.status.success() {
-        return Err(WorktreeError::GitFailed {
-            code: out.status.code(),
-            message: sanitized_stderr_bounded(&out.stderr, out.stderr_truncated),
-        });
+    let deadline = Instant::now() + timeout;
+    let data = Repository::open(canonical_repo).and_then(|repo| repo.worktrees(cap, deadline));
+    if Instant::now() >= deadline {
+        return Err(git_timed_out(timeout));
     }
-    Ok(out)
+    let (stdout, stdout_truncated) = data.ok_or_else(|| WorktreeError::GitFailed {
+        code: None,
+        message: "cannot read worktree registry".into(),
+    })?;
+    Ok(Registry { stdout, stdout_truncated })
 }
 
 /// The resolved HEAD of a registered linked (non-primary) worktree. A listing cut at
@@ -436,37 +438,30 @@ pub(super) fn resolve_repo_git_dir(
     option: &str,
     timeout: Duration,
 ) -> Result<PathBuf, WorktreeError> {
-    let mut cmd = git_command(canonical_repo);
-    cmd.args(["rev-parse", option]);
-    let out =
-        run_git_bounded_with_timeout(cmd, MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, timeout)?;
-    if !out.status.success() {
-        return Err(WorktreeError::GitFailed {
-            code: out.status.code(),
-            message: sanitized_stderr_bounded(&out.stderr, out.stderr_truncated),
-        });
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if raw.is_empty() || out.stdout_truncated {
-        return Err(WorktreeError::GitFailed {
-            code: out.status.code(),
-            message: "git returned an empty or oversized common git dir".into(),
-        });
-    }
-    let p = PathBuf::from(&raw);
-    let joined = if p.is_absolute() {
-        p
-    } else {
-        canonical_repo.join(p)
+    let start = Instant::now();
+    let repo = Repository::open(canonical_repo).ok_or_else(|| WorktreeError::GitFailed {
+        code: None,
+        message: "cannot open repository".into(),
+    })?;
+    let joined = match option {
+        "--git-common-dir" => repo.common_dir(),
+        "--absolute-git-dir" => repo.git_dir(),
+        _ => return Err(WorktreeError::InvalidInput("unknown repository directory".into())),
     };
-    verify_dir_no_reparse(&joined).map_err(|err| {
+    if start.elapsed() >= timeout {
+        return Err(git_timed_out(timeout));
+    }
+    if joined.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
+        return Err(WorktreeError::LimitExceeded("oversized Git directory path".into()));
+    }
+    verify_dir_no_reparse(joined).map_err(|err| {
         if err.kind() == io::ErrorKind::InvalidData {
             WorktreeError::ForbiddenPath(format!("repo git common dir is redirected: {err}"))
         } else {
             WorktreeError::Io(err)
         }
     })?;
-    Ok(fs::canonicalize(&joined)?)
+    Ok(fs::canonicalize(joined)?)
 }
 
 #[test]

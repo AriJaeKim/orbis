@@ -4,6 +4,7 @@ import { useReducer } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createInitialLiveChatState, liveChatReducer, LiveChatComposerView } from "./index";
+import { V1_ROUTES } from "../../generated/v1-client";
 
 afterEach(() => {
   cleanup();
@@ -27,7 +28,7 @@ function setup() {
     doc.body.append(page.querySelector(selector)!.cloneNode(true));
   }
   const byId = (id: string) => doc.getElementById(id)!;
-  const win = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 780, location: { reload: vi.fn() } });
+  const win = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 780, location: { reload: vi.fn() }, V1_ROUTES });
   const urls = { createObjectURL: vi.fn((file: File) => "blob:" + file.name), revokeObjectURL: vi.fn() };
   const fetch = vi.fn(async (url: string, _options: RequestInit) => ({
     ok: true,

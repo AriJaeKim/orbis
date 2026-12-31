@@ -110,6 +110,7 @@ fn cancelled_delivery_keeps_launch_fenced_until_persistence() {
         run_id: req.run_id.clone(), parent_thread_id: "wrong".into(),
         state: DelegateState::Cancelled, provider: "codex".into(),
         model: req.model.clone(), summary: None, emitted_at: Utc::now().to_rfc3339(),
+        survivors: None,
     });
     assert_eq!(svc.get_delegate(&req.run_id).unwrap().state, DelegateState::Starting);
     assert!(sink.launch_guard(&req).is_err());
@@ -120,7 +121,7 @@ fn cancelled_delivery_keeps_launch_fenced_until_persistence() {
 }
 
 #[test]
-fn peer_cancel_refuses_live_lease_then_recovers_orphan() {
+fn peer_cancel_records_intent_under_live_lease_then_recovers_orphan() {
     let root = temp_root("peer-cancel");
     let store = ThreadStore::open(&root).unwrap();
     let peer = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
@@ -134,8 +135,10 @@ fn peer_cancel_refuses_live_lease_then_recovers_orphan() {
         if state == DelegateState::Working {
             store.transition_delegate("child", state, None, Utc::now()).unwrap();
         }
-        assert!(matches!(peer.cancel_delegate("child", None, Utc::now()), Err(ServiceError::Conflict(_))));
+        // The lease owner alone may signal the child. The peer only records the request.
+        assert_eq!(peer.cancel_delegate("child", None, Utc::now()).unwrap().state, state);
         assert_eq!(store.get_delegate("child").unwrap().state, state);
+        assert!(store.delegate_cancel_intent("child").unwrap().is_some());
         assert!(peer.wakeup_events().is_empty());
     }
     drop(lease);

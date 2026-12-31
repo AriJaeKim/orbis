@@ -1,7 +1,6 @@
-use super::config::CONFIG_FILE;
 use crate::{
     runner::AgentRunner,
-    storage::{invalid, read, verify_dir_no_reparse},
+    storage::invalid,
     subprocess_runner::{
         DEFAULT_ALLOWED_PROGRAMS, SubprocessAgentRunner, SubprocessRunnerConfig,
         canonicalize_allowed_executable, is_forbidden_shell_script,
@@ -53,9 +52,11 @@ impl DelegateRunnerConfig {
         if !section["timeout_ms"].is_null() {
             let timeout_ms = section["timeout_ms"]
                 .as_u64()
-                .filter(|&n| (1..=MAX_CONFIGURED_TIMEOUT_MS).contains(&n))
+                .filter(|&n| n <= MAX_CONFIGURED_TIMEOUT_MS)
                 .ok_or_else(|| {
-                    invalid("delegate_runner.timeout_ms must be an integer in 1..=86400000")
+                    invalid(
+                        "delegate_runner.timeout_ms must be an integer in 0..=86400000 (0 = unlimited)",
+                    )
                 })?;
             runner.timeout_ms = timeout_ms;
         }
@@ -90,6 +91,25 @@ impl DelegateRunnerConfig {
                     )
                 })?;
             runner.max_retained_finished_runs = cap;
+        }
+        if !section["prefix_stagger_ms"].is_null() {
+            runner.prefix_stagger_ms = section["prefix_stagger_ms"]
+                .as_u64()
+                .filter(|&n| n <= crate::runner::MAX_PREFIX_STAGGER_MS)
+                .ok_or_else(|| {
+                    invalid("delegate_runner.prefix_stagger_ms must be an integer in 0..=30000")
+                })?;
+        }
+        if !section["child_checkpoint_tokens"].is_null() {
+            let tokens = section["child_checkpoint_tokens"]
+                .as_u64()
+                .filter(|&n| n == 0 || fw_core::child_checkpoint::valid_threshold(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "delegate_runner.child_checkpoint_tokens must be 0 (off) or an integer in 10000..=1000000",
+                    )
+                })?;
+            runner.child_checkpoint_tokens = (tokens > 0).then_some(tokens);
         }
         if !section["allowed_programs"].is_null() {
             let items = section["allowed_programs"].as_array().ok_or_else(|| {
@@ -159,29 +179,29 @@ impl DelegateRunnerConfig {
         })
     }
 
-    /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves the
-    /// live delegate runner disabled.
-    pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        let limits = fw_core::json::Limits::default();
-        let parsed = verify_dir_no_reparse(skill_dir)
-            .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-            .ok()
-            .and_then(|b| fw_core::json::parse_strict(&b, limits).ok());
-        match parsed {
-            Some(config) => Self::from_config(&config),
-            None => Ok(Self::default()),
+    /// Without `delegate_runner.child_checkpoint_tokens`, checkpoint tracking follows the
+    /// opt-in `child_checkpoint` module in `<dir>/hooks-config.json` at each launch.
+    pub(super) fn follow_hook(mut self, config: &Value, dir: &Path) -> Self {
+        if self.enabled && config[DELEGATE_RUNNER_CONFIG_KEY]["child_checkpoint_tokens"].is_null() {
+            self.runner.child_checkpoint_hooks = Some(dir.to_owned());
         }
+        self
+    }
+
+    /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves the
+    /// live delegate runner disabled. The hook settings are read from the same directory.
+    pub fn load(skill_dir: &Path) -> io::Result<Self> {
+        let config = crate::storage::load_skill_config(skill_dir);
+        Ok(Self::from_config(&config)?.follow_hook(&config, skill_dir))
     }
 
     /// Construct a live [`SubprocessAgentRunner`] when `enabled` is `true`, or return
-    /// `Ok(None)` when disabled. Fails closed if limits are zero or any configured
+    /// `Ok(None)` when disabled. A zero timeout_ms means unlimited. Fails closed if
+    /// max_concurrent_runs is zero or any configured
     /// `program_paths` target cannot be canonicalized to a safe regular executable.
     pub fn build_runner(&self) -> io::Result<Option<Arc<dyn AgentRunner>>> {
         if !self.enabled {
             return Ok(None);
-        }
-        if self.runner.timeout_ms == 0 {
-            return Err(invalid("delegate_runner.timeout_ms must be greater than 0"));
         }
         if self.runner.max_concurrent_runs == 0 {
             return Err(invalid(

@@ -82,6 +82,25 @@ fn fresh_skill() -> Skill {
 }
 
 #[test]
+fn explicit_skill_dir_cannot_be_overridden_by_the_primary_profile() {
+    let primary = fresh_skill();
+    let isolated = Skill::new();
+    let contract = contract();
+    let now = contract["now"].as_str().unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(&primary.path)
+        .env("FW_SKILL_DIR", primary.dir())
+        .args(["status", "--check-ready", "--json", "--now", now]);
+    assert_eq!(cmd.output().unwrap().status.code(), Some(0));
+    cmd.args(["--skill-dir", isolated.dir()]);
+    assert_eq!(cmd.output().unwrap().status.code(), Some(1));
+    let duplicate = cmd.args(["--skill-dir", primary.dir()]).output().unwrap();
+    assert_eq!(duplicate.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&duplicate.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_arguments");
+}
+
+#[test]
 fn every_shared_case_matches_in_json_and_text() {
     let contract = contract();
     let now = contract["now"].as_str().unwrap();

@@ -9,7 +9,7 @@ const vm = require("node:vm");
 
 const rootDir = path.join(__dirname, "..");
 const source = readFileSync(path.join(rootDir, "web", "assets", "ops_panels.js"), "utf8");
-const indexHtml = readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
+const indexHtml = require("./support/web_page.cjs").dashboardPage();
 const embeddedAssetsRs = readFileSync(
   path.join(rootDir, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8"
@@ -99,7 +99,8 @@ function mountPanels(handler) {
       json: async () => res.body
     };
   };
-  const win = {};
+  const win = {__fwActiveChatThreadId: "thr_ops"};
+  vm.runInNewContext(readFileSync(path.join(rootDir, "web/assets/operator_panel.js"), "utf8"), {window: win});
   vm.runInNewContext(source, {
     window: win,
     document: doc,
@@ -115,7 +116,7 @@ function mountPanels(handler) {
     encodeURIComponent
   });
   const api = win.fwOpsPanels.mount(monitor);
-  return { monitor, api, calls, doc };
+  return { monitor, api, calls, doc, win };
 }
 
 test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embedded_assets.rs and index.html", () => {
@@ -129,7 +130,7 @@ test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embe
 });
 
 test("renders live telemetry, wake, prs, delegates, experiments, reviews, and diagnostics", async () => {
-  const { monitor, api, calls } = mountPanels((url, method) => {
+  const { monitor, api, calls, win } = mountPanels((url, method) => {
     if (url === "/v1/telemetry/resources") {
       return { status: 200, body: { samples: [{ sampled_at_ms: 1700000000000, pid: 4242, cpu_percent: 12.5, resident_bytes: 104857600 }] } };
     }
@@ -173,7 +174,7 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
         { harness: { id: "old", name: "Old", enabled: false }, installed: false }
       ] } };
     }
-    if (url === "/v1/delegates") {
+    if (url === "/v1/delegates?limit=200") {
       return { status: 200, body: { delegates: [{ id: "del_1", provider: "codex", state: "running" }] } };
     }
     if (url === "/v1/delegates/del_1") {
@@ -252,6 +253,16 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /thread-rag-ranking.*\$0\.25/);
 
   // Interactive actions
+  const url = "https://github.com/AriJaeKim/orbis/pull/77";
+  findNode(findNode(monitor, n => n.id === "fwOpsPrs"), n => n.tagName === "INPUT").value = url;
+  await findNode(monitor, n => n.textContent === "Watch PR").click();
+  assert.deepEqual(calls.find(c => c.url === "/v1/prs/watch").body, {url, thread_id: "thr_ops"});
+  for (const id of ["schedule:123", "subs-console"]) {
+    win.__fwActiveChatThreadId = id;
+    findNode(findNode(monitor, n => n.id === "fwOpsPrs"), n => n.tagName === "INPUT").value = url;
+    await findNode(monitor, n => n.textContent === "Watch PR").click();
+    assert.deepEqual(calls.filter(c => c.url === "/v1/prs/watch").at(-1).body, {url});
+  }
   await findNode(monitor, n => n.textContent === "Poll now").click();
   await findNode(monitor, n => n.textContent === "Clear hold").click();
   await findNode(monitor, n => n.textContent === "CI logs").click();
@@ -275,13 +286,31 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
 
 test("blocked and no_change delegates are terminal and cannot be cancelled", async () => {
   const delegates = ["blocked", "no_change"].map(state => ({ id: state, provider: "codex", state }));
-  const { monitor, api } = mountPanels(url => url === "/v1/delegates"
+  const { monitor, api } = mountPanels(url => url === "/v1/delegates?limit=200"
     ? { status: 200, body: { delegates } }
     : { status: 404, body: {} });
   await api.refreshAll();
   const panel = findNode(monitor, n => n.id === "fwOpsDelegates");
   assert.match(allText(panel), /0 active \/ 2.*blocked.*no_change/);
   assert.doesNotMatch(allText(panel), /Cancel/);
+});
+
+test("Inspect shows the provider outage and the structured result", async () => {
+  const outage = { state: "waiting", attempts_used: null, max_attempts: 7, next_attempt_at_ms: null, parked: null };
+  let extra = { provider_outage: outage, structured_output: { status: "invalid", schema_valid: false, attempts: 2 } };
+  const { win, monitor, api } = mountPanels(url => ({ status: 200, body: url === "/v1/delegates?limit=200"
+    ? { delegates: [{ id: "del_1", provider: "claude", state: "working" }] }
+    : { delegate: { id: "del_1" }, ...extra } }));
+  win.FwChatsDelegateRecovery = require("../web/assets/chats_delegate_recovery.js");
+  await api.refreshAll();
+  const inspect = () => findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.parent?.id === "fwOpsDelegatesList").click();
+  const detail = () => findNode(monitor, n => n.id === "fwOpsDelegateDetail").textContent;
+  await inspect();
+  assert.match(detail(), /^Provider outage: waiting to retry at unknown · retries used: unknown of 7\n/);
+  assert.match(detail(), /"schema_valid": false/);
+  extra = {};
+  await inspect();
+  assert.equal(detail(), JSON.stringify({ id: "del_1" }, null, 2));
 });
 
 test("error and unavailable states never render unknown as 0", async () => {
@@ -295,7 +324,7 @@ test("error and unavailable states never render unknown as 0", async () => {
     if (url === "/v1/wake/status" || url === "/v1/wake/inbox") {
       return { status: 401, body: { error: { code: "unauthorized" } } };
     }
-    if (url === "/v1/delegates") {
+    if (url === "/v1/delegates?limit=200") {
       return { status: 503, body: { error: { code: "session_service_unavailable" } } };
     }
     if (url === "/v1/experiments") {
@@ -351,12 +380,12 @@ test("availability: setup hints for off/unconfigured services, retry, and last-k
     if (mode === "empty") return { status: 200, body: { watches: [], delegates: [], harnesses: [] } };
     if (mode === "off") {
       if (url === "/v1/prs") return fail("pr_watch_unavailable");
-      if (url === "/v1/delegates") return fail("sessions_unavailable");
+      if (url === "/v1/delegates?limit=200") return fail("sessions_unavailable");
       if (url === "/v1/harnesses") return fail("harness_store_unavailable");
     }
     if (mode === "down") return { status: 502, body: { error: { code: "bad_gateway" } } };
     if (url === "/v1/prs") return { status: 200, body: { watches: [{ id: "pr_1", repository: "org/app", number: 5 }] } };
-    if (url === "/v1/delegates") return { status: 200, body: { delegates: [{ id: "del_9", provider: "claude", state: "running" }] } };
+    if (url === "/v1/delegates?limit=200") return { status: 200, body: { delegates: [{ id: "del_9", provider: "claude", state: "running" }] } };
     if (url === "/v1/harnesses") return { status: 200, body: { harnesses: [{ harness: { id: "h1", name: "H", enabled: true } }] } };
     return { status: 404, body: { error: { code: "not_found" } } };
   });
@@ -507,4 +536,18 @@ test("Wake Router & Experiments use session GETs while keeping bearer auth for m
     ["POST", "/v1/wake/delivery"],
     ["PUT", "/v1/experiments/settings"]
   ]);
+});
+
+test("BL-0084: more than 12 delegates shows a truncation note", async () => {
+  // The list is paged, so the daemon's exact total wins over the rows it returned.
+  for (const [count, total, noted] of [[12, 12, false], [15, undefined, true], [15, 340, true]]) {
+    const delegates = Array.from({ length: count }, (_, i) => ({ id: "del_" + i, provider: "codex", state: "completed" }));
+    const { monitor, api } = mountPanels(url => url === "/v1/delegates?limit=200"
+      ? { status: 200, body: { delegates, total } }
+      : { status: 404, body: {} });
+    await api.refreshAll();
+    const text = allText(findNode(monitor, n => n.id === "fwOpsDelegates"));
+    assert.equal(text.includes("Showing 12 of " + (total ?? count) + " delegates."), noted);
+    assert.equal(text.includes("del_12 "), false);
+  }
 });

@@ -9,13 +9,14 @@ Colab status, or a route that stopped answering structured JSON.
 
 Binary lookup order: ``FW_DAEMON_BIN``, then ``rust/target/{debug,release}``.
 Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked``.
-When no binary exists the suite skips locally but fails under ``CI``.
+A missing override is an error. Without an override or a build the suite skips locally but fails under ``CI``.
 """
 
 import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_INDEX = ROOT / "web" / "index.html"
@@ -61,11 +63,16 @@ class _StubChatHandler(http.server.BaseHTTPRequestHandler):
 
 def find_daemon():
     explicit = os.environ.get("FW_DAEMON_BIN")
-    candidates = [Path(explicit)] if explicit else []
-    candidates += [ROOT / "rust" / "target" / profile / ("fw-daemon" + EXE) for profile in ("debug", "release")]
-    existing = [p for p in candidates if p.is_file()]
-    # Prefer the most recently built binary so a stale release build never shadows debug.
-    return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
+    if explicit is not None:
+        binary = Path(explicit).resolve()
+        if not binary.is_file():
+            raise FileNotFoundError(f"FW_DAEMON_BIN does not point to a file: {binary}")
+        return binary
+    for profile in ("debug", "release"):
+        binary = ROOT / "rust" / "target" / profile / ("fw-daemon" + EXE)
+        if binary.is_file():
+            return binary
+    return None
 
 
 def node_syntax_errors(scripts):
@@ -84,7 +91,6 @@ def node_syntax_errors(scripts):
 
 
 def inline_classic_scripts(html):
-    import re
     out = []
     for match in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", html, re.I):
         attrs, source = match.groups()
@@ -94,6 +100,37 @@ def inline_classic_scripts(html):
             continue
         out.append(source)
     return out
+
+
+class DaemonLookupTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch(__name__ + ".ROOT", root))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("FW_DAEMON_BIN", None)
+        self.explicit = root / ("selected" + EXE)
+        self.debug = root / "rust" / "target" / "debug" / ("fw-daemon" + EXE)
+        self.release = root / "rust" / "target" / "release" / ("fw-daemon" + EXE)
+        self.release.parent.mkdir(parents=True)
+        self.release.touch()
+
+    def test_override_wins_over_newer_release(self):
+        self.explicit.touch()
+        os.utime(self.explicit, (1000000000, 1000000000))
+        os.environ["FW_DAEMON_BIN"] = str(self.explicit)
+        self.assertEqual(find_daemon(), self.explicit)
+
+    def test_missing_override_is_an_error_even_with_release(self):
+        os.environ["FW_DAEMON_BIN"] = str(self.explicit)
+        with self.assertRaisesRegex(FileNotFoundError, "FW_DAEMON_BIN.*selected"):
+            find_daemon()
+
+    def test_fallback_prefers_debug_regardless_of_timestamp(self):
+        self.assertEqual(find_daemon(), self.release)
+        self.debug.parent.mkdir()
+        self.debug.touch()
+        os.utime(self.debug, (1000000000, 1000000000))
+        self.assertEqual(find_daemon(), self.debug)
 
 
 class LiveDaemonTest(unittest.TestCase):
@@ -238,11 +275,19 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertIn("text/html", headers["content-type"])
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         html = raw.decode("utf-8")
-        self.assertEqual(html, WEB_INDEX.read_bytes().decode("utf-8"))
+        # The daemon adds content versions to asset URLs and changes nothing else.
+        unversioned, versions = re.subn(r"\?v=[0-9a-f]{16}(?=\")", "", html)
+        self.assertGreater(versions, 0)
+        self.assertEqual(unversioned, WEB_INDEX.read_bytes().decode("utf-8"))
         self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
         self.assertIn("<title>Orbis</title>", html)
-        for tab in ("chats", "project", "constellation", "monitor", "fleet"):
+        for tab in ("home", "chats", "work", "fleet", "usage"):
             self.assertIn('data-tab="%s"' % tab, html, "Orbis tab %s missing" % tab)
+        self.assertIn('id="openSettingsBtn"', html)
+        # Work and Usage reuse the project and monitor panels. Orbit stays inside Fleet.
+        for panel in ("quotas", "monitor", "constellation"):
+            self.assertIn('id="tab-%s"' % panel, html)
+        self.assertIn('data-tab="constellation"', html)
         for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
             self.assertIn('<script id="%s"' % script_id, html)
         scripts = inline_classic_scripts(html)
@@ -442,6 +487,16 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertIsNone(self.proc.poll(), "daemon died during the suite\n" + self._log_tail())
         self.assertNotIn("panicked", self._log_tail())
         self.assertEqual(self.call("GET", "/healthz", auth=False)[0], 200)
+
+
+def load_tests(loader, tests, pattern):
+    # Include the named matrix in test_*.py discovery and the native Windows Smoke shard.
+    if __package__:
+        from . import rich_media_security_matrix
+    else:
+        import rich_media_security_matrix
+    tests.addTests(loader.loadTestsFromModule(rich_media_security_matrix))
+    return tests
 
 
 if __name__ == "__main__":

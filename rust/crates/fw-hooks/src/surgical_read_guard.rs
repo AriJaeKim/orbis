@@ -14,16 +14,23 @@ const READ_HINT: &str = "Large full-file read. Inspect the outline or search for
 const REPEAT_HINT: &str = "This large file was already read, but the result may be truncated. Reuse what you have or request the missing range with StartLine/EndLine or offset/limit.";
 
 fn bounded(input: &Value) -> bool {
-    [
-        "StartLine",
-        "EndLine",
-        "start_line",
-        "end_line",
-        "offset",
-        "limit",
-    ]
-    .iter()
-    .any(|key| input[*key].as_u64().is_some_and(|n| n > 0))
+    if input["limit"].as_u64().is_some_and(|n| n > 0) {
+        return true;
+    }
+    let supplied = |key: &str| input.get(key).filter(|v| !v.is_null());
+    let start = supplied("StartLine").or_else(|| supplied("start_line"));
+    let end = supplied("EndLine").or_else(|| supplied("end_line"));
+    match (start, end.and_then(Value::as_u64)) {
+        (None, Some(end)) => end > 0,
+        (Some(start), Some(end)) => start.as_u64().is_some_and(|n| n > 0 && n <= end),
+        _ => false,
+    }
+}
+
+fn whole_file(input: &Value) -> bool {
+    ["offset", "limit", "StartLine", "start_line", "EndLine", "end_line"]
+        .iter()
+        .all(|key| input[*key].is_null())
 }
 
 fn large_file(full: &Path) -> Option<bool> {
@@ -82,7 +89,7 @@ fn already_read(event: &Value, path: &Path) -> Option<bool> {
             if !is_read(tool) {
                 return Some(false);
             }
-            if !bounded(input) && completed.contains(id) {
+            if completed.contains(id) && whole_file(input) {
                 return Some(true);
             }
         }
@@ -112,6 +119,42 @@ pub(crate) fn evaluate(tool: &str, input: &Value, event: &Value) -> Checked<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_effective_upper_bound() {
+        use serde_json::json;
+        for input in [
+            json!({"offset":5}), json!({"StartLine":2}), json!({"start_line":1}),
+            json!({"limit":0}), json!({"EndLine":0}), json!({"StartLine":0,"EndLine":2}),
+            json!({"start_line":8,"end_line":7}), json!({"StartLine":9,"EndLine":2}),
+        ] {
+            assert!(!bounded(&input), "{input}");
+        }
+        for input in [
+            json!({"offset":0,"limit":1}), json!({"limit":2}), json!({"EndLine":1}),
+            json!({"StartLine":3,"EndLine":3}), json!({"start_line":2,"end_line":4}),
+        ] {
+            assert!(bounded(&input), "{input}");
+        }
+    }
+
+    #[test]
+    fn null_line_fields_are_absent() {
+        use serde_json::json;
+        assert!(bounded(&json!({"StartLine": null, "EndLine": 50})));
+        assert!(bounded(&json!({"EndLine": null, "end_line": 50})));
+        assert!(!bounded(&json!({"StartLine": null, "start_line": 51, "EndLine": 50})));
+    }
+
+    #[test]
+    fn open_ended_history_is_not_a_whole_file_read() {
+        use serde_json::json;
+        assert!(whole_file(&json!({"file_path": "file.rs", "offset": null})));
+        assert!(!whole_file(&json!({"offset": 1500})));
+        assert!(!whole_file(&json!({"StartLine": 2})));
+        assert!(!whole_file(&json!({"start_line": 2})));
+        assert!(!whole_file(&json!({"limit": 50})));
+    }
 
     #[test]
     fn thresholds_are_exclusive() {

@@ -96,7 +96,7 @@
   flex-shrink: 0;
   background: var(--oto-ink-3);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--oto-ink-3) 20%, transparent);
-  transition: background-color 180ms ease, box-shadow 180ms ease;
+  transition: background-color 180ms ease;
 }
 
 .fw-oto-beacon[data-status="active"] {

@@ -17,37 +17,43 @@ pub(super) fn default_loopback_prompt_runner(timeout: Duration) -> NativeHarness
         .with_request_timeout(total_timeout.min(timeout))
 }
 
-pub(super) struct FsColabAvailabilityChecker {
-    pub(super) fw_dir: PathBuf,
-    pub(super) toggles_path: PathBuf,
+struct SharedColab {
+    controller: Arc<dyn ColabController>,
+    probe: fn(crate::colab_routes::GpuTier) -> &'static str,
 }
 
-impl FsColabAvailabilityChecker {
-    pub(super) fn for_fw_dir(fw_dir: PathBuf) -> Self {
-        let personal_live_toggles = fw_dir.join("personal-live").join("toggles.json");
-        let toggles_path = if personal_live_toggles.exists() {
-            personal_live_toggles
-        } else {
-            fw_dir.join("toggles.json")
-        };
+impl SharedColab {
+    fn new(controller: Arc<dyn ColabController>) -> Self {
         Self {
-            fw_dir,
-            toggles_path,
+            controller,
+            probe: crate::colab_routes::cached_runtime_health,
         }
+    }
+
+    #[cfg(test)]
+    fn with_probe(
+        controller: Arc<dyn ColabController>,
+        probe: fn(crate::colab_routes::GpuTier) -> &'static str,
+    ) -> Self {
+        Self { controller, probe }
     }
 }
 
-impl ColabAvailabilityChecker for FsColabAvailabilityChecker {
+impl ColabAvailabilityChecker for SharedColab {
     fn is_colab_available(&self) -> bool {
-        let ctrl = LocalColabController::new(
-            &self.fw_dir,
-            &self.toggles_path,
-            Arc::new(StdColabProcessRunner),
-        );
-        let Ok(status) = ctrl.status() else {
-            return false;
-        };
-        status.status == ColabRuntimeState::Running && check_cu_cap(&status).is_ok()
+        self.endpoint_available("")
+    }
+
+    fn endpoint_available(&self, url: &str) -> bool {
+        self.controller.status().is_ok_and(|status| {
+            let mut status = status.sanitized();
+            crate::colab_routes::apply_live_runtime_probes(&mut status, false, self.probe);
+            check_cu_cap(&status).is_ok()
+                && status
+                    .fleet
+                    .as_ref()
+                    .is_some_and(|fleet| fleet.can_dispatch(&status, url))
+        })
     }
 }
 
@@ -85,6 +91,15 @@ pub(crate) fn is_qwen_model(model: Option<&str>) -> bool {
     model.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("qwen"))
 }
 
+/// Resolve local aliases using the same model families as loopback dispatch.
+pub(crate) fn context_provider<'a>(provider: &'a str, model: &str) -> &'a str {
+    match provider {
+        "local" | "bonsai" if is_qwen_model(Some(model)) => "qwen4",
+        "local" | "qwen4" if infer_provider_from_model(model) == Some("bonsai") => "bonsai",
+        _ => crate::model_registry::catalog_provider(provider),
+    }
+}
+
 impl HarnessPromptExecutor {
     /// Wrap an optional [`HarnessService`]. `None` fails closed with [`PromptError::Unavailable`].
     #[must_use]
@@ -102,9 +117,6 @@ impl HarnessPromptExecutor {
     pub fn from_service(harness: Arc<HarnessService>) -> Self {
         let timeout = harness.config().request_timeout;
         let fw_dir = default_fw_dir();
-        let colab_checker = fw_dir
-            .clone()
-            .map(|dir| Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir)) as Arc<dyn ColabAvailabilityChecker>);
         Self {
             harness: Some(harness),
             loopback_runner: Some(Arc::new(default_loopback_prompt_runner(timeout))),
@@ -116,7 +128,7 @@ impl HarnessPromptExecutor {
             health_probe: Some(Arc::new(CachedLoopbackHealthProbe::with_defaults(Arc::new(
                 TcpLoopbackHealthProbe,
             )))),
-            colab_checker,
+            colab_checker: None,
         }
     }
 
@@ -186,7 +198,6 @@ impl HarnessPromptExecutor {
     #[must_use]
     pub fn with_fw_dir(mut self, fw_dir: impl Into<PathBuf>) -> Self {
         let dir = fw_dir.into();
-        self.colab_checker = Some(Arc::new(FsColabAvailabilityChecker::for_fw_dir(dir.clone())));
         self.fw_dir = Some(dir);
         self
     }
@@ -196,6 +207,10 @@ impl HarnessPromptExecutor {
     pub fn with_health_probe(mut self, probe: Arc<CachedLoopbackHealthProbe>) -> Self {
         self.health_probe = Some(probe);
         self
+    }
+
+    pub(crate) fn with_colab_controller(self, controller: Arc<dyn ColabController>) -> Self {
+        self.with_colab_checker(Arc::new(SharedColab::new(controller)))
     }
 
     /// Override the Colab availability checker used by `"auto"` routing.
@@ -293,15 +308,27 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
+    /// Resolve against all configured endpoints before health or policy filtering.
+    /// An unavailable text target must stay pinned, while cloud targets leave text routing alone.
+    pub(crate) fn text_offload_target<'a>(&self, target: &'a str) -> Option<&'a str> {
+        if let Some(provider) = crate::runner::targets::built_in_text(&target.to_ascii_lowercase()) {
+            return Some(provider);
+        }
+        self.loopback_endpoints
+            .iter()
+            .any(|ep| ep.model.eq_ignore_ascii_case(target))
+            .then_some(target)
+    }
+
     /// Apply Auto policy before pinning a single healthy text endpoint.
     pub(crate) fn preferred_text_delegate(
         &self,
         policy: &AutoRoutePolicy,
-        eligible: impl Fn(&str) -> bool,
+        eligible: impl Fn(&str, &str) -> bool,
     ) -> Option<(&'static str, Self, String)> {
         self.ordered_loopback_candidates("auto", None, Some(policy))
             .into_iter()
-            .filter(|ep| eligible(&ep.provider))
+            .filter(|ep| eligible(&ep.provider, &ep.model))
             .find_map(|ep| {
                 let provider = match ep.provider.as_str() {
                     "qwen4" | "bonsai" if self.local_concurrency.is_available_with_limit(
@@ -315,9 +342,14 @@ impl HarnessPromptExecutor {
             })
     }
 
-    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+    pub(crate) fn delegate_endpoint(
+        &self,
+        provider: &str,
+        requested: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<(Self, String)> {
         self.loopback_endpoints.iter()
-            .filter(|ep| ep.provider == provider)
+            .filter(|ep| ep.provider == provider && requested.is_none_or(|id| id == ep.model) && allowed(&ep.model))
             .find_map(|ep| self.pin_delegate_endpoint(ep))
     }
 
@@ -327,7 +359,7 @@ impl HarnessPromptExecutor {
     ) -> Option<(Self, String)> {
         self.loopback_runner.as_ref()?;
         if endpoint.provider == COLAB_PROVIDER
-            && self.colab_checker.as_ref().is_some_and(|checker| !checker.is_colab_available())
+            && self.colab_checker.as_ref().is_some_and(|checker| !checker.endpoint_available(&endpoint.base_url))
         {
             return None;
         }
@@ -344,214 +376,28 @@ impl HarnessPromptExecutor {
         self.local_concurrency.reserve_local_delegate(&endpoint.base_url, limit)
     }
 
-    pub(crate) fn execute_via_loopback_with_policy(
-        &self,
-        request: &ResolvedPromptRequest,
-        auto_policy: Option<&AutoRoutePolicy>,
-        reserved: Option<LocalConcurrencyPermit>,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_loopback(request, auto_policy, reserved, None, &thread_prompt_interrupted)
-    }
-
-    pub(crate) fn execute_loopback(
-        &self,
-        request: &ResolvedPromptRequest,
-        auto_policy: Option<&AutoRoutePolicy>,
-        reserved: Option<LocalConcurrencyPermit>,
-        trace: Option<&PromptTraceStore>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        self.execute_loopback_with_handoff(request, auto_policy, reserved, trace, cancelled, &mut || {})
-    }
-
-    pub(super) fn execute_loopback_with_handoff(
-        &self,
-        request: &ResolvedPromptRequest,
-        auto_policy: Option<&AutoRoutePolicy>,
-        mut reserved: Option<LocalConcurrencyPermit>,
-        trace: Option<&PromptTraceStore>,
-        cancelled: &dyn Fn() -> bool,
-        handoff: &mut dyn FnMut(),
-    ) -> Result<PromptExecutionOutput, PromptError> {
-        let started = Instant::now();
-        let Some(runner) = self.loopback_runner.as_ref() else {
-            return Err(PromptError::Unavailable(format!(
-                "no harness target configured for provider {}",
-                request.provider
-            )));
-        };
-        let deadline = runner.deadline().map_err(loopback_text::classify)?;
-        let check = || {
-            if cancelled() {
-                Err(PromptError::InvalidInput("prompt_interrupted".into()))
-            } else if Instant::now() >= deadline {
-                Err(PromptError::Timeout("loopback_timeout".into()))
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
-        loopback_text::validate(request)?;
-        let candidates = self.ordered_loopback_candidates(
-            &request.provider,
-            request.model.as_deref(),
-            auto_policy,
-        );
-        if candidates.is_empty() {
-            return Err(PromptError::Unavailable(format!(
-                "no harness target configured for provider {}",
-                request.provider
-            )));
-        }
-
-        let local_limit = auto_policy.map_or(self.local_concurrency.max_concurrent(), |p| {
-            p.max_concurrent_local_requests
-        });
-        let mut last_err: Option<PromptError> = None;
-        let mut busy_err: Option<PromptError> = None;
-        let managed = fw_core::managed_policy::read_system_managed_policy()
-            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-        for endpoint in candidates {
-            check()?;
-            if !crate::managed::allows(managed.as_ref(), &endpoint.provider) {
-                last_err = Some(PromptError::Unavailable(crate::managed::DENIED.into()));
-                continue;
-            }
-            if !is_strict_ipv4_loopback_http_url(&endpoint.base_url) {
-                last_err = Some(PromptError::Unavailable(
-                    "loopback endpoint must use http://127.0.0.1:<port>".into(),
-                ));
-                continue;
-            }
-            if request.provider == "auto" {
-                if is_local_provider(&endpoint.provider)
-                    && !self
-                        .local_concurrency
-                        .is_available_with_limit(&endpoint.base_url, local_limit)
-                {
-                    busy_err = Some(PromptError::Busy(LOCAL_PROVIDER_BUSY_MESSAGE.to_owned()));
-                    continue;
-                }
-                if endpoint.provider == COLAB_PROVIDER
-                    && !self.local_concurrency.is_colab_available()
-                {
-                    busy_err = Some(PromptError::Busy(COLAB_PROVIDER_BUSY_MESSAGE.to_owned()));
-                    continue;
-                }
-                if endpoint.provider == COLAB_PROVIDER
-                    && let Some(checker) = self.colab_checker.as_ref()
-                    && !checker.is_colab_available()
-                {
-                    if last_err.is_none() {
-                        last_err = Some(PromptError::Unavailable("colab_unavailable_or_capped".into()));
-                    }
-                    continue;
-                }
-                if let Some(probe) = self.health_probe.as_ref()
-                    && !probe.is_healthy(&endpoint.base_url)
-                {
-                    if last_err.is_none() {
-                        last_err = Some(PromptError::Unavailable("loopback_probe_unhealthy".into()));
-                    }
-                    continue;
-                }
-            }
-            let _slot_permit: Option<LocalConcurrencyPermit> =
-                if is_local_provider(&endpoint.provider) {
-                    match reserved.take().or_else(|| self.local_concurrency
-                        .try_acquire_with_limit(&endpoint.base_url, local_limit))
-                    {
-                        Some(permit) => Some(permit),
-                        None => {
-                            busy_err = Some(PromptError::Busy(LOCAL_PROVIDER_BUSY_MESSAGE.to_owned()));
-                            continue;
-                        }
-                    }
-                } else if endpoint.provider == COLAB_PROVIDER {
-                    match self.local_concurrency.try_acquire_colab() {
-                        Some(permit) => Some(permit),
-                        None => {
-                            busy_err = Some(PromptError::Busy(COLAB_PROVIDER_BUSY_MESSAGE.to_owned()));
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-            let (mut chat_req, local_qwen) = loopback_text::packet(request, endpoint)?;
-            if let (Some(tiers), Some(fw_dir)) =
-                (colab_tiers_for_endpoint(endpoint), self.fw_dir.as_deref())
-            {
-                match read_colab_warm_bearer_key(fw_dir, tiers) {
-                    Ok(Some(token)) => {
-                        chat_req = chat_req.with_bearer_token(token);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        last_err = Some(err);
-                        continue;
-                    }
-                }
-            }
-            check()?;
-            Self::trace_dispatch(request, trace, &endpoint.provider, chat_req.target.model());
-            let result = runner.complete_until(&chat_req, deadline, cancelled, handoff);
-            // The runner enforces the transport deadline. A completed reply survives
-            // expiry during parsing, but cancellation always wins.
-            if cancelled() {
-                return Err(PromptError::InvalidInput("prompt_interrupted".into()));
-            }
-            let result = result
-                .map_err(loopback_text::classify)
-                .and_then(|response| {
-                    crate::native_harness::qwen::check_reply(&response, local_qwen)
-                        .map_err(loopback_text::classify)?;
-                    Ok(response)
-                });
-            match result {
-                Ok(resp) => {
-                    return Ok(PromptExecutionOutput {
-                        reply: secrets::redact_string(&resp.content),
-                        provider: endpoint.provider.clone(),
-                        model: resp.model,
-                        latency_ms: Some(elapsed_millis_u64(started)),
-                    });
-                }
-                Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
-                    return Err(err);
-                }
-                Err(err) => {
-                    if let (Some(store), Some(pid)) = (trace, request.prompt_id.as_deref())
-                        && is_valid_thread_output_id(pid)
-                    {
-                        let provider = match endpoint.provider.as_str() {
-                            "qwen4" => "Qwen4",
-                            "bonsai" => "Bonsai",
-                            "colab" => "Colab",
-                            _ => "Loopback",
-                        };
-                        store.push_event(pid, PromptTraceEvent::new(
-                            "status",
-                            &format!("{provider} attempt failed"),
-                            &retry_trace_detail(&err),
-                            "running",
-                            elapsed_millis_u64(started),
-                        ));
-                    }
-                    last_err = Some(err);
-                }
-            }
-        }
-        check()?;
-        // A skipped busy candidate must not mask an attempted provider's failure.
-        let last_err = last_err.or(busy_err);
-        Err(last_err.unwrap_or_else(|| {
-            PromptError::Unavailable("no loopback inference server reachable".into())
-        }))
-    }
 }
+mod loopback;
 
 impl PromptExecutor for HarnessPromptExecutor {
+    fn loopback_default(&self, provider: &str) -> Option<(&str, &str)> {
+        if let Some((name, target)) = self
+            .harness
+            .as_ref()
+            .filter(|h| h.config().enabled)
+            .and_then(|h| h.config().targets.get_key_value(provider))
+        {
+            return Some((name, target.canonical_model()?));
+        }
+        let candidates = self.loopback_candidates(provider, None);
+        let [endpoint] = candidates.as_slice() else { return None };
+        Some((&endpoint.provider, &endpoint.model))
+    }
+
+    fn uses_cli_arguments(&self, request: &ResolvedPromptRequest, task_routed: bool) -> bool {
+        self.selects_cli(request, task_routed)
+    }
+
     fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
         if let Some(source) = &self.project_rules {
             source.append(project, None, prompt);
@@ -617,3 +463,6 @@ impl PromptExecutor for HarnessPromptExecutor {
         self.execute_with_trace_and_policy(request, trace_store, policy, handoff)
     }
 }
+
+#[cfg(test)]
+mod tests;

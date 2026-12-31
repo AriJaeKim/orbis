@@ -6,6 +6,7 @@ use std::mem::{offset_of, size_of};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::ptr;
+use std::time::Instant;
 
 type Handle = *mut c_void;
 
@@ -14,8 +15,29 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+/// A crash ends the process instead of waiting on an error dialog nobody will see.
+const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
 /// `JOBOBJECTINFOCLASS::JobObjectExtendedLimitInformation`.
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+/// `JOBOBJECTINFOCLASS::JobObjectBasicAccountingInformation`.
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+/// `JOBOBJECTINFOCLASS::JobObjectBasicProcessIdList`.
+const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+/// `SYNCHRONIZE`, needed to wait for a process to exit.
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+/// `OpenProcess` error for a PID that no longer exists.
+const ERROR_INVALID_PARAMETER: i32 = 87;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const WAIT_FAILED: u32 = u32::MAX;
+/// Largest tree whose exit can be verified. A larger one is reported as unknown.
+const MAX_TRACKED_PROCESSES: usize = 1_024;
+/// Exit code given to processes killed through [`Job::terminate`].
+const KILLED_EXIT_CODE: u32 = 1;
 
 /// `THREADENTRY32`.
 #[repr(C)]
@@ -69,23 +91,95 @@ struct ExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
+/// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct BasicAccountingInformation {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: u32,
+    total_processes: u32,
+    active_processes: u32,
+    total_terminated_processes: u32,
+}
+
+/// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with a fixed-size list.
+#[repr(C)]
+struct ProcessIdList {
+    assigned_processes: u32,
+    listed_processes: u32,
+    process_ids: [usize; MAX_TRACKED_PROCESSES],
+}
+
 // Sizes from the Windows SDK headers; a layout slip fails the build, not the probe.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ExtendedLimitInformation>() == 144);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<ExtendedLimitInformation>() == 112);
+const _: () = assert!(size_of::<BasicAccountingInformation>() == 48);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+    fn QueryInformationJobObject(
+        job: Handle,
+        class: i32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+    fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+    fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
     fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> Handle;
     fn GetProcessIdOfThread(thread: Handle) -> u32;
     fn ResumeThread(thread: Handle) -> u32;
+}
+
+/// Outcome of waiting for tracked job members up to a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WaitSummary {
+    pub(super) running: u32,
+    pub(super) failed: bool,
+}
+
+/// Handles to processes that were in a job, for waiting until they have exited.
+pub(super) struct Members(Vec<OwnedHandle>);
+
+impl Members {
+    /// Waits until every process has exited or `deadline` passes. A process signals only
+    /// after Windows has closed its files and sockets.
+    pub(super) fn wait_exited(&self, deadline: Instant) -> WaitSummary {
+        let mut running: u32 = 0;
+        let mut failed = false;
+        for process in &self.0 {
+            let left_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            let left_ms = u32::try_from(left_ms).unwrap_or(u32::MAX - 1);
+            // SAFETY: the owned handle is live and was opened with `SYNCHRONIZE`.
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), left_ms) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => running = running.saturating_add(1),
+                WAIT_FAILED => failed = true,
+                _ => failed = true,
+            }
+        }
+        WaitSummary { running, failed }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// Sole owner of an anonymous job handle. Closing it terminates all job members.
@@ -173,15 +267,36 @@ impl Job {
         }
         // SAFETY: CreateJobObjectW returned a valid, uniquely owned handle.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
-        let mut limits = ExtendedLimitInformation::default();
-        limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job.set_limits(ExtendedLimitInformation::default(), 0)?;
+        Ok(job)
+    }
+
+    /// Caps committed memory, for each process and for the job, and the number of live
+    /// processes. Call it before [`Self::assign`].
+    pub(super) fn limit(&self, memory_bytes: usize, max_processes: u32) -> io::Result<()> {
+        let mut limits = ExtendedLimitInformation {
+            process_memory_limit: memory_bytes,
+            job_memory_limit: memory_bytes,
+            ..ExtendedLimitInformation::default()
+        };
+        limits.basic_limit_information.active_process_limit = max_processes;
+        let flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        self.set_limits(limits, flags)
+    }
+
+    /// Replaces the job's limits. Kill-on-close always stays on.
+    fn set_limits(&self, mut limits: ExtendedLimitInformation, flags: u32) -> io::Result<()> {
+        limits.basic_limit_information.limit_flags = flags | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let len = size_of::<ExtendedLimitInformation>() as u32;
-        // SAFETY: `job` is a live job handle; `limits` is a properly laid out
+        // SAFETY: `self` owns a live job handle; `limits` is a properly laid out
         // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` that outlives the call, and `len`
         // is its exact size. The call only reads from the buffer.
         let ok = unsafe {
             SetInformationJobObject(
-                job.raw(),
+                self.raw(),
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ptr::from_ref(&limits).cast(),
                 len,
@@ -190,7 +305,7 @@ impl Job {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(())
     }
 
     pub(super) fn assign(&self, child: &Child) -> io::Result<()> {
@@ -202,7 +317,123 @@ impl Job {
         Ok(())
     }
 
+    /// Kills every process in the job and keeps the job handle open.
+    pub(super) fn terminate(&self) -> io::Result<()> {
+        // SAFETY: `self` owns the live job handle; the exit code is a plain value.
+        if unsafe { TerminateJobObject(self.raw(), KILLED_EXIT_CODE) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Opens every process now in the job. Call this before [`Self::terminate`]: that
+    /// empties the job's own process list and active count at once, while the processes
+    /// are still exiting.
+    pub(super) fn members(&self) -> io::Result<Members> {
+        let mut list = ProcessIdList {
+            assigned_processes: 0,
+            listed_processes: 0,
+            process_ids: [0; MAX_TRACKED_PROCESSES],
+        };
+        self.query(JOB_OBJECT_BASIC_PROCESS_ID_LIST, &mut list)?;
+        let listed = listed_process_ids(&list)?;
+        let mut members = Vec::with_capacity(listed.len());
+        for &pid in listed {
+            let pid = u32::try_from(pid).map_err(io::Error::other)?;
+            if let Some(process) = self.open_member(pid)? {
+                members.push(process);
+            }
+        }
+        Ok(Members(members))
+    }
+
+    /// Opens `pid` for waiting. `None` means the process left the job by exiting, even
+    /// if its PID now belongs to another process.
+    fn open_member(&self, pid: u32) -> io::Result<Option<OwnedHandle>> {
+        // SAFETY: plain value arguments. A null return signals failure.
+        let process =
+            unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            let err = io::Error::last_os_error();
+            return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+        // SAFETY: OpenProcess returned a valid, uniquely owned handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut in_job = 0;
+        // SAFETY: both handles are live and `in_job` is a writable `BOOL`.
+        if unsafe { IsProcessInJob(process.as_raw_handle(), self.raw(), &mut in_job) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((in_job != 0).then_some(process))
+    }
+
+    /// Number of processes that were ever in the job, including exited ones.
+    pub(super) fn total_processes(&self) -> io::Result<u32> {
+        let mut info = BasicAccountingInformation::default();
+        self.query(JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, &mut info)?;
+        Ok(info.total_processes)
+    }
+
+    /// `T` must be the `repr(C)` structure that `class` documents.
+    fn query<T>(&self, class: i32, info: &mut T) -> io::Result<()> {
+        // SAFETY: `self` owns the live job handle; `info` is a writable buffer of exactly
+        // the given length, and every caller's `T` holds only integers. The
+        // returned-length pointer may be null.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                class,
+                ptr::from_mut(info).cast(),
+                size_of::<T>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub(super) fn raw(&self) -> Handle {
         self.0.as_raw_handle()
+    }
+}
+
+fn listed_process_ids(list: &ProcessIdList) -> io::Result<&[usize]> {
+    if list.listed_processes != list.assigned_processes {
+        return Err(io::Error::other("job process list truncated"));
+    }
+    let count = usize::try_from(list.listed_processes).map_err(io::Error::other)?;
+    list.process_ids
+        .get(..count)
+        .ok_or_else(|| io::Error::other("job process count exceeds buffer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_process_ids_rejects_truncation_and_oversized_counts() {
+        let mut list = ProcessIdList {
+            assigned_processes: 2,
+            listed_processes: 2,
+            process_ids: [0; MAX_TRACKED_PROCESSES],
+        };
+        list.process_ids[0] = 10;
+        list.process_ids[1] = 20;
+        assert_eq!(listed_process_ids(&list).unwrap(), &[10, 20]);
+
+        list.assigned_processes = 3;
+        assert!(listed_process_ids(&list).is_err());
+
+        let oversized = u32::try_from(MAX_TRACKED_PROCESSES + 1).unwrap();
+        list.assigned_processes = oversized;
+        list.listed_processes = oversized;
+        assert!(listed_process_ids(&list).is_err());
     }
 }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+pub use fw_http_proto::none_match;
 use std::time::{Duration, Instant};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
@@ -10,38 +11,8 @@ pub(crate) const HTTP_DATE: &str = "%a, %d %b %Y %T GMT";
 const INTERNAL_SERVER_ERROR: u16 = 500;
 
 /// An internal failure always has the same wire representation.
-pub fn internal_error_response() -> crate::http::Response {
-    crate::http::error(INTERNAL_SERVER_ERROR, "internal_error")
-}
-
-/// Weak comparison for an existing selected representation (RFC 9110 ?13.1.2).
-pub fn none_match(header: &str, current: &str) -> bool {
-    let mut list = header.trim_matches([' ', '\t']);
-    if list == "*" {
-        return true;
-    }
-    let current = current.strip_prefix("W/").unwrap_or(current);
-    let mut matched = false;
-    while !list.is_empty() {
-        // Empty list elements can be ignored. Commas inside a tag are opaque data.
-        if let Some(rest) = list.strip_prefix(',') {
-            list = rest.trim_start_matches([' ', '\t']);
-            continue;
-        }
-        let tag = list.strip_prefix("W/").unwrap_or(list);
-        let Some((opaque, rest)) = tag.strip_prefix('"').and_then(|s| s.split_once('"')) else {
-            return false;
-        };
-        if opaque.bytes().any(|b| b <= b' ' || b == 0x7f) {
-            return false;
-        }
-        matched |= current == &tag[..tag.len() - rest.len()];
-        list = rest.trim_start_matches([' ', '\t']);
-        if !list.is_empty() && !list.starts_with(',') {
-            return false;
-        }
-    }
-    matched
+pub fn internal_error_response() -> fw_http_proto::Response {
+    fw_http_proto::error(INTERNAL_SERVER_ERROR, "internal_error")
 }
 
 fn parse_date(value: &str, year: i32) -> Option<NaiveDateTime> {
@@ -153,7 +124,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(
             body,
-            serde_json::json!({"schema_version":crate::http::SCHEMA_VERSION,"error":{"code":"internal_error"}})
+            serde_json::json!({"schema_version":fw_http_proto::SCHEMA_VERSION,"error":{"code":"internal_error"}})
         );
     }
 

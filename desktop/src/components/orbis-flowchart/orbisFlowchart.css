@@ -148,7 +148,7 @@
   color: var(--text);
   font: inherit;
   cursor: pointer;
-  transition: transform 180ms var(--flow-ease), border-color 180ms ease, box-shadow 180ms ease;
+  transition: transform 180ms var(--flow-ease), border-color 180ms ease;
   animation: orbis-flow-pop 460ms var(--flow-ease) backwards;
   animation-delay: calc(var(--lane, 0) * 90ms + var(--i, 0) * 45ms);
 }

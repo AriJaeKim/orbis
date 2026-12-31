@@ -11,6 +11,7 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
         let mut v = decode_query_component(value).map_err(|_| Error::Invalid)?;
         let slot = match key {
             "status" if active(&v) || matches!(v.as_str(), "done" | "dropped") => &mut f.status,
+            "source" if intake::valid_source(&v) => &mut f.source,
             "priority" if valid_priority(&v) => &mut f.priority,
             "repo" => {
                 v = normalize_repo(&v)?;
@@ -40,10 +41,13 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
     }
     Ok(f)
 }
-fn failure(err: Error) -> Response {
+pub(super) fn failure(err: Error) -> Response {
     match err {
         Error::Invalid => error(400, "invalid_backlog_request"),
         Error::Conflict => error(409, "backlog_conflict"),
+        Error::StaleFenceEpoch(epoch) => json_response(409, &json!({
+            "error": "stale_fence_epoch", "incoming": epoch.incoming, "current": epoch.current,
+        })),
         Error::Missing => error(404, "backlog_not_found"),
         Error::Unavailable => error(503, "backlog_unavailable"),
     }
@@ -127,8 +131,35 @@ fn handle(
             body,
         });
     }
+    let path = store.ok_or(Error::Unavailable)?.path();
+    let dir = path.parent().ok_or(Error::Unavailable)?;
+    if is_lease_path(head.path) {
+        return Ok(authority::respond(head, dir));
+    }
+    with_ledger(store, |db| distributed_claims::sweep_expired(db, Utc::now()))?;
     if head.method == "POST" {
         let limit = crate::feature_requests::MAX_FEATURE_REQUEST_BODY_BYTES;
+        if head.path == "/v1/backlog/propose" {
+            let proposal = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
+            let (status, result) = with_ledger(store, |db| db.propose(proposal))?;
+            return Ok(json_response(status, &result));
+        }
+        if let Some(path) = head.path.strip_suffix("/promote") {
+            let id = path.rsplit('/').next().ok_or(Error::Invalid)?;
+            let change = if head.body.is_empty() {
+                intake::Promotion::default()
+            } else {
+                parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?
+            };
+            let item = with_ledger(store, |db| db.promote(id, change))?;
+            return Ok(json_response(200, &json!({"ok":true,"item":item})));
+        }
+        if let Some(path) = head.path.strip_suffix("/dismiss") {
+            let id = path.rsplit('/').next().ok_or(Error::Invalid)?;
+            let change = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
+            let item = with_ledger(store, |db| db.dismiss(id, change))?;
+            return Ok(json_response(200, &json!({"ok":true,"item":item})));
+        }
         if let Some(path) = head.path.strip_suffix("/close") {
             let id = path.rsplit('/').next().ok_or(Error::Invalid)?;
             let c = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
@@ -150,7 +181,7 @@ fn handle(
                 let now = Utc::now().to_rfc3339();
                 if tx.execute(
                     "UPDATE backlog_items SET status=?,updated_at=? \
-                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
+                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL AND claim_lease_id IS NULL",
                     params![to, now, change.id, from],
                 )? != 1
                 {

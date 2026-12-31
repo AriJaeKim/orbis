@@ -1,14 +1,11 @@
 use std::{
     io,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
 
-pub(super) static SIGNAL: AtomicBool = AtomicBool::new(false);
-
-/// Requests graceful shutdown of the running daemon loop.
-pub fn request_shutdown() {
-    SIGNAL.store(true, Ordering::Relaxed);
-}
+pub(super) use crate::ports::shutdown::SIGNAL;
+pub use crate::ports::shutdown::request_shutdown;
 #[cfg(unix)]
 extern "C" fn signal(_: libc::c_int) {
     SIGNAL.store(true, Ordering::Relaxed)
@@ -43,4 +40,25 @@ pub fn install_signals() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(super) fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
+    if now < *deadline {
+        return false;
+    }
+    *deadline = now + Duration::from_millis(250);
+    true
+}
+
+#[test]
+fn stop_checks_are_throttled_independently_of_api_ticks() {
+    let start = Instant::now();
+    let mut deadline = start;
+    let ticks = (0..50).map(|i| start + Duration::from_millis(i * 20));
+    assert_eq!(
+        ticks
+            .filter(|&at| stop_check_due(&mut deadline, at))
+            .count(),
+        4
+    );
 }

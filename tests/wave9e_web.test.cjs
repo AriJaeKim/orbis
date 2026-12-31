@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const read = file => readFileSync(join(__dirname, "..", file), "utf8").replace(/\r\n/g, "\n");
-const html = read("web/index.html");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const quickWins = read("web/assets/webview_quick_wins.js");
 const layout = read("web/assets/styles/wave9e-layout.css");
 const rules = require("../web/assets/agent_rules_editor.js");
@@ -99,6 +99,26 @@ function gridHarness() {
   }
   return { card, ctx, sync: () => ctx.syncAutoRowSpans(grid), rect: ctx.readCardRect };
 }
+
+test("Settings headings span the grid without reserving a card-sized hole", () => {
+  assert.match(html, /\.fw-settings-tier-head\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+  const { card, ctx, sync, rect } = gridHarness();
+  const heading = card("everyday", 1, 1);
+  heading.classList.add("fw-settings-tier-head");
+  heading.offsetHeight = 14;
+  // A previously saved single-column size must not survive initialization.
+  ctx.writeCardRect(heading, { row: 1, col: 9, w: 8, h: 12, customH: true }, false);
+  const cards = [1, 9, 17].map(col => card("card" + col, 2, 4, col, 8));
+  const advanced = card("advanced", 6, 1);
+  advanced.classList.add("fw-settings-tier-head");
+  advanced.offsetHeight = 14;
+  const next = card("next", 7, 4);
+  sync();
+  assert.deepEqual({ ...rect(heading) }, { row: 1, col: 1, w: 24, h: 1, customH: false });
+  assert.deepEqual(cards.map(el => rect(el).row), [2, 2, 2]);
+  assert.equal(rect(advanced).row, 6);
+  assert.equal(rect(next).row, 7);
+});
 
 test("multiple collapses compact only as far as the tallest overlapping column and restore expanded spans", () => {
   const { card, ctx, sync, rect } = gridHarness();

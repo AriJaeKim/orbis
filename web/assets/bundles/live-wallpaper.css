@@ -1,0 +1,180 @@
+/* === LIVE BACKGROUND / LIVE WALLPAPER LAYER (2026-12-10) === */
+#fwLiveBgLayer.fw-live-bg-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  display: none;
+  opacity: 0;
+}
+#fwLiveBgLayer.fw-live-bg-layer.is-active {
+  display: block;
+  opacity: var(--fw-live-opacity, 0.3);
+}
+#fwLiveBgLayer .fw-live-bg-stage {
+  position: absolute;
+  inset: -28px;
+  pointer-events: none;
+  filter: blur(var(--fw-live-blur, 2px));
+  overflow: hidden;
+  /* Own compositor layer: the blur and animated children stop repainting with the page. */
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  contain: layout paint;
+}
+
+/* Preset 1: Aurora Drift (GPU-composited multi-blob mesh using live theme variables) */
+.fw-live-bg-aurora {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.fw-live-aurora-blob {
+  position: absolute;
+  border-radius: 999px;
+  pointer-events: none;
+  will-change: transform;
+}
+.fw-live-aurora-blob-1 {
+  width: 68vmax;
+  height: 68vmax;
+  left: -14vmax;
+  top: -16vmax;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent, #5A8DEE) 76%, transparent) 0%, transparent 66%);
+  animation: fwLiveAuroraA calc(24s / var(--studio-speed, 1)) ease-in-out infinite alternate;
+}
+.fw-live-aurora-blob-2 {
+  width: 64vmax;
+  height: 64vmax;
+  right: -14vmax;
+  top: 6vmax;
+  background: radial-gradient(circle, color-mix(in srgb, var(--violet, #9A7DF0) 74%, transparent) 0%, transparent 66%);
+  animation: fwLiveAuroraB calc(29s / var(--studio-speed, 1)) ease-in-out infinite alternate;
+}
+.fw-live-aurora-blob-3 {
+  width: 72vmax;
+  height: 72vmax;
+  left: 18%;
+  bottom: -24vmax;
+  background: radial-gradient(circle, color-mix(in srgb, var(--ok, #34D399) 62%, transparent) 0%, transparent 66%);
+  animation: fwLiveAuroraC calc(34s / var(--studio-speed, 1)) ease-in-out infinite alternate;
+}
+@keyframes fwLiveAuroraA {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(14vw, 8vh, 0) scale(1.08); }
+  100% { transform: translate3d(6vw, 18vh, 0) scale(0.95); }
+}
+@keyframes fwLiveAuroraB {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(-12vw, 10vh, 0) scale(1.07); }
+  100% { transform: translate3d(-6vw, -8vh, 0) scale(0.94); }
+}
+@keyframes fwLiveAuroraC {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  50%  { transform: translate3d(-10vw, -10vh, 0) scale(1.06); }
+  100% { transform: translate3d(12vw, -6vh, 0) scale(0.96); }
+}
+
+/* Preset 2: Ambient Particles canvas */
+.fw-live-bg-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+}
+/* Glass working card over the animated wallpaper: keep it on a stable layer and stop the
+   1s timer text from resizing the row. */
+.fw-working-bubble { transform: translateZ(0); backface-visibility: hidden; }
+.fw-work-timer { font-variant-numeric: tabular-nums; min-width: 5ch; text-align: right; }
+
+/* Preset 3: Wave Mesh (gentle GPU-composited gradient wave layers) */
+.fw-live-bg-waves {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.fw-live-wave {
+  position: absolute;
+  left: -25%;
+  width: 150%;
+  height: 72%;
+  border-radius: 44% 56% 48% 52% / 58% 42% 58% 42%;
+  pointer-events: none;
+  will-change: transform;
+}
+.fw-live-wave-1 {
+  bottom: -24%;
+  background: linear-gradient(125deg,
+    color-mix(in srgb, var(--accent, #5A8DEE) 68%, transparent) 0%,
+    color-mix(in srgb, var(--violet, #9A7DF0) 58%, transparent) 52%,
+    color-mix(in srgb, var(--ok, #34D399) 46%, transparent) 100%);
+  animation: fwLiveWaveA calc(20s / var(--studio-speed, 1)) ease-in-out infinite alternate;
+}
+.fw-live-wave-2 {
+  top: -28%;
+  border-radius: 52% 48% 56% 44% / 44% 56% 44% 56%;
+  background: linear-gradient(235deg,
+    color-mix(in srgb, var(--violet, #9A7DF0) 64%, transparent) 0%,
+    color-mix(in srgb, var(--accent, #5A8DEE) 52%, transparent) 54%,
+    color-mix(in srgb, var(--ok, #34D399) 42%, transparent) 100%);
+  animation: fwLiveWaveB calc(26s / var(--studio-speed, 1)) ease-in-out infinite alternate;
+}
+@keyframes fwLiveWaveA {
+  0%   { transform: translate3d(-4%, 2%, 0) rotate(-3deg) scale(1); }
+  50%  { transform: translate3d(3%, -4%, 0) rotate(2deg) scale(1.04); }
+  100% { transform: translate3d(6%, 1%, 0) rotate(-1deg) scale(0.98); }
+}
+@keyframes fwLiveWaveB {
+  0%   { transform: translate3d(4%, -2%, 0) rotate(2deg) scale(1); }
+  50%  { transform: translate3d(-3%, 4%, 0) rotate(-2deg) scale(1.05); }
+  100% { transform: translate3d(-6%, -1%, 0) rotate(3deg) scale(0.97); }
+}
+
+/* Preset 4: Custom image/GIF/WebP/Video media */
+.fw-live-bg-media {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+/* Motion pause state + reduced-motion respect */
+#fwLiveBgLayer.is-scrolling .fw-live-bg-stage,
+#fwLiveBgLayer.is-scrolling .fw-live-aurora-blob,
+#fwLiveBgLayer.is-scrolling .fw-live-wave,
+#fwLiveBgLayer.is-paused .fw-live-aurora-blob,
+#fwLiveBgLayer.is-paused .fw-live-wave {
+  animation-play-state: paused !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  #fwLiveBgLayer:not([data-motion-override="1"]) .fw-live-aurora-blob,
+  #fwLiveBgLayer:not([data-motion-override="1"]) .fw-live-wave {
+    animation-play-state: paused !important;
+  }
+  #fwLiveBgLayer.fw-live-bg-layer {
+    transition: none !important;
+  }
+}
+
+/* Settings -> Appearance: Live Background & Wallpaper controls */
+#settingsLiveWallpaperGroup .fw-live-bg-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+#settingsLiveWallpaperGroup .fw-live-bg-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+#settingsLiveWallpaperGroup .bg-wallpaper-bar {
+  position: relative;
+}

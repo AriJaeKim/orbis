@@ -1,6 +1,15 @@
 //! Bounded in-memory prompt trace buffer behind `/v1/prompt/trace`.
 
 use super::*;
+use super::prompt_execution_response::tool_calls;
+use crate::threads::ToolCallRecord;
+
+mod accounting;
+mod history;
+mod marks;
+pub(super) use accounting::{CompletedPrompt, SentPrompt};
+pub(super) use marks::TurnMarks;
+pub use accounting::PromptAccounting;
 
 /// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -16,11 +25,23 @@ pub struct PromptTraceSnapshot {
     pub rag_trace: Option<RagTracePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<PromptAttemptRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<PromptAccounting>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceEntry {
     reported_model: bool,
+    replay_blocked: bool,
+    // Kept outside `events`, whose ring drops early calls once a reply streams.
+    tool_calls: Vec<ToolCallRecord>,
+    // Tool-call evidence for scheduled runs. See `schedule_tool_evidence`.
+    // `tool_calls` is bounded, so the total is counted separately.
+    tool_call_count: u64,
+    marks: TurnMarks,
+    stream_lost: bool,
+    cli_started: u32,
+    cli_complete: u32,
     execution: Map<String, Value>,
     events: VecDeque<PromptTraceEvent>,
     base_seq: usize,
@@ -30,12 +51,25 @@ pub(super) struct PromptTraceEntry {
     rag: Option<RagTraceRecord>,
     rag_trace: Option<RagTracePayload>,
     attempts: Vec<PromptAttemptRecord>,
+    accounting: Option<PromptAccounting>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceInner {
     entries: BTreeMap<String, PromptTraceEntry>,
+    /// Digests of the last completed prompt, keyed by thread.
+    baselines: BTreeMap<String, accounting::ThreadBaseline>,
     seq_counter: u64,
+}
+
+/// Names one process lifetime of the buffer. Sequences restart with it.
+#[derive(Debug)]
+struct Epoch(String);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Self(crate::sse::generate_bus_epoch())
+    }
 }
 
 /// Thread-safe, bounded in-memory ring buffer of live [`PromptTraceEvent`]s keyed by `prompt_id`.
@@ -43,6 +77,8 @@ pub(super) struct PromptTraceInner {
 pub struct PromptTraceStore {
     inner: Mutex<PromptTraceInner>,
     changed: Condvar,
+    history: history::HistoryLink,
+    epoch: Epoch,
 }
 
 impl PromptTraceStore {
@@ -87,6 +123,10 @@ impl PromptTraceStore {
             inner.entries.remove(&evict_key);
         }
         let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        entry.tool_call_count = entry.tool_call_count.saturating_add(u64::from(event.kind == "tool_call"));
+        entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
+        tool_calls::record(&mut entry.tool_calls, &event);
+        entry.marks.observe(&event);
         // Retain only the latest attempt, even if its start leaves the event ring.
         if let Some(Value::Object(fields)) = &event.execution {
             if fields.contains_key("provider") {
@@ -108,13 +148,82 @@ impl PromptTraceStore {
             entry.events.pop_front();
             entry.base_seq = entry.base_seq.saturating_add(1);
         }
+        let persisted = self.history.wants(&event).then(|| event.clone());
         entry.events.push_back(event);
         entry.updated_seq = seq;
-        if is_terminal && !entry.defer_terminal {
+        let ended = is_terminal && !entry.defer_terminal;
+        if ended {
             entry.done = true;
         }
         drop(inner);
+        // Wake readers first; the disk write happens outside the buffer lock.
         self.changed.notify_all();
+        if let Some(event) = persisted {
+            self.history.persist(prompt_id, &event);
+        }
+        if ended {
+            self.bind_thread(prompt_id, None);
+        }
+    }
+
+    /// The newest tool calls of a prompt, however many events followed them.
+    pub(super) fn tool_calls(&self, id: &str) -> Vec<ToolCallRecord> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).map(|e| e.tool_calls.clone()).unwrap_or_default()
+    }
+
+    // A tool start can leave the bounded event ring. Missing or evicted
+    // traces also cannot establish that replay is safe.
+    pub(super) fn replay_safe(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).is_some_and(|e| e.defer_terminal && !e.replay_blocked)
+    }
+
+    /// A tool ran or an event was lost. A missing trace counts too, since it proves nothing.
+    pub(super) fn replay_blocked(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).is_none_or(|e| e.replay_blocked)
+    }
+
+    pub(super) fn block_replay(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.replay_blocked = true;
+            entry.stream_lost = true;
+        }
+    }
+
+    /// A CLI process now owns the prompt. Its tool use is unknown until
+    /// [`Self::cli_stream_complete`] confirms the whole event stream was read.
+    pub(super) fn cli_started(&self, id: &str) {
+        self.with_entry(id, |entry| entry.cli_started = entry.cli_started.saturating_add(1));
+    }
+
+    /// CLI processes started so far under `id`.
+    pub(super) fn cli_starts(&self, id: &str) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).map_or(0, |entry| entry.cli_started as usize)
+    }
+
+    pub(super) fn cli_stream_complete(&self, id: &str) {
+        self.with_entry(id, |entry| entry.cli_complete = entry.cli_complete.saturating_add(1));
+    }
+
+    fn with_entry(&self, id: &str, edit: impl FnOnce(&mut PromptTraceEntry)) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            edit(entry);
+        }
+    }
+
+    /// `None`: no CLI started. `Some(None)`: one did, but its tool use is unknown.
+    pub(super) fn cli_tool_calls(&self, id: &str) -> Option<Option<u64>> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.entries.get(id).filter(|entry| entry.cli_started > 0)?;
+        let observed = entry.cli_started == entry.cli_complete
+            && !entry.stream_lost
+            && !(entry.replay_blocked && entry.tool_call_count == 0);
+        Some(observed.then_some(entry.tool_call_count))
     }
 
     pub(super) fn defer_terminal(&self, prompt_id: &str, defer: bool) {
@@ -273,7 +382,16 @@ impl PromptTraceStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = inner.entries.get(prompt_id) else {
+        Self::snapshot_of(inner.entries.get(prompt_id), prompt_id, after, detail)
+    }
+
+    fn snapshot_of(
+        entry: Option<&PromptTraceEntry>,
+        prompt_id: &str,
+        after: Option<usize>,
+        detail: bool,
+    ) -> PromptTraceSnapshot {
+        let Some(entry) = entry else {
             return PromptTraceSnapshot {
                 prompt_id: prompt_id.to_owned(),
                 found: false,
@@ -283,6 +401,7 @@ impl PromptTraceStore {
                 rag: None,
                 rag_trace: None,
                 attempts: Vec::new(),
+                accounting: None,
             };
         };
         let skip = after.unwrap_or(0).saturating_sub(entry.base_seq);
@@ -305,7 +424,48 @@ impl PromptTraceStore {
             } else {
                 Vec::new()
             },
+            accounting: entry.accounting.clone().filter(|_| detail),
         }
+    }
+
+    /// Where a reconnect resumes. A browser's `Last-Event-ID` is newer than the
+    /// `after` in its original URL; one from another epoch resumes from the start.
+    fn resume_point(&self, after: Option<usize>, last_event_id: Option<&str>) -> (usize, Option<&'static str>) {
+        let Some(id) = last_event_id else {
+            return (after.unwrap_or(0), None);
+        };
+        id.split_once('-')
+            .filter(|(epoch, _)| *epoch == self.epoch.0)
+            .and_then(|(_, seq)| seq.parse().ok())
+            .map_or((0, Some("epoch_mismatch")), |seq| (seq, None))
+    }
+
+    /// Events after `cursor`, plus a `resnapshot_required` frame when they cannot
+    /// all be sent (`cursor` then moves to the oldest one that can). `stale` forces
+    /// the frame. Both are read under one lock so no eviction slips between them.
+    fn read_resumed(
+        &self,
+        prompt_id: &str,
+        cursor: &mut usize,
+        resumed: bool,
+        stale: Option<&str>,
+    ) -> (Option<String>, PromptTraceSnapshot) {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.entries.get(prompt_id);
+        let (oldest, current) =
+            entry.map_or((0, 0), |e| (e.base_seq, e.base_seq.saturating_add(e.events.len())));
+        let reason = match stale {
+            Some(reason) => Some(reason),
+            None if *cursor > current => Some("cursor_ahead"),
+            None if *cursor < oldest && (resumed || *cursor > 0) => Some("cursor_evicted"),
+            None => None,
+        };
+        let gap = reason.map(|reason| {
+            *cursor = oldest;
+            let data = json!({"reason": reason, "oldest_seq": oldest, "current_seq": current});
+            format!("event: resnapshot_required\ndata: {data}\n\n")
+        });
+        (gap, Self::snapshot_of(entry, prompt_id, Some(*cursor), false))
     }
 
     /// Stream buffered and live [`PromptTraceEvent`] frames for `prompt_id` over SSE.
@@ -314,6 +474,8 @@ impl PromptTraceStore {
         mut stream: crate::tls::HttpStream,
         prompt_id: &str,
         after: Option<usize>,
+        last_event_id: Option<String>,
+        mut session: Option<crate::auth_store::StreamSession>,
         shutdown: Option<&AtomicBool>,
     ) {
         if stream
@@ -334,16 +496,23 @@ impl PromptTraceStore {
         }
 
         let started = Instant::now();
-        let mut cursor = after.unwrap_or(0);
+        let resumed = after.is_some() || last_event_id.is_some();
+        let (mut cursor, mut stale) = self.resume_point(after, last_event_id.as_deref());
         let mut last_send = Instant::now();
 
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
                 || started.elapsed() >= MAX_PROMPT_TRACE_SSE_DURATION
+                || session.as_mut().is_some_and(|s| s.revoked())
             {
                 break;
             }
-            let snap = self.read_snapshot(prompt_id, Some(cursor), false);
+            let (gap, snap) = self.read_resumed(prompt_id, &mut cursor, resumed, stale.take());
+            if let Some(frame) = gap
+                && (stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err())
+            {
+                return;
+            }
             if !snap.events.is_empty() {
                 let mut seq = snap.next_index.saturating_sub(snap.events.len());
                 for ev in &snap.events {
@@ -351,8 +520,10 @@ impl PromptTraceStore {
                     let Ok(payload) = serde_json::to_string(ev) else {
                         continue;
                     };
-                    let frame = format!("id: {seq}\nevent: trace\ndata: {payload}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() {
+                    let frame = format!("id: {}-{seq}\nevent: trace\ndata: {payload}\n\n", self.epoch.0);
+                    if session.as_mut().is_some_and(|s| s.revoked())
+                        || stream.write_all(frame.as_bytes()).is_err()
+                    {
                         return;
                     }
                 }
@@ -474,6 +645,47 @@ mod live_execution {
         ] {
             assert!(parse_cli_stream_line(line)[0].execution.is_none());
         }
+    }
+
+    fn streamed(store: &PromptTraceStore, after: Option<usize>, last_event_id: Option<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.serve_sse(server.into(), "turn", after, last_event_id, None, None));
+            let mut reply = String::new();
+            std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+            reply
+        })
+    }
+
+    #[test]
+    fn reconnects_across_a_gap_or_restart_are_told_to_resnapshot() {
+        let store = PromptTraceStore::new();
+        let push = |kind: &str| store.push_event("turn", PromptTraceEvent::new(kind, "Run", "", "ok", 0));
+        for _ in 0..MAX_PROMPT_TRACE_EVENTS_PER_PROMPT + 1 {
+            push("status");
+        }
+        push("done");
+        let next = MAX_PROMPT_TRACE_EVENTS_PER_PROMPT + 2;
+        let epoch = store.epoch.0.clone();
+
+        let fresh = streamed(&store, None, None);
+        assert!(!fresh.contains("resnapshot_required"));
+        assert!(fresh.contains(&format!("id: {epoch}-{next}\n")));
+        let resumed = streamed(&store, None, Some(format!("{epoch}-{}", next - 1)));
+        assert!(!resumed.contains("resnapshot_required"));
+        assert_eq!(resumed.matches("event: trace").count(), 1);
+        for (after, id, reason) in [
+            (Some(1), None, "cursor_evicted"),
+            (Some(next + 1), None, "cursor_ahead"),
+            (None, Some(format!("0000-{next}")), "epoch_mismatch"),
+        ] {
+            let reply = streamed(&store, after, id);
+            assert!(reply.contains("event: resnapshot_required"), "{reason}");
+            assert!(reply.contains(&format!("\"reason\":\"{reason}\"")), "{reply}");
+        }
+        assert_ne!(PromptTraceStore::new().epoch.0, epoch);
     }
 
     #[test]

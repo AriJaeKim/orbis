@@ -36,7 +36,7 @@
 .dashboard-grid__card {
   min-width: 0;
   border-radius: 0.5rem;
-  transition: transform 120ms ease, box-shadow 120ms ease;
+  transition: transform 120ms ease;
 }
 
 .dashboard-grid__reorder-handle {

@@ -10,6 +10,22 @@ fn routed(name: &str, route: RunRoute) -> CreateScheduleRequest {
 }
 
 #[test]
+fn schedule_dispatch_auto_requires_read_only_and_survives_firing() {
+    let store = ScheduleStore::in_memory();
+    let mut req = routed("portable", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Delegate;
+    req.target_node = Some("auto".into());
+    assert!(invalid_input(store.create(req.clone(), 1000)));
+    req.read_only = true;
+    let created = store.create(req, 1000).unwrap();
+    assert!(created.to_compact().read_only);
+    let runs = store.tick_due(61_000).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].routing.read_only);
+    assert_eq!(runs[0].routing.target_node.as_deref(), Some("auto"));
+}
+
+#[test]
 fn legacy_records_default_to_thread_and_reserialize_without_route_keys() {
     let legacy = r#"{"id":"sched-legacy1","name":"legacy","prompt":"check",
         "cadence":{"kind":"interval","interval_secs":300},"status":"active",
@@ -339,4 +355,103 @@ fn scheduled_actions_reject_invalid_repos() {
             "{repo:?}"
         );
     }
+}
+
+#[test]
+fn transferred_owner_cannot_publish_a_delayed_reply_or_actions_after_reacquiring() {
+    use crate::failover_leases::tests::{pair, poll, transfer};
+    use crate::workload_balancer::WorkloadBalancer;
+    struct Delayed(Arc<WorkloadBalancer>, Arc<WorkloadBalancer>);
+    impl ScheduleDispatcher for Delayed {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            let admitted = run.routing.fence_epoch;
+            assert!(admitted > 0);
+            assert_eq!(run.occurrence_id, super::super::occurrence::fleet_once_id(&run.schedule_id, run.scheduled_for_ms));
+            poll(&self.0).unwrap();
+            assert_eq!(self.0.schedule_epoch(), Ok(Some(admitted)));
+            transfer(&self.0, &self.1);
+            transfer(&self.1, &self.0);
+            assert!(self.0.schedule_epoch().unwrap().unwrap() > admitted);
+            ActionReply.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("delayed-fleet-reply");
+    let (a, b) = pair();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(Delayed(a.clone(), b)));
+    access.bind_failover(a);
+    let service = access.service().unwrap();
+    let mut req = routed("delayed", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    let report = service.tick(job.next_run_at_ms.unwrap());
+    assert_eq!(report.store_error.as_deref(), Some("lease_fenced"));
+    assert_eq!((report.succeeded, report.failed), (0, 1));
+    let stored = service.store().get(&job.id).unwrap().unwrap();
+    assert_eq!(stored.run_history[0].status, OccurrenceStatus::Pending);
+    assert!(stored.last_outcome.is_none());
+    assert!(!dir.path().join("backlog.sqlite3").exists());
+}
+
+#[test]
+fn reply_actions_wait_for_the_original_vote_to_return() {
+    use crate::failover_leases::tests::{lose_vote, pair, poll};
+    struct Delayed(Arc<crate::workload_balancer::WorkloadBalancer>);
+    impl ScheduleDispatcher for Delayed {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            lose_vote(&self.0);
+            ActionReply.dispatch(run)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("delayed-actions");
+    let (a, _b) = pair();
+    let access = ScheduleAccess::open_with_dispatcher(dir.path(), Box::new(Delayed(a.clone())));
+    access.bind_failover(a.clone());
+    let service = access.service().unwrap();
+    let mut req = routed("delayed", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    service.tick(job.next_run_at_ms.unwrap());
+    assert!(!dir.path().join("backlog.sqlite3").exists());
+    poll(&a).unwrap();
+    service.flush_pending_commits(&mut ScheduleTickReport::default());
+    assert!(outcome_of(service, &job.id).unwrap().ends_with("actions: +1 todo, +0 approval"));
+}
+
+#[test]
+fn pairing_during_a_dispatch_materializes_actions_in_the_first_term() {
+    use crate::failover_leases::tests::{alone, join};
+    /// Pairs mid-run and moves the backlog ledger into the first term.
+    struct Pairing(Arc<crate::workload_balancer::WorkloadBalancer>, std::path::PathBuf);
+    impl ScheduleDispatcher for Pairing {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            std::mem::forget(join(&self.0));
+            // Another schedule writes the backlog in the first term.
+            let mut other = run.clone();
+            other.schedule_id = "other".into();
+            other.routing.fence_epoch = self.0.schedule_epoch().unwrap().unwrap();
+            let reply = ActionReply.dispatch(run)?;
+            let receipt = crate::backlog::scheduled_actions::materialize_reply_actions(
+                Some(&self.1), &other, &reply.replace("Inspect docs", "Inspect tests"));
+            assert!(receipt.append_to(String::new()).ends_with("+1 todo, +0 approval"));
+            Ok(reply)
+        }
+    }
+    let dir = crate::storage::tests::TempDir::new("pair-actions");
+    let a = alone();
+    let access = ScheduleAccess::open_with_dispatcher(
+        dir.path(), Box::new(Pairing(a.clone(), dir.path().to_path_buf())));
+    access.bind_failover(a);
+    let service = access.service().unwrap();
+    let mut req = routed("paired", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Console;
+    req.actions_mode = ActionsMode::Backlog;
+    req.backlog_repo = Some("owner/repo".into());
+    let job = service.store().create(req, 0).unwrap();
+    service.tick(job.next_run_at_ms.unwrap());
+    let outcome = outcome_of(service, &job.id).unwrap();
+    assert!(outcome.ends_with("actions: +1 todo, +0 approval"), "{outcome}");
 }

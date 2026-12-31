@@ -40,7 +40,10 @@ fn send(
 ) -> Result<TransportResponse, Error> {
     let base = validate_provider_base_url(kind, base).map_err(|_| Error::Failed)?;
     let key = match env {
-        Some(name) => Some(EnvSecretLookup.lookup(name).ok_or(Error::Failed)?),
+        Some(name) => {
+            validate_api_key_env(name).map_err(|_| Error::Failed)?;
+            Some(EnvSecretLookup.lookup(name).ok_or(Error::Failed)?)
+        }
         None => None,
     };
     let (method, url, body) = match body {

@@ -32,6 +32,7 @@ enum TailLineControl {
 
 struct ReverseTailScanState<'a> {
     max_bytes: usize,
+    max_rows: usize,
     before_id: Option<&'a str>,
     cursor_found: bool,
     collected: Vec<ThreadMessage>,
@@ -40,14 +41,16 @@ struct ReverseTailScanState<'a> {
     stop_early: bool,
     seen_ids: HashSet<String>,
     total_valid_lines_seen: usize,
-    is_first_complete_line: bool,
+    newest_is_user: bool,
+    oversized: bool,
     newest_created_at: Option<String>,
 }
 
 impl<'a> ReverseTailScanState<'a> {
-    fn new(max_bytes: usize, before_id: Option<&'a str>) -> Self {
+    fn new(max_bytes: usize, max_rows: usize, before_id: Option<&'a str>) -> Self {
         Self {
             max_bytes,
+            max_rows,
             before_id,
             cursor_found: before_id.is_none(),
             collected: Vec::new(),
@@ -56,7 +59,8 @@ impl<'a> ReverseTailScanState<'a> {
             stop_early: false,
             seen_ids: HashSet::new(),
             total_valid_lines_seen: 0,
-            is_first_complete_line: true,
+            newest_is_user: false,
+            oversized: false,
             newest_created_at: None,
         }
     }
@@ -77,17 +81,27 @@ impl<'a> ReverseTailScanState<'a> {
         let message = match parsed {
             Ok(message) => message,
             Err(err) => {
-                if self.is_first_complete_line {
+                if self.total_valid_lines_seen == 0 {
                     return Ok(TailLineControl::NeedsFullRecovery);
                 }
                 return Err(err);
             }
         };
-        if self.is_first_complete_line && message.is_handoff_snapshot() {
-            // An interrupted automatic clear needs the full log and audit to reconcile.
+        // Inspect the lookahead row even on a one-row page. A clear may have
+        // appended both the snapshot and a user turn before publishing its audit.
+        if message.is_handoff_snapshot()
+            && (self.total_valid_lines_seen == 0
+                || (self.total_valid_lines_seen == 1 && self.newest_is_user))
+        {
             return Ok(TailLineControl::NeedsFullRecovery);
         }
-        self.is_first_complete_line = false;
+        if self.oversized {
+            self.stop_early = true;
+            return Ok(TailLineControl::Continue);
+        }
+        if self.total_valid_lines_seen == 0 {
+            self.newest_is_user = message.role == "user";
+        }
 
         if !self.seen_ids.insert(message.id.clone()) {
             return Err(StoreError::Corrupt("duplicate message id in log".into()));
@@ -107,11 +121,12 @@ impl<'a> ReverseTailScanState<'a> {
         let msg_bytes = serde_json::to_vec(&message)
             .map_err(io::Error::other)?
             .len();
-        if self.page_bytes.saturating_add(msg_bytes) > self.max_bytes {
+        if self.collected.len() >= self.max_rows || self.page_bytes.saturating_add(msg_bytes) > self.max_bytes {
             if self.collected.is_empty() {
-                return Err(StoreError::InvalidInput(
-                    "thread message exceeds max_bytes page limit".into(),
-                ));
+                // A too-large orphan user must not hide an otherwise valid page.
+                self.oversized = true;
+                self.stop_early = !(self.total_valid_lines_seen == 1 && self.newest_is_user);
+                return Ok(TailLineControl::Continue);
             }
             self.has_more = true;
             self.stop_early = true;
@@ -137,6 +152,44 @@ impl ThreadStore {
         max_bytes: usize,
         before_id: Option<&str>,
     ) -> Result<ThreadTailPage, StoreError> {
+        self.get_thread_tail_limited(id, max_bytes, usize::MAX, before_id)
+    }
+
+    pub(crate) fn get_thread_tail_limited(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        max_rows: usize,
+        before_id: Option<&str>,
+    ) -> Result<ThreadTailPage, StoreError> {
+        let mut page = self.read_tail_page(id, max_bytes, max_rows, before_id)?;
+        super::project_assignment::NativeLeads::default().apply(self, &mut page.thread)?;
+        Ok(page)
+    }
+
+    /// Resolve the clear boundary before trimming when it predates this page.
+    pub(crate) fn peer_history(&self, id: &str, max_bytes: usize, max_rows: usize)
+        -> Result<ThreadTailPage, StoreError>
+    {
+        let mut page = self.read_tail_page(id, max_bytes, max_rows, None)?;
+        if !page.thread.clear_events.is_empty() {
+            if page.has_more && !page.thread.post_clear_messages().1 {
+                let mut full = self.get_thread(id)?;
+                full.messages = full.post_clear_messages().0.to_vec();
+                return Self::slice_messages_tail_page(full, max_bytes, max_rows, None, 0);
+            }
+            page.thread.messages = page.thread.post_clear_messages().0.to_vec();
+        }
+        Ok(page)
+    }
+
+    fn read_tail_page(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        max_rows: usize,
+        before_id: Option<&str>,
+    ) -> Result<ThreadTailPage, StoreError> {
         if max_bytes < MIN_TAIL_PAGE_MAX_BYTES {
             return Err(StoreError::InvalidInput(
                 "max_bytes must be at least 1".into(),
@@ -148,21 +201,22 @@ impl ThreadStore {
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
 
-        // Pending clear reconciliation requires inspecting the log head, so fall back to full load.
-        let pending_clear_path = self.pending_clear_events_path(id)?;
-        if crate::storage::regular_exists_no_follow(&pending_clear_path)? {
+        // Resolve interrupted writes before exposing any portion of the log.
+        if crate::storage::regular_exists_no_follow(&self.pending_clear_events_path(id)?)?
+            || crate::storage::regular_exists_no_follow(&self.projection_pending_path(id))?
+        {
             let (thread, _) = self.load_thread_state(id, &path)?;
             let log_len = fs::metadata(self.messages_path(id))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            return Self::slice_messages_tail_page(thread, max_bytes, before_id, log_len);
+            return Self::slice_messages_tail_page(thread, max_bytes, max_rows, before_id, log_len);
         }
 
         let (mut thread, message_count) = self.read_thread_record(id, &path)?;
         let Some(committed_count) = message_count else {
             // Legacy inline thread format: messages already loaded from metadata JSON.
             thread.clear_events = self.read_clear_events(id)?;
-            return Self::slice_messages_tail_page(thread, max_bytes, before_id, 0);
+            return Self::slice_messages_tail_page(thread, max_bytes, max_rows, before_id, 0);
         };
 
         let (mut log, _) =
@@ -172,6 +226,7 @@ impl ThreadStore {
             &mut thread,
             committed_count,
             max_bytes,
+            max_rows,
             before_id,
         )? {
             TailScanOutcome::Page {
@@ -192,7 +247,7 @@ impl ThreadStore {
             TailScanOutcome::NeedsFullRecovery => {
                 let (full_thread, _) = self.load_thread_state(id, &path)?;
                 let log_len = log.metadata().map(|m| m.len()).unwrap_or(0);
-                Self::slice_messages_tail_page(full_thread, max_bytes, before_id, log_len)
+                Self::slice_messages_tail_page(full_thread, max_bytes, max_rows, before_id, log_len)
             }
         }
     }
@@ -200,6 +255,7 @@ impl ThreadStore {
     fn slice_messages_tail_page(
         mut thread: ThreadRecord,
         max_bytes: usize,
+        max_rows: usize,
         before_id: Option<&str>,
         bytes_scanned: u64,
     ) -> Result<ThreadTailPage, StoreError> {
@@ -213,7 +269,7 @@ impl ThreadStore {
         };
         let mut start = end;
         let mut page_bytes = 0usize;
-        while start > 0 {
+        while start > 0 && end - start < max_rows {
             let message = &thread.messages[start - 1];
             let msg_bytes = serde_json::to_vec(message)
                 .map_err(io::Error::other)?
@@ -247,6 +303,7 @@ impl ThreadStore {
         thread: &mut ThreadRecord,
         committed_count: usize,
         max_bytes: usize,
+        max_rows: usize,
         before_id: Option<&str>,
     ) -> Result<TailScanOutcome, StoreError> {
         let file_len = file.metadata()?.len();
@@ -271,7 +328,7 @@ impl ThreadStore {
             });
         }
 
-        let mut scan = ReverseTailScanState::new(max_bytes, before_id);
+        let mut scan = ReverseTailScanState::new(max_bytes, max_rows, before_id);
         let mut pos = file_len;
         let mut bytes_scanned = 0u64;
         let mut seen_trailing_newline = false;
@@ -375,6 +432,11 @@ impl ThreadStore {
             }
         }
 
+        if scan.oversized {
+            return Err(StoreError::InvalidInput(
+                "thread message exceeds max_bytes page limit".into(),
+            ));
+        }
         if !scan.stop_early {
             if scan.total_valid_lines_seen < committed_count {
                 return Err(StoreError::Corrupt(

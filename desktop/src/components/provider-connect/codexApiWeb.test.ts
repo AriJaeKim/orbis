@@ -28,6 +28,7 @@ function mount() {
     function syncComposerModelCascade() {}
     function renderProvidersModelsSettings() {}
     function fwVisibleInterval() { return 0; }
+    ${asset("generated/pacing-modes")}
     window.FW_T3_MODEL_CATALOG = [{provider: "Codex", id: "shared-model"}];
     ${section("const apiProfiles = new Map();", "const COMPOSER_EFFORTS")}
     ${asset("model_sheet_catalog")}

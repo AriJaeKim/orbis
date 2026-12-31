@@ -2,10 +2,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 const path = require("node:path");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = file => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 function section(a, b) {
   const start = html.indexOf(a), end = html.indexOf(b, start);
   assert.ok(start >= 0 && end > start, a);
@@ -193,10 +194,11 @@ for (const change of ["edit", "same text new revision", "attachments", "thread",
 test("conflict copy preserves edits made while POST is outstanding", async () => {
   const local = { id: "a", revision: 1, name: "A", goal: "first" };
   const remote = { ...local, revision: 2, goal: "remote" };
-  const gate = Promise.withResolvers(), writes = [];
-  const ctx = { projects: [local], connected: true, dirty: new Set(["a"]), snapshots: new Map(),
+  const gate = Promise.withResolvers(), writes = [], rendered = [];
+  const ctx = { projects: [local], isConnected: () => true, dirty: new Set(["a"]), snapshots: new Map(),
     roots: [], activeProjectId: "a", projectRecord: p => p, window: {}, pending: Promise.resolve(),
     cacheProjects() {}, crypto: { randomUUID: () => "copy" }, renderAll() {},
+    renderPrompter(project) { rendered.push([project.id, project.goal]); },
     async requestProject(method, id, data) {
       if (method === "GET") return { projects: [remote] };
       writes.push([method, id, data.goal]);
@@ -211,16 +213,134 @@ test("conflict copy preserves edits made while POST is outstanding", async () =>
   gate.resolve();
   await sync;
   await ctx.pending;
+  assert.deepEqual(rendered, [["proj-copy", "second"]]);
   assert.deepEqual(writes, [["POST","","first"], ["PATCH","proj-copy","second"]]);
   assert.equal(ctx.projects.find(p => p.id === "proj-copy").goal, "second");
   assert.equal(ctx.projects.find(p => p.id === "a").goal, "remote");
   assert.equal(ctx.dirty.size, 0);
 });
 
+function providerPage(t) {
+  const w = dom(t, '<textarea id="orchDraft"></textarea>');
+  w.ORBIS_PACING_MODES = ORBIS_PACING_MODES;
+  w.eval(require("./support/web_page.cjs").bundle("w4-controls-suite.js"));
+  const click = label => [...w.document.querySelectorAll("button")].find(b => b.textContent === label).click();
+  return { w, api: w.FW_WAVE4_CONTROLS, click };
+}
+
+test("the install dialog and copy confirmation follow the dashboard palette", async t => {
+  const { w, api, click } = providerPage(t);
+  const doc = w.document;
+  doc.head.appendChild(doc.createElement("style")).textContent = read("assets/bundles/dashboard/01.css");
+  w.navigator.clipboard = { writeText: async () => {} };
+  doc.body.append(api.createInstallScriptControl("codex"));
+  click("View Update / Install Script");
+  click("Copy Script");
+  await tick();
+  const dialog = doc.querySelector('[role="dialog"]');
+  const status = dialog.querySelector('[aria-live="polite"]');
+  assert.equal(status.textContent, "Script copied.");
+  for (const theme of ["light", "dark"]) {
+    doc.documentElement.dataset.theme = theme;
+    const palette = w.getComputedStyle(doc.documentElement);
+    // jsdom keeps var() references in computed colors.
+    const resolve = value => value.replace(/var\((--[\w-]+)\)/g, (_, name) => palette.getPropertyValue(name));
+    assert.equal(resolve(w.getComputedStyle(dialog).background), palette.getPropertyValue("--bg-card"));
+    assert.equal(resolve(w.getComputedStyle(dialog).color), palette.getPropertyValue("--ink"));
+    assert.equal(resolve(w.getComputedStyle(status).color), palette.getPropertyValue("--ok"));
+  }
+});
+
+test("PowerShell scripts isolate native exit codes and stop on install or verification failures", t => {
+  const { spawnSync } = require("node:child_process");
+  const windows = process.platform === "win32";
+  const shell = windows ? "powershell.exe" : "pwsh";
+  const { api } = providerPage(t);
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "orbis-provider-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  function execute(provider, setup = "") {
+    // Only the native stubs are on PATH. Never run the developer's installer.
+    const script = ["$env:PATH = $PWD.Path", setup, ...api.buildInstallScript(provider, "ps")].join("\n");
+    return spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script],
+      { cwd: dir, encoding: "utf8", windowsHide: true, timeout: 15000 });
+  }
+  for (const [install, verify] of [[17, 0], [0, 23], [0, 0]]) {
+    for (const [name, code] of [["npm", install], ["codex", verify]]) {
+      const stub = windows ? `@echo off\r\necho stub-${name}\r\nexit /b ${code}\r\n` : `#!/bin/sh\necho stub-${name}\nexit ${code}\n`;
+      fs.writeFileSync(path.join(dir, name + ".cmd"), stub, { mode: 0o755 });
+    }
+    const run = execute("codex");
+    if (!windows && run.error?.code === "ENOENT") return t.skip("PowerShell unavailable");
+    assert.ifError(run.error);
+    assert.match(run.stdout, /stub-npm/);
+    assert.equal(run.stdout.includes("stub-codex"), install === 0);
+    assert.equal(run.status === 0, !install && !verify, run.stderr);
+    if (install || verify) assert.ok(run.stderr.includes("exit " + (install || verify)), run.stderr);
+    assert.equal(run.stdout.includes("Done."), !install && !verify);
+  }
+
+  // A PowerShell shim can return normally while a native child leaves a failure code.
+  for (const code of [31, "$null"]) {
+    const run = execute("claude", `
+      $global:LASTEXITCODE = 91
+      function offline { throw 'Unexpected download' }
+      Set-Alias irm offline
+      function claude {
+        Write-Output "claude $args prior=$global:LASTEXITCODE"
+        if ($args[0] -eq 'update') { $global:LASTEXITCODE = ${code} }
+        else { $global:LASTEXITCODE = $null }
+      }
+    `);
+    assert.ifError(run.error);
+    assert.match(run.stdout, /claude update prior=0/);
+    assert.equal(run.stdout.includes("claude --version prior=0"), code === "$null");
+    assert.equal(run.status === 0, code === "$null", run.stderr);
+    if (code === 31) assert.match(run.stderr, /exit 31/);
+    assert.equal(run.stdout.includes("Done."), code === "$null");
+  }
+});
+
+test("provider scripts and AI prompts follow the selected shell under Restricted PowerShell", t => {
+  const { w, api, click } = providerPage(t);
+  const draft = w.document.getElementById("orchDraft");
+  for (const [id, pkg] of [["codex", "@openai/codex"], ["gemini", "@google/gemini-cli"]]) {
+    const control = api.createInstallScriptControl(id);
+    w.document.body.append(control);
+    click("Windows");
+    for (const platform of ["ps", "sh"]) {
+      const ps = platform === "ps";
+      const suffix = ps ? ".cmd" : "";
+      const install = `npm${suffix} install -g ${pkg}@latest`;
+      const verify = `${id}${suffix} --version`;
+      const lines = api.buildInstallScript(id, platform);
+      assert.ok(lines.includes(install));
+      assert.ok(lines.includes(verify));
+      const script = lines.join("\n");
+      if (ps) {
+        assert.match(script, /Get-Command npm\.cmd /);
+        assert.doesNotMatch(script, /\b(?:npm|codex|gemini) /);
+        assert.ok(script.includes(`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\update-or-install-${id}.ps1`));
+        assert.equal(control.querySelector("code").textContent, install);
+      } else {
+        assert.match(script, /command -v npm /);
+        assert.doesNotMatch(script, /\.cmd|powershell\.exe/);
+      }
+      click("View Update / Install Script");
+      if (!ps) click("Bash (.sh)");
+      assert.equal([...w.document.querySelectorAll(".fw4-lt")].map(el => el.textContent).join("\n"), script);
+      click("Ask AI to Install / Update");
+      assert.ok(draft.value.includes(install));
+      assert.ok(draft.value.includes(verify));
+      draft.value = "";
+    }
+    control.remove();
+  }
+});
+
 test("pace controls preserve fractional values, serialize field patches and invalidate obsolete saves", async t => {
   const w = dom(t), jobs = new Map(), writes = [], gate = Promise.withResolvers();
   let seq = 0;
-  const ctx = { root: w, isObj: v => !!v && typeof v === "object", isDemo: () => false, hashBase36: () => "id",
+  const ctx = { window: { ORBIS_PACING_MODES }, root: w, isObj: v => !!v && typeof v === "object", isDemo: () => false, hashBase36: () => "id",
     ensureStyle() {}, describeResult: () => "Saved", clearTimeout: id => jobs.delete(id),
     setTimeout: fn => { jobs.set(++seq, fn); return seq; },
     postToggles: async payload => {
@@ -255,7 +375,7 @@ test("pace controls preserve fractional values, serialize field patches and inva
 test("pace controls allow unrelated edits with a saved stream cap > 64 and render saved/registered custom keys", async t => {
   const w = dom(t), jobs = new Map(), writes = [];
   let seq = 0;
-  const ctx = { root: w, isObj: v => !!v && typeof v === "object" && !Array.isArray(v), isDemo: () => false, hashBase36: () => "id",
+  const ctx = { window: { ORBIS_PACING_MODES }, root: w, isObj: v => !!v && typeof v === "object" && !Array.isArray(v), isDemo: () => false, hashBase36: () => "id",
     ensureStyle() {}, describeResult: () => "Saved", clearTimeout: id => jobs.delete(id),
     setTimeout: fn => { jobs.set(++seq, fn); return seq; },
     postToggles: async payload => {
@@ -561,6 +681,8 @@ function modalFixture(t) {
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.__fwCloseLeftDrawer = () => w.fwChatsSidebar.classList.remove("is-open");
   w.eval(read("assets/webview_quick_wins.js"));
+  w.eval(read("assets/slash_score.js"));
+  w.eval(read("assets/command_palette.js"));
   w.press = (target, key, opts) => target.dispatchEvent(new w.KeyboardEvent("keydown",
     { key, bubbles: true, cancelable: true, ...opts }));
   return w;
@@ -643,6 +765,7 @@ for (const [status, code, closed] of [[404, "secret_request_not_found", true],
     w.eval(read("assets/t3_visuals_and_secrets.js").replaceAll('await import("./generated/v1-routes.js")',
       '({ V1_ROUTES: { getSecretsPending: "/pending", postSecretsIdCancel: "/cancel/{id}" } })'));
     await w.__fwPollPendingSecrets();
+    assert.equal(await w.__fwOpenSecretModal("example"), true);
     const modal = w.fwSecretPromptBackdrop;
     [...modal.querySelectorAll("button")].find(b => b.textContent === "Cancel").click();
     await tick();

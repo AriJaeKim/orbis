@@ -1,0 +1,273 @@
+//! One serialized sweep path for scheduled runs, post-build events and operator previews.
+use crate::{host, storage, worktree_activity::Activity};
+use chrono::Utc;
+use fw_core::{
+    build_hygiene::{self, Config, GIB, Scope},
+    json::{Limits, parse_strict},
+};
+use fw_http_proto::{Head, Response, error, json_response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::{io, path::Path, sync::mpsc, thread, time::Duration};
+
+#[cfg(test)]
+#[path = "build_hygiene_tests.rs"]
+mod tests;
+
+pub(crate) const LIMIT: usize = 64 * 1024;
+const CONFIG: &str = "build_hygiene.json";
+const REPORT: &str = "build_hygiene_report.json";
+const POLL: Duration = Duration::from_secs(15);
+
+pub(crate) struct StopSignals {
+    pub(crate) estop: fn(&Path) -> bool,
+    pub(crate) shutdown: fn() -> bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    dry_run: bool,
+    scope: Scope,
+    reason: String,
+}
+
+fn load(dir: &Path) -> io::Result<Config> {
+    match storage::read(&dir.join(CONFIG), LIMIT) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn last(dir: &Path) -> Value {
+    storage::read(&dir.join(REPORT), 8 * 1024 * 1024)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn available(path: &Path) -> Option<u64> {
+    host::sample_disk(path).map(|sample| sample.free_bytes)
+}
+
+fn minimum(dir: &Path, cfg: &Config) -> Option<u64> {
+    if cfg.roots.is_empty() {
+        available(dir)
+    } else {
+        cfg.roots.iter().filter_map(|p| available(p)).min()
+    }
+}
+
+fn due(cfg: &Config, last: &Value, now: i64) -> Option<i64> {
+    if !cfg.enabled || cfg.roots.is_empty() {
+        return None;
+    }
+    Some(
+        last["last_full_sweep"]
+            .as_i64()
+            .map(|t| {
+                t.saturating_add(
+                    i64::try_from(cfg.interval_minutes.saturating_mul(60)).unwrap_or(i64::MAX),
+                )
+            })
+            .unwrap_or(now),
+    )
+}
+
+fn execute(
+    dir: &Path,
+    cfg: &Config,
+    req: Request,
+    activity: &Arc<Activity>,
+    stopped: impl Fn() -> bool,
+) -> Result<Value, Response> {
+    if stopped() {
+        return Err(error(409, "estop_active"));
+    }
+    if !cfg.enabled && !req.dry_run {
+        return Err(error(409, "hygiene_disabled"));
+    }
+    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, &stopped, |path| {
+        activity.remove(path.file_name()?.to_str()?).ok()
+    })
+    .map_err(|_| error(503, "hygiene_unavailable"))?;
+    let now = Utc::now().timestamp();
+    let mut value = json!(report);
+    value["reason"] = json!(req.reason);
+    value["finished_at"] = json!(now);
+    value["last_full_sweep"] = if !req.dry_run && req.scope == Scope::All && !stopped() {
+        json!(now)
+    } else {
+        last(dir)["last_full_sweep"].take()
+    };
+    save(dir, REPORT, &value)?;
+    Ok(value)
+}
+
+fn save(dir: &Path, name: &str, value: &Value) -> Result<(), Response> {
+    let data = serde_json::to_vec(value).map_err(|_| error(500, "serialization_failed"))?;
+    if name == CONFIG && data.len() > LIMIT {
+        return Err(error(413, "payload_too_large"));
+    }
+    storage::atomic(&dir.join(name), &data, None)
+        .map_err(|_| error(503, "hygiene_store_unavailable"))
+}
+
+fn handle(
+    dir: &Path,
+    head: &Head,
+    activity: Option<&Arc<Activity>>,
+    signals: StopSignals,
+) -> Result<Value, Response> {
+    let unavailable = || error(503, "hygiene_unavailable");
+    if matches!(head.method, "GET" | "HEAD") {
+        let cfg = load(dir).map_err(|_| unavailable())?;
+        let errors = cfg.root_errors();
+        let mut readable = cfg.clone();
+        readable
+            .roots
+            .retain(|p| !errors.iter().any(|issue| issue.path == *p));
+        let free = if !cfg.roots.is_empty() && readable.roots.is_empty() {
+            None
+        } else {
+            minimum(dir, &readable)
+        };
+        let last = last(dir);
+        return Ok(json!({"config":cfg,"last_report":last,
+            "root_errors":errors,"disk_free_gb":free.map(|n| n as f64/GIB as f64),
+            "next_scheduled_sweep":due(&cfg,&last,Utc::now().timestamp()),
+            "estop":(signals.estop)(dir)}));
+    }
+    let bad = || error(400, "invalid_hygiene_request");
+    let body = parse_strict(
+        head.body,
+        Limits {
+            max_bytes: LIMIT,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| bad())?;
+    let _lock = storage::lock(&dir.join("build_hygiene.lock"))
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| error(409, "hygiene_busy"))?;
+    let cfg = load(dir).map_err(|_| unavailable())?;
+    if head.method == "PATCH" {
+        let mut value = json!(cfg);
+        for (key, v) in body.as_object().ok_or_else(bad)? {
+            value[key] = v.clone();
+        }
+        let updated: Config = serde_json::from_value(value).map_err(|_| bad())?;
+        updated.validate().map_err(|_| bad())?;
+        save(dir, CONFIG, &json!(updated))?;
+        Ok(json!(updated))
+    } else {
+        let req: Request = serde_json::from_value(body).map_err(|_| bad())?;
+        if req.reason.trim().is_empty() || req.reason.len() > 128 {
+            return Err(bad());
+        }
+        execute(dir, &cfg, req, activity.ok_or_else(unavailable)?, || {
+            (signals.shutdown)() || (signals.estop)(dir)
+        })
+    }
+}
+
+pub(crate) fn respond(
+    dir: Option<&Path>,
+    head: &Head,
+    activity: Option<&Arc<Activity>>,
+    signals: StopSignals,
+) -> Response {
+    let Some(dir) = dir else {
+        return error(503, "hygiene_unavailable");
+    };
+    match handle(dir, head, activity, signals) {
+        Ok(value) => json_response(200, &value),
+        Err(response) => response,
+    }
+}
+
+fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl Fn() -> bool) {
+    let Ok(cfg) = load(dir) else { return };
+    if !cfg.enabled || cfg.roots.is_empty() {
+        *was_low = false;
+        return;
+    }
+    if stopping() || cfg.validate().is_err() {
+        return;
+    }
+    let low = cfg.under_pressure(minimum(dir, &cfg));
+    let now = Utc::now().timestamp();
+    let scheduled = due(&cfg, &last(dir), now).is_some_and(|t| t <= now);
+    if !low {
+        *was_low = false;
+    }
+    if !scheduled && (!low || *was_low) {
+        return;
+    }
+    let Ok(Some(_lock)) = storage::lock(&dir.join("build_hygiene.lock")) else {
+        return;
+    };
+    // Re-read under the same lock PATCH uses before starting destructive work.
+    let Ok(current) = load(dir) else { return };
+    if json!(cfg) != json!(current) {
+        return;
+    }
+    let req = Request {
+        dry_run: false,
+        scope: if scheduled {
+            Scope::All
+        } else {
+            Scope::Targets
+        },
+        reason: if scheduled { "scheduled" } else { "low_disk" }.into(),
+    };
+    if execute(dir, &current, req, activity, stopping).is_ok() {
+        *was_low = low;
+    }
+}
+
+pub(crate) struct Worker(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+
+impl Worker {
+    pub(crate) fn start(
+        dir: &Path,
+        activity: Arc<Activity>,
+        signals: StopSignals,
+    ) -> io::Result<Self> {
+        let dir = dir.to_owned();
+        let (tx, rx) = mpsc::channel();
+        let stop = std::cell::Cell::new(false);
+        let handle = thread::Builder::new()
+            .name("build-hygiene".into())
+            .spawn(move || {
+                let mut low = false;
+                loop {
+                    let stopping = || {
+                        if rx.try_recv().is_ok() {
+                            stop.set(true);
+                        }
+                        stop.get() || (signals.shutdown)()
+                    };
+                    tick(&dir, &activity, &mut low, || {
+                        stopping() || (signals.estop)(&dir)
+                    });
+                    if stopping()
+                        || !matches!(rx.recv_timeout(POLL), Err(mpsc::RecvTimeoutError::Timeout))
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self(tx, Some(handle)))
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+        if let Some(handle) = self.1.take() {
+            let _ = handle.join();
+        }
+    }
+}

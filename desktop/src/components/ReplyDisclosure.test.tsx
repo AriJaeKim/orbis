@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
 import { createInitialLiveChatState, LiveChatComposerView } from "./live-chat";
+import { html as dashboardHtml } from "../webDashboardFixture";
 
 afterEach(cleanup);
 
@@ -51,9 +52,7 @@ it("keeps live chat streaming text open and excludes user messages", () => {
 
 let html: string;
 beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
 });
 
 // Run the inline feed with synthetic schedules, without starting the console's pollers.

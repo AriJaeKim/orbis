@@ -12,22 +12,43 @@ export type CapabilityGrant = {
 export type CheckStatus = "passed" | "failed" | "skipped";
 export type Delegate = {
   capability_grant?: CapabilityGrant | null;
+  checkpoint?: DelegateCheckpoint | null;
   delegation_depth?: number | null;
+  error?: string | null;
   execution_role?: ExecutionRole;
+  exit_code?: number | null;
+  host_name?: string | null;
   id: string;
   model: string;
   parent_run_id?: string | null;
   parent_thread_id: string;
+  peer_receipt?: PeerReceipt | null;
   provider: string;
+  remote_id?: string | null;
   restart_continuation?: unknown;
   result_receipt?: ResultReceipt | null;
   root_task_id?: string | null;
   seat_id?: string | null;
+  started_at?: string | null;
   state: string;
   summary?: string | null;
+  summary_truncated?: boolean | null;
+  target_node?: string | null;
   task_packet?: TaskPacket | null;
+  title?: string | null;
+  transcript?: string | null;
+  truncated?: boolean | null;
   updated_at: string;
   worktree?: string | null;
+};
+export type DelegateCheckpoint = {
+  checkpoint_sequence?: number | null;
+  checkpoint_tokens?: number | null;
+  continued_from?: string | null;
+  latest_checkpoint_path?: string | null;
+  relaunch_count: number;
+  relaunched_as?: string | null;
+  terminal_reason?: string | null;
 };
 export type DelegateRequest = {
   author_provider?: AuthorProvider | null;
@@ -36,18 +57,22 @@ export type DelegateRequest = {
   batch_size?: number | null;
   capability_grant?: CapabilityGrant | null;
   client_request_id?: string;
+  effort?: string | null;
   execution_role?: ExecutionRole | null;
   id?: string | null;
   isolation?: string | null;
   model?: string | null;
+  output_schema?: unknown;
   parent_run_id?: string | null;
   parent_thread_id: string;
   permission_mode?: PermissionMode;
   prompt: string;
   prompt_context?: string | null;
   provider: string;
+  remote_project_id?: string | null;
   repo_path?: string | null;
   required_capabilities?: Array<string>;
+  reviewer_family?: AuthorProvider | null;
   risk_level?: RiskLevel | null;
   scope_size?: ScopeSize | null;
   seat_id?: string | null;
@@ -63,16 +88,34 @@ export type DelegateResponse = {
   command_plan?: unknown;
   delegate: Delegate;
   isolation?: unknown;
+  routing?: DelegateRouting | null;
   routing_reason?: string | null;
   schema_version: number;
   target_node?: string | null;
 };
+export type DelegateRouting = {
+  effort?: string | null;
+  fallbacks_attempted: Array<string>;
+  mode: string;
+  model: string;
+  provider: string;
+  reason: string;
+  target_node: string;
+};
 export type DelegatesResponse = {
   delegates: Array<Delegate>;
+  has_more?: boolean | null;
+  next_cursor?: string | null;
   schema_version: number;
+  total?: number | null;
 };
 export type DispatchTaskKind = "review" | "blind_review" | "implementation" | "fix" | "mechanical" | "research" | "verification";
 export type ExecutionRole = "orchestrator" | "worker";
+export type PeerReceipt = {
+  duration_ms?: number | null;
+  status: ReceiptStatus;
+  summary: string;
+};
 export type PermissionMode = "read_only" | "supervised" | "auto_accept_edits" | "auto" | "full_access";
 export type ReceiptCheck = {
   detail?: string | null;

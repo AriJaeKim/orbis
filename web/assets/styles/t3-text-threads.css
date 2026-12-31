@@ -10,14 +10,15 @@
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  margin-top: 6px;
+  margin: 6px;
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg-raised);
   font-size: 11.5px;
 }
 .fw-t3-layout-editor input[type="text"],
-.fw-t3-layout-editor select { font-size: 11.5px; padding: 2px 6px; }
+.fw-t3-layout-editor select { min-width: 0; max-width: 100%; font-size: 11.5px; padding: 2px 6px; }
 body.fw-thread-hide-meta .fw-chats-thread-meta { display: none; }
 body.fw-thread-hide-age .fw-t3-row-age { display: none; }
 body.fw-thread-hide-unread .fw-t3-row-unread { display: none; }

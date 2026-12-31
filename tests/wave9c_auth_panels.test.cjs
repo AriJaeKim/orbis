@@ -7,7 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const rootDir = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const routeLoader = {
   filename: path.join(rootDir, "web", "index.html"),
   importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
@@ -312,7 +312,7 @@ test("Orbit and thinking pipeline distinguish missing, empty, partial and trunca
 test("Project stages and swimlanes keep failed worktree scans distinct from empty results", () => {
   const ctx = vm.createContext({ window: {}, pmMergedPulseUntil: 0, pmLastMergedCount: null, host: {} });
   vm.runInContext(between("function fwNormalizeWorktrees(", "function saveInbox()") +
-    between("function buildPmStages(", "window.renderOrbisFlowchart = function renderPmAnimatedFlowchart") +
+    between("function buildPmStages(", "window.renderPmAnimatedFlowchart = function renderPmAnimatedFlowchart") +
     "function swim(wtInfo, projectRows = []) {\n" + between("const scanNote = wtInfo.unavailable", "// By Provider mode"), ctx);
   const stage = worktrees => ctx.buildPmStages({ worktrees }).find(s => s.id === "progress");
   const failed = { ok: false, items: [], total_count: 0 };
@@ -327,7 +327,7 @@ test("Project stages and swimlanes keep failed worktree scans distinct from empt
 test("Project stages distinguish unavailable snapshots from confirmed zero PRs and merges", () => {
   const ctx = vm.createContext({window: {fwNormalizeWorktrees: () => ({})}, pmMergedPulseUntil: 0,
     pmLastMergedCount: null, PM_FLOW_ACTIVE_WINDOW_MS: 100});
-  vm.runInContext(between("function buildPmStages(", "window.renderOrbisFlowchart = function renderPmAnimatedFlowchart"), ctx);
+  vm.runInContext(between("function buildPmStages(", "window.renderPmAnimatedFlowchart = function renderPmAnimatedFlowchart"), ctx);
   const state = (snap, id) => {
     const {count, status} = ctx.buildPmStages(snap).find(stage => stage.id === id);
     return [count, status];

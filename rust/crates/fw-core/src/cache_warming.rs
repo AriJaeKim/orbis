@@ -7,6 +7,9 @@
 
 use std::time::Duration;
 
+pub mod divergence;
+pub mod usage_anchor;
+
 pub const FIVE_MINUTE_TTL: Duration = Duration::from_secs(300);
 pub const ONE_HOUR_TTL: Duration = Duration::from_secs(3_600);
 const REFRESH_AT_TTL_PERCENT: u32 = 90;

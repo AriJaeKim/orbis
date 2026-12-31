@@ -65,7 +65,7 @@ fn lesson_edges(lessons: &BTreeMap<String, Lesson>) -> Vec<Value> {
             .and_then(Value::as_array)
         {
             for item in conflicts {
-                if let Some(dst) = item.as_str() {
+                if let Some(dst) = item.as_str().filter(|id| lesson_id_re().is_match(id)) {
                     edges.insert((
                         lid.clone(),
                         "contradicts".to_owned(),

@@ -40,10 +40,34 @@ library modules.
 
 Portions derived from NousResearch/hermes-agent
 (https://github.com/NousResearch/hermes-agent):
-Orbis adapts repetition detection and draws on deferred tool search
-(tools/deferral.py), cron quota holds (cron/quota_hold.py), bot loop
-guarding (gateway/bot_loop_guard.py), and two-stage context compression from Hermes Agent under the MIT License
-below. The upstream LICENSE credits Copyright (c) 2025 Nous Research.
+Orbis adapts repetition detection, unified skills threat screening and provenance
+digests (tools/skills_guard.py, tools/skills_guard_credentials.py,
+tools/skill_ledger.py), shared threat patterns (approval/threat_patterns.py),
+and draws on deferred tool search (tools/deferral.py), tool schema sanitization
+(tools/schema_sanitizer.py), safe tool-argument coercion (tools/arg_coercion.py),
+cron quota holds (cron/quota_hold.py), monitor-mode schedules (cron/monitor.py),
+the zero-tool retry ladder (cron/unreachable_retry.py), per-schedule notes
+(cron/notepad.py), bot loop guarding (gateway/bot_loop_guard.py),
+two-stage context compression, fail-closed diagnostics redaction
+(hermes_cli/debug_redaction.py, agent/redact.py), labelled field-dump
+redaction (agent/redaction/field_dumps.py), exact-value streaming secret
+scrubbing (agent/redaction/exact_stream.py), URL sk- slug filtering
+(agent/redaction/url.py), preview URL safety checks
+(tools/browser_url_policy.py, utils/url_safety.py), bounded hook output
+spilling (agent/hook_output_spill.py, utils/spill_safety.py), deobfuscated
+command-guard detection (approval/floors.py and approval/detection/*),
+process-tree stop order with a survivor check
+(terminal_backends/process_registry_termination.py), bounded event replay
+(tui_gateway/event_replay.py), open server-request re-delivery
+(tui_gateway/server_requests.py), prompt-cache divergence attribution
+(agent/prompt_cache_lifecycle/divergence.py), usage-anchored token
+accounting (agent/usage_anchor.py), and the designs of tiered slash-command
+ranking, typed-slot automation blueprints, the memory pressure banner, stale
+chunk reload recovery and the prompt budget breakdown from Hermes Agent
+under the MIT License below. The upstream LICENSE credits
+Copyright (c) 2025 Nous Research.
+The ESTOP sentinel adapts agent/estop.py from NousResearch/hermes-agent,
+which credits gastownhall/gastown (estop.go, MIT).
 Its PTY query responder (terminal_backends/pty_query_responder.py) inspired
 Orbis's clean-room implementation.
 Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal
@@ -82,3 +106,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Security guidance patterns (Apache License 2.0)
+-----------------------------------------------
+rust/crates/fw-hooks/src/write_security_scan/rules.rs is derived from the
+security-guidance plugin in anthropics/claude-plugins-official
+(plugins/security-guidance/hooks/patterns.py, commit
+c9308d8f85c0dd11919e9c9620743e5246980241), licensed under the Apache License,
+Version 2.0. Orbis changed it: the patterns were ported to Rust, the advice was
+shortened, some matches were narrowed, and some rules were left out.
+
+The license text is in docs/licenses/Apache-2.0-security-guidance.txt.

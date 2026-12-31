@@ -217,6 +217,12 @@ pub fn sample_cpu_pct() -> Option<f64> {
     guard.last_pct
 }
 
+/// This computer's name, or `local` when the OS does not report one.
+pub fn name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| sysinfo::System::host_name().unwrap_or_else(|| "local".into()))
+}
+
 /// Reads host uptime in whole seconds, or `None` when unavailable.
 pub fn sample_uptime_s() -> Option<u64> {
     platform::sample_uptime_s()

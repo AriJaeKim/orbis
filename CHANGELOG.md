@@ -2,8 +2,226 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [0.4.0] - 2026-12-16
+## [0.8.2] - 2026-12-29
 
+**Before you upgrade:** `0.8.2` reads `0.8.1` state without a migration. This build cannot confirm an owner on the computer, so secret prompts (`request_secret`) fail at once with `503 owner_confirmation_unavailable`, and T3 approvals and questions must still be answered in T3. The command guards block or ask about more commands. Before going back to `0.8.1`, follow the [rollback steps](docs/RELEASE_CHECKLIST.md#5-rollback-procedure): `0.8.1` ignores the limits saved by Set up this computer.
+
+### Approvals, replies & secrets
+
+- **T3 approvals and questions:** Web, Desktop and Mobile have cards for the requests T3 is waiting on. Replies need a signed-in browser whose owner was confirmed on that computer. No build can confirm an owner yet, so replies are refused and the mobile inbox is read-only.
+- **Secret prompts:** Requests nobody can answer are refused at once instead of waiting up to 10 minutes. Collecting a secret needs a one-time claim, and secret files are written only after their owner-only permissions are checked.
+- **Browser login setup:** The login card shows the terminal command, `fleet-watch auth init`.
+- **Send as Queue:** Chats and Orbit offer Send as Queue when a full-access T3 thread cannot be steered.
+
+### Linked computers
+
+- **Set up this computer:** The CLI (`fleet-watch onboard`), Web and Desktop show a plan of what this computer will share, apply it after review, and check whether a handoff would be accepted. A saved setup limits which computers may send work, and for which projects, providers and models. An unfinished setup refuses linked work.
+- **Fleet refresh:** Peers refresh independently and skip resending unchanged agent history.
+
+### Routing & pacing
+
+- **Catch Up:** A provider behind weekly pace gets priority and parallel streams until it reaches pace. Saved caps and five-hour reserves still apply and can now hold workers that previously started.
+- **Model ranking:** Automatic routing ranks all enabled models by tier, capability, quota, burn settings and supported effort. Tier rules can pin models found by discovery.
+- **Model drift alerts:** Orbis reports new models and changes to effort levels or option names. Webhook delivery is opt-in through the API.
+- **Account Watch triage:** Auto threads with `always_delegate` on can send posts to a read-only research worker.
+
+### Chat & media
+
+- **Media in chat:** Web chat adds an image gallery, audio and video players, a PDF viewer, sandboxed HTML previews and artifact cards. Mobile adds an image lightbox, attachment, HTML preview and artifact cards. Mobile opens Orbis Web for audio and video playback.
+- **Local media streaming:** The daemon streams local audio and video with seeking and checks file signatures. Files whose contents do not match their type may be refused. Direct uploads accept up to 64 MiB of video and 32 MiB of audio.
+- **Thread list:** `/v1/threads` polls share one scan, and refill planning no longer runs on the heartbeat. The web drawer shows threads before child summaries and keeps its rows when a refresh fails.
+
+### Safety & recovery
+
+- **Stricter command guards:** The shell and protected-branch guards find dangerous commands behind more Bash and PowerShell syntax, such as aliases, here-documents, `eval`, `xargs`, computed scripts, Git settings, and command options of `tar`, `ssh`, `sed`, `awk`, `perl` and `vim`. When a guard cannot read a command to the end, it asks. It also asks when `awk`, `perl`, `vim`, or a computed PowerShell type or alias path runs a command that is only known at run time. The guards read text and are not a sandbox.
+- **Colab and search settings:** Clear Lock limits how long it waits for a stalled probe and keeps the lock until the provider confirms zero sessions. Fleet and Settings keep edits made while search settings are applied or refreshed.
+- **Install and local files:** A failed macOS or Linux install restores the previous files. Editable JSON settings accept a UTF-8 byte order mark. Daemon logs rotate at 1 MiB with one backup.
+- **Build cleanup:** Orbis can remove idle Cargo outputs and clean, merged worktrees in folders you list. It is off by default.
+
+### Tooling
+
+- **Smaller agent payloads:** `orchestrator_capabilities` has a `summary` view, live, fleet, schedule, handoff, approval and doctor reads have compact views, and review briefs group callers by file.
+- **Release patches:** The patch builder streams files from the previous release ZIP instead of holding them in memory.
+- **Architecture map:** The map is generated from separate fragments to reduce merge conflicts.
+
+## [0.8.1] - 2026-12-29
+
+**Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire formats (upgrade linked computers together before saving `0.8.1` routing tiers, model pins, or efforts, as `0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field` and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Two behavioral changes take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires restoring built-in `light`/`standard`/`complex` rules with `0.8.0`-compatible models/efforts and removing any saved `classifier_label` policy fields first; see the [v0.8.1 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.8.1/docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+
+### Routing, model catalog & pacing
+
+- **Live Pro Routing Rules & sundowned model resolution:** Saved `auto_routing_rules` now load with `enabled: pro.enabled` and steer Auto dispatch in order (trying primary and fallback models before tier defaults), resolving `sundowned`/`superseded_by` model IDs while keeping legacy IDs available as explicit pins and carrying saved legacy `burn_mode_models` choices over to their successors. Effort levels are clamped to discovered model capabilities when available, and `ml_target` allows eligible Claude targets under ML isolation.
+- **85% burn cap & live step-down ladder:** Worker pacing now enforces the 85% hard cap even in Burn mode, `step_down_enabled` drives a live ladder that offloads light work to unmetered providers when available, then lowers effort before failing over, downgrading models, or holding work, the dashboard warns when `reserve_5h_pct` (`Keep free (5h) %`) exceeds 50%, and `doctor` flags a missing RAG index in an explicitly selected state directory.
+- **GLiClass labels & high-risk policy narrowing:** Local ONNX `/v1/auto/classify` sends descriptive `classifier_label` prompts to GLiClass, stops offering `high_risk_sensitive` as a classifier choice, and narrows `ach`, `patient`, and `contract` matching in the deterministic high-risk policy rules.
+
+## [0.8.0] - 2026-12-28
+
+**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [v0.8.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.8.0/docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
+
+### Linked computers & failover
+
+- **Backlog claims follow the failover lease:** When `backlog_main = lease_leader` is set, claims replicate with the active failover lease, closed tasks on a takeover host are no longer re-offered, and claim fencing numbers never decrease when merging peer records.
+- **Signed configuration sync & peer metadata reconciliation:** Linked peers sync configuration snapshots and deltas over signed peer requests, and signed config archives can be exported and previewed on the same computer; peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead and records which peer's value won for each reconciled backlog metadata record.
+- **Cross-PC handoffs & peer routing:** Handoffs survive restarts, retry cancellation after restart, reject replayed checkpoints on expired standby copies, and clear dropped mirror flags. Peers route by measured latency and fence stale schedule writes and retries.
+
+### Web, Desktop & Mobile
+
+- **Unified 0.8.0 interface:** Consolidated navigation across Settings, Chats, Usage, and fleet maps, with Material 3 appearance, linked chats, and live daemon trace inspection.
+- **Chat & dashboard reliability:** Confirmed sent prompts before updating history, preserved new Orbit drafts across chat switches, paused mobile queued follow-ups when failure persistence fails, cancelled in-flight chat loads when returning to an open chat, and confirmed Maximize Usage writes with the daemon before reporting saved.
+- **Android & Desktop hardening:** Added offline host switching and VPN/network reconnect recovery on Android, closed stale Android bubbles and late WebView cookie writes, and guarded Desktop settings, update checks, approvals, keyboard focus, and modal accessibility against stale refreshes.
+
+### Colab, usage & search
+
+- **Managed Colab leases & per-runtime CU limits:** Rejected launches release reservations while uncertain timeouts keep them until verified. Clear Lock checks local owners, profile locks, and remote sessions before retiring a lease, and daemon restarts preserve lock state and redacted errors. The dashboard accepts a per-runtime CU limit (blank defaults to 10 on T4, 25 on L4, 50 on H100/A100/G4).
+- **Bounded binary search & pacing:** Binary search retains only requested results in memory and reports index sync failures. Team Gate decisions and quota windows are validated across readers, and automatic burn guards against clock skew with monotonic schedule timeouts.
+
+### Performance, security & tooling
+
+- **Local Git, caching & context trimming:** Switched Git inspection to local reads, added HTTP caching, cut idle dashboard redraws, and trimmed resource snapshots, delegation briefs, and wave reports.
+- **Install, MCP & release hardening:** Masked home paths in `doctor --json` by default, restored Windows installs on copy failure, verified signed release history and patch bases, and shortened oversized MCP answers under low `--max-output-bytes` instead of returning an internal error.
+
+## [0.7.0] - 2026-12-26
+
+**Before you upgrade:** Upgrade linked computers together. `0.7.0` failover leases last 32 seconds and `0.6.0` accepts only 45, so schedules and refills stop in a mixed group. Rolling back needs a few steps first; see the [v0.7.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.7.0/docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+
+### Automatic work
+
+- **Burn-only projects:** A project pool can refill all the time or only while a provider is behind its weekly pace. Refill pauses when the backlog has nothing to claim.
+- **Refill follows live usage:** Refill starts one worker, measures what it uses per hour, then sets how many can run from the weekly budget, the five-hour reserve and the time to reset.
+- **Refill workers can edit files:** Workers for tasks that change code no longer start in a read-only workspace.
+- **Refused starts no longer strand a task:** With failover on, a refill that is refused before launch, or a scheduled run that waits for a busy console, can be tried again.
+- **Long runs on linked computers:** A refill worker on another computer is followed until it ends. A healthy long run is no longer marked as in review.
+- **File conflicts between tasks:** Before leasing a task, Orbis checks its file scope and test-merges the branches. Overlaps in generated files are allowed; others get `409 file_scope_conflict`.
+- **Merge trains:** `plan` orders open pull requests that combine without conflicts and `build` makes one test commit from them, over HTTP and the CLI. Neither merges anything or runs CI.
+
+### Linked computers
+
+- **Failover clock:** Failover time keeps counting during sleep and ignores clock changes. A Cloudflare R2 bucket or private GitHub repository can optionally give the deciding vote.
+- **Claim numbers:** Each backlog claim has a number that goes up. An older number is refused with `409 stale_fencing_token`.
+- **Signed requests:** Linked computers can verify requests against pinned Ed25519 keys and either log or refuse failures. Logging is the default.
+- **Live threads in Fleet:** Fleet groups running threads and delegates by computer.
+- **Tailnet connections:** Peer calls reuse TLS settings, support Tailscale IPv6 addresses and can keep connections open. Settings sync skips unchanged data.
+
+### Security
+
+- **Saved secrets are encrypted:** Stored secrets and new computer keys are encrypted, and deleted database rows are overwritten. A `links.key` from an earlier version stays as it is, so `0.6.0` can still read it.
+- **Scoped access tokens:** Bearer tokens can be limited to a scope.
+- **Script approval covers the content:** A changed script needs approval again. On Windows, scripts run with memory, process and rights limits.
+- **One rule for outbound addresses:** Previews, search, providers, connectors and MCP servers refuse cloud metadata addresses.
+- **Secret check in shared notes:** Real passwords that contain symbols such as `%` or `$` are no longer mistaken for placeholders.
+
+### Updates and recovery
+
+- **Supervised daemon:** `fw-daemon --supervise` restarts the daemon after a crash. New service installs use it.
+- **Signed update metadata:** `fleet-watch update --verify-tuf DIR` checks an update folder.
+- **Settings recovery:** Settings are served from memory and roll back to the last good copy after repeated crashes. Two daemons sharing a state directory no longer overwrite each other's settings.
+- **SQLite:** Databases use pooled connections, wait for locks and keep their WAL files small.
+- **Account watch:** One invalid saved alert no longer stops all later checks. It is moved to a quarantine file.
+
+### Usage, search and history
+
+- **Fleet scorecard:** A local analytics store records pull request outcomes, CI changes and host samples, with CSV, JSON and weekly Markdown export.
+- **Token costs:** Costs are summed in billionths of a dollar, with the higher rates for one-hour cache writes and fast mode. Every screen uses the same cache hit rate.
+- **RAG engines:** Hybrid BGE-Small, 1-Bit Binary Compact and external HTTP engines can be selected. Searches for names such as `module::function` rank the exact match first.
+- **Tool and subagent history:** Tool calls and subagent runs survive a restart, with secrets redacted. The default limits are 7 days and 64 MiB.
+- **Web page tools:** `preview_snapshot` and `fetch_url` read public pages.
+
+### Web and desktop
+
+- **Custom providers show only what you entered:** Cards no longer fill in 25% or 40% for a missing reading. Deleting a provider also deletes it from the daemon, and a failed save shows the error with a Retry button.
+- **Core check:** Settings > Core asks the address for `/v1/health` and says **Verified, not active** when it answers. The page keeps using its own daemon.
+- **Settings search:** Matching cards, switches and provider tabs appear at the top.
+- **Desktop:** The window pauses its refresh work while hidden. On Windows and macOS, closing it hides it to a tray icon.
+- **Themes:** All presets share one set of contrast-checked colors, and `xreal-hud` is new.
+- **Live streams:** Reconnects are spread out and resume when the page comes back online or into view.
+- **Worktree deletion:** Large worktrees are removed from view at once and deleted in the background.
+- **Windows installer:** Provider commands work when PowerShell blocks scripts.
+
+## [0.6.0] - 2026-12-25
+
+- **Android loads packed dashboard files:** The APK contains the dashboard page, scripts and styles. On each page load the app runs `HEAD /`, which keeps the session cookie current, and reads `GET /assets/manifest.json` from the saved server. It loads a packed file only when the server reports the same content hash. Everything else, including files changed by an upgrade or overlay, comes from the server.
+- **Custom providers in the web chat:** Prompts to a saved custom provider, such as Unsloth, or to a Core that uses one, now carry the private daemon bearer connected in Settings, so the daemon uses that provider. If no bearer is connected, Orbis does not send the prompt and says how to connect one.
+- **Gemini meter timeouts:** The `agy --help` check waits up to 30 seconds instead of 5 and no longer lets `agy` update itself. A failed check records its stage, duration, binary date and redacted error output.
+- **One failed poll keeps the reading:** Codex and Gemini cards keep a recent reading through one timed-out or failed poll and say that the poll failed. A second failure in a row shows the error.
+- **Provider cards show the real error:** Claude, Codex and Gemini cards name the meter error and show the last good reading with its time. Pacing stays on Hold while a reading is unknown or stale.
+- **Copied sign-in files are cleaned up:** Orbis removes provider homes left by killed runs every 10 minutes, not only at startup. Homes in use are left alone.
+- **Slow phone connections:** Request bodies get 5 to 15 seconds to arrive, depending on size, instead of half a second. A body that stops arriving for 4 seconds is answered with `408`. Native HTTPS enforces the same limits.
+- **Faster dispatch checks for Gemini:** Orbis checks an `agy` build once, for at most 5 seconds, instead of before every dispatch, peer or delegate request. A check that gets no answer is retried after 30 seconds.
+- **Steer a running chat:** While a turn runs, Web and Desktop keep the message box open and offer Steer and Queue. Ctrl+Enter (Cmd+Enter) steers. Each message shows **Steered** or **Queued** as the daemon reports it in `delivered_mode`. A refused message returns to the message box with the reason. Steer goes ahead of messages queued for the next turn. Running T3 threads offer the same controls on the web. Emergency stop refuses steers. API clients can also set `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt`; the apps do not send it.
+- **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
+- **Faster first message:** `POST /v1/prompt` with `async: true` answers 202 before RAG runs. It can also create the chat with `create_thread`, so the web and Desktop send a new chat in one request, show the work card at once and show "Sent" on the 202. If the prompt is refused before it is accepted, the daemon keeps no empty chat and the web saves your draft. `create_thread` with an ID that another request used returns 409 `create_thread_exists`. Stop and ESTOP also work while RAG is searching, before a provider starts. Prompt traces add `accepted_at`, `rag_ms`, `spawned_at`, `first_event_at` and `first_token_at`.
+- **RAG file walk limit:** When a symbol index is available, a prompt that does not mention files, notes, documents, meetings, summaries or logs spends at most 15 ms listing workspace files, then RAG uses what it found.
+- **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
+- **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.
+- **Faster long chats:** Long chats and sidebars mount a bounded window with a control to load older items, live text updates once per frame, and hidden panels wait to repaint.
+- **Faster dashboard polling:** `GET /v1/peers` and repeat `GET /v1/live` polls answer from memory and refresh in the background, so what they show can be one poll old. Settings changes, other mutations and `refresh=1` still rebuild first. `GET /v1/live?view=summary` returns status and counts for lightweight clients, with `304` while nothing has changed.
+- **Faster first page load:** The daemon compresses the dashboard page at startup instead of during the first request.
+- **RAG statement reuse:** Pooled SQLite readers keep a bounded set of prepared statements (16 on desktop, 8 on mobile, 4 on smart glasses).
+- **Faster thread and delegate lists:** `GET /v1/threads` and `GET /v1/delegates` now return slim, paged rows from a cached index and no longer read every message log or delegate file. Thread rows leave out messages. Delegate rows leave out task packets, receipts and logs, and shorten the summary. Read `/v1/threads/{id}` or `/v1/delegates/{id}` for the rest, or pass `view=full`.
+- **Subthreads are paged:** Thread lists and thread details return exact subthread totals, the running subthreads and the 20 newest others. Read older ones with `subthreads_limit` and `subthreads_cursor`, or with "Load older subthreads" on the web.
+- **Experiment evaluation:** Epochs can pin their evaluation inputs with `eval_inputs_sha256`, and `heldout_case_floor` sets a minimum score for one held-out case. Split means no longer depend on score order.
+- **Regression receipts:** Shard reports and cancellation records no longer take up places in the 25-receipt sample. The summary and panel show pass and fail counts by test lane, with `unknown` for receipts that name none.
+- **Latency accuracy:** Doctor's soak percentiles use the same nearest-rank method as Orbis telemetry. Provider profiles report a missing timing as `null` and keep a measured 0 ms as `0`; zeros saved by earlier versions become `null`.
+- **Retrieval telemetry:** Completed TreeIndex searches are now counted.
+- **Model Drift:** Settings accept an exact five-point gap between enter and exit thresholds, and telemetry adds `baseline_samples`.
+- **Task claims across computers:** One Main computer grants a timed lease for each backlog task, so two computers cannot start the same task. Agents claim, renew, release and complete tasks through HTTP, MCP (`backlog_claim` and four related tools) or `fleet-watch backlog`. A computer that cannot reach Main gets no lease. Linked computers must choose Main first (`fleet-watch backlog main`).
+- **Slice splitting:** `POST /v1/backlog/split-slice` and `fleet-watch backlog split-slice` divide a slice into child tasks with optional file scopes. Tasks with overlapping file scopes in one project are not leased together. Repeating the split of a parent with unfinished children is refused.
+- **Claims in the Backlog views:** Web and Desktop show the computer and remaining lease time, with a **Force Release** button.
+
+- **Global emergency stop:** Adds `/v1/estop` and Web emergency-stop controls (Desktop reports when a steer is refused) so new prompts, steers, scheduled runs, and dispatch are blocked and idle warm processes are retired until cleared; already-running turns finish unless stopped separately.
+- **Saved reasoning effort per thread:** Thread settings now persist reasoning effort per thread across sessions.
+- **Web XSS escaping fixes:** Escapes untrusted dynamic strings rendered into dashboard HTML views.
+- **Custom provider API key prefix enforcement:** Custom provider upserts and secret lookups require `ORBIS_CUSTOM_PROVIDER_KEY_*` or `FW_CUSTOM_KEY_*` environment variable prefixes across the daemon and Desktop so ambient system or built-in provider credentials cannot be probed or forwarded. Legacy entries remain listable and deletable with `api_key_status: missing`; to restore them, rename the environment variable to use one of those prefixes and re-save the provider.
+- **T3 fresh-context watchdog and schedule admission hardening:** Adds a watchdog for T3 threads with a queued fresh-context restore (default: after the turn has run 15 minutes and been idle for 5 minutes), aligns scheduled admission with saved pacing holds, burn overrides, and pre-reset burn windows (failing closed on unreadable pacing state for non-lead runs), lets non-lead scheduled workers fail over across healthy providers when only a lead preference is set, and fixes `PATCH /v1/projects` workspace validation for existing canonical paths.
+- **Live status policy enforcement and TLS socket options:** Enforces file and RAG disclosure policies on `GET /v1/live` with immediate cache invalidation on policy changes, filters peer local model lists by fleet sharing settings, and routes write timeout, nonblocking, nodelay, and read deadlines to active native TLS sockets.
+- **Android and mobile security hardening:** In-app Android APK updates now require an `https://` server URL (`http://` over an active VPN is no longer accepted). Also tightens Android WebView/session handling, moves mobile secrets to device-only keychain storage (with v1-to-v2 key migration), disables Android backup, and replaces iOS arbitrary network loads with local networking only.
+- **T3 chat, core, and release workflow hardening:** Fixes T3 chat cache/thread handling, provider ML calibration isolation, and `release.yml` `!cancelled()` job guards.
+- **Documentation, catalog, and receipt retention parity:** Syncs README counts, `docs/FEATURE_CATALOG.md`, `docs/ARCHITECTURE_MAP.md`, and `tools/storage_retention.py` receipt retention bounds with live daemon stores.
+
+## [0.5.1] - 2026-12-22
+
+- **Background permissions now default to full access:** Scheduled, direct, ad hoc and interactive runs start Antigravity, Claude, Codex and Gemini CLIs with full access unless a managed limit, a permission you chose for the thread, Plan, read-only or calibration lowers it. X watch turns start with auto-accept edits. Scheduled Antigravity runs no longer stall on unanswerable tool prompts. `supervised` saved before 0.5.1 no longer limits these runs, even if you chose it. Select Supervised again on each thread you want limited.
+- **Limits now cover Orbis tools:** Below full access, Orbis MCP tools that change state are refused, custom harnesses do not start, and provider launches stop if a client config overrides the limit or cannot be read.
+- **Diagnostics redaction:** Diagnostics redaction fails closed, streamed output is scrubbed for exact secret values, and large hook output spills to a file.
+- **Tool schemas and arguments:** Sanitizes tool JSON schemas and coerces arguments to the schema type only when the conversion is safe.
+- **Slot scaling:** Effective slot counts follow live RAM and CPU headroom.
+- **Parallel burn and Never hold (auto):** Burn mode keeps at least two streams unless you set the floor explicitly. Never hold (auto) skips pacing holds and picks its own concurrency; explicit holds, stale meters, quota caps and host limits still apply.
+- **Preview URL blocking:** Preview open and screenshot refuse cloud metadata, link-local, credential-bearing, non-HTTP(S) and unparseable URLs. Loopback, LAN, Tailscale and public addresses still work.
+- **Cancel stops the whole process tree:** Delegate cancel, delegate and script timeouts, and preview capture stop child processes and report survivors.
+- **SSE replay:** Reconnecting clients receive retained missed events and are told when events were lost. Open approval and secret prompts are re-sent when authentication is required.
+- **Compaction hooks:** Writes a checksummed snapshot before compaction. Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean stop near the clear threshold and restore only changed items.
+- **Clear before compact:** Automatic context management now clears first and keeps compaction as the fallback for small windows, blocked clears and handoffs that are missing or do not fit. The doctor adds a `context_precedence` check.
+- **Delegated-child checkpoints:** An opt-in hook checkpoints a delegated Claude or Codex child at 100K tokens, then starts a fresh child from the verified checkpoint, at most three times per task.
+- **Gemini Helium for ML work and the Claude ML isolation toggle:** ML work can now target `gemini-helium`. The `claude_ml_context_isolation` setting (on by default) now governs Claude's ML exclusion across routing, dispatch, mailbox, threads, schedules and shared skills; turning it off lets Claude receive ML context.
+- **Lexical cache test:** Isolates SQLite reader-pool reuse in the lexical cache WAL test, fixing a flaky failure.
+
+## [0.5.0] - 2026-12-21
+
+- **Guided Onboarding & CLI Auth UX:** Adds guided first-run and remote onboarding flows, an interactive AI setup prompt, and streamlined provider CLI authentication checks.
+- **Cross-Provider Shared Skills & ML Isolation:** Shares enabled agent skills across providers while enforcing fail-closed ML isolation so ML-tagged skills and instructions are excluded from Claude runs.
+- **Multi-Peer Failover, Drain & T3 Checkpoint Mirroring:** Adds Web and Android peer auto-failover with `daemon_draining` SSE notices, encrypted persistent peer links with 3-peer spillover and portable offload, graceful shutdown drain with epoch-fenced schedule and backlog failover leases, and T3 Code thread checkpoint mirroring with automatic transfer and tombstones.
+- **Per-Thread Profiles, Dual Bookmarks & Clear Transactions:** Adds per-thread profile storage and lifecycle controls alongside dual `.json`/`.md` thread bookmarks and an atomic 6-step thread clear transaction.
+- **Hook Health Doctor & Repair:** Adds durable per-client hook diagnostics (`GET /v1/hooks/health`), dry-run and apply repair (`POST /v1/hooks/repair`), and live Hook Health controls in Settings.
+- **Headless Gemini Permission Limits:** Enforces configured tool and sandbox permission limits for headless Gemini runs and reports blocked tools explicitly.
+- **Performance, Retention & Client Reliability Fixes:** Speeds up Dynamic RAG queries with cancellation, WAL caching, and zero-reparse thread reads; reduces hot-path overhead and leaks across `fw-meters`, `fw-hooks`, `fw-mcp`, and `fw-core`; bounds daemon wake and token retention with cleaner restart recovery and subprocess containment; fixes Auto cloud failover, SSE reuse, intermittent thread image loading across Web, Desktop, and Android, Android WebView/back-callback leaks and PiP-safe lifecycle, and Web thread-click anchoring, layout, and pointer reflow issues.
+- **Token-Efficiency Installer:** Preview, apply, and restore provider token-efficiency settings for Claude Code and Codex from Settings → Safety & Hooks → Token Efficiency or `fleet-watch token-efficiency` (Gemini is inspection-only). Defaults Claude runs to `MAX_MCP_OUTPUT_TOKENS=12000`, respects `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, rolls back partial writes on failure, and keeps up to 20 local backups for one-click restore.
+- **Default-ON Context Lifecycle:** Automatic compaction, clearing, bookmarks, and restore default to enabled for new policies (preserving explicit settings and legacy opt-outs), with default compaction caps of 155,000 tokens for Claude and 250,000 tokens for Gemini when the model window permits. Preserves compaction, pending clear, and verified handoff state across restarts, and rejects CLI requests early when a verified handoff does not fit.
+- **Unified Cross-Provider Thread Mailbox:** Adds a private atomic mailbox sidecar (`thread-messages.json`) sharing the monotonic sequence and lock with `wake_inbox`, exposing `POST /v1/messages`, `GET /v1/messages`, `POST /v1/messages/{id}/ack`, and `fw-mcp` `message_send`/`message_poll`/`message_ack` tools with cursor pagination. Enforces server-stamped sender identity, 4 KiB redacted UTF-8 body caps, `dedupe_key` idempotency, bot-loop breaking, verified recipient bindings, and fail-closed ML/Claude isolation with persisted refused receipts while preserving legacy wake history.
+- **T3 Mailbox Delivery & Verified Bookmark Restore/Failover:** Delivers mailbox messages over T3 with Queue and Steer preservation, journaled retry deduplication, and urgent notifications without copying restricted bodies. Restores verified bookmarks after clears and cross-machine transfers while preserving pinned turns, system instructions, and ML restrictions across native, recorded web, Auto, scheduled, and failover routes, using shared per-thread restore reservations and cloud-only context-capacity retries.
+- **Context Lifecycle & Thread Mailbox Web UI:** Adds live Settings monitor panels for Context Lifecycle & Clear/Restore (per-thread health, policy overrides, `400`/`409` validation and conflict locks, dry-run evaluation, manual bookmarks, native clear, and verified restore) and Thread Mailbox (paginated inbox, discard/ack controls, verified recipient discovery, 4096-byte UTF-8 composer, and fail-closed ML guards), bundled in the embedded daemon web assets alongside updated OpenAPI and generated clients.
+- **Desktop Tauri IPC & UI for Context Lifecycle and Thread Mailbox:** Adds twelve Tauri IPC commands proxying to the local daemon and mounts native desktop panels for Context Lifecycle and Thread Mailbox in the Panels workspace, with local path/query validation, bounded browser-mode body-read timeouts, preserved in-flight composer edits, superseded-action guards, and fail-closed isolation.
+- **Account Watch Wake Drain & Pre-Truncation ML Isolation:** Automatically drains queued `account_watch_item` wakes to their configured target threads in the primary daemon using acyclic lock ordering, round-robin thread fairness, completion-anchored backoff, and deferral to held quota-recovery prompts. Preserves full item links and titles, strips control characters, rejects feed URLs with control characters, verifies durable acknowledgement on interactive reconciliation, and classifies complete un-truncated payloads for ML isolation before formatting.
+- **Scheduled Legacy `/api/*` Alias Retirement:** Removes the eight `0.5.0`-sunset `/api/*` compatibility aliases (`/api/hooks/`, `/api/hooks/toggle`, `/api/local-llm/config`, `/api/local-llm/start`, `/api/local-llm/status`, `/api/local-llm/stop`, `/api/thread`, `/api/thread-output`); callers must use the canonical `/v1/*` endpoints.
+
+## [0.4.0] - 2026-12-20
+
+- Send a correction during a turn. For T3, choose Auto, Steer or Queue. Check an unconfirmed delivery without sending the message again, backed by cross-process queue locking and lock-free committed markers (`.done`).
+- Stop checks the accepted prompt ID so a delayed request cannot cancel the next turn. The interrupt API still accepts an empty request to stop the current turn.
+- Open child conversations from the collapsible Subthreads tray (keeping only running subthreads inline and rolling idle/finished ones into the tray), load earlier messages and expand long replies. Orbis reuses unchanged T3 history.
+- Locally saved T3 conversations retain supported image attachments for offline reading, up to 64 images and 32 MiB per thread.
+- Hourly Account Watch over sanctioned Atom/RSS feeds with two-phase outbox handoff, durable inbox persistence, and 4-file peer stamp refresh.
+- Bounded restart continuation lineage and lifecycle events in `prompt-turns.sqlite3`, with crash-cut recovery for unwritten turns, durable replies before settlement, held restart notifications, and delegate recovery envelopes.
+- Added Gemini Helium (`Lightweight`), Astra 6.3, and Fable routing plus model catalog updates and token-mix visibility.
 - The daemon verifies execution roles before applying pacing rules. Delegated workers cannot start another worker. Task packets specify permissions and worktree requirements. Result receipts record the outcome.
 - `POST /v1/dispatch/evaluate` and the `dispatch_evaluate` MCP tool return a proposed worker, model, effort and fallback choices without starting a run. The daemon records outcomes for later routing decisions.
 - Added prompt adapters for four model families. The execution journal tracks T3 requests across retries and HTTP 502 responses.

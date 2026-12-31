@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "fw-daemon"
 default-run = "fw-daemon"
 version.workspace = true
@@ -20,14 +21,25 @@ name = "fw-golden-worker"
 path = "src/bin/fw-golden-worker.rs"
 
 [features]
-onnx-decision = ["dep:ort", "dep:tokenizers"]
+# Standard builds support local Auto classification. Loading a model still
+# requires FW_DECISION_MODEL_DIR and ORT_DYLIB_PATH at runtime.
+default = ["onnx-decision"]
+onnx-decision = ["fw-ml-onnx/inference"]
 
 [dependencies]
+arc-swap = "=1.9.5"
+fw-ml-onnx = { path = "../fw-ml-onnx" }
+fw-http-proto = { path = "../fw-http-proto" }
+fw-auth = { path = "../fw-auth" }
+sysinfo.workspace = true
+same-file = "=1.0.6"
 fw-contract = { path = "../fw-contract" }
-ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["load-dynamic", "api-24"] }
-tokenizers = { version = "=0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 blake3 = "=1.8.9"
 memchr = "=2.8.3"
+# Atom/RSS parsing for the account watch. It never expands DTD or external entities.
+quick-xml = { version = "=0.42.0", default-features = false }
+# HTML tokenizer for feed bodies. It is tokenized for text and image URLs, never rendered.
+html5gum = { version = "=0.9.2", default-features = false }
 webpki-roots = "=1.0.12"
 httparse = "=1.10.1"
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
@@ -35,20 +47,23 @@ aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+zeroize.workspace = true
 zstd = { version = "=0.13.3", default-features = false, features = ["no_asm"] }
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
-fw-core = { path = "../fw-core" }
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
+fw-core = { path = "../fw-core", features = ["daemon-fs"] }
 fw-hooks = { path = "../fw-hooks" }
 fw-meters = { path = "../fw-meters" }
 getrandom = "=0.3.4"
 hex.workspace = true
 jiff = { version = "=1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 semver = "=1.0.28"
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["cache"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml_edit = "=0.25.21"
+url = "=2.5.9"
+fw-workspace-hack = { version = "0.8", path = "../fw-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -58,9 +73,28 @@ rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_NetworkManagement_WindowsFirewall"] }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }
+fw-ml-onnx = { path = "../fw-ml-onnx", features = ["test-support"] }
+fw-core = { path = "../fw-core", features = ["test-support"] }
+fw-cli = { path = "../fw-cli" }
+fw-mcp = { path = "../fw-mcp" }
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 criterion.workspace = true
 
 [[bench]]
 name = "hot_paths"
 harness = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+# Retain the standalone selector used by platform CI.
+[[test]]
+name = "pq_tls"
+path = "tests/pq_tls.rs"
+
+# Retain the standalone selector used by platform CI.
+[[test]]
+name = "daemon"
+path = "tests/daemon.rs"

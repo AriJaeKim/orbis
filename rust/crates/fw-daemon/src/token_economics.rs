@@ -1,20 +1,25 @@
 //! Project local token summaries using external charges or offline model rates.
 #![forbid(unsafe_code)]
 
-use crate::{http::SCHEMA_VERSION, storage};
+mod cost_ledger;
+
+use crate::storage;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets,
-    usage_pricing::{RateTable, Usage, price_usage},
+    usage_pricing::{
+        NanoUsd, RateTable, Speed, Usage, cache_hit_pct, cache_write_premium_usd, price_usage,
+    },
 };
+use fw_http_proto::SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, RwLock},
+    sync::{Arc, Condvar, Mutex, OnceLock, RwLock},
     thread::{self, JoinHandle},
     time::SystemTime,
 };
@@ -86,6 +91,9 @@ enum CostSource {
 struct Bucket {
     #[serde(default)]
     day: Option<String>,
+    /// RFC3339 start of the hour, when T3 sends hourly buckets.
+    #[serde(default)]
+    hour_start: Option<String>,
     provider: Provider,
     model: String,
     totals: Tokens,
@@ -95,24 +103,50 @@ struct Bucket {
     cost_source: Option<CostSource>,
     #[serde(default)]
     model_calls: u64,
+    #[serde(default)]
+    records: Option<u64>,
+    /// "fast" or "ultrafast". Today's T3 summaries omit it, as they do the
+    /// one-hour write count; both are applied when present.
+    #[serde(default)]
+    speed: Option<String>,
+    /// Extra paid for cache writes over uncached input; `None` when unquoted.
+    #[serde(skip)]
+    write_premium_usd: Option<f64>,
 }
 
 impl Bucket {
-    fn fill_missing_cost(&mut self, rates: &RateTable) {
-        if self.cost_usd.is_some() && !matches!(self.cost_source, Some(CostSource::Unpriced)) {
-            return;
-        }
-        let usage = Usage {
+    fn usage(&self) -> Usage<'_> {
+        Usage {
             model: &self.model,
             uncached_input: self.totals.uncached_input_tokens,
             cached_input: self.totals.cached_input_tokens,
             cache_write: self.totals.cache_write_tokens,
+            cache_write_1h: self.totals.cache_write_1h_tokens,
             output: self.totals.output_tokens,
             reasoning: self.totals.reasoning_tokens,
             model_calls: self.model_calls,
+            speed: match self.speed.as_deref() {
+                Some("fast") => Speed::Fast,
+                Some("ultrafast") => Speed::Ultrafast,
+                _ => Speed::Standard,
+            },
             ..Usage::default()
+        }
+    }
+
+    fn fill_write_premium(&mut self, rates: Option<&RateTable>) {
+        self.write_premium_usd = if self.totals.cache_write_tokens == 0 {
+            Some(0.0)
+        } else {
+            rates.and_then(|rates| cache_write_premium_usd(rates, &self.usage()))
         };
-        let Some(priced) = price_usage(rates, &usage, None) else {
+    }
+
+    fn fill_missing_cost(&mut self, rates: &RateTable) {
+        if self.cost_usd.is_some() && !matches!(self.cost_source, Some(CostSource::Unpriced)) {
+            return;
+        }
+        let Some(priced) = price_usage(rates, &self.usage(), None) else {
             return;
         };
         let category = priced.categories.map(|cost| CategoryCost {
@@ -146,6 +180,13 @@ struct Tokens {
     output_tokens: u64,
     #[serde(rename(deserialize = "reasoningTokens"))]
     reasoning_tokens: u64,
+    /// Subset of `cache_write_tokens`, used only for pricing.
+    #[serde(
+        default,
+        rename(deserialize = "cacheCreation1hTokens"),
+        skip_serializing
+    )]
+    cache_write_1h_tokens: u64,
 }
 
 impl Tokens {
@@ -194,18 +235,22 @@ impl CategoryCost {
         add_usd(sum, self.output)
     }
 
-    fn add(&mut self, other: &Self) -> Option<()> {
-        self.input = add_usd(self.input, other.input)?;
-        self.cache_read = add_usd(self.cache_read, other.cache_read)?;
-        self.cache_write = add_usd(self.cache_write, other.cache_write)?;
-        self.output = add_usd(self.output, other.output)?;
-        Some(())
+    fn values(&self) -> [f64; 4] {
+        [self.input, self.cache_read, self.cache_write, self.output]
     }
 }
 
 fn add_usd(total: f64, amount: f64) -> Option<f64> {
     let sum = total + amount;
     (amount >= 0.0 && sum.is_finite()).then_some(sum)
+}
+
+/// Exact accumulation of a non-negative charge.
+fn add_nano(total: NanoUsd, amount: f64) -> Option<NanoUsd> {
+    (amount >= 0.0)
+        .then(|| NanoUsd::from_usd(amount))
+        .flatten()
+        .and_then(|amount| total.checked_add(amount))
 }
 
 #[derive(Default)]
@@ -216,9 +261,13 @@ struct Aggregate {
     has_known_savings: bool,
     has_unknown_savings: bool,
     unpriced_tokens: u64,
-    cost_usd: f64,
-    cache_savings_usd: f64,
-    category_cost: CategoryCost,
+    cost_usd: NanoUsd,
+    cache_savings_usd: NanoUsd,
+    category_cost: [NanoUsd; 4],
+    write_premium: NanoUsd,
+    has_unknown_premium: bool,
+    records: u64,
+    has_unknown_records: bool,
 }
 
 #[derive(Serialize)]
@@ -234,6 +283,10 @@ struct Economics {
     cache_savings_usd: Option<f64>,
     priced_cost_usd: Option<f64>,
     priced_cache_savings_usd: Option<f64>,
+    net_cache_savings_usd: Option<f64>,
+    unpriced_share: Option<f64>,
+    savings_multiplier: Option<f64>,
+    records: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -249,11 +302,24 @@ struct Payload {
     by_model: Vec<Value>,
     daily: Vec<Value>,
     by_range: BTreeMap<&'static str, Value>,
+    buckets_by_range: BTreeMap<&'static str, Vec<Value>>,
 }
 
 impl Aggregate {
     fn add(&mut self, bucket: &Bucket) -> Option<()> {
         self.tokens.add(&bucket.totals)?;
+        match bucket.records {
+            Some(records) => self.records = self.records.checked_add(records)?,
+            None => self.has_unknown_records = true,
+        }
+        match bucket.write_premium_usd {
+            Some(premium) => {
+                self.write_premium = self
+                    .write_premium
+                    .checked_add(NanoUsd::from_usd(premium)?)?;
+            }
+            None => self.has_unknown_premium = true,
+        }
         let cost_usd = bucket
             .cost_usd
             .filter(|_| !matches!(bucket.cost_source, Some(CostSource::Unpriced)));
@@ -265,30 +331,33 @@ impl Aggregate {
             return Some(());
         };
         self.has_priced_bucket = true;
-        self.cost_usd = add_usd(self.cost_usd, cost_usd)?;
+        self.cost_usd = add_nano(self.cost_usd, cost_usd)?;
         if let Some(savings) = bucket.cache_savings_usd {
             self.has_known_savings = true;
-            self.cache_savings_usd = add_usd(self.cache_savings_usd, savings)?;
+            self.cache_savings_usd = add_nano(self.cache_savings_usd, savings)?;
         } else {
             self.has_unknown_savings = true;
         }
         if let Some(category) = &bucket.category_cost_usd {
             let subtotal = category.subtotal()?;
             if subtotal <= cost_usd + CATEGORY_COST_TOLERANCE_USD {
-                self.category_cost.add(category)?;
+                for (total, amount) in self.category_cost.iter_mut().zip(category.values()) {
+                    *total = add_nano(*total, amount)?;
+                }
             }
         }
         Some(())
     }
 
     fn cost_by_type_json(&self) -> Value {
-        let cost = &self.category_cost;
+        let [input, cache_read, cache_write, output] = self.category_cost;
+        let unsplit = self.cost_usd.0 - input.0 - cache_read.0 - cache_write.0 - output.0;
         json!({
-            "input": cost.input,
-            "cache_read": cost.cache_read,
-            "cache_write": cost.cache_write,
-            "output": cost.output,
-            "unsplit": (self.cost_usd - cost.input - cost.cache_read - cost.cache_write - cost.output).max(0.0),
+            "input": input.to_usd(),
+            "cache_read": cache_read.to_usd(),
+            "cache_write": cache_write.to_usd(),
+            "output": output.to_usd(),
+            "unsplit": NanoUsd(unsplit.max(0)).to_usd(),
         })
     }
 
@@ -296,20 +365,33 @@ impl Aggregate {
         let input = self.tokens.input()?;
         let processed = self.tokens.processed()?;
         let cost_complete = !self.has_unpriced_bucket;
+        let total_cost = cost_complete.then_some(self.cost_usd);
+        let savings =
+            (cost_complete && !self.has_unknown_savings).then_some(self.cache_savings_usd);
+        let net_savings = savings
+            .filter(|_| !self.has_unknown_premium)
+            .map(|savings| NanoUsd(savings.0 - self.write_premium.0).to_usd());
         Some(Economics {
             processed_tokens: processed,
-            cache_hit_pct: (input > 0)
-                .then(|| self.tokens.cached_input_tokens as f64 / input as f64 * 100.0),
+            cache_hit_pct: cache_hit_pct(self.tokens.cached_input_tokens, input),
+            net_cache_savings_usd: net_savings,
+            unpriced_share: (processed > 0)
+                .then_some(self.unpriced_tokens as f64 / processed as f64),
+            savings_multiplier: savings
+                .zip(total_cost.filter(|cost| cost.0 > 0))
+                .map(|(savings, cost)| savings.to_usd() / cost.to_usd()),
+            records: (!self.has_unknown_records).then_some(self.records),
             tokens: self.tokens,
             cost_complete,
             unpriced_tokens: self.unpriced_tokens,
             unpriced_pct: (processed > 0)
-                .then(|| self.unpriced_tokens as f64 / processed as f64 * 100.0),
-            total_cost_usd: cost_complete.then_some(self.cost_usd),
-            cache_savings_usd: (cost_complete && !self.has_unknown_savings)
-                .then_some(self.cache_savings_usd),
-            priced_cost_usd: self.has_priced_bucket.then_some(self.cost_usd),
-            priced_cache_savings_usd: self.has_known_savings.then_some(self.cache_savings_usd),
+                .then_some(self.unpriced_tokens as f64 / processed as f64 * 100.0),
+            total_cost_usd: total_cost.map(NanoUsd::to_usd),
+            cache_savings_usd: savings.map(NanoUsd::to_usd),
+            priced_cost_usd: self.has_priced_bucket.then(|| self.cost_usd.to_usd()),
+            priced_cache_savings_usd: self
+                .has_known_savings
+                .then(|| self.cache_savings_usd.to_usd()),
         })
     }
 }
@@ -387,767 +469,9 @@ struct Rollup {
     daily: Vec<Value>,
 }
 
-fn build_rollup(buckets: &[&Bucket]) -> Option<Rollup> {
-    let mut total = Aggregate::default();
-    let mut providers = BTreeMap::<&str, Aggregate>::new();
-    let mut models = BTreeMap::<(&str, &str), Aggregate>::new();
-    let mut days = BTreeMap::<String, Aggregate>::new();
-    for bucket in buckets {
-        total.add(bucket)?;
-        let provider = bucket.provider.label();
-        providers.entry(provider).or_default().add(bucket)?;
-        models
-            .entry((provider, model_label(&bucket.model)))
-            .or_default()
-            .add(bucket)?;
-        if let Some(day) = bucket.day.as_deref().filter(|d| valid_day(d).is_some()) {
-            days.entry(day.to_owned()).or_default().add(bucket)?;
-        }
-    }
-    let cost_by_type = (!total.has_unpriced_bucket).then(|| total.cost_by_type_json());
-    let priced_cost_by_type = total.has_priced_bucket.then(|| total.cost_by_type_json());
-    let by_provider = providers
-        .into_iter()
-        .map(|(provider, aggregate)| {
-            Some(json!({ "provider": provider, "totals": aggregate.finish()? }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let by_model = models
-        .into_iter()
-        .map(|((provider, model), aggregate)| {
-            Some(json!({ "provider": provider, "model": model, "totals": aggregate.finish()? }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let daily = days
-        .into_iter()
-        .map(|(day, aggregate)| {
-            let totals = aggregate.finish()?;
-            Some(json!({
-                "day": day,
-                "processed_tokens": totals.processed_tokens,
-                "cached_input_tokens": totals.tokens.cached_input_tokens,
-                "uncached_input_tokens": totals.tokens.uncached_input_tokens,
-                "cache_write_tokens": totals.tokens.cache_write_tokens,
-                "output_tokens": totals.tokens.output_tokens,
-                "reasoning_tokens": totals.tokens.reasoning_tokens,
-                "cache_hit_pct": totals.cache_hit_pct,
-                "cost_complete": totals.cost_complete,
-                "unpriced_tokens": totals.unpriced_tokens,
-                "unpriced_pct": totals.unpriced_pct,
-                "total_cost_usd": totals.total_cost_usd,
-                "cache_savings_usd": totals.cache_savings_usd,
-                "priced_cost_usd": totals.priced_cost_usd,
-                "priced_cache_savings_usd": totals.priced_cache_savings_usd,
-            }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Rollup {
-        totals: total.finish()?,
-        cost_by_type,
-        priced_cost_by_type,
-        by_provider,
-        by_model,
-        daily,
-    })
-}
-
-fn rollup_value(r: &Rollup) -> Option<Value> {
-    Some(json!({
-        "totals": serde_json::to_value(&r.totals).ok()?,
-        "cost_by_type": r.cost_by_type,
-        "priced_cost_by_type": r.priced_cost_by_type,
-        "by_provider": r.by_provider,
-        "by_model": r.by_model,
-        "daily": r.daily,
-    }))
-}
-
-fn project(bytes: &[u8], rates: Option<&RateTable>) -> Option<Value> {
-    let raw = parse_strict(
-        bytes,
-        Limits {
-            max_bytes: MAX_SUMMARY_BYTES,
-            max_depth: MAX_SUMMARY_DEPTH,
-        },
-    )
-    .ok()?;
-    let value = unwrap_summary_value(raw)?;
-    // serde structs can also decode positional arrays. T3 carries named objects.
-    for bucket in value.get("buckets")?.as_array()? {
-        if !bucket.get("totals").is_some_and(Value::is_object)
-            || bucket
-                .get("categoryCostUsd")
-                .is_some_and(|v| !v.is_null() && !v.is_object())
-        {
-            return None;
-        }
-    }
-    let mut summary: UsageSummary = serde_json::from_value(value).ok()?;
-    if !SUPPORTED_CONTRACT_VERSIONS.contains(&summary.contract_version)
-        || summary.buckets.is_empty()
-    {
-        return None;
-    }
-
-    for bucket in &mut summary.buckets {
-        if let Some(rates) = rates {
-            bucket.fill_missing_cost(rates);
-        }
-    }
-
-    let all_refs: Vec<&Bucket> = summary.buckets.iter().collect();
-    let all_rollup = build_rollup(&all_refs)?;
-    let mut by_range = BTreeMap::new();
-    by_range.insert("all", rollup_value(&all_rollup)?);
-
-    let anchor = summary
-        .buckets
-        .iter()
-        .filter_map(|b| b.day.as_deref().and_then(valid_day))
-        .max();
-    if let Some(anchor_day) = anchor {
-        for (label, span_days) in [("7d", 6i64), ("30d", 29i64)] {
-            let cutoff = anchor_day - Duration::days(span_days);
-            let slice: Vec<&Bucket> = summary
-                .buckets
-                .iter()
-                .filter(|b| b.day.as_deref().and_then(valid_day).is_some_and(|d| d >= cutoff))
-                .collect();
-            if !slice.is_empty() {
-                let r = build_rollup(&slice)?;
-                by_range.insert(label, rollup_value(&r)?);
-            }
-        }
-    }
-
-    let window = json!({
-        "since_day": summary.since_day.as_deref().filter(|d| valid_day(d).is_some()),
-        "until_day": summary.until_day.as_deref().filter(|d| valid_day(d).is_some()),
-        "read_at": summary.read_at.as_deref().and_then(valid_timestamp),
-    });
-
-    serde_json::to_value(Payload {
-        schema_version: SCHEMA_VERSION,
-        available: true,
-        window,
-        totals: all_rollup.totals,
-        cost_by_type: all_rollup.cost_by_type,
-        priced_cost_by_type: all_rollup.priced_cost_by_type,
-        by_provider: all_rollup.by_provider,
-        by_model: all_rollup.by_model,
-        daily: all_rollup.daily,
-        by_range,
-    })
-    .ok()
-}
-
-pub(crate) type SummaryReader = Box<dyn Fn(&Path) -> io::Result<Vec<u8>> + Send + Sync>;
-
-pub(crate) fn unavailable_value() -> Value {
-    json!({ "schema_version": SCHEMA_VERSION, "available": false, "cache_hit_pct": null })
-}
-
 #[cfg(test)]
-pub(crate) fn read_summary(path: Option<&Path>) -> Value {
-    path.and_then(|path| storage::read(path, MAX_SUMMARY_BYTES).ok())
-        .and_then(|bytes| project(&bytes, None))
-        .unwrap_or_else(unavailable_value)
-}
+pub(crate) mod tests;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FileGeneration {
-    Missing,
-    Invalid,
-    Present {
-        len: u64,
-        modified: Option<SystemTime>,
-        #[cfg(unix)]
-        dev: u64,
-        #[cfg(unix)]
-        ino: u64,
-        #[cfg(unix)]
-        ctime: i64,
-        #[cfg(unix)]
-        ctime_nsec: i64,
-        #[cfg(windows)]
-        attributes: u32,
-        #[cfg(windows)]
-        last_write_time: u64,
-        #[cfg(windows)]
-        creation_time: u64,
-    },
-}
+include!("token_economics/rollups.rs");
 
-fn probe_generation(path: &Path) -> FileGeneration {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return FileGeneration::Missing,
-        Err(_) => return FileGeneration::Invalid,
-    };
-    if storage::is_reparse_or_symlink(&meta) || !meta.is_file() {
-        return FileGeneration::Invalid;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        FileGeneration::Present {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        FileGeneration::Present {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            attributes: meta.file_attributes(),
-            last_write_time: meta.last_write_time(),
-            creation_time: meta.creation_time(),
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        FileGeneration::Present {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }
-    }
-}
-
-struct WorkerState {
-    refresh_requested: bool,
-    in_flight: bool,
-    shutdown: bool,
-}
-
-struct WorkerSync {
-    state: Mutex<WorkerState>,
-    cvar: Condvar,
-}
-
-/// Coalescing background cache for `/v1/token-economics`.
-///
-/// Only the sanitized, projected `Arc<Value>` is published to HTTP readers;
-/// raw summary bytes and deserialized structs never leave the background worker.
-pub(crate) struct TokenEconomicsCache {
-    published: Arc<RwLock<Arc<Value>>>,
-    sync: Option<Arc<WorkerSync>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl TokenEconomicsCache {
-    pub(crate) fn spawn(path: Option<PathBuf>, rate_path: Option<PathBuf>) -> Self {
-        Self::spawn_with_reader(
-            path,
-            rate_path,
-            Box::new(|p| storage::read(p, MAX_SUMMARY_BYTES)),
-        )
-    }
-
-    pub(crate) fn spawn_with_reader(
-        path: Option<PathBuf>,
-        rate_path: Option<PathBuf>,
-        reader: SummaryReader,
-    ) -> Self {
-        let published = Arc::new(RwLock::new(Arc::new(unavailable_value())));
-        let Some(path) = path else {
-            return Self {
-                published,
-                sync: None,
-                worker: None,
-            };
-        };
-
-        let sync = Arc::new(WorkerSync {
-            state: Mutex::new(WorkerState {
-                refresh_requested: true,
-                in_flight: false,
-                shutdown: false,
-            }),
-            cvar: Condvar::new(),
-        });
-        let worker_published = Arc::clone(&published);
-        let worker_sync = Arc::clone(&sync);
-        let handle = thread::Builder::new()
-            .name("fw-token-econ".into())
-            .spawn(move || run_worker(path, rate_path, reader, worker_published, worker_sync))
-            .ok();
-
-        if handle.is_none() {
-            return Self {
-                published,
-                sync: None,
-                worker: None,
-            };
-        }
-
-        Self {
-            published,
-            sync: Some(sync),
-            worker: handle,
-        }
-    }
-
-    pub(crate) fn snapshot(&self) -> Arc<Value> {
-        Arc::clone(
-            &self
-                .published
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    pub(crate) fn trigger_refresh(&self) {
-        let Some(sync) = &self.sync else {
-            return;
-        };
-        let mut state = sync
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.shutdown && !state.refresh_requested {
-            state.refresh_requested = true;
-            sync.cvar.notify_all();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wait_for_idle(&self) {
-        let Some(sync) = &self.sync else {
-            return;
-        };
-        let mut state = sync
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !state.shutdown && (state.refresh_requested || state.in_flight) {
-            state = sync
-                .cvar
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-impl Drop for TokenEconomicsCache {
-    fn drop(&mut self) {
-        if let Some(sync) = &self.sync {
-            let mut state = sync
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.shutdown = true;
-            sync.cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_worker(
-    path: PathBuf,
-    rate_path: Option<PathBuf>,
-    reader: SummaryReader,
-    published: Arc<RwLock<Arc<Value>>>,
-    sync: Arc<WorkerSync>,
-) {
-    let mut last_generation = None;
-    let mut last_rate_generation = None;
-    let mut rates = None;
-    loop {
-        {
-            let mut state = sync
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !state.shutdown && !state.refresh_requested {
-                state = sync
-                    .cvar
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            if state.shutdown {
-                break;
-            }
-            state.refresh_requested = false;
-            state.in_flight = true;
-        }
-
-        let rate_generation = rate_path.as_deref().map(probe_generation);
-        let rates_changed = rate_generation != last_rate_generation;
-        if rates_changed {
-            rates = rate_path
-                .as_deref()
-                .filter(|_| matches!(rate_generation, Some(FileGeneration::Present { .. })))
-                .and_then(|path| storage::read(path, MAX_RATE_BYTES).ok())
-                .and_then(|bytes| {
-                    parse_strict(
-                        &bytes,
-                        Limits {
-                            max_bytes: MAX_RATE_BYTES,
-                            max_depth: MAX_SUMMARY_DEPTH,
-                        },
-                    )
-                    .ok()
-                })
-                .map(|document| {
-                    let table_doc = document
-                        .get("document")
-                        .filter(|v| v.is_object())
-                        .unwrap_or(&document);
-                    RateTable::parse(table_doc)
-                });
-            last_rate_generation = rate_generation;
-        }
-
-        let generation = probe_generation(&path);
-        if rates_changed || last_generation.as_ref() != Some(&generation) {
-            let next_value = match &generation {
-                FileGeneration::Present { .. } => reader(&path)
-                    .ok()
-                    .and_then(|bytes| project(&bytes, rates.as_ref()))
-                    .unwrap_or_else(unavailable_value),
-                FileGeneration::Missing | FileGeneration::Invalid => unavailable_value(),
-            };
-            *published
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_value);
-            last_generation = Some(generation);
-        }
-
-        let mut state = sync
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.in_flight = false;
-        sync.cvar.notify_all();
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    pub(crate) fn summary_fixture() -> Value {
-        json!({
-            "contractVersion": 6,
-            "buckets": [{
-                "provider": "codex",
-                "model": "example/model-1.2",
-                "totals": {
-                    "uncachedInputTokens": 20, "cachedInputTokens": 60,
-                    "cacheCreationTokens": 20, "outputTokens": 40, "reasoningTokens": 10,
-                },
-                "costUsd": 8.0,
-                "cacheSavingsUsd": 3.0,
-                "categoryCostUsd": { "input": 1.0, "cacheRead": 1.0, "cacheWrite": 2.0, "output": 4.0 },
-                "costSource": "modelPriced",
-                "sourcePath": "discard-source-path"
-            }],
-            "sources": [{ "fingerprint": { "hostId": "discard-host-id" } }],
-        })
-    }
-
-    fn project_fixture(value: &Value) -> Option<Value> {
-        project(&serde_json::to_vec(value).unwrap(), None)
-    }
-
-    #[test]
-    fn projects_token_and_cost_totals_without_source_metadata() {
-        let mut summary = summary_fixture();
-        let mut second = summary["buckets"][0].clone();
-        second["provider"] = json!("claude");
-        second["costUsd"] = json!(2.0);
-        second["cacheSavingsUsd"] = json!(0.5);
-        second["costSource"] = json!("providerReported");
-        second.as_object_mut().unwrap().remove("categoryCostUsd");
-        summary["buckets"].as_array_mut().unwrap().push(second);
-        let projected = project_fixture(&summary).unwrap();
-        for (key, expected) in [
-            ("processed_tokens", 280),
-            ("cached_input_tokens", 120),
-            ("uncached_input_tokens", 40),
-            ("cache_write_tokens", 40),
-            ("output_tokens", 80),
-            ("reasoning_tokens", 20),
-        ] {
-            assert_eq!(projected[key], expected);
-        }
-        assert_eq!(projected["cache_hit_pct"], 60.0);
-        assert_eq!(projected["cost_complete"], true);
-        assert_eq!(projected["unpriced_tokens"], 0);
-        assert_eq!(projected["total_cost_usd"], 10.0);
-        assert_eq!(projected["cache_savings_usd"], 3.5);
-        assert_eq!(
-            projected["cost_by_type"],
-            json!({
-                "input": 1.0, "cache_read": 1.0, "cache_write": 2.0, "output": 4.0, "unsplit": 2.0
-            })
-        );
-        assert_eq!(projected["by_provider"][0]["provider"], "claude");
-        assert_eq!(
-            projected["by_provider"][0]["totals"]["processed_tokens"],
-            140
-        );
-        assert_eq!(projected["by_model"].as_array().unwrap().len(), 2);
-        assert_eq!(projected["by_model"][1]["model"], "example/model-1.2");
-        assert_eq!(projected["by_model"][1]["totals"]["total_cost_usd"], 8.0);
-        assert!(!projected.to_string().contains("discard-"));
-    }
-
-    #[test]
-    fn mixed_pricing_hides_partial_costs_at_each_affected_level() {
-        let mut summary = summary_fixture();
-        let mut unpriced = summary["buckets"][0].clone();
-        unpriced["costSource"] = json!("unpriced");
-        let mut priced = summary["buckets"][0].clone();
-        priced["provider"] = json!("claude");
-        summary["buckets"]
-            .as_array_mut()
-            .unwrap()
-            .extend([unpriced, priced]);
-
-        let projected = project_fixture(&summary).unwrap();
-        for totals in [
-            &projected,
-            &projected["by_provider"][1]["totals"],
-            &projected["by_model"][1]["totals"],
-        ] {
-            assert_eq!(totals["cost_complete"], false);
-            assert_eq!(totals["unpriced_tokens"], 140);
-            assert_eq!(totals.get("total_cost_usd"), Some(&Value::Null));
-            assert_eq!(totals.get("cache_savings_usd"), Some(&Value::Null));
-        }
-        assert_eq!(projected.get("cost_by_type"), Some(&Value::Null));
-        let priced = &projected["by_provider"][0]["totals"];
-        assert_eq!(priced["cost_complete"], true);
-        assert_eq!(priced["unpriced_tokens"], 0);
-        assert_eq!(priced["total_cost_usd"], 8.0);
-    }
-
-    #[test]
-    fn future_provider_names_are_supported_and_sanitized() {
-        let mut summary = summary_fixture();
-        for (provider, label) in [
-            ("future-provider", "future-provider"),
-            ("C:/private", secrets::REDACTED),
-        ] {
-            summary["buckets"][0]["provider"] = json!(provider);
-            let projected = project_fixture(&summary).unwrap();
-            assert_eq!(projected["by_provider"][0]["provider"], label);
-            assert_eq!(projected["by_model"][0]["provider"], label);
-        }
-    }
-
-    #[test]
-    fn distinguishes_unknown_from_measured_zero() {
-        let mut summary = summary_fixture();
-        let bucket = &mut summary["buckets"][0];
-        bucket["totals"]["cachedInputTokens"] = json!(0);
-        bucket["costSource"] = json!("unpriced");
-        bucket["model"] = json!("/discard/model");
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["cache_hit_pct"], 0.0);
-        assert!(projected["total_cost_usd"].is_null());
-        assert!(projected["cache_savings_usd"].is_null());
-        assert!(projected["cost_by_type"].is_null());
-        assert_eq!(projected["by_model"][0]["model"], secrets::REDACTED);
-
-        let totals = &mut summary["buckets"][0]["totals"];
-        totals["uncachedInputTokens"] = json!(0);
-        totals["cacheCreationTokens"] = json!(0);
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["processed_tokens"], 40);
-        assert!(projected["cache_hit_pct"].is_null());
-    }
-
-    #[test]
-    fn rejects_malformed_or_unsupported_summaries() {
-        for bytes in [
-            br#"{"contractVersion":6,"contractVersion":6,"buckets":[]}"#.as_slice(),
-            br#"{"contractVersion":6,"buckets":[]} true"#,
-            br#"{"contractVersion":6,"buckets":[]}"#,
-            br#"{"contractVersion":6,"buckets":null}"#,
-        ] {
-            assert!(project(bytes, None).is_none());
-        }
-        let mut summary = summary_fixture();
-        summary["contractVersion"] = json!(7);
-        assert!(project_fixture(&summary).is_none());
-        summary["contractVersion"] = json!(6);
-        for invalid in [json!(-1), json!("60"), json!(1.5), json!(u64::MAX)] {
-            summary["buckets"][0]["totals"]["cachedInputTokens"] = invalid;
-            assert!(project_fixture(&summary).is_none());
-        }
-        summary["buckets"][0]["totals"] = json!([20, 60, 20, 40, 10]);
-        assert!(project_fixture(&summary).is_none());
-    }
-
-    #[test]
-    fn reads_only_present_valid_files_within_the_size_limit() {
-        let dir = storage::tests::temp_root("fw-token-economics");
-        let path = dir.join("summary.json");
-        let unavailable =
-            json!({ "schema_version": SCHEMA_VERSION, "available": false, "cache_hit_pct": null });
-        assert_eq!(read_summary(None), unavailable);
-        assert_eq!(read_summary(Some(&path)), unavailable);
-        assert_eq!(read_summary(Some(&dir)), unavailable);
-        fs::write(&path, b"{").unwrap();
-        assert_eq!(read_summary(Some(&path)), unavailable);
-
-        let mut bytes = serde_json::to_vec(&summary_fixture()).unwrap();
-        bytes.resize(MAX_SUMMARY_BYTES, b' ');
-        fs::write(&path, &bytes).unwrap();
-        assert_eq!(read_summary(Some(&path))["available"], true);
-        bytes.push(b' ');
-        fs::write(&path, &bytes).unwrap();
-        assert_eq!(read_summary(Some(&path)), unavailable);
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn rejects_overallocated_bucket_categories_without_consuming_other_unsplit_charges() {
-        let mut summary = summary_fixture();
-        summary["buckets"][0]["costUsd"] = json!(5.0);
-        summary["buckets"][0]["categoryCostUsd"] = json!({
-            "input": 2.0, "cacheRead": 1.0, "cacheWrite": 1.0, "output": 2.0
-        });
-        let mut second = summary["buckets"][0].clone();
-        second["provider"] = json!("claude");
-        second["costUsd"] = json!(3.0);
-        second.as_object_mut().unwrap().remove("categoryCostUsd");
-        summary["buckets"].as_array_mut().unwrap().push(second);
-
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["total_cost_usd"], 8.0);
-        assert_eq!(
-            projected["cost_by_type"],
-            json!({
-                "input": 0.0, "cache_read": 0.0, "cache_write": 0.0, "output": 0.0, "unsplit": 8.0
-            })
-        );
-        for (key, expected) in [
-            ("processed_tokens", 280),
-            ("cached_input_tokens", 120),
-            ("uncached_input_tokens", 40),
-            ("cache_write_tokens", 40),
-            ("output_tokens", 80),
-            ("reasoning_tokens", 20),
-        ] {
-            assert_eq!(projected[key], expected);
-        }
-    }
-
-    #[test]
-    fn credits_valid_partial_category_allocation_and_puts_residual_in_unsplit() {
-        let mut summary = summary_fixture();
-        summary["buckets"][0]["costUsd"] = json!(5.0);
-        summary["buckets"][0]["categoryCostUsd"] = json!({
-            "input": 1.5, "cacheRead": 0.5, "cacheWrite": 0.5, "output": 1.0
-        });
-
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["total_cost_usd"], 5.0);
-        assert_eq!(
-            projected["cost_by_type"],
-            json!({
-                "input": 1.5, "cache_read": 0.5, "cache_write": 0.5, "output": 1.0, "unsplit": 1.5
-            })
-        );
-    }
-
-    #[test]
-    fn unpriced_bucket_handling_stays_unchanged_when_categories_exceed_charge() {
-        let mut summary = summary_fixture();
-        let bucket = &mut summary["buckets"][0];
-        bucket["costSource"] = json!("unpriced");
-        bucket["costUsd"] = json!(5.0);
-        bucket["categoryCostUsd"] = json!({
-            "input": 6.0, "cacheRead": 0.0, "cacheWrite": 0.0, "output": 0.0
-        });
-
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["cost_complete"], false);
-        assert_eq!(projected["unpriced_tokens"], 140);
-        assert!(projected["total_cost_usd"].is_null());
-        assert!(projected["cache_savings_usd"].is_null());
-        assert!(projected["cost_by_type"].is_null());
-        assert!(projected["priced_cost_usd"].is_null());
-        assert!(projected["priced_cost_by_type"].is_null());
-    }
-
-    #[test]
-    fn unwraps_t3_cache_wrapper_picking_latest_read_at() {
-        let mut older = summary_fixture();
-        older["readAt"] = json!("2026-12-10T00:00:00Z");
-        older["buckets"][0]["costUsd"] = json!(1.0);
-        let mut newer = summary_fixture();
-        newer["readAt"] = json!("2026-12-12T12:00:00Z");
-        newer["sinceDay"] = json!("2026-12-01");
-        newer["untilDay"] = json!("2026-12-12");
-        newer["buckets"][0]["costUsd"] = json!(9.5);
-
-        let wrapped = json!({
-            "version": 1,
-            "contractVersion": 6,
-            "entries": [
-                { "key": "old", "summary": older },
-                { "key": "new", "summary": newer }
-            ]
-        });
-        let projected = project_fixture(&wrapped).unwrap();
-        assert_eq!(projected["total_cost_usd"], 9.5);
-        assert_eq!(projected["window"]["read_at"], "2026-12-12T12:00:00Z");
-        assert_eq!(projected["window"]["since_day"], "2026-12-01");
-        assert_eq!(projected["window"]["until_day"], "2026-12-12");
-    }
-
-    #[test]
-    fn mixed_pricing_exposes_honest_priced_subset_alongside_null_complete_total() {
-        let mut summary = summary_fixture();
-        let mut unpriced = summary["buckets"][0].clone();
-        unpriced["model"] = json!("local/unpriced");
-        unpriced["costSource"] = json!("unpriced");
-        summary["buckets"].as_array_mut().unwrap().push(unpriced);
-
-        let projected = project_fixture(&summary).unwrap();
-        assert_eq!(projected["cost_complete"], false);
-        assert!(projected["total_cost_usd"].is_null());
-        assert!(projected["cache_savings_usd"].is_null());
-        assert!(projected["cost_by_type"].is_null());
-        assert_eq!(projected["priced_cost_usd"], 8.0);
-        assert_eq!(projected["priced_cache_savings_usd"], 3.0);
-        assert_eq!(projected["unpriced_tokens"], 140);
-        assert_eq!(projected["unpriced_pct"], 50.0);
-        assert_eq!(projected["priced_cost_by_type"]["output"], 4.0);
-    }
-
-    #[test]
-    fn emits_daily_series_and_range_rollups() {
-        let mut summary = summary_fixture();
-        summary["buckets"][0]["day"] = json!("2026-12-12");
-        let mut mid = summary["buckets"][0].clone();
-        mid["day"] = json!("2026-12-01");
-        mid["costUsd"] = json!(4.0);
-        let mut old = summary["buckets"][0].clone();
-        old["day"] = json!("2026-11-01");
-        old["costUsd"] = json!(2.0);
-        summary["buckets"].as_array_mut().unwrap().extend([mid, old]);
-
-        let projected = project_fixture(&summary).unwrap();
-        let daily = projected["daily"].as_array().unwrap();
-        assert_eq!(daily.len(), 3);
-        assert_eq!(daily[0]["day"], "2026-11-01");
-        assert_eq!(daily[2]["day"], "2026-12-12");
-        assert_eq!(projected["by_range"]["7d"]["totals"]["total_cost_usd"], 8.0);
-        assert_eq!(projected["by_range"]["30d"]["totals"]["total_cost_usd"], 12.0);
-        assert_eq!(projected["by_range"]["all"]["totals"]["total_cost_usd"], 14.0);
-    }
-}
+include!("token_economics/worker.rs");

@@ -25,7 +25,7 @@ const MAX_COLLAB_TAIL_BYTES: usize = 128 * KIB_BYTES;
 pub const MAX_SKILL_MD_BYTES: usize = 16 * KIB_BYTES;
 /// Maximum number of deduplicated installed skills returned in `/v1/live`.
 pub const MAX_INSTALLED_SKILLS: usize = 100;
-const MAX_SKILL_DIR_SCAN_ENTRIES: usize = 512;
+pub(crate) const MAX_SKILL_DIR_SCAN_ENTRIES: usize = 512;
 
 fn extract_gitdir_repo_name(git_file: &Path) -> Option<String> {
     if !regular_exists_no_follow(git_file).ok()? {
@@ -338,34 +338,48 @@ pub(super) fn read_live_collab(
     })
 }
 
-fn installed_skill(bytes: &[u8], folder: &OsStr) -> Option<(String, Value)> {
-    // Installed directories may be aliases. Use the validated name for deduplication.
+/// Extract `(name, description, is_legacy_heading)` using the canonical frontmatter
+/// validator so discovery and pre-save folder indexing agree on valid skills.
+pub(crate) fn validated_skill_metadata(
+    bytes: &[u8],
+    folder: &OsStr,
+) -> Option<(String, String, bool)> {
     let validation = validate_skill(bytes, None);
-    let report = scan_skill(bytes, SkillTrustTier::TrustedLocal);
-    if !report.is_complete() || report.verdict == SkillGuardVerdict::Block {
-        return None;
+    if let Some(metadata) = validation.metadata {
+        return Some((metadata.name, metadata.description, false));
     }
-    let legacy = validation.metadata.is_none();
-    let (name, desc) = if let Some(metadata) = validation.metadata {
-        (metadata.name, metadata.description)
-    } else if validation.issues == [SkillValidationIssue::MissingFrontmatter] {
+    if validation.issues == [SkillValidationIssue::MissingFrontmatter] {
         // Preserve heading-only legacy entries, never reinterpret broken YAML as a title.
         let text = std::str::from_utf8(bytes)
             .ok()?
             .trim_start_matches('\u{feff}');
         let title = text.trim_start().lines().next()?.strip_prefix('#')?;
-        (
+        return Some((
             folder.to_str()?.to_owned(),
             title.trim_start_matches('#').trim().to_owned(),
-        )
-    } else {
+            true,
+        ));
+    }
+    None
+}
+
+fn installed_skill(bytes: &[u8], folder: &OsStr) -> Option<(String, Value)> {
+    // Installed directories may be aliases. Use the validated name for deduplication.
+    let (name, desc, legacy) = validated_skill_metadata(bytes, folder)?;
+    let report = scan_skill(bytes, SkillTrustTier::TrustedLocal);
+    if !report.is_complete() || report.verdict == SkillGuardVerdict::Block {
         return None;
+    }
+    let strip_hidden = |s: &str| -> String {
+        s.chars()
+            .filter(|&ch| fw_core::threat_patterns::hidden_unicode_rule(ch).is_none())
+            .collect()
     };
-    let name = truncate_chars(&redact_string(name.trim()), 120);
+    let name = truncate_chars(&redact_string(strip_hidden(name.trim()).trim()), 120);
     if name.is_empty() {
         return None;
     }
-    let desc = truncate_chars(&redact_string(desc.trim()), 500);
+    let desc = truncate_chars(&redact_string(strip_hidden(desc.trim()).trim()), 500);
     let mut item = json!({ "name": name, "desc": desc });
     if legacy {
         item["validation"] = json!("missing_frontmatter");
@@ -382,11 +396,23 @@ fn installed_skill(bytes: &[u8], folder: &OsStr) -> Option<(String, Value)> {
 /// with optional validation and guard warnings. Invalid or blocked files are omitted.
 #[must_use]
 pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
+    discover(dirs).into_iter().take(MAX_INSTALLED_SKILLS).map(|s| s.item).collect()
+}
+
+pub(crate) struct InstalledSkill {
+    pub item: Value,
+    pub folder: PathBuf,
+}
+
+pub(crate) fn discover(dirs: &[PathBuf]) -> Vec<InstalledSkill> {
     let mut skills = BTreeMap::new();
     for dir in dirs {
-        if dir.as_os_str().is_empty()
-            || has_parent_dir(dir)
-            || verify_dir_no_reparse(dir).is_err()
+        if dir.as_os_str().is_empty() || has_parent_dir(dir) {
+            continue;
+        }
+        let Ok(dir) = std::path::absolute(dir) else { continue };
+        if crate::storage::verify_local_path(&dir, false).is_err()
+            || verify_dir_no_reparse(&dir).is_err()
         {
             continue;
         }
@@ -394,10 +420,17 @@ pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
             continue;
         };
         let mut subdirs: Vec<PathBuf> = Vec::new();
-        for entry in entries.take(MAX_SKILL_DIR_SCAN_ENTRIES) {
-            let Ok(entry) = entry else {
-                continue;
-            };
+        // Never let read_dir order select a random subset or duplicate winner.
+        let Ok(entries) = entries
+            .take(MAX_SKILL_DIR_SCAN_ENTRIES + 1)
+            .collect::<std::io::Result<Vec<_>>>()
+        else {
+            continue;
+        };
+        if entries.len() > MAX_SKILL_DIR_SCAN_ENTRIES {
+            continue;
+        }
+        for entry in entries {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -420,15 +453,22 @@ pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
             if !matches!(regular_exists_no_follow(&skill_md), Ok(true)) {
                 continue;
             }
-            let Ok(bytes) = storage_read(&skill_md, MAX_SKILL_MD_BYTES) else {
+            let Ok(bytes) = crate::t3_provider::open_source(&skill_md)
+                .and_then(|file| crate::storage::read_bounded(file, MAX_SKILL_MD_BYTES))
+            else {
                 continue;
             };
             if let Some(folder) = sub_dir.file_name()
                 && let Some((name, item)) = installed_skill(&bytes, folder)
             {
-                skills.entry(name).or_insert(item);
+                skills
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(InstalledSkill {
+                        item,
+                        folder: sub_dir,
+                    });
             }
         }
     }
-    skills.into_values().take(MAX_INSTALLED_SKILLS).collect()
+    skills.into_values().collect()
 }

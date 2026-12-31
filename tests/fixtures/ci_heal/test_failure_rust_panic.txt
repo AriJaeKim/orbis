@@ -1,0 +1,8 @@
+2026-12-25T10:40:01.000Z running 12 tests
+2026-12-25T10:40:01.812Z test pr_watch::tests::diff_detects_terminal_checks_reviews_and_lifecycle ... FAILED
+2026-12-25T10:40:01.815Z ---- pr_watch::tests::diff_detects_terminal_checks_reviews_and_lifecycle stdout ----
+2026-12-25T10:40:01.816Z thread 'pr_watch::tests::diff_detects_terminal_checks_reviews_and_lifecycle' panicked at rust/crates/fw-daemon/src/pr_watch/tests.rs:219:5:
+2026-12-25T10:40:01.817Z assertion `left == right` failed
+2026-12-25T10:40:01.817Z   left: []
+2026-12-25T10:40:01.817Z  right: [ChecksPassed]
+2026-12-25T10:40:01.820Z test result: FAILED. 11 passed; 1 failed; 0 ignored

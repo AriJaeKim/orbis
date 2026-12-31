@@ -2,7 +2,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 require("../web/assets/schedule-run.js");
-const html = require("node:fs").readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function between(start, end) {
   const from = html.indexOf(start);
@@ -267,4 +267,27 @@ test("Run now follows the queued occurrence even when a later run succeeds", asy
   await ScheduleRun.track(receipt, read, (status, reason) => statuses.push([status, reason]));
   assert.deepEqual(statuses, [["queued", undefined], ["failed", "gemini · auth_error · exit 41 · Sign in again"]]);
   await assert.rejects(ScheduleRun.track(receipt, async () => ({}), () => {}), /unavailable/);
+});
+
+test("fwsStatus checks completed and paused before last run status and shares idle override with action menu", () => {
+  const completed = { id: "c1", name: "Once", status: "completed", last_run_status: "succeeded", last_outcome: "ok" };
+  const pausedOk = { id: "p1", name: "Paused", status: "paused", last_run_status: "succeeded", last_outcome: "ok" };
+  const pausedSkip = { id: "p2", name: "PausedSkip", status: "paused", last_run_status: "skipped" };
+  const res = renderSchedules({ items: [completed, pausedOk, pausedSkip] });
+  assert.ok(res.rows.includes("COMPLETED"), "completed supersedes succeeded");
+  assert.ok(res.rows.includes("PAUSED"), "paused supersedes succeeded/skipped");
+  assert.ok(!res.rows.includes("SUCCEEDED"), "succeeded must not override completed or paused");
+  assert.ok(!res.rows.includes("SKIPPED"), "skipped must not override paused");
+
+  const src = between("  function fwsEnabled(s) {", "  function fwsIsoFrom") +
+    between("  function fwsStatus(s) {", "  async function fwsRun(");
+  const fn = vm.runInNewContext(src + "\nfwsDisplayStatus", { ScheduleRun: globalThis.ScheduleRun });
+  assert.deepEqual([...fn(completed, false)], ["", "COMPLETED"]);
+  assert.deepEqual([...fn(pausedOk, false)], ["", "PAUSED"]);
+  assert.deepEqual([...fn({ id: "a1", status: "active", last_run_status: "running" }, true)], ["amber", "NOT RUNNING"]);
+  assert.match(
+    between("  function openScheduleActionMenu(", "  function renderFws("),
+    /fwsDisplayStatus\(item,\s*!canRun\)/,
+    "action menu shares idle override via fwsDisplayStatus"
+  );
 });

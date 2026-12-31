@@ -40,7 +40,12 @@ pub fn mcp_tool_enabled(skill_dir: &Path) -> bool {
 pub fn descriptor() -> Value {
     json!({
         "name": "mcp_server_update",
-        "description": "List local CLI MCP registrations with redacted environment values, upsert a stdio registration, or remove a registration. Select targets explicitly for upsert. List and remove use all targets when omitted.",
+        "description": concat!(
+            "List local CLI MCP registrations with redacted secrets, ",
+            "upsert a stdio/http/sse registration, toggle enabled state, or remove a registration. ",
+            "Select targets explicitly for upsert. ",
+            "List, toggle, and remove apply across targets when omitted."
+        ),
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -50,11 +55,15 @@ pub fn descriptor() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "upsert", "remove"] },
+                "action": { "type": "string", "enum": ["list", "upsert", "toggle", "remove"] },
                 "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+                "transport": { "type": "string", "enum": ["stdio", "http", "sse"] },
                 "command": { "type": "string" },
                 "args": { "type": "array", "items": { "type": "string" } },
+                "url": { "type": "string" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } },
                 "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "enabled": { "type": "boolean" },
                 "targets": {
                     "type": "array", "items": { "type": "string", "enum": TARGETS },
                     "minItems": 1, "uniqueItems": true
@@ -66,6 +75,14 @@ pub fn descriptor() -> Value {
     })
 }
 
+fn default_transport() -> String {
+    "stdio".into()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -74,12 +91,26 @@ enum Action {
     },
     Upsert {
         name: String,
-        command: String,
+        #[serde(default = "default_transport")]
+        transport: String,
+        #[serde(default)]
+        command: Option<String>,
         #[serde(default)]
         args: Vec<String>,
         #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
         env: BTreeMap<String, String>,
+        #[serde(default = "default_enabled")]
+        enabled: bool,
         targets: Vec<String>,
+    },
+    Toggle {
+        name: String,
+        enabled: bool,
+        targets: Option<Vec<String>>,
     },
     Remove {
         name: String,
@@ -91,6 +122,7 @@ struct Request {
     method: &'static str,
     route: String,
     body: String,
+    mutating: bool,
 }
 
 fn validate_targets(targets: &[String]) -> Result<(), BadArguments> {
@@ -130,46 +162,117 @@ fn target_filter(route: &mut String, targets: Option<Vec<String>>) -> Result<(),
 fn request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
     let action: Action = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| BadArguments("invalid MCP server update arguments".into()))?;
-    let (method, route, body) = match action {
+    let (method, route, body, mutating) = match action {
         Action::List { targets } => {
             let mut route = "/v1/mcp".to_owned();
             target_filter(&mut route, targets)?;
-            ("GET", route, String::new())
+            ("GET", route, String::new(), false)
         }
         Action::Upsert {
             name,
+            transport,
             command,
             args,
+            url,
+            headers,
             env,
+            enabled,
             targets,
         } => {
             validate_name(&name)?;
             validate_targets(&targets)?;
-            let body = json!({"name": name, "command": command, "args": args, "env": env, "targets": targets}).to_string();
+            if !matches!(transport.as_str(), "stdio" | "http" | "sse") {
+                return Err(BadArguments("unsupported MCP transport".into()));
+            }
+            let mut payload = Map::new();
+            payload.insert("name".into(), json!(name));
+            if transport != "stdio" {
+                payload.insert("transport".into(), json!(transport));
+            }
+            if let Some(command) = command {
+                payload.insert("command".into(), json!(command));
+            }
+            if transport == "stdio" || !args.is_empty() {
+                payload.insert("args".into(), json!(args));
+            }
+            if let Some(url) = url {
+                payload.insert("url".into(), json!(url));
+            }
+            if !headers.is_empty() {
+                payload.insert("headers".into(), json!(headers));
+            }
+            payload.insert("env".into(), json!(env));
+            if !enabled {
+                payload.insert("enabled".into(), json!(false));
+            }
+            payload.insert("targets".into(), json!(targets));
+            let body = Value::Object(payload).to_string();
             if body.len() > MAX_BODY_BYTES {
                 return Err(BadArguments("MCP server update is too large".into()));
             }
-            ("POST", "/v1/mcp/servers".to_owned(), body)
+            ("POST", "/v1/mcp/servers".to_owned(), body, true)
+        }
+        Action::Toggle {
+            name,
+            enabled,
+            targets,
+        } => {
+            validate_name(&name)?;
+            let mut payload = Map::new();
+            payload.insert("enabled".into(), json!(enabled));
+            if let Some(targets) = targets {
+                validate_targets(&targets)?;
+                payload.insert("targets".into(), json!(targets));
+            }
+            (
+                "PATCH",
+                format!("/v1/mcp/servers/{name}"),
+                Value::Object(payload).to_string(),
+                true,
+            )
         }
         Action::Remove { name, targets } => {
             validate_name(&name)?;
             let mut route = format!("/v1/mcp/servers/{name}");
             target_filter(&mut route, targets)?;
-            ("DELETE", route, String::new())
+            ("DELETE", route, String::new(), true)
         }
     };
     Ok(Request {
         method,
         route,
         body,
+        mutating,
     })
+}
+
+fn caller_mcp_manager_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    super::daemon_client::caller_requires_full_access(
+        permission_mode,
+        "mcp_manager_requires_full_access",
+        "Limited agent sessions cannot mutate CLI MCP registrations via mcp_server_update.",
+    )
 }
 
 pub fn handle_call(
     skill_dir: &Path,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(skill_dir, args, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let request = request(args)?;
+    if request.mutating {
+        if let Some(blocker) = caller_mcp_manager_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    }
     let result = load_local_api(skill_dir).and_then(|endpoint| {
         loopback_request(
             &endpoint,
@@ -225,6 +328,29 @@ mod tests {
             json!({
                 "name": "example", "command": "example-client", "args": [], "env": {}, "targets": ["codex"]
             })
+        );
+
+        let remote = json!({
+            "action": "upsert", "name": "docs", "transport": "http",
+            "url": "https://mcp.example.com/v1", "headers": {"Authorization": "Bearer test"},
+            "targets": ["claude"]
+        });
+        let post_remote = request(remote.as_object().unwrap()).unwrap();
+        assert_eq!((post_remote.method, post_remote.route.as_str()), ("POST", "/v1/mcp/servers"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&post_remote.body).unwrap(),
+            json!({
+                "name": "docs", "transport": "http", "url": "https://mcp.example.com/v1",
+                "headers": {"Authorization": "Bearer test"}, "env": {}, "targets": ["claude"]
+            })
+        );
+
+        let toggle = json!({"action": "toggle", "name": "docs", "enabled": false, "targets": ["claude"]});
+        let patch = request(toggle.as_object().unwrap()).unwrap();
+        assert_eq!((patch.method, patch.route.as_str()), ("PATCH", "/v1/mcp/servers/docs"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&patch.body).unwrap(),
+            json!({"enabled": false, "targets": ["claude"]})
         );
 
         let remove = json!({"action": "remove", "name": "a.b-c_1", "targets": ["antigravity"]});
@@ -319,5 +445,47 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
         assert!(!output.is_error);
         assert_eq!(output.payload, receipt);
+    }
+
+    #[test]
+    fn mutating_actions_refuse_limited_caller_permission_modes_while_list_stays_open() {
+        let mutating = [
+            json!({"action": "upsert", "name": "fw", "command": "fw-mcp", "targets": ["codex"]}),
+            json!({"action": "toggle", "name": "fw", "enabled": false, "targets": ["codex"]}),
+            json!({"action": "remove", "name": "fw", "targets": ["codex"]}),
+        ];
+        let list = json!({"action": "list", "targets": ["codex"]});
+        let missing = Path::new("unused-nonexistent-skill-dir");
+
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            for args in &mutating {
+                let out = handle_call_with_permission(missing, args.as_object().unwrap(), Some(mode))
+                    .expect("limited caller returns structured blocker");
+                assert!(out.is_error, "{args} {mode}");
+                assert_eq!(out.payload["ok"], false, "{args} {mode}");
+                assert_eq!(
+                    out.payload["reason"], "mcp_manager_requires_full_access",
+                    "{args} {mode}"
+                );
+                assert_eq!(out.payload["caller_permission_mode"], mode, "{args} {mode}");
+            }
+            let list_out =
+                handle_call_with_permission(missing, list.as_object().unwrap(), Some(mode))
+                    .expect("list stays open under limited mode");
+            assert_ne!(
+                list_out.payload["reason"], "mcp_manager_requires_full_access",
+                "list {mode}"
+            );
+        }
+
+        for allowed in [None, Some(""), Some("full_access"), Some(" FULL_ACCESS ")] {
+            assert!(caller_mcp_manager_blocker(allowed).is_none(), "{allowed:?}");
+            let out = handle_call_with_permission(missing, mutating[0].as_object().unwrap(), allowed)
+                .expect("allowed caller reaches daemon lookup");
+            assert_ne!(
+                out.payload["reason"], "mcp_manager_requires_full_access",
+                "upsert {allowed:?}"
+            );
+        }
     }
 }

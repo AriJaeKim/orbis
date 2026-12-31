@@ -105,6 +105,14 @@ describe("AgentBrainPanel", () => {
     expect(unchanged.rules).toHaveLength(added.rules.length);
   });
 
+  it("preserves the skill trust tier across local draft saves", () => {
+    const storage = createMemoryStorage();
+    const state = loadAgentBrainState(storage);
+    state.skills[0].trustTier = "untrusted_external";
+    expect(saveAgentBrainState(state, storage)).toBe(true);
+    expect(loadAgentBrainState(storage).skills).toEqual(state.skills);
+  });
+
   it("updates personality & reply style and persists to localStorage under fw_desktop_agent_brain_v1", () => {
     const storage = createMemoryStorage();
     const initial = loadAgentBrainState(storage);

@@ -28,8 +28,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
@@ -42,6 +40,10 @@ use crate::providers::{self, AuthMode};
 use crate::ready;
 use crate::redact;
 use crate::status::{self, MAX_SOURCE_BYTES};
+#[path = "doctor_context_precedence.rs"]
+mod context_precedence;
+#[path = "doctor_onboarding.rs"]
+mod onboarding;
 
 pub const DOCTOR_SCHEMA: &str = "fleet-watch.doctor/1";
 pub const PLAN_SCHEMA: &str = "fleet-watch.setup-plan/1";
@@ -236,6 +238,37 @@ pub struct DoctorOutcome {
     pub exit_code: i32,
     pub json_output: Value,
     pub text_output: String,
+}
+
+impl DoctorOutcome {
+    pub(crate) fn with_mode(mut self, mode: fw_hooks::doctor::ReportMode) -> Self {
+        use fw_hooks::doctor::ReportMode;
+        if mode == ReportMode::Full {
+            return self;
+        }
+        let doc = &mut self.json_output;
+        let counts = &doc["summary"];
+        self.text_output = format!(
+            "doctor: {} ({} pass, {} warn, {} fail, {} unknown)",
+            doc["outcome"].as_str().unwrap_or_default(),
+            counts["pass"], counts["warn"], counts["fail"], counts["unknown"]
+        );
+        if mode == ReportMode::Summary {
+            doc.as_object_mut().unwrap().retain(|key, _| matches!(key.as_str(),
+                "schema" | "schema_version" | "ok" | "outcome" | "checked_at" | "summary"));
+        } else {
+            for check in doc["checks"].as_array_mut().unwrap() {
+                check.as_object_mut().unwrap().retain(|key, _| matches!(key.as_str(),
+                    "component" | "state" | "reason" | "blocking"));
+                if check["state"] != "ok" {
+                    self.text_output.push_str(&format!("\n{}: {}",
+                        check["component"].as_str().unwrap_or_default(),
+                        check["reason"].as_str().unwrap_or_default()));
+                }
+            }
+        }
+        self
+    }
 }
 
 /// Facts gathered by the read-only checks, reused by the planner and capability verdicts.
@@ -860,13 +893,19 @@ fn probe_local_api_health(http_port: u16) -> Result<HealthProbeInfo, HealthProbe
     stream
         .set_write_timeout(Some(io_timeout))
         .map_err(|_| HealthProbeError::Io)?;
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
     let request = format!(
-        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n{trace_headers}\r\n"
     );
     stream
         .write_all(request.as_bytes())
         .map_err(|_| HealthProbeError::Io)?;
-    parse_health_response(&mut stream, Instant::now() + io_timeout)
+    let response = parse_health_response(&mut stream, Instant::now() + io_timeout);
+    trace.set_success(response.is_ok());
+    response
 }
 
 fn check_local_api(root: Option<&Path>, probe_live: bool) -> Check {
@@ -1196,6 +1235,8 @@ fn gather(inputs: &DoctorInputs, probe_writable: bool) -> (Vec<Check>, Facts, Op
     checks.push(check_providers(config.as_ref(), &mut facts));
     checks.push(check_daemon(root.as_deref(), inputs, &mut facts));
     checks.push(check_local_api(root.as_deref(), probe_writable));
+    checks.push(context_precedence::check_context_precedence(root.as_deref(), inputs));
+    checks.push(onboarding::check_onboarding(root.as_deref()));
     checks.extend(check_binaries(root.as_deref(), inputs, &mut facts));
     if probe_writable {
         checks.push(check_state_dir(root.as_deref()));
@@ -1280,7 +1321,7 @@ pub fn run_doctor(inputs: &DoctorInputs) -> DoctorOutcome {
         "schema_version": DOCTOR_SCHEMA_VERSION,
         "ok": ok,
         "outcome": outcome,
-        "mode": mode_str(t3),
+        "mode": mode_str(t3), "architecture": fw_core::windows_host::architecture(),
         "checked_at": observed_at,
         "summary": summary_of(&checks),
         "capabilities": {
@@ -1481,7 +1522,11 @@ fn loopback_http_probe(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(SOAK_HTTP_READ_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(SOAK_HTTP_READ_TIMEOUT_SECS)));
 
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{trace_headers}");
     if let Some(tok) = bearer_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
@@ -1512,6 +1557,7 @@ fn loopback_http_probe(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or("daemon_http_invalid_status")?;
     let parsed: Value = serde_json::from_str(body_str).map_err(|_| "daemon_http_invalid_json")?;
+    trace.set_success(status < 400);
     Ok((status, parsed, elapsed))
 }
 
@@ -1521,17 +1567,18 @@ fn has_valid_schema_version(body: &Value) -> bool {
         .is_some_and(|v| v == u64::from(DOCTOR_SCHEMA_VERSION))
 }
 
+/// Nearest-rank percentile, the same definition the daemon's telemetry uses.
 fn soak_percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -> u64 {
     if sorted_ms.is_empty() {
         return 0;
     }
-    let idx = ((sorted_ms.len() - 1) * numerator) / denominator;
-    sorted_ms[idx]
+    let rank = (sorted_ms.len() * numerator).div_ceil(denominator).max(1);
+    sorted_ms[rank - 1]
 }
 
 #[cfg(target_os = "windows")]
 fn read_process_rss_bytes(pid: u32) -> Option<u64> {
-    let output = Command::new("tasklist")
+    let output = fw_core::child_env::command(fw_core::windows_host::system_tool("tasklist.exe").ok()?, fw_core::child_env::Child::Tool)
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
         .ok()?;
@@ -1560,7 +1607,7 @@ fn read_process_rss_bytes(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_process_rss_bytes(pid: u32) -> Option<u64> {
-    let output = Command::new("ps")
+    let output = fw_core::child_env::command("ps", fw_core::child_env::Child::Tool)
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -1789,6 +1836,35 @@ fn build_soak_outcome(checks: Vec<Check>, metrics: Value, observed_at: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_flags_preserve_verdict_and_reduce_text_and_json() {
+        let root = std::env::temp_dir().join(format!("absent-doctor-{}", std::process::id()));
+        let run = |flags: &[&str]| {
+            let mut args = vec!["doctor".into(), "--skill-dir".into(), root.display().to_string(),
+                "--now".into(), "2026-01-01T00:00:00Z".into()];
+            args.extend(flags.iter().map(|s| s.to_string()));
+            crate::run_args(&args)
+        };
+        let full = run(&["--json"]);
+        let text = run(&[]);
+        let expected: Value = serde_json::from_str(&full.stdout).unwrap();
+        assert!(expected["checks"][0].get("details").is_some());
+        assert!(text.stdout.starts_with("doctor: "));
+        for flag in ["--compact", "--summary"] {
+            let short = run(&[flag, "--json"]);
+            let plain = run(&[flag]);
+            assert_eq!(short.exit_code, full.exit_code);
+            assert_eq!(plain.exit_code, text.exit_code);
+            assert!(short.stdout.len() < full.stdout.len());
+            assert!(plain.stdout.len() < text.stdout.len());
+            let doc: Value = serde_json::from_str(&short.stdout).unwrap();
+            assert_eq!(doc["summary"], expected["summary"]);
+            assert_eq!(doc["outcome"], expected["outcome"]);
+            assert_eq!(doc.get("checks").is_some(), flag == "--compact");
+        }
+        assert_eq!(run(&["--summary", "--compact"]).exit_code, crate::EXIT_INVALID_ARGS);
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
@@ -2028,6 +2104,18 @@ mod tests {
         ] {
             assert_eq!(parse_local_api_record(&obj(bad.clone())), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn soak_percentiles_use_the_nearest_rank_like_daemon_telemetry() {
+        let ten = [10, 20, 30, 40, 50, 60, 70, 80, 90, 1_000];
+        assert_eq!(soak_percentile_ms(&ten, 95, 100), 1_000);
+        assert_eq!(soak_percentile_ms(&ten, 50, 100), 50);
+        let twenty: Vec<u64> = (1..=20).collect();
+        assert_eq!(soak_percentile_ms(&twenty, 95, 100), 19);
+        assert_eq!(soak_percentile_ms(&[7], 95, 100), 7);
+        assert_eq!(soak_percentile_ms(&[7], 0, 100), 7);
+        assert_eq!(soak_percentile_ms(&[], 95, 100), 0);
     }
 
     #[test]

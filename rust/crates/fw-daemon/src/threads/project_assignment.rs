@@ -1,5 +1,68 @@
-use crate::threads::ThreadStore;
+use crate::threads::{StoreError, ThreadRecord, ThreadStore, validate_project_id};
 use serde_json::Value;
+use std::collections::HashMap;
+
+pub(crate) fn lead_id(row: &Value) -> Option<&str> {
+    row["orchestrator_thread_id"]
+        .as_str()
+        .or_else(|| row["mainThreadId"].as_str())
+}
+
+// Only the committed project row owns a temporary appointment. Resolve it
+// after log recovery so metadata repairs cannot make the association permanent.
+// A list shares one lookup table across all its rows.
+#[derive(Default)]
+pub(super) struct NativeLeads(Option<HashMap<String, Value>>);
+
+impl NativeLeads {
+    pub(super) fn project(
+        &mut self,
+        store: &ThreadStore,
+        thread: &ThreadRecord,
+    ) -> Result<Option<&str>, StoreError> {
+        if thread.project_id.is_some()
+            || thread.role.is_some()
+            || super::is_main_console_id(&thread.id)
+        {
+            return Ok(None);
+        }
+        if self.0.is_none() {
+            let mut leads = HashMap::new();
+            let rows = store
+                .project_rows()
+                .map_err(|code| StoreError::Corrupt(code.into()))?;
+            for row in rows {
+                if let Some(id) = lead_id(&row) {
+                    // Do not pick an owner by file order when the registry conflicts.
+                    leads
+                        .entry(id.to_owned())
+                        .and_modify(|entry| *entry = Value::Null)
+                        .or_insert(row);
+                }
+            }
+            self.0 = Some(leads);
+        }
+        match self.0.as_ref().and_then(|leads| leads.get(&thread.id)) {
+            None => Ok(None),
+            Some(row) => row["id"]
+                .as_str()
+                .filter(|id| validate_project_id(id).is_ok())
+                .map(Some)
+                .ok_or_else(|| StoreError::Corrupt("ambiguous or invalid project lead".into())),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        store: &ThreadStore,
+        thread: &mut ThreadRecord,
+    ) -> Result<(), StoreError> {
+        if let Some(id) = self.project(store, thread)? {
+            thread.project_id = Some(id.to_owned());
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn canonical(raw: &str) -> Result<String, &'static str> {
     let id = raw.trim().to_ascii_lowercase();
@@ -37,10 +100,11 @@ pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
             }
         }
     }
+    if let Some(raw) = row["target"].get("provider") {
+        canonical(raw.as_str().ok_or("invalid_project_provider")?)?;
+    }
     if ids.is_empty()
-        && let Some(raw) = row["target"]
-            .get("provider")
-            .or_else(|| row.get("default_provider"))
+        && let Some(raw) = row.get("default_provider")
     {
         ids.push(canonical(raw.as_str().ok_or("invalid_project_provider")?)?);
     }
@@ -53,7 +117,37 @@ pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
     Ok(ids)
 }
 
+/// Interactive lead turns honor an omitted `providers` list by using `target.provider`
+/// (when concrete) as the lead chat's selector; non-lead, delegate, and scheduled worker
+/// turns use [`assignment`] so `target.provider` does not lock them out of Auto failover.
+pub(crate) fn lead_assignment(row: &Value) -> Result<Vec<String>, &'static str> {
+    let mut ids = assignment(row)?;
+    if ids.is_empty()
+        && let Some(raw) = row["target"].get("provider")
+    {
+        let id = canonical(raw.as_str().ok_or("invalid_project_provider")?)?;
+        if id != "auto" {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 impl ThreadStore {
+    /// Return the policy from the same snapshot that supplied an appointment.
+    /// Threads with permanent membership continue to use project_row.
+    pub(crate) fn get_thread_with_lead(
+        &self,
+        id: &str,
+    ) -> Result<(ThreadRecord, Option<Value>), StoreError> {
+        let path = self.thread_path(id)?;
+        let _guard = self.thread_lock()?;
+        let (mut thread, _) = self.load_thread_state(id, &path)?;
+        let mut leads = NativeLeads::default();
+        leads.apply(self, &mut thread)?;
+        Ok((thread, leads.0.and_then(|mut rows| rows.remove(id))))
+    }
+
     pub(crate) fn project_assignment(
         &self,
         project: Option<&str>,
@@ -66,6 +160,10 @@ impl ThreadStore {
         project: Option<&str>,
     ) -> Result<Option<Value>, &'static str> {
         let Some(id) = project else { return Ok(None) };
+        Ok(self.project_rows()?.into_iter().find(|r| r["id"] == id))
+    }
+
+    fn project_rows(&self) -> Result<Vec<Value>, &'static str> {
         let path = self
             .threads_dir
             .parent()
@@ -73,13 +171,11 @@ impl ThreadStore {
             .ok_or("unsafe_project_store")?
             .join("projects.json");
         if !crate::storage::regular_exists_no_follow(&path).map_err(|_| "unsafe_project_store")? {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let bytes =
             crate::storage::read(&path, 16 * 1024 * 1024).map_err(|_| "invalid_project_store")?;
-        let rows: Vec<Value> =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid_project_store")?;
-        Ok(rows.into_iter().find(|r| r["id"] == id))
+        serde_json::from_slice(&bytes).map_err(|_| "invalid_project_store")
     }
 }
 
@@ -117,7 +213,7 @@ mod tests {
         let store = ThreadStore::open(&dir).unwrap();
         std::fs::write(
             dir.join("projects.json"),
-            br#"[{"id":"p","target":{"provider":"Claude"}}]"#,
+            br#"[{"id":"p","providers":["Claude"]}]"#,
         )
         .unwrap();
         let ids = store.project_assignment(Some("p")).unwrap().unwrap();
@@ -126,6 +222,30 @@ mod tests {
             select(&ids, None, |p| p == "codex"),
             Err("project_provider_unavailable")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn target_provider_without_providers_does_not_lock_worker_assignment() {
+        let dir = crate::storage::tests::temp_root("project-target-open");
+        let store = ThreadStore::open(&dir).unwrap();
+        let row = json!({"id":"p","target":{"provider":"Claude","model":"claude-sonnet-5-5"}});
+        std::fs::write(dir.join("projects.json"), json!([row]).to_string()).unwrap();
+        let ids = store.project_assignment(Some("p")).unwrap().unwrap();
+        assert!(ids.is_empty(), "target.provider alone must not lock workers: {ids:?}");
+        assert!(permits(&ids, "codex"));
+        assert!(permits(&ids, "gemini"));
+        assert_eq!(select(&ids, None, |p| p == "codex").as_deref(), Ok("auto"));
+        assert_eq!(lead_assignment(&row).as_deref(), Ok(&["claude".to_owned()][..]));
+        assert_eq!(
+            lead_assignment(&json!({"target":{"provider":"Auto"}})).as_deref(),
+            Ok(&[][..])
+        );
+        for bad in [
+            json!({"target":{"provider":"../bad"}}),
+            json!({"target":{"provider":42}}),
+        ] {
+            assert_eq!(assignment(&bad), Err("invalid_project_provider"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

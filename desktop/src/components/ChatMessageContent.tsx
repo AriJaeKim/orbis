@@ -1,5 +1,8 @@
 import { useState, type ReactNode } from "react";
-import { RichText } from "../RichText";
+import { MessageFiles, RichContent } from "./ArtifactCard";
+import type { TranscriptMedia } from "../threadTranscript";
+import { LinkedText } from "../RichText";
+import { TranscriptImages } from "./TranscriptImages";
 import { ReplyDisclosure, type ReplyToggle } from "./ReplyDisclosure";
 import { RagTraceCard } from "./rag-trace";
 import { CopyEntryButton } from "./orchestrator-page/CopyEntryButton";
@@ -37,9 +40,9 @@ export function ActivityCard({ title, status, label, summary, expanded, onToggle
   );
 }
 
-type Props = Omit<StreamEntry, "seq"> & { disclosure: ReplyToggle };
+type Props = Omit<StreamEntry, "seq"> & TranscriptMedia & { disclosure: ReplyToggle };
 
-export function ChatMessageContent({ kind, text, createdAt, partial, ragTrace, activity, disclosure }: Props) {
+export function ChatMessageContent({ kind, text, images, createdAt, partial, ragTrace, activity, disclosure }: Props) {
   const ts = formatEntryTimestamp(createdAt);
   const steps = activity?.length ? (
     <div className="lc-tool-list">
@@ -50,14 +53,19 @@ export function ChatMessageContent({ kind, text, createdAt, partial, ragTrace, a
       })}
     </div>
   ) : null;
-  if (kind === "user") return <>{text}</>;
-  if (kind !== "orchestrator") return <>{steps}{text && <RichText text={text} />}</>;
+  const previews = <>
+    <TranscriptImages key={disclosure.disclosureKey} text={text} images={images} />
+    <MessageFiles key={"files-" + disclosure.disclosureKey} text={text} />
+  </>;
+  if (kind === "user") return <><LinkedText text={text} />{previews}</>;
+  if (kind !== "orchestrator") return <>{steps}{text && <RichContent text={text} />}{previews}</>;
   return (
     <>
       <ReplyDisclosure {...disclosure} text={text}>
         {ragTrace && <RagTraceCard trace={ragTrace} />}
         {steps}
-        {text && <RichText text={text} />}
+        {text && <RichContent text={text} />}
+        {(!disclosure.hidden || disclosure.streaming) && previews}
       </ReplyDisclosure>
       <footer className="orch-msg-foot">
         {partial && <span className="orch-partial-badge" role="status">Partial (token limit reached)</span>}

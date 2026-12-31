@@ -64,7 +64,7 @@
     top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
     background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
   }
-  html body #toast.toast:has(+ #fwTailscaleReconnectPill:not([hidden])) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
+  html body #toast.toast:where(.fw-before-pill):not(#_._) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
   html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
   #orchPage.is-docked-main #orchStream > .orch-schedule-run { align-self: stretch; min-width: 0; }
   #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }

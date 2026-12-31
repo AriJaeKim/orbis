@@ -2,20 +2,36 @@
 
 use super::*;
 
+/// The dispatch span can finish before the reply. Record the HTTP status on
+/// a child span in the thread that actually writes it.
+pub(super) fn spawn_response_worker(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    use fw_core::trace_context::{Hop, Span, current};
+    let parent = current();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _trace = Span::start(Hop::Daemon, parent);
+        work();
+    })
+}
+
 /// Read only the request head (up to `\r\n\r\n` or one byte past `MAX_REQUEST_BYTES`)
 /// with an absolute deadline. Uses `peek` + exact `read_exact` so zero body bytes are
 /// consumed from the socket before [`preflight_head`] has verified route, Bearer
 /// authentication, HTTP method, and route-specific body cap.
 pub(super) fn read_request_head(stream: &mut crate::tls::HttpStream, until: Instant) -> io::Result<Vec<u8>> {
+    let result = read_head_until(stream, until);
+    stream.clear_read_deadline();
+    result
+}
+
+fn read_head_until(stream: &mut crate::tls::HttpStream, until: Instant) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0; READ_CHUNK];
     let mut window = Vec::with_capacity(READ_CHUNK + HEAD_END.len() - 1);
     loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_deadline(until, Duration::MAX)?;
         let room = MAX_REQUEST_BYTES + 1 - buf.len();
         let n = match stream.peek(&mut chunk[..room.min(READ_CHUNK)]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -41,7 +57,9 @@ pub(super) fn read_request_head(stream: &mut crate::tls::HttpStream, until: Inst
     }
 }
 
-/// Read the remaining `POST` body bytes up to `body_start + content_len` within `until`.
+/// Read the remaining `POST` body bytes up to `body_start + content_len` within `until`,
+/// giving up sooner when the client goes silent for [`BODY_IDLE_DEADLINE`]. A late body is
+/// answered with 408, so the client can tell it from a lost connection.
 pub(super) fn read_request_body(
     stream: &mut crate::tls::HttpStream,
     buf: &mut Vec<u8>,
@@ -49,17 +67,34 @@ pub(super) fn read_request_body(
     content_len: usize,
     until: Instant,
 ) -> io::Result<()> {
-    let total_len = body_start + content_len;
-    if total_len > buf.len() {
-        buf.reserve(total_len - buf.len());
+    let result = read_body_until(stream, buf, body_start, content_len, until);
+    // The rejection below still has to drain what the client sent.
+    stream.clear_read_deadline();
+    if result.as_ref().is_err_and(|e| {
+        matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    }) {
+        reject_from_head(stream, &error(408, "request_body_timeout"));
     }
-    let mut chunk = vec![0; BODY_READ_CHUNK];
+    result
+}
+
+fn read_body_until(
+    stream: &mut crate::tls::HttpStream,
+    buf: &mut Vec<u8>,
+    body_start: usize,
+    content_len: usize,
+    until: Instant,
+) -> io::Result<()> {
+    let total_len = body_start + content_len;
+    if total_len > buf.capacity() {
+        // Growing in place could leave a copy of the first body bytes in freed memory.
+        let mut grown = Vec::with_capacity(total_len);
+        grown.extend_from_slice(buf);
+        std::mem::replace(buf, grown).zeroize();
+    }
+    let mut chunk = Zeroizing::new(vec![0; BODY_READ_CHUNK]);
     while buf.len() < total_len {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_deadline(until, BODY_IDLE_DEADLINE)?;
         let need = total_len - buf.len();
         let n = match stream.read(&mut chunk[..need.min(BODY_READ_CHUNK)]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -73,79 +108,191 @@ pub(super) fn read_request_body(
     Ok(())
 }
 
+const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
+/// Forwarded claims being answered. Separate from the dispatch slots, so two
+/// computers that replicate to each other cannot hold up one another's claims.
+const MAX_CONCURRENT_BACKLOG_CLAIMS: usize = 2;
+
 impl LoopbackServer {
+    // Share the outbound worker budget with dispatch. DNS and TLS can block.
+    pub(super) fn serve_peer_change(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        raw: Vec<u8>,
+    ) {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let live = self.live_services.clone();
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let Ok(mut reply) = stream.try_clone() else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        if spawn_response_worker("fw-peer-change", move || {
+            let _guards = (conn_slot, slot);
+            let response = parse_head(&raw).map(|head| {
+                let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
+                    peers::remote_result(&balancer, id)
+                } else if crate::backlog::is_lease_path(head.path) {
+                    crate::backlog::forward(&head, &balancer)
+                } else if peers::local_transfer(&head) {
+                    peers::transfer(&head, &balancer, live.as_ref())
+                } else {
+                    let changed = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
+                    if let Some(live) = &live {
+                        crate::t3_handoff::reload(live, balancer.linked());
+                    }
+                    changed
+                };
+                if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
+                    live.invalidate_live_cache();
+                }
+                encode_api_json(&head, &mut response);
+                if head.method == "HEAD" { response.body.clear(); }
+                response
+            }).unwrap_or_else(|err| err);
+            write_response(&mut reply, response);
+        }).is_err() {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
+    /// Asks the other computer off the request loop, within the outbound worker budget.
+    pub(super) fn serve_onboarding_verify(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        ready: Box<onboarding_routes::Ready>,
+    ) {
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let (Some(store), Ok(mut reply)) = (self.toggles.clone(), stream.try_clone()) else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        if spawn_response_worker("fw-onboarding-verify", move || {
+            let _guards = (conn_slot, slot);
+            write_response(&mut reply, ready.ask(&store));
+        }).is_err() {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
+    /// Answers a forwarded claim off the request loop. The sender is already
+    /// verified, and the reply is sealed for it.
+    pub(super) fn serve_backlog_claim(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        raw: Vec<u8>,
+        token: Option<BearerToken>,
+        verified: Option<crate::peer_identity::VerifiedPeerRequest>,
+    ) {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let (toggles, live) = (self.toggles.clone(), self.live_services.clone());
+        let Some(slot) =
+            try_acquire_slot(&self.active_backlog_claims, MAX_CONCURRENT_BACKLOG_CLAIMS)
+        else {
+            write_response(stream, error(429, "backlog_claim_busy"));
+            return;
+        };
+        let Ok(mut reply) = stream.try_clone() else {
+            write_response(stream, error(503, "backlog_unavailable"));
+            return;
+        };
+        if spawn_response_worker("fw-backlog-claim", move || {
+            let _guards = (conn_slot, slot);
+            let response = parse_head(&raw).map(|head| {
+                let mut response = peers::backlog_claim::receive(
+                    &head, token.as_ref(), &balancer, toggles.as_ref(), live.as_ref(), verified.as_ref(),
+                );
+                if (200..300).contains(&response.status) && let Some(live) = &live {
+                    live.invalidate_live_cache();
+                }
+                encode_api_json(&head, &mut response);
+                peer_verify::seal_reply(toggles.as_ref(), verified.as_ref(), &head, &mut response);
+                response
+            }).unwrap_or_else(|err| err);
+            write_response(&mut reply, response);
+        }).is_err() {
+            write_response(stream, error(503, "backlog_unavailable"));
+        }
+    }
+
     pub(super) fn serve_peer_dispatch(
         &self,
         stream: &mut crate::tls::HttpStream,
         conn_slot: ActiveSlotGuard,
-        endpoint: crate::workload_balancer::PeerEndpoint,
-        id: String,
-        input: CreateDelegateBody,
-        mut pending: PendingPeer,
+        job: peer_dispatch::Job,
+        sessions: Option<Arc<SessionService>>,
+        snap: &Snapshot,
+        caller: Option<String>,
     ) {
-        const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(429, "peer_dispatch_busy"));
             return;
         };
         let Some(balancer) = self.workload_balancer.clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "balance_unavailable"));
             return;
         };
         let Ok(mut reply_stream) = stream.try_clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
         let Some(store) = self.toggles.clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "tls_policy_unavailable"));
             return;
         };
-        let node = endpoint.name.clone();
+        let status = snap.status.clone();
+        let providers = snap.providers.clone();
+        let policy = self.auto_policy.clone();
+        let telemetry = self.resource_telemetry.clone();
+        let events = self.events.clone();
+        let history = self.web_host.prompt_trace_store.history().cloned();
         let live = self.live_services.clone();
-        let worker = std::thread::Builder::new()
-            .name("fw-peer-dispatch".into())
-            .spawn(move || {
-                let _conn_slot = conn_slot;
-                let _slot = slot;
-                let mut ticket = pending.lookup.take();
-                let lookup_only = ticket.is_some();
-                let response = if lookup_only {
-                    crate::tailnet_dispatch::lookup(&store, &endpoint, &id, &input.parent_thread_id)
-                } else {
-                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input.parent_thread_id, &input, || {
-                        let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
-                        claim.bind_peer(&node, endpoint.config.port)
-                            .map_err(|_| error(503, "execution_journal_unavailable"))?;
-                        balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
-                        ticket = pending.start();
-                        balancer.record_dispatch(&node);
-                        Ok(())
-                    })
+        let worker = spawn_response_worker("fw-peer-dispatch", move || {
+            let _conn_slot = conn_slot;
+            let _slot = slot;
+            let response = job.dispatch(&balancer, &store, false, &mut || Ok(()), |input, route| {
+                let svc = sessions.as_deref().ok_or_else(|| error(503, "sessions_unavailable"))?;
+                let balance = BalanceContext {
+                    balancer: Some(&balancer), live: live.as_ref(), authenticated: true,
+                    telemetry: telemetry.as_deref(), caller_run_id: caller.as_deref(), ..Default::default()
                 };
-                drop(pending);
-                if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
-                    let result = if response.status == 502 {
-                        ticket.unknown()
-                    } else {
-                        ticket.resolve_peer(response.status)
-                    };
-                    if let Err(err) = result {
-                        eprintln!("peer receipt persistence failed: {err}");
-                    }
-                }
-                if (200..300).contains(&response.status)
-                    && let Some(live) = live
-                {
-                    live.invalidate_live_cache();
-                }
-                write_response(&mut reply_stream, response);
+                let result = peer_dispatch::local(input, svc, &Snapshot { status: &status, providers: &providers },
+                    &store, policy.as_ref(), balance, route)?;
+                crate::delegate_events::publish_created(&events, history.as_ref(), &result);
+                Ok(result)
             });
+            if (200..300).contains(&response.status)
+                && let Some(live) = live
+            {
+                live.invalidate_live_cache();
+            }
+            write_response(&mut reply_stream, response);
+        });
         if worker.is_err() {
             write_response(stream, error(503, "peer_dispatch_unavailable"));
         }
@@ -179,14 +326,12 @@ impl LoopbackServer {
                 return;
             }
         };
-        let _ = std::thread::Builder::new()
-            .name("fw-harness-prompt".into())
-            .spawn(move || {
-                let _conn_slot = conn_slot;
-                let _slot = slot;
-                let response = service.execute(prepared);
-                write_response(&mut stream, response);
-            });
+        let _ = spawn_response_worker("fw-harness-prompt", move || {
+            let _conn_slot = conn_slot;
+            let _slot = slot;
+            let response = service.execute(prepared);
+            write_response(&mut stream, response);
+        });
     }
 }
 
@@ -194,6 +339,7 @@ impl LoopbackServer {
 /// only already available bytes (bounded by the global body cap) to avoid a reset that
 /// could hide the response from clients that sent a body with the headers.
 pub(super) fn reject_from_head(stream: &mut crate::tls::HttpStream, response: &Response) {
+    fw_core::trace_context::response_status(response.status);
     if stream.set_write_timeout(Some(IO_DEADLINE)).is_err()
         || stream.write_all(&api_sunset::wire_bytes(response, &stream.response_headers)).is_err()
     {
@@ -226,13 +372,149 @@ pub(super) fn dispatch_prune(
     }
 }
 
-pub(super) fn write_response(stream: &mut crate::tls::HttpStream, response: Response) {
-    if stream
-        .set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))
-        .is_ok()
-    {
-        let _ = stream.write_all(&api_sunset::wire_bytes(&response, &stream.response_headers));
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEDIA_BLOCKS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Send the selected bytes in bounded blocks. A short read closes the response
+/// without sending a second status line after headers are committed.
+pub(super) fn write_media(
+    stream: &mut crate::tls::HttpStream,
+    response: Response,
+    mut body: io::Take<std::fs::File>,
+) {
+    fw_core::trace_context::response_status(response.status);
+    let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
+    let mut send = || -> io::Result<()> {
+        stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))?;
+        stream.write_all(&headers)?;
+        let mut block = [0; 64 * 1024];
+        while body.limit() != 0 {
+            let n = body.limit().min(block.len() as u64) as usize;
+            // read_exact retries Interrupted and reports premature EOF.
+            body.read_exact(&mut block[..n])?;
+            #[cfg(test)]
+            MEDIA_BLOCKS.with_borrow_mut(|sizes| sizes.push(n));
+            if cfg!(windows) {
+                write_interruptible(stream, &[], &block[..n])?;
+            } else {
+                stream.write_all(&block[..n])?;
+            }
+        }
+        stream.flush()
+    };
+    let _ = send();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: Response) {
+    let body = Zeroizing::new(std::mem::take(&mut response.body));
+    write_parts(stream, response, &body);
+}
+
+/// Keep the body out of the header buffer, including when CORS adds headers.
+pub(super) fn write_parts(stream: &mut crate::tls::HttpStream, response: Response, body: &[u8]) {
+    fw_core::trace_context::response_status(response.status);
+    debug_assert!(response.body.is_empty());
+    let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
+    if cfg!(windows) && body.len() >= 64 * 1024 {
+        // Winsock can leave an in-flight blocking send waiting for the entire
+        // write timeout after the acceptor shuts down its duplicate handle.
+        // Retry only unconsumed bytes so the next send observes shutdown.
+        let _ = write_interruptible(stream, &headers, body);
+    } else if stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE)).is_ok() {
+        if stream.write_all(&headers).is_ok() {
+            let _ = stream.write_all(body);
+        }
         let _ = stream.flush();
     }
     let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn write_interruptible(
+    stream: &mut crate::tls::HttpStream,
+    headers: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let mut until = Instant::now() + RESPONSE_WRITE_DEADLINE;
+    for mut bytes in [headers, body] {
+        while !bytes.is_empty() {
+            match stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    until = Instant::now() + RESPONSE_WRITE_DEADLINE;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    // rustls may have accepted the last plaintext before the socket drained.
+    loop {
+        match stream.flush() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Start an SSE writer on its own thread, answering `503` when none can start.
+pub(super) fn dispatch_sse(
+    mut stream: crate::tls::HttpStream,
+    spawn: impl FnOnce(crate::tls::HttpStream) -> io::Result<std::thread::JoinHandle<()>>,
+) {
+    // Keep the original stream until the worker owns the reply.
+    if stream.try_clone().and_then(spawn).is_err() {
+        let mut response = error(503, "sse_unavailable");
+        response.headers.push(("Retry-After", "1".into()));
+        reject_from_head(&mut stream, &response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trace_context_response_workers_record_their_own_status() {
+        use fw_core::trace_context::{Hop, Span, current, records};
+        use std::net::{TcpListener, TcpStream};
+
+        for (code, expected) in [(200, "ok"), (400, "error"), (503, "error")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut stream = listener.accept().unwrap().0.into();
+            let dispatch = Span::start(Hop::Daemon, None);
+            let parent = dispatch.context().traceparent();
+            let worker = super::spawn_response_worker("test-response", move || {
+                super::write_response(&mut stream, super::error(code, "fixture"));
+            }).unwrap();
+            assert_eq!(current().as_ref(), Some(dispatch.context()));
+            drop(dispatch);
+            worker.join().unwrap();
+            let child = records().into_iter().find(|r| {
+                r.hop == Hop::Daemon && format!("{:032x}", r.trace_id) == parent[3..35]
+                    && r.parent_span_id.is_some()
+            }).unwrap();
+            assert_eq!(format!("{:016x}", child.parent_span_id.unwrap()), parent[36..52]);
+            assert_eq!(child.status, expected);
+        }
+    }
+
+    #[test]
+    fn failed_sse_spawn_answers_503_with_retry_after() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        super::dispatch_sse(server.into(), |_| Err(std::io::ErrorKind::WouldBlock.into()));
+        let mut reply = String::new();
+        std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503") && reply.contains("Retry-After: 1\r\n"), "{reply}");
+    }
 }

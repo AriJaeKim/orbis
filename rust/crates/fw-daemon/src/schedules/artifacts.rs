@@ -8,6 +8,38 @@ const KEEP_COUNT: usize = 8;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 86400);
 const GAP: &str = "\n... [middle omitted: artifact size limit]\n";
 
+pub(super) fn sanitize_full(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len().min(LIMIT));
+    for ch in raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+    {
+        if text.len() + ch.len_utf8() > LIMIT {
+            while text.len() > LIMIT - MARKER.len() {
+                text.pop();
+            }
+            text.push_str(MARKER);
+            break;
+        }
+        text.push(ch);
+    }
+    text
+}
+
+// Canonical occurrence tokens contain colons, illegal in Windows file names.
+// The monotonic run number is unique within a schedule.
+pub(in crate::schedules) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid schedule output id");
+    crate::threads::validate_id(id).map_err(|_| invalid())?;
+    let (_, number) = parse_occurrence_id(occ)
+        .filter(|(owner, _)| *owner == id)
+        .ok_or_else(invalid)?;
+    Ok(store
+        .with_file_name("schedule-outputs")
+        .join(id)
+        .join(format!("{number}.txt")))
+}
+
 // `str::floor_char_boundary`/`ceil_char_boundary` need Rust 1.91; MSRV is 1.89.
 fn floor_boundary(s: &str, index: usize) -> usize {
     let mut index = index.min(s.len());
@@ -27,6 +59,7 @@ fn ceil_boundary(s: &str, index: usize) -> usize {
 
 #[derive(Clone, Debug)]
 pub(in crate::schedules) struct Output {
+    pub(super) fence_epoch: u64,
     original_bytes: usize,
     inline: String,
     artifact: Option<String>,
@@ -48,6 +81,7 @@ impl Output {
             (clean.len() > LIMIT).then_some(clean)
         };
         Self {
+            fence_epoch: 0,
             original_bytes: raw.len(),
             inline,
             artifact,
@@ -89,10 +123,7 @@ fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Resu
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(number) = stem.parse::<u64>() else {
-            continue;
-        };
-        if number == 0 || number.to_string() != stem {
+        if !crate::schedules::occurrence::valid_artifact_stem(stem) {
             continue;
         }
         if path.extension().and_then(|s| s.to_str()) != Some("full")
@@ -183,6 +214,34 @@ pub(super) fn attach_metadata(file: &Path, row: &mut serde_json::Value) {
             full.file_name().unwrap().to_string_lossy()
         )
         .into();
+    }
+}
+
+/// Ensure `.started` exists without replacing an existing inode (renaming over
+/// it on Unix would unlink a live flock held in `commit_claims`/`manual_claims`).
+pub(super) fn ensure_started_marker(path: &Path, schedule_id: &str, occurrence_id: &str) {
+    let Ok(file) = output_path(path, schedule_id, occurrence_id) else {
+        return;
+    };
+    let marker = file.with_extension("started");
+    if crate::storage::ensure_dir_no_reparse(marker.parent().unwrap()).is_err()
+        || crate::storage::regular_exists_no_follow(&marker).unwrap_or(true)
+    {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok((f, _)) = crate::storage::regular(&marker, &mut opts) {
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        if let Some(parent) = marker.parent() {
+            let _ = crate::storage::sync_dir(parent);
+        }
     }
 }
 

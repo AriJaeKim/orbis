@@ -264,7 +264,7 @@ const FORBIDDEN_SECRET_SUFFIXES: readonly string[] = [
 const URL_USERINFO_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@/i;
 const URL_USERINFO_REPLACE_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+@/gi;
 const ENV_VAR_REF_PATTERN = /^\$?[A-Z][A-Z0-9_]{1,127}$/;
-const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
@@ -383,7 +383,7 @@ export function slugifyProviderId(name: string): string {
   const slug = name
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^[^a-z0-9]+/, "")
     .replace(/-+$/, "")
     .slice(0, MAX_PROVIDER_ID_LEN);
@@ -767,7 +767,7 @@ export function parseAndValidateCapabilityJson(raw: string): CapabilityJsonParse
     return {
       ok: false,
       code: "bounds_violation",
-      message: `provider.provider_id must be 1..=${MAX_PROVIDER_ID_LEN} lowercase alphanumeric/._- chars.`,
+      message: `provider.provider_id must be 1..=${MAX_PROVIDER_ID_LEN} lowercase alphanumeric/_- chars.`,
     };
   }
   if (!isValidPlainText(displayName, MAX_PROVIDER_NAME_LEN)) {

@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readCss } from "../__tests__/readCss";
+import { CollapsibleCard } from "../CollapsibleCard";
+import { DaemonRecoveryCard } from "./DaemonRecoveryCard";
 import {
   ActionableErrorBanner,
   HonestEmptyState,
@@ -12,6 +15,36 @@ afterEach(() => {
 });
 
 describe("StateViews", () => {
+  it("gives card icons and recovery actions 42px touch targets without enlarging mouse icons", async () => {
+    const style = document.createElement("style");
+    style.textContent = await readCss("styles.css");
+    document.head.append(style);
+    try {
+      render(<>
+        <CollapsibleCard id="fleet-threads" title="Network activity" minimized={false} onToggleMinimize={vi.fn()}>
+          Loading live threads...
+        </CollapsibleCard>
+        <DaemonRecoveryCard onStarted={vi.fn()} />
+        <ActionableErrorBanner message="Unavailable" onRetry={vi.fn()} />
+      </>);
+      const icon = screen.getByRole("button", { name: "Minimize Network activity" });
+      expect(getComputedStyle(icon).width).toBe("26px");
+      // jsdom doesn't evaluate pointer media queries. Apply matching rules to the real controls.
+      style.textContent = Array.from(style.sheet!.cssRules, rule =>
+        rule instanceof CSSMediaRule && rule.conditionText === "(pointer: coarse)"
+          ? Array.from(rule.cssRules, match => match.cssText).join("\n")
+          : rule.cssText,
+      ).join("\n");
+      for (const button of screen.getAllByRole("button")) {
+        const computed = getComputedStyle(button);
+        expect(parseFloat(computed.minWidth)).toBeGreaterThanOrEqual(42);
+        expect(parseFloat(computed.minHeight)).toBeGreaterThanOrEqual(42);
+      }
+    } finally {
+      style.remove();
+    }
+  });
+
   it("renders exact skeleton row count matching .fw-hairline-row geometry", () => {
     render(<SkeletonRowList rows={7} ariaLabel="Loading worktrees" />);
 

@@ -4,75 +4,21 @@ use serde_json::Value;
 use std::{path::Path, sync::Mutex, time::Duration};
 
 pub(super) const LIMIT: usize = 512 * 1024;
-pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) use crate::ports::projects::{STORE_LIMIT, valid, valid_store};
 static WRITE: Mutex<()> = Mutex::new(());
 
-pub(crate) fn valid_store(rows: &[Value]) -> bool {
-    let mut seen = std::collections::HashSet::with_capacity(rows.len());
-    rows.iter()
-        .all(|p| valid(p) && p["id"].as_str().is_some_and(|id| seen.insert(id)))
-}
-
-pub(crate) fn valid(p: &Value) -> bool {
-    let id = p["id"].as_str().unwrap_or_default();
-    crate::design_docs::validate_project_id(id).is_ok()
-        && crate::threads::validate_project_id(id).is_ok()
-        && p["name"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 320)
-        && p.get("priority")
-            .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100))
-        && [
-            "docs",
-            "timeline",
-            "queue",
-            "rules",
-            "prompts",
-            "threads",
-            "milestones",
-            "designDoc",
-        ]
-        .iter()
-        .all(|k| {
-            p.get(k)
-                .is_none_or(|a| a.as_array().is_some_and(|v| v.iter().all(Value::is_object)))
-        })
-        && [
-            "designText",
-            "workspace",
-            "goal",
-            "orchestrator",
-            "mode",
-            "status",
-            "repoTag",
-        ]
-        .iter()
-        .all(|k| p.get(k).is_none_or(Value::is_string))
-        && p.get("matchTerms")
-            .is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
-        && ["archived", "pinnedProject", "pinnedOverview"]
-            .iter()
-            .all(|k| p.get(k).is_none_or(Value::is_boolean))
-        && p.get("target").is_none_or(|t| {
-            t.is_null()
-                || ["provider", "model", "effort"].iter().all(|k| {
-                    t[*k].as_str().is_some_and(|s| {
-                        !s.trim().is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)
-                    })
-                })
-        })
-}
-
 pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
-    fw_core::storage::lock_sidecar(
+    let writer = fw_core::storage::lock_sidecar(
         &dir.join("projects.json.lock"),
         Duration::from_secs(2),
         Duration::from_millis(10),
     )
-    .map_err(|_| error(503, "project_lock"))
+    .map_err(|_| error(503, "project_lock"))?;
+    thread_ownership::recover_appointment(dir)?;
+    Ok(writer)
 }
 
-pub(super) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
+pub(crate) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
     match storage::regular_exists_no_follow(path) {
         Ok(false) => Ok(Vec::new()),
         Ok(true) => storage::read(path, STORE_LIMIT)
@@ -103,6 +49,7 @@ fn reconcile_delete(dir: &Path, rows: &[Value]) -> Result<Option<String>, Respon
     }
     let removed = !rows.iter().any(|row| row["id"] == id);
     if removed {
+        thread_ownership::forget_project(dir, &id)?;
         crate::project_memory::delete_project_memories(dir, &id)
             .map_err(|_| error(503, "project_memory_unavailable"))?;
     }
@@ -126,19 +73,33 @@ pub(super) fn commit_delete(
 }
 
 // Reuse the canonical project feed so upgrading never forks an existing transcript.
-fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result<Vec<Value>, Response> {
+fn backfill(
+    dir: &Path,
+    sessions: &SessionService,
+    now: DateTime<Utc>,
+) -> Result<Vec<Value>, Response> {
     let _writer = lock_writer(dir)?;
     let path = dir.join("projects.json");
     let mut rows = read_projects(&path)?;
     let store = sessions.thread_store();
     let store = store.lock().map_err(|_| error(500, "thread_lock"))?;
     for row in &mut rows {
-        let id = row["id"].as_str().unwrap();
-        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
-        if row["orchestrator_thread_id"] == tid && row["mainThreadId"] == tid {
+        if row.get("orchestrator_thread_id").is_some() {
             continue;
         }
-        store.ensure_project_thread_at(id, row["name"].as_str(), now)
+        // Older registries have only the UI alias. Preserve the appointment
+        // (including a deliberate clear) before considering a new feed.
+        if let Some(legacy) = row.get("mainThreadId")
+            && (legacy.is_null() || legacy.as_str().is_some_and(|id| !id.trim().is_empty()))
+        {
+            row["orchestrator_thread_id"] = legacy.clone();
+            continue;
+        }
+        let id = row["id"].as_str().unwrap();
+        let tid = crate::threads::canonical_project_thread_id(id)
+            .map_err(|e| map_service_error(e.into()))?;
+        store
+            .ensure_project_thread_at(id, row["name"].as_str(), now)
             .map_err(|e| map_service_error(e.into()))?;
         row["orchestrator_thread_id"] = json!(tid);
         row["mainThreadId"] = json!(tid);
@@ -152,6 +113,51 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     Ok(rows)
 }
 
+fn workspace_allowed(
+    roots: Option<&WorkspaceRoots>,
+    policy: &fw_core::file_policy::FilePolicy,
+    raw: &str,
+) -> bool {
+    let Some(roots) = roots else {
+        return false;
+    };
+    if raw.trim() != raw {
+        return false;
+    }
+    if roots.permits_project(raw, policy) {
+        return true;
+    }
+    if !crate::personal_rag::valid_path(raw) {
+        return false;
+    }
+    let candidate = Path::new(raw);
+    if !candidate.is_absolute()
+        || candidate.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        || raw.split(['/', '\\']).any(|seg| matches!(seg, "." | ".."))
+        || storage::verify_local_path(candidate, false).is_err()
+        || !crate::file_policy::visible_path(candidate, policy)
+        || storage::verify_dir_no_reparse(candidate).is_err()
+    {
+        return false;
+    }
+    let Ok(canonical_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    roots.names().into_iter().any(|name| {
+        roots.permits_project(&name, policy)
+            && roots
+                .resolve_root(&name)
+                .and_then(|(_, root_path)| std::fs::canonicalize(root_path).ok())
+                .is_some_and(|canonical_root| canonical_root == canonical_candidate)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -160,6 +166,7 @@ pub(super) fn respond(
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Response {
     let Some(docs) = docs else {
         return error(503, "projects_unavailable");
@@ -192,10 +199,12 @@ pub(super) fn respond(
         Ok(rows) => rows,
         Err(response) => return response,
     };
-    if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
+    if head.method == "GET"
+        && !matches!(res, Resource::ProjectRules(_))
         && let Some(svc) = sessions
-        && rows.iter().any(|row| row["orchestrator_thread_id"].is_null()
-            || row["orchestrator_thread_id"] != row["mainThreadId"])
+        && rows
+            .iter()
+            .any(|row| row.get("orchestrator_thread_id").is_none())
     {
         rows = match backfill(dir, svc, now) {
             Ok(updated) => updated,
@@ -220,14 +229,31 @@ pub(super) fn respond(
         None
     };
     if matches!(head.method, "GET" | "HEAD") {
+        let counts = if matches!(res, Resource::ProjectRules(_)) {
+            None
+        } else {
+            Some(super::project_counts::compute(dir, &rows, sessions))
+        };
         return match index {
-            Some(i) if matches!(res, Resource::ProjectRules(_)) => {
-                json_response(200, &json!({"active_rules":crate::project_rules::section(&rows[i])}))
+            Some(i) if matches!(res, Resource::ProjectRules(_)) => json_response(
+                200,
+                &json!({"active_rules":crate::project_rules::section(&rows[i])}),
+            ),
+            Some(i) => {
+                let id = rows[i]["id"].as_str().unwrap_or_default();
+                let project_counts = counts
+                    .as_ref()
+                    .and_then(|map| map.get(id))
+                    .cloned()
+                    .unwrap_or_default();
+                json_response(
+                    200,
+                    &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i]), "counts":project_counts}),
+                )
             }
-            Some(i) => json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i])})),
             None => json_response(
                 200,
-                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>()}),
+                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>(),"counts":counts.unwrap_or_default()}),
             ),
         };
     }
@@ -241,17 +267,22 @@ pub(super) fn respond(
         }
         return commit_delete(dir, &rows, id, || storage::atomic(&path, &bytes, None));
     }
+    let mut change = None;
     let result = {
         let Ok(Value::Object(mut fields)) = parse_json_body_with_limit(head.body, LIMIT) else {
             return error(400, "invalid_project");
         };
         if fields.contains_key("mainThreadId")
-            || fields.contains_key("orchestrator_thread_id")
+            || (index.is_none() && fields.contains_key("orchestrator_thread_id"))
             || fields.contains_key("revision")
             || fields.contains_key("ragProjectId")
         {
             return error(400, "reserved_project_field");
         }
+        let appointment = fields.get("orchestrator_thread_id").cloned();
+        let workspace_unchanged = index.is_some_and(|i| {
+            !fields.contains_key("workspace") || fields.get("workspace") == rows[i].get("workspace")
+        });
         let mut p = if let Some(i) = index {
             let mut old = rows[i].clone();
             if fields.contains_key("id") {
@@ -263,8 +294,16 @@ pub(super) fn respond(
             {
                 return error(409, "project_changed");
             }
+            if let Some(value) = fields.get("orchestrator_thread_id") {
+                old["mainThreadId"] = value.clone();
+            }
             let old_fields = old.as_object_mut().unwrap();
-            let keys = ["target", "providers", "assigned_providers", "default_provider"];
+            let keys = [
+                "target",
+                "providers",
+                "assigned_providers",
+                "default_provider",
+            ];
             if keys.iter().any(|key| fields.contains_key(*key)) {
                 for key in keys {
                     old_fields.remove(key);
@@ -337,14 +376,27 @@ pub(super) fn respond(
         if index.is_none() && rows.iter().any(|r| r["id"] == id) {
             return error(409, "duplicate_project");
         }
-        if let Some(root) = p["workspace"].as_str().filter(|s| !s.is_empty())
-            && !allowed(root)
+        if !workspace_unchanged
+            && let Some(root) = p["workspace"].as_str().filter(|s| !s.is_empty())
+            && !workspace_allowed(roots, &policy, root)
         {
             return error(403, "workspace_denied");
         }
         p["revision"] = json!(p["revision"].as_u64().unwrap_or_default().saturating_add(1));
         p["ragProjectId"] = json!(id);
         if let Some(i) = index {
+            if let Some(value) = appointment {
+                let Some(svc) = sessions else {
+                    return error(503, "threads_unavailable");
+                };
+                if p.to_string().len() > LIMIT {
+                    return error(413, "project_too_large");
+                }
+                change = match thread_ownership::appoint(dir, live, svc, &rows, i, &value) {
+                    Ok(plan) => plan,
+                    Err(response) => return response,
+                };
+            }
             rows[i] = p.clone();
         } else {
             let Some(svc) = sessions else {
@@ -404,8 +456,13 @@ pub(super) fn respond(
     if bytes.len() > STORE_LIMIT || result["project"].to_string().len() > LIMIT {
         return error(413, "project_too_large");
     }
-    if storage::atomic(&path, &bytes, None).is_err() {
-        return error(500, "project_write_failed");
+    if let Err(response) = thread_ownership::commit_project(dir, &bytes, change, || {
+        storage::atomic(&path, &bytes, None)
+    }) {
+        return response;
     }
     json_response(if head.method == "POST" { 201 } else { 200 }, &result)
 }
+
+#[cfg(test)]
+mod tests;

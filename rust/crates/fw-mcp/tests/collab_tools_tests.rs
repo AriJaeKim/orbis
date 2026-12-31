@@ -81,7 +81,7 @@ impl Fixture {
     }
 
     fn server(&self, collab: bool) -> McpServer {
-        let mut cfg = ServerConfig::new(self.tmp.path.clone());
+        let mut cfg = ServerConfig::eager(self.tmp.path.clone());
         cfg.fixed_now = Some(1_800_000_000.0);
         if collab {
             cfg.collab_file = Some(self.channel.clone());
@@ -993,7 +993,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
     let made = std::os::windows::fs::symlink_file(&fx.channel, &link);
     match made {
         Ok(()) => {
-            let mut cfg = ServerConfig::new(fx.tmp.path.clone());
+            let mut cfg = ServerConfig::eager(fx.tmp.path.clone());
             cfg.collab_file = Some(link);
             let mut server = McpServer::new(cfg);
             let result = call(&mut server, "collab_status", json!({}));
@@ -1013,6 +1013,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
 fn stdio_round_trip_with_collab_file_flag() {
     let fx = Fixture::new("stdio");
     let mut child = Command::new(env!("CARGO_BIN_EXE_fw-mcp"))
+        .arg("--eager-tools")
         .arg("--skill-dir")
         .arg(&fx.tmp.path)
         .arg("--collab-file")
@@ -1509,7 +1510,7 @@ fn post_enforces_size_caps_and_symlink_safety() {
     let made = std::os::windows::fs::symlink_file(&fx.channel, &link);
     match made {
         Ok(()) => {
-            let mut cfg = ServerConfig::new(fx.tmp.path.clone());
+            let mut cfg = ServerConfig::eager(fx.tmp.path.clone());
             cfg.collab_file = Some(link);
             let mut link_server = McpServer::new(cfg);
             let res = call(
@@ -1594,7 +1595,7 @@ fn roster_status_reports_defaults_and_evaluates_mai_reports() {
             }
         }
     }));
-    let mut cfg = ServerConfig::new(fx2.tmp.path.clone());
+    let mut cfg = ServerConfig::eager(fx2.tmp.path.clone());
     // 2026-12-01 10:05 +0000 = 1796119500 (5 min after report at 1796119200)
     cfg.fixed_now = Some(1_796_119_500.0);
     cfg.collab_file = Some(fx2.channel.clone());
@@ -1632,7 +1633,7 @@ fn roster_status_reports_defaults_and_evaluates_mai_reports() {
             }
         }
     }));
-    let mut cfg3 = ServerConfig::new(fx3.tmp.path.clone());
+    let mut cfg3 = ServerConfig::eager(fx3.tmp.path.clone());
     cfg3.fixed_now = Some(1_796_119_500.0);
     cfg3.collab_file = Some(fx3.channel.clone());
     let mut server3 = McpServer::new(cfg3);

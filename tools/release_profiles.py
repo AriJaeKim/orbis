@@ -184,6 +184,24 @@ class Stop(Exception):
     pass
 
 
+def golden_profile(spec, entries=None, zip_bytes=None):
+    # Keep the old reference sizes separate from measured per-release sizes.
+    fp = spec['footprint']
+    spec['components'].extend(UU.GOLDEN_BINS[1:])
+    fp['reference_before_golden'] = {key: fp.pop(key) for key in (
+        'uncompressed_mb', 'exact_core_mb', 'zip_mb', 'total_with_addons_mb',
+        'uncompressed', 'binary_sizes_mb')}
+    fp['uncompressed'] = 'See signed release for measured core binary sizes'
+    fp['binary_sizes_bytes'] = {b: None for b in spec['binaries']}
+    fp['zip_bytes'] = zip_bytes
+    if entries is not None:
+        for b in spec['binaries']:
+            name = b if b in entries else b + '.exe'
+            fp['binary_sizes_bytes'][b] = len(entries[name][1])
+        fp['uncompressed'] = '%d bytes of core binaries' % sum(fp['binary_sizes_bytes'].values())
+    return spec
+
+
 def get_profile(profile=DEFAULT_PROFILE, entries=None, zip_bytes=None):
     """Return a JSON-serializable manifest copy for one named release profile."""
     spec = RELEASE_PROFILES.get(profile)
@@ -192,7 +210,7 @@ def get_profile(profile=DEFAULT_PROFILE, entries=None, zip_bytes=None):
     fp = dict(spec['footprint'])
     fp['binary_sizes_mb'] = dict(fp['binary_sizes_mb'])
     fp['addons_mb'] = dict(fp['addons_mb'])
-    return UU.golden_profile({
+    return golden_profile({
         'id': spec['id'],
         'label': spec['label'],
         'binaries': list(spec['binaries']),
@@ -230,13 +248,6 @@ def patch_filename(prev_version, version, profile=DEFAULT_PROFILE):
     if profile == DEFAULT_PROFILE:
         return f'patch-{prev_version}-to-{version}.zip'
     return f'patch-{profile}-{prev_version}-to-{version}.zip'
-
-
-def _patch_matches_profile(filename, profile):
-    if profile == DEFAULT_PROFILE:
-        other_prefixes = tuple(f'patch-{name}-' for name in PROFILE_ORDER if name != DEFAULT_PROFILE)
-        return filename.startswith('patch-') and not filename.startswith(other_prefixes)
-    return filename.startswith(f'patch-{profile}-')
 
 
 def cmd_profiles(a):

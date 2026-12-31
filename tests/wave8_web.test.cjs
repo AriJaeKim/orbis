@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = name => readFileSync(require.resolve("../web/" + name), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(start, end, offset = 0) {
   const a = html.indexOf(start, offset);
   const b = html.indexOf(end, a);
@@ -232,6 +232,7 @@ test("local Markdown images and links render safe, zoomable thumbnails with esca
   const doc = window.document, root = doc.querySelector("div");
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.dispatchEvent(new window.Event("close")); };
+  window.eval(read("assets/thread_documents.js"));
   window.eval(read("assets/thread_media.js"));
   window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "window.fwRenderRichText =") + "window.inline = appendInlineRich;");
@@ -248,4 +249,24 @@ test("local Markdown images and links render safe, zoomable thumbnails with esca
   root.replaceChildren();
   window.inline(root, "![x](file:///C:/repo/%2e%2e/image.png) ![x](C:/repo/doc.svg) [file](file:///tmp/a.txt) ![x](//host/share/a.jpg)");
   assert.equal(root.querySelector("img, a"), null);
+});
+
+test("chat rows render sent and generated images again on history reload", t => {
+  const window = page(t, "<div></div>");
+  const row = window.document.querySelector("div");
+  window.eval(read("assets/thread_documents.js"));
+  window.eval(read("assets/thread_media.js"));
+  window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
+    section("function appendInlineRich(", "// 1. Compact Auto pill:"));
+  const sent = window.fwThreadMedia.withUploads("see this", [{ upload_id: "att-item.jpg" }]);
+  for (const message of [sent, "![Generated image](C:/state/media/result.png)", "file:///C:/repo/output%20image.jpg"]) {
+    for (let i = 0; i < 2; i++) {
+      window.fwRenderRichText(row, message);
+      assert.equal(row.querySelectorAll("button.fw-media-thumb img").length, 1);
+      const src = row.querySelector("img").getAttribute("src");
+      if (message === sent) assert.equal(src, "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-item.jpg");
+      else assert.match(src, /^\/v1\/media\/local\?path=/);
+      assert.equal(row.querySelector("a"), null);
+    }
+  }
 });

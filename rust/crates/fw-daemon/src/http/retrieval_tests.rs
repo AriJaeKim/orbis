@@ -27,7 +27,17 @@ fn webview_index_wire_variants() {
     let plain = send("");
     assert_eq!(plain.status, 200);
     assert!(plain.header("Content-Encoding").is_none());
-    assert_eq!(plain.body, std::fs::read(path).unwrap());
+    // The route adds content versions to asset URLs and changes nothing else.
+    let served = std::str::from_utf8(&plain.body).unwrap();
+    let mut parts = served.split("?v=");
+    let mut unversioned = parts.next().unwrap().to_owned();
+    for part in parts {
+        let (version, rest) = part.split_at(16);
+        assert!(version.bytes().all(|b| b.is_ascii_hexdigit()) && rest.starts_with('"'));
+        unversioned.push_str(rest);
+    }
+    assert_ne!(served, unversioned);
+    assert!(unversioned.as_bytes() == std::fs::read(path).unwrap());
     let gzip = "Accept-Encoding: gzip\r\n";
     let compressed = send(gzip);
     assert_eq!(compressed.header("Content-Encoding"), Some("gzip"));
@@ -86,14 +96,23 @@ fn warm_thread_rag_scoped() {
             201
         );
     }
+    let broad = get("/v1/rag/threads/search?source=orbis&q=route_example&limit=50", &hdr);
+    let page = body(&send_session(Some(&svc), &broad));
+    assert_eq!(page["indexed_threads"], 32);
+    let hits = page["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    let omitted = (0..40)
+        .map(|i| format!("thread_{i}"))
+        .find(|id| hits.iter().all(|hit| hit["thread_id"] != *id))
+        .unwrap();
     let raw = get(
-        "/v1/rag/threads/search?q=route_example&thread_id=thread_7&include_delegates=false",
+        &format!("/v1/rag/threads/search?source=orbis&q=route_example&thread_id={omitted}&include_delegates=false"),
         &hdr,
     );
     let send = || send_session(Some(&svc), &raw);
     let result = body(&send());
     assert_eq!(result["indexed_threads"], 1);
-    assert_eq!(result["hits"][0]["thread_id"], "thread_7");
+    assert_eq!(result["hits"][0]["thread_id"], omitted);
     median_us("warm GET /v1/rag/threads/search (1 of 40)", send);
     {
         let path = "/v1/threads";
@@ -106,7 +125,7 @@ fn warm_thread_rag_scoped() {
         send_session(Some(&svc), &get("/v1/delegates?limit=500", &conditional)).status,
         304
     );
-    let missing = get("/v1/rag/threads/search?q=handler&thread_id=absent", &hdr);
+    let missing = get("/v1/rag/threads/search?source=orbis&q=handler&thread_id=absent", &hdr);
     assert_eq!(body(&send_session(Some(&svc), &missing))["hits"], json!([]));
     drop(svc);
     let _ = std::fs::remove_dir_all(root);
@@ -200,14 +219,24 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
         );
     }
     let select = |engine: &str| choices.set_rag_engine(
-        &crate::modular_choices::RagEngineUpdate { engine: engine.into(), external_url: None },
+        &crate::modular_choices::RagEngineUpdate { engine: engine.into(), ..Default::default() },
         at(NOW).timestamp_millis(),
     ).unwrap();
-    for (engine, reason) in [("off", "rag_disabled"), ("hybrid_bge_small", "rag_backend_unsupported")] {
+    let default = choices.load_rag_engine().unwrap();
+    select(default.engine.as_id());
+    assert_eq!(send(&post(url, &hdr, query), Some(&bearer())).status, 200);
+    select("off");
+    let reply = send(&post(url, &hdr, query), Some(&bearer()));
+    assert_eq!(reply.status, 503);
+    assert_eq!(code(&reply), "rag_disabled");
+    for (engine, expected_engine) in [
+        ("hybrid_bge_small", "hybrid_bge_small"),
+        ("binary_compact_1bit", "binary_compact_1bit"),
+    ] {
         select(engine);
         let reply = send(&post(url, &hdr, query), Some(&bearer()));
-        assert_eq!(reply.status, 503);
-        assert_eq!(code(&reply), reason);
+        assert_eq!(reply.status, 200, "{engine}: {:?}", body(&reply));
+        assert_eq!(body(&reply)["engine"], expected_engine);
     }
     select("fts5_keyword_only");
     let settings_before = std::fs::read(choices.rag_engine_path()).unwrap();
@@ -301,6 +330,8 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     let restricted = route(&get(get_url, &conditional), Some(&token), Some(&policy));
     assert_eq!(restricted.status, 200);
     assert_eq!(body(&restricted)["hits"], json!([]));
+    // Windows requires the pooled reader to close before removing the database.
+    crate::rag_sqlite::reader::release_fixture(&path);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

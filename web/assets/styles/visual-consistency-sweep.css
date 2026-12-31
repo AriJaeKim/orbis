@@ -96,7 +96,8 @@ body,
 /* Consistent header/drawer/modal z-index layering */
 .bottom-nav { z-index: 30; }
 .app-header { z-index: 40; }
-.fw-chats-backdrop { z-index: 890 !important; background: rgba(0, 0, 0, 0.6) !important; }
+.fw-chats-backdrop { z-index: 890 !important; background: rgba(0, 0, 0, 0.72) !important; }
+dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !important; }
 .fw-chats-sidebar { z-index: 900 !important; }
 .inbox-backdrop { z-index: 920 !important; }
 .sheet-backdrop { z-index: 950 !important; }
@@ -403,3 +404,19 @@ dialog:is(#fwCmdPalette,#fwModePickerBackdrop) {
 }
 dialog:is(#fwCmdPalette,#fwModePickerBackdrop)::backdrop { background: transparent; }
 dialog:is(#fwCmdPalette,#fwModePickerBackdrop):not([open]) { display: none !important; }
+
+/* Mobile Chats drawer: wrap the filter pills so no label is cut off mid-word. */
+@media (max-width: 1023px) {
+  html body #chatsFilterChips.fw-chats-sb-filters {
+    flex-wrap: wrap !important;
+    flex-shrink: 0;
+    overflow: visible !important;
+    -webkit-mask-image: none !important;
+    mask-image: none !important;
+    border-radius: var(--u-r-card, 16px) !important;
+  }
+  html body #chatsFilterChips.fw-chats-sb-filters > .fw-chats-chip {
+    flex: 1 0 auto !important;
+    max-width: 100%;
+  }
+}

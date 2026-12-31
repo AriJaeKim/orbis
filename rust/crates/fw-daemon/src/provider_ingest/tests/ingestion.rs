@@ -2,12 +2,12 @@ use super::*;
 use crate::http::SCHEMA_VERSION;
 
 #[test]
-fn mock_transport_capability_and_speed_ingestion() {
+fn mock_transport_capability_and_speed_ingestion_respects_estop() {
     let dir = temp_root("fw-provider-ingest-mock");
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-or-v1-", "testmockkey", "1234567890abcdef");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("OR_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("FW_CUSTOM_KEY_OPENROUTER", secret_val));
 
     store
         .upsert(
@@ -16,7 +16,7 @@ fn mock_transport_capability_and_speed_ingestion() {
                 display_name: "OpenRouter Test".into(),
                 kind: CustomProviderKind::Openrouter,
                 base_url: "https://openrouter.ai/api/v1".into(),
-                api_key_env: Some("OR_KEY".into()),
+                api_key_env: Some("FW_CUSTOM_KEY_OPENROUTER".into()),
                 default_model: None,
                 ingested_models: None,
             },
@@ -118,7 +118,7 @@ fn mock_transport_capability_and_speed_ingestion() {
         "run_speed_probe": true
     }))
     .unwrap();
-    let resp = route_with_custom_providers(
+    let ingest = || route_with_custom_providers(
         &http_req(
             "POST",
             PROVIDER_INGEST_PATH,
@@ -132,6 +132,19 @@ fn mock_transport_capability_and_speed_ingestion() {
         Some(&tok),
         fixed_now(),
     );
+    crate::estop::engage(&dir, None, fixed_now()).unwrap();
+    let direct = ingest_provider_models(
+        &store, serde_json::from_slice(&ingest_body).unwrap(), transport.as_ref(),
+        secrets.as_ref(), fixed_now(),
+    );
+    assert!(matches!(direct, Err(ProviderIngestError::EstopActive)));
+    let blocked = ingest();
+    assert_eq!(blocked.status, 503);
+    let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+    assert_eq!(body["error"]["code"], crate::estop::BLOCKED);
+    assert!(mock.recorded_calls().is_empty());
+    crate::estop::clear(&dir).unwrap();
+    let resp = ingest();
     assert_eq!(resp.status, 200);
     let report: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(report["schema_version"], SCHEMA_VERSION);
@@ -318,7 +331,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-ant-", "mockanthropic", "secret1234567890");
     let secrets: Arc<dyn SecretLookup> =
-        Arc::new(MapSecretLookup::default().with("ANTHROPIC_CUSTOM_KEY", secret_val));
+        Arc::new(MapSecretLookup::default().with("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC", secret_val));
 
     store
         .upsert(
@@ -327,7 +340,7 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
                 display_name: "Anthropic Proxy".into(),
                 kind: CustomProviderKind::AnthropicCompatible,
                 base_url: "https://api.anthropic.com".into(),
-                api_key_env: Some("ANTHROPIC_CUSTOM_KEY".into()),
+                api_key_env: Some("ORBIS_CUSTOM_PROVIDER_KEY_ANTHROPIC".into()),
                 default_model: None,
                 ingested_models: None,
             },
@@ -395,6 +408,78 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
         p.effort_levels,
         vec!["low", "medium", "high", "xhigh", "max"]
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_provider_helium_caps_public_efforts_while_preserving_raw_drift_observations() {
+    let dir = temp_root("fw-provider-ingest-helium");
+    let store = CustomProviderStore::new(&dir);
+    let secrets: Arc<dyn SecretLookup> = Arc::new(MapSecretLookup::default());
+
+    store
+        .upsert(
+            UpsertCustomProviderRequest {
+                id: "helium-custom".into(),
+                display_name: "Helium Custom".into(),
+                kind: CustomProviderKind::CustomCli,
+                base_url: "http://127.0.0.1:18099".into(),
+                api_key_env: None,
+                default_model: None,
+                ingested_models: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+
+    let mock = Arc::new(MockTransport::new(|req| {
+        assert_eq!(req.method, HttpMethod::Get);
+        Ok(TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "data": [{
+                    "id": "gemini-helium",
+                    "effort_levels": ["low", "medium", "high", "xhigh", "max", "hyperthink"]
+                }]
+            }))
+            .unwrap(),
+            ttft_ms: 5.0,
+            total_ms: 10.0,
+        })
+    }));
+
+    let report = ingest_provider_models(
+        &store,
+        ProviderIngestRequest {
+            provider_id: "helium-custom".into(),
+            sample_models: Some(SampleModelsSpec::Limit(5)),
+            model_ids: None,
+            run_speed_probe: false,
+        },
+        mock.as_ref(),
+        secrets.as_ref(),
+        fixed_now(),
+    )
+    .unwrap();
+
+    assert_eq!(report.ingested_count, 1);
+    assert_eq!(report.ingested_models[0].id, "gemini-helium");
+    // Public catalog / API stays capped to Helium's 4 executable levels.
+    assert_eq!(
+        report.ingested_models[0].effort_levels,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+
+    // Drift store still receives raw advertised observations so novel tiers trigger SchemaChanged.
+    let drift = crate::model_drift::ModelDriftStore::new(&dir)
+        .unacknowledged_catalog_drift()
+        .unwrap();
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].provider, "helium-custom");
+    assert_eq!(drift[0].model_id, "gemini-helium");
+    assert_eq!(drift[0].kind, crate::model_drift::CatalogDriftKind::SchemaChanged);
+    assert_eq!(drift[0].missing_efforts, vec!["hyperthink", "max"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

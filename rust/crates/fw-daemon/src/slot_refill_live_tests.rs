@@ -13,6 +13,12 @@ fn tick(
 
 #[path = "slot_refill_admission_tests.rs"]
 mod admission;
+#[path = "slot_refill_worktree_tests.rs"]
+mod worktree;
+#[path = "slot_refill_live_open_prs_tests.rs"]
+mod open_prs_tests;
+#[path = "slot_refill_dynamic_scaling_tests.rs"]
+mod dynamic_scaling_tests;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
@@ -34,7 +40,7 @@ fn slot_refill_burn_floor_is_reserved_for_burn_candidates() {
     let mut launched = Vec::new();
     for provider in ["normal", "normal", "burn"] {
         let cap = candidate_capacity(&t, &policy, &snapshot, provider);
-        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.)).is_ok() {
+        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.), None).is_ok() {
             launched.push(provider);
         }
     }
@@ -56,8 +62,8 @@ fn slot_refill_evaluates_pinned_model_with_its_own_effort() {
     ] {
         t.default_schedule_model = Some(model.into());
         let mut routes = Routes::new(&dir, &t, &status, None);
-        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap().snapshot;
-        let provider = routes.select("id", "Improve documentation", String::new(), Default::default(), &snapshot);
+        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap().snapshot;
+        let provider = routes.select("id", "Improve documentation", String::new(), Default::default(), &snapshot, fw_core::elastic_pools::RefillMode::Always);
         assert_eq!(provider.as_deref(), expected.map(|_| "codex"));
         assert_eq!(routes.selected.get("id").map(|r| (r.model.as_str(), r.effort)), expected.map(|e| (model, Some(e))));
     }
@@ -111,7 +117,7 @@ fn set(dir: &Path, enabled: bool) {
         "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
         "phone_https_bridge":false,"parallel_streams":null,
         "slot_refill":{"enabled":enabled,"min_active_streams":2},
-        "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+        "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
     }}))
     .unwrap();
     ToggleStore::new(dir).apply_patch(&patch, 123).unwrap();
@@ -138,7 +144,7 @@ fn slot_refill_auto_uses_worker_model_and_respects_off_and_quota() {
             "auto_delegation":{"enabled":enabled, "mode":if enabled {"smart"} else {"off"}}
         })).unwrap();
         ToggleStore::new(&dir).apply_patch(&patch, 456).unwrap();
-        let status = json!({"meters":{"claude":{"ok":true,"stale":false,
+        let status = json!({"provider_pacing_modes":{"claude":"normal"},"meters":{"claude":{"ok":true,"stale":false,
             "as_of":chrono::Utc::now().to_rfc3339(), "five_hour":{"pct":pct},"seven_day":{"pct":15.0}}}});
         tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
     };
@@ -216,8 +222,8 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
         ledger
             .upsert(&crate::backlog::Entry {
                 repo: repo.into(),
-                title: repo.into(),
-                branch: Some("queue".into()),
+                title: format!("{repo}-{path:?}"),
+                branch: Some(format!("queue-{status}")),
                 priority: Some(priority.into()),
                 status: Some(status.into()),
                 worktree: path.map(|p| root.join(p).to_string_lossy().into_owned()),
@@ -239,14 +245,21 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     checkout(&dir, "workspace/child");
     checkout(&dir, "other-checkout");
     checkout(&dir, "free");
-    let free = enqueue("free", "P1", "todo", Some("free"));
+    let free = enqueue("busy", "P1", "todo", Some("free"));
     set(&dir, true);
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), None, None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, free);
+    assert!(input.candidates[0].is_heavy_local);
+    let mut full = input.snapshot.clone();
+    let policy = SlotRefillPolicy { enabled: true, target_slots_per_pool: 2, ..Default::default() };
+    full.active_heavy_local = 0;
+    assert_eq!(plan_refills(&policy, &full, &input.candidates).assignments.len(), 1);
+    full.active_heavy_local = policy.max_heavy_local;
+    assert!(plan_refills(&policy, &full, &input.candidates).assignments.is_empty());
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     tick(
@@ -395,6 +408,7 @@ fn slot_refill_dispatch_rechecks_normal_capacity_after_claim_sample() {
             n
         }, Some(&svc), || Some(40.)).unwrap();
         assert_eq!(summary(&dir)["dispatch_status"], expected);
+        assert_eq!(summary(&dir)["planned_refills"].is_null(), last.is_none());
         assert!(runner.recorded_runs().is_empty());
         assert_eq!(svc.list_threads().unwrap().iter().filter(|t| t.title == format!("Backlog {id}")).count(), 0);
     }
@@ -487,12 +501,12 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     assert_eq!(run(&[75.0])["dispatch_status"], "ram_guard");
     assert_eq!(run(&[74.0])["dispatch_status"], "ram_guard");
     assert!(runner.recorded_runs().is_empty());
-    let result = run(&[74.0, 74.0, 75.0]);
+    let result = run(&[60.0, 60.0, 75.0]);
     assert_eq!(result["planned_refills"], 2);
     assert_eq!(result["launched"], 1);
     assert_eq!(result["dispatch_status"], "ram_guard");
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-    assert_eq!(run(&[74.0, 74.0])["launched"], 1);
+    assert_eq!(run(&[60.0, 60.0])["launched"], 1);
     assert_eq!(run(&[74.0])["open_slots"], 0);
     assert_eq!(runner.recorded_runs().len(), 2);
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
@@ -555,6 +569,7 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     )
     .unwrap();
     assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
+    assert!(summary(&dir)["planned_refills"].is_null());
     run(prompt_count(None), 40.);
     assert_eq!(summary(&dir)["launched"], 0);
     assert!(runner.recorded_runs().is_empty());
@@ -629,7 +644,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
     use crate::threads::ThreadStore;
     use std::sync::Arc;
 
-    let healthy = json!({
+    let healthy = json!({"provider_pacing_modes":{"codex":"normal"},
         "meters": {
             "codex": {
                 "ok": true,
@@ -645,6 +660,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         ProviderGateDecision::Allow
     );
 
+    let bypass = json!({"provider_pacing_modes":{"openai":"never_hold"}});
     // Stale, failed, or over-cap live meters must fail closed to Hold.
     for blocked in [
         json!({"meters": {"codex": {"ok": true, "stale": true, "weekly": {"pct": 10.0}}}}),
@@ -652,6 +668,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         json!({"meters": {"codex": {"ok": true, "stale": false, "weekly": {"pct": 85.0}}}}),
         json!({"meters": {"codex": {"ok": true, "stale": false, "five_hour": {"pct": 90.0}}}}),
     ] {
+        assert_eq!(pacing_gate(&blocked, &bypass, "codex"), ProviderGateDecision::Hold);
         assert_eq!(
             pacing_gate(&blocked, &json!({}), "codex"),
             ProviderGateDecision::Hold,
@@ -786,7 +803,8 @@ fn slot_refill_aggregates_alias_caps_and_reserves() {
     };
     use ProviderGateDecision::{Allow, Hold};
     assert_eq!(gate(&t, "normal", 10080, 85.0), Hold);
-    assert_eq!(gate(&t, "burn", 10080, 85.0), Allow);
+    assert_eq!(gate(&t, "burn", 10080, 84.9), Allow);
+    assert_eq!([300, 10080].map(|m| gate(&t, "burn", m, 85.0)), [Hold, Hold]);
     t.provider_pacing.insert(
         "agy".into(),
         ProviderPacingSettings {
@@ -846,7 +864,7 @@ fn scan_past_limit(invalid_checkout: bool) {
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, eligible);
 }
@@ -877,14 +895,14 @@ fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
     let model = ("gemini-4-neon", None);
     for provider in ["bonsai", "freehand", "unknown"] {
         assert!(!routes.available(provider));
-        assert_eq!(ledger.refill(&mut Default::default(), &id, |_| panic!("unexpected admission"), &svc,
+        assert_eq!(ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| panic!("unexpected admission"), &svc,
             provider, model, &rev).unwrap(), "conflict");
     }
     assert!(routes.available("antigravity"));
     db.execute_batch("CREATE TRIGGER fail_release BEFORE DELETE ON refill_claims
         BEGIN SELECT RAISE(ABORT, 'release failed'); END;").unwrap();
     let mut checks = 0;
-    let result = ledger.refill(&mut Default::default(), &id, |_| {
+    let result = ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| {
         checks += 1;
         if checks == 1 { Ok(()) } else { Err("stream_limit") }
     }, &svc, "antigravity", model, &rev);
@@ -896,7 +914,7 @@ fn slot_refill_canonical_provider_and_sql_failure_cleanup() {
 
     db.execute_batch("DROP TRIGGER fail_release; DELETE FROM refill_claims;").unwrap();
     db.execute("UPDATE backlog_items SET status='todo', updated_at=? WHERE id=?", [&rev, &id]).unwrap();
-    assert_eq!(ledger.refill(&mut Default::default(), &id, |_| Ok(()), &svc, "antigravity", model, &rev).unwrap(), "launched");
+    assert_eq!(ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| Ok(()), &svc, "antigravity", model, &rev).unwrap(), "launched");
     let runs = runner.recorded_runs();
     assert_eq!(runs[0].provider.as_str(), "agy");
     assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().provider, "agy");
@@ -947,7 +965,7 @@ fn slot_refill_cleans_only_proven_pre_persistence_failures() {
         let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
         let initial = svc.list_threads().unwrap();
         let mut checks = 0;
-        let outcome = ledger.refill(&mut Default::default(), &id, |_| {
+        let outcome = ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| {
             checks += 1;
             if before_write && checks == 2 {
                 // Fail the parent reload inside create_delegate_locked with StoreError::Corrupt.
@@ -977,3 +995,6 @@ fn slot_refill_cleans_only_proven_pre_persistence_failures() {
         }
     }
 }
+
+#[path = "slot_refill_observation_tests.rs"]
+mod observations;

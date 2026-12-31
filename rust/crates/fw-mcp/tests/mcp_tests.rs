@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 37;
+const DEFAULT_TOOL_COUNT: usize = 53;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -367,7 +367,7 @@ fn test_windows_device_path_detection() {
 #[test]
 fn test_initialize_tools_list_ping_and_cancelled_notification() {
     let tmp = TempDir::new("init");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -401,7 +401,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        &names[..18],
+        &names[..19],
         &[
             "usage_status",
             "queue_status",
@@ -417,6 +417,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "task_cancel",
             "project_rules",
             "dispatch_evaluate",
+            "environment_link",
             "dispatch_t3",
             "project_memory_list",
             "project_memory_upsert",
@@ -424,6 +425,20 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         ]
     );
     assert_eq!(names.len(), DEFAULT_TOOL_COUNT);
+    for (name, read_only) in [
+        ("message_send", false),
+        ("message_poll", true),
+        ("message_ack", false),
+        ("backlog_claim", false),
+        ("backlog_claim_next", false),
+        ("backlog_heartbeat", false),
+        ("backlog_release", false),
+        ("backlog_complete", false),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+    }
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
@@ -437,7 +452,14 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             assert_eq!(t["annotations"]["destructiveHint"], false);
         }
     }
-    let action_tools = ["device_screenshot", "device_action", "preview_open", "preview_screenshot"];
+    let action_tools = [
+        "device_screenshot",
+        "device_action",
+        "preview_open",
+        "preview_screenshot",
+        "html_render",
+        "theme_set",
+    ];
     let devices = names.iter().position(|&name| name == "device_list").unwrap();
     for t in &tools[devices..] {
         let name = t["name"].as_str().unwrap();
@@ -459,7 +481,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
 #[test]
 fn test_malformed_jsonrpc_error_codes_and_framing_bounds() {
     let tmp = TempDir::new("errors");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     cfg.max_line_bytes = 256;
     let mut server = McpServer::new(cfg);
@@ -502,7 +524,7 @@ fn test_malformed_jsonrpc_error_codes_and_framing_bounds() {
     assert_eq!(responses[11]["result"], json!({}));
 
     // Output framing bound triggers fail-closed -32603 envelope rather than exceeding limit
-    let mut small_out_cfg = ServerConfig::new(tmp.path.clone());
+    let mut small_out_cfg = ServerConfig::eager(tmp.path.clone());
     small_out_cfg.fixed_now = Some(FIXED_NOW);
     small_out_cfg.max_output_bytes = 256;
     let mut small_out_server = McpServer::new(small_out_cfg);
@@ -521,7 +543,7 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 42.0, 35.0);
     tmp.write("config.json", r#"{"burn_mode":{"openai":true}}"#);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -657,7 +679,7 @@ fn usage_status_reads_the_claude_pool_at_its_own_observation_time() {
 #[test]
 fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
     let tmp = TempDir::new("pace_status");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -723,7 +745,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     );
 
     // Unconfigured queue first
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
     let unconf = run_frames(
@@ -744,7 +766,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     let loaded = load_sources_config(&sc_path).unwrap();
     assert_eq!(loaded.as_deref(), Some(queue_path.as_path()));
 
-    let mut cfg2 = ServerConfig::new(tmp.path.clone());
+    let mut cfg2 = ServerConfig::eager(tmp.path.clone());
     cfg2.fixed_now = Some(FIXED_NOW);
     cfg2.queue_file = Some(queue_path.clone());
     let mut server2 = McpServer::new(cfg2);
@@ -801,7 +823,7 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
         "2026-11-18 15:00:00, 2026-11-18 15:01:00\n",
     );
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -866,13 +888,140 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
 }
 
 #[test]
+fn test_team_gate_pre_reset_burn_requires_a_valid_poll_and_no_future_failed_check() {
+    let tmp = TempDir::new("team_gate_burn");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 80.0);
+    tmp.write(
+        "daemon/toggles.json",
+        r#"{"provider_pacing":{"codex":{"pre_reset_burn_window_mins":30}}}"#,
+    );
+    let mut status: Value =
+        serde_json::from_slice(&fs::read(tmp.path.join("daemon/status.json")).unwrap()).unwrap();
+    status["meters"]["codex"]["primary"]["resets_at_epoch"] = json!(FIXED_NOW + 900.0);
+    let check = |status: &Value, burn: bool| {
+        tmp.write("daemon/status.json", &status.to_string());
+        let args = json!({"pool": "openai-workers"});
+        let gate = fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload;
+        assert_eq!(gate["state"], if burn { "open" } else { "hold" }, "{gate}");
+        let providers = &gate["pools"][0]["burn_providers"];
+        assert_eq!(*providers, if burn { json!(["openai"]) } else { Value::Null });
+    };
+    check(&status, true);
+    status["error"] = json!(fw_core::pacing::NO_CLAUDE_USAGE);
+    check(&status, true);
+    status["error"] = json!("poll failed");
+    check(&status, false);
+    status["error"] = Value::Null;
+    status["meters"]["codex"]["last_error"] = json!({"error": "timeout", "checked_at": FIXED_NOW + 1.0});
+    check(&status, false);
+    status["meters"]["codex"]["last_error"]["checked_at"] = json!(FIXED_NOW - 15.0);
+    check(&status, true);
+}
+
+#[test]
+fn test_team_gate_estop_holds_all_pools_until_clear() {
+    let tmp = TempDir::new("team_gate_estop");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);
+    fs::create_dir_all(tmp.path.join("daemon")).unwrap();
+    let check = |args: Value| {
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload
+    };
+    for marker in ["daemon/ESTOP", ".daemon.estop-latch"] {
+        let path = tmp.path.join(marker);
+        fs::write(&path, b"Orbis ESTOP\n").unwrap();
+        let result = check(json!({}));
+        assert_eq!(result["state"], "hold");
+        assert_eq!(result["reason"], "estop_active");
+        assert_eq!(result["admitted"], false);
+        let pools = result["pools"].as_array().unwrap();
+        assert!(!pools.is_empty());
+        for pool in pools {
+            assert_eq!(pool["state"], "hold");
+            assert_eq!(pool["reason"], "estop_active");
+            assert!(pool.get("step_down").is_none(), "{pool}");
+        }
+        let compact = check(json!({"compact": true}));
+        assert_eq!(compact["counts"]["step_down"], 0);
+        assert_eq!(compact["counts"]["hold"], compact["counts"]["total"]);
+        for pool in compact["pools"].as_array().unwrap() {
+            assert!(pool.get("step_down").is_none(), "{pool}");
+        }
+        fs::remove_file(path).unwrap();
+        // The fixture is over pace, so ESTOP above suppressed a real step-down.
+        assert_eq!(check(json!({"pool":"anthropic-workers"}))["state"], "step_down");
+        assert_eq!(check(json!({"pool":"local-workers"}))["state"], "open");
+    }
+}
+
+#[test]
+fn gate_checks_decimal_gap_and_rejects_explicit_empty_limits() {
+    let tmp = TempDir::new("decimal_gate");
+    let args = json!({"pool": "test-workers"});
+    let mut config = json!({"dispatch_gate": {"enabled": true, "step_down": false, "pools": {
+        "test-workers": {"agents": ["Worker"], "meters": ["openai/five_hour"]}
+    }}});
+    let run = |config: &Value, pct| {
+        tmp.write("config.json", &config.to_string());
+        let status = json!({"updated_at": FIXED_NOW, "meters": {"codex": {
+            "ok": true, "stale": false, "as_of": FIXED_NOW, "checked_at": FIXED_NOW,
+            "primary": {"window_min": 300, "pct": pct, "resets_at_epoch": FIXED_NOW + 17541.0}
+        }}});
+        tmp.write("daemon/status.json", &status.to_string());
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap().payload
+    };
+    assert_eq!(run(&config, 2.55)["state"], "open");
+    let held = run(&config, 2.56);
+    assert_eq!(held["reason"], "over_pace");
+    assert_eq!(held["pools"][0]["gap_pts"], 0.1);
+    for limits in [Value::Null, json!({})] {
+        config["dispatch_gate"]["pools"]["test-workers"]["rate_limits"] = limits;
+        let invalid = run(&config, 2.55);
+        assert_eq!(invalid["state"], "hold");
+        assert_eq!(invalid["errors"], json!(["pool_rate_limits_invalid:test-workers"]));
+    }
+}
+
+#[test]
+fn codex_applicability_holds_the_pool_on_malformed_flags() {
+    let tmp = TempDir::new("codex_applicability");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 20.0, 20.0);
+    let config = json!({"dispatch_gate": {"enabled": true, "pools": {
+        "workers": {"agents": ["Worker"], "meters": ["openai/five_hour", "openai/weekly"]}
+    }}});
+    tmp.write("config.json", &config.to_string());
+    let args = json!({"pool": "workers"});
+    let check = || {
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload
+    };
+    assert_eq!(check()["state"], "open");
+    let raw = fs::read(tmp.path.join("daemon/status.json")).unwrap();
+    let mut status: Value = serde_json::from_slice(&raw).unwrap();
+    for flag in [json!("false"), json!(0), Value::Null] {
+        status["meters"]["codex"]["five_hour_applicable"] = flag;
+        tmp.write("daemon/status.json", &status.to_string());
+        let result = check();
+        assert_eq!(result["state"], "hold");
+        assert_eq!(result["reason"], "unknown");
+        assert_eq!(result["admitted"], false);
+        assert_eq!(result["pools"][0]["meter"], "openai/five_hour");
+    }
+}
+
+#[test]
 fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
     let tmp = TempDir::new("team_gate");
     // claude weekly at 80% with 3 days left (elapsed ~57.1%) -> over_pace (+22.9) -> step_down
     // codex weekly at 35% with 4 days left (elapsed ~42.9%) -> at_or_under_pace -> open
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -966,7 +1115,7 @@ fn test_commercial_neutral_labels_in_wire_output_and_sources() {
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 40.0, 30.0);
     write_balance_input(&tmp, FIXED_NOW, "S");
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1101,8 +1250,8 @@ fn deferred_stdio_discovers_only_enabled_tools_and_notifies_on_unlock() {
 #[test]
 fn deferred_tool_list_paginates_full_schemas_under_the_inline_limit() {
     let tmp = TempDir::new("deferred_pages");
-    let mut config = ServerConfig::new(tmp.path.clone());
-    config.tool_exposure = true;
+    let mut config = ServerConfig::eager(tmp.path.clone());
+    config.exposure_mode = fw_mcp::tool_exposure::ToolExposureMode::Deferred;
     let mut server = McpServer::new(config);
     // Exact names ensure each search unlocks the tool irrespective of other results.
     let catalog = fw_mcp::tools::list_tools(&tmp.path);
@@ -1147,6 +1296,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
 
     let bin = env!("CARGO_BIN_EXE_fw-mcp");
     let mut child = Command::new(bin)
+        .arg("--eager-tools")
         .arg("--skill-dir")
         .arg(&tmp.path)
         .arg("--queue-file")
@@ -1269,7 +1419,7 @@ fn test_team_gate_hysteresis_throttle_and_failover() {
         .to_string(),
     );
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1300,7 +1450,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
     // 2026-03-08 02:30 does not exist in America/Los_Angeles (spring-forward DST gap)
     tmp.write("readings.csv", "2026-03-08 02:30:00, 10.0\n");
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1329,7 +1479,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
 #[test]
 fn test_nul_params_and_invalid_id_types_rejected() {
     let tmp = TempDir::new("nul_and_ids");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1384,7 +1534,7 @@ fn test_queue_status_bounded_parsing_large_headings_and_row_cap() {
     }
     let queue_path = tmp.write("big-queue.md", &content);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     cfg.queue_file = Some(queue_path);
     let mut server = McpServer::new(cfg);
@@ -1419,7 +1569,7 @@ fn test_usage_history_strict_json_config_parsing() {
         "config.json",
         r#"{"timezone":"UTC","timezone":"Europe/London"}"#,
     );
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1469,7 +1619,7 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
     // claude weekly 80% (over_pace), codex weekly 99.5% (at_cap)
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 99.5);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 

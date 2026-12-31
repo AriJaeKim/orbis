@@ -3,7 +3,7 @@
 //! never `0` or a guess. Field names match the desktop `XrealHudTelemetry` (camelCase).
 #![forbid(unsafe_code)]
 
-use crate::http::{Response, SCHEMA_VERSION, error, json_response};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::Serialize;
 use serde_json::Value;
 

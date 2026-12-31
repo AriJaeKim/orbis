@@ -1,6 +1,7 @@
 //! Private project rows in the RAG documents database. These are never projected
 //! into unscoped document chunks or vector collections.
-use crate::{rag_sqlite, storage};
+pub(crate) mod routine;
+use crate::{rag_sqlite, sqlite_pool, storage};
 use fw_contract::project_memory::{CreateProjectMemory, PatchProjectMemory, ProjectMemory};
 use fw_core::project_memory::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -12,6 +13,7 @@ use std::{
 
 pub(crate) const TABLE: &str = "project_memories";
 const DATABASE: &str = "docs.sqlite3";
+const BUSY_TIMEOUT: Duration = Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS);
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS project_memories (
     id TEXT NOT NULL, project_id TEXT NOT NULL, key TEXT NOT NULL,
     category TEXT NOT NULL, content TEXT NOT NULL, evidence_ref TEXT, commit_sha TEXT,
@@ -121,21 +123,39 @@ impl Store {
             return Err(Error::Unavailable);
         }
         let flags = match access {
-            Access::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
-            Access::WriteExisting => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            // A read-only connection that closes last would leave the WAL file behind.
+            Access::Read | Access::WriteExisting => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Access::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
         let db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        db.busy_timeout(Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS))?;
-        db.pragma_update(None, "trusted_schema", false)?;
+        sqlite_pool::configure(&db, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
+        if matches!(access, Access::Read) {
+            db.pragma_update(None, "query_only", true)?;
+        }
         // Imported index triggers must never copy private rows into general RAG.
         db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
             false,
         )?;
         if create {
+            sqlite_pool::enable_wal(&db, BUSY_TIMEOUT)?;
             db.execute_batch(SCHEMA)?;
         } else if !db.table_exists(None, TABLE)? {
+            return Ok(None);
+        }
+        Ok(Some(db))
+    }
+
+    // Routine preferences share the canonical memory database and all of its
+    // no-follow and trigger protections. A read must never initialize the schema.
+    fn routine_connection(&self, access: Access) -> Result<Option<Connection>> {
+        let create = matches!(access, Access::Create);
+        let Some(db) = self.open(access)? else {
+            return Ok(None);
+        };
+        if create {
+            db.execute_batch(routine::SCHEMA_SQL)?;
+        } else if !db.table_exists(None, routine::TABLE_NAME)? {
             return Ok(None);
         }
         Ok(Some(db))
@@ -148,7 +168,7 @@ impl Store {
         now: i64,
     ) -> Result<ProjectMemory> {
         scope(project)?;
-        let m = ProjectMemory {
+        let mut m = ProjectMemory {
             id: crate::threads::generate_id("mem").map_err(|_| Error::Unavailable)?,
             project_id: project.to_owned(),
             key: input.key,
@@ -161,6 +181,7 @@ impl Store {
             updated_at_ms: now,
         };
         validate(&m)?;
+        routine::scrub(&mut m);
         let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
         // Serialize the quota check with insertion, including across daemon processes.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -211,6 +232,7 @@ impl Store {
         // A rapid edit or clock rollback must still advance the compare-and-set token.
         m.updated_at_ms = now.max(m.updated_at_ms.checked_add(1).ok_or(Error::Unavailable)?);
         validate(&m)?;
+        routine::scrub(&mut m);
         tx.execute(
             "UPDATE project_memories SET key=?, category=?, content=?, evidence_ref=?,
             commit_sha=?, pinned=?, updated_at_ms=? WHERE project_id COLLATE BINARY=? AND id=?",
@@ -227,19 +249,23 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        drop_replaced_bytes(&db);
         Ok(m)
     }
 
     pub(crate) fn delete(&self, project: &str, id: &str) -> Result<()> {
         scope(project)?;
-        let db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
-        if db.execute(
+        let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=? AND id=?",
             [project, id],
         )? == 0
         {
             return Err(Error::Missing);
         }
+        tx.commit()?;
+        drop_replaced_bytes(&db);
         Ok(())
     }
 
@@ -273,8 +299,9 @@ impl Store {
             terms.push(query.trim().to_lowercase());
         }
         for result in stmt.query_map(params![project, MAX_ENTRIES as i64], row)? {
-            let m = result?;
+            let mut m = result?;
             validate(&m)?;
+            routine::scrub(&mut m);
             let score = relevance(&m, &terms);
             if query.is_empty() || score > 0 {
                 ranked.push((Reverse((m.pinned, score)), m));
@@ -318,13 +345,23 @@ impl Store {
 
 pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Result<()> {
     scope(project_id)?;
-    if let Some(db) = Store::new(state_dir).open(Access::WriteExisting)? {
-        db.execute(
+    if let Some(mut db) = Store::new(state_dir).open(Access::WriteExisting)? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        routine::purge_project(&tx, project_id)?;
+        tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=?",
             [project_id],
         )?;
+        tx.commit()?;
+        drop_replaced_bytes(&db);
     }
     Ok(())
+}
+
+/// `secure_delete` clears the main file only. Older copies of a row stay in the WAL
+/// until it is truncated. If a reader blocks that now, a maintenance pass does it.
+fn drop_replaced_bytes(db: &Connection) {
+    crate::db_maintenance::truncate_wal_or_defer(db);
 }
 
 fn packet_line(mut memory: ProjectMemory, budget: usize) -> Option<String> {
@@ -376,4 +413,91 @@ fn relevance(m: &ProjectMemory, terms: &[String]) -> usize {
                 + usize::from(body.contains(t)) * CONTENT_WEIGHT
         })
         .sum()
+}
+
+pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome {
+    crate::db_maintenance::maintain_with_opener(dir, "index/docs.sqlite3", |path, flags| {
+        Connection::open_with_flags(path, flags)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANARY: &str = "canary-project-memory-7be2a9";
+
+    /// How often the canary occurs in the database and its sidecars.
+    fn copies(dir: &Path) -> usize {
+        ["", "-wal", "-journal"]
+            .iter()
+            .filter_map(|suffix| {
+                std::fs::read(dir.join("index").join(format!("{DATABASE}{suffix}"))).ok()
+            })
+            .map(|bytes| {
+                bytes
+                    .windows(CANARY.len())
+                    .filter(|window| *window == CANARY.as_bytes())
+                    .count()
+            })
+            .sum()
+    }
+
+    fn create_canary(store: &Store) -> ProjectMemory {
+        store
+            .create(
+                "a",
+                CreateProjectMemory {
+                    key: "compile".into(),
+                    category: "build".into(),
+                    content: format!("{CANARY} {}", "x".repeat(3000)),
+                    evidence_ref: None,
+                    commit_sha: None,
+                    pinned: false,
+                },
+                1,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn deleted_memory_leaves_no_bytes_on_disk() {
+        let dir = std::env::temp_dir().join(format!("fw-memory-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        let memory = create_canary(&store);
+        assert_eq!(copies(&dir), 1);
+        // An open connection keeps the WAL file, so closing cannot do the cleanup.
+        let other = store.open(Access::Read).unwrap().unwrap();
+        store.delete("a", &memory.id).unwrap();
+        assert_eq!(copies(&dir), 0);
+        assert!(other.execute("DELETE FROM project_memories", []).is_err());
+        drop(other);
+        let wal = dir.join("index").join(format!("{DATABASE}-wal"));
+        assert!(!wal.exists(), "a reader that closes last removes the WAL file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_delete_blocked_by_a_reader_is_finished_by_maintenance() {
+        use crate::db_maintenance::{Checkpoint, StoreOutcome, truncate_pending};
+        let dir = crate::storage::tests::TempDir::new("fw-memory-pending");
+        let store = Store::new(dir.path());
+        let memory = create_canary(&store);
+        // Stays open, so the WAL file is never removed by a last close.
+        let idle = store.open(Access::Read).unwrap().unwrap();
+        let reader = store.open(Access::Read).unwrap().unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM project_memories;").unwrap();
+
+        store.delete("a", &memory.id).unwrap();
+        assert!(truncate_pending(&idle));
+        assert!(copies(dir.path()) > 0);
+        assert_eq!(maintain_store(dir.path()), StoreOutcome::Maintained(Checkpoint::Busy));
+        assert!(truncate_pending(&idle));
+
+        drop(reader);
+        assert_eq!(maintain_store(dir.path()), StoreOutcome::Maintained(Checkpoint::Truncated));
+        assert!(!truncate_pending(&idle));
+        assert_eq!(copies(dir.path()), 0);
+    }
 }

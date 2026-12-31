@@ -1,7 +1,8 @@
 //! Schedule persistence, atomic mutations and record management.
 
+use super::monitor::StoredMonitor;
 use super::validation::{
-    apply_routing, explicit_target, validate_core_id, validate_display_timezone,
+    apply_routing, explicit_target, schedule_target, validate_core_id, validate_display_timezone,
     validate_optional_id, validate_prompt, validate_requested_status,
 };
 use super::*;
@@ -21,6 +22,8 @@ pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {
     pub(super) version: u32,
+    #[serde(default)]
+    pub(super) max_fence_epoch: u64,
     #[serde(deserialize_with = "schedule_output::read_items")]
     pub(super) items: Vec<ScheduleRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -29,6 +32,7 @@ pub(super) struct PersistedSchedules {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ScheduleSnapshot {
+    pub(super) max_fence_epoch: u64,
     pub(super) records: BTreeMap<String, ScheduleRecord>,
     // Delegate root -> remaining thread targets. An empty list still needs a delegate scan.
     orphan_retries: BTreeMap<String, Vec<String>>,
@@ -46,13 +50,12 @@ fn generate_schedule_id(
             return Ok(id);
         }
     }
-    Err(ScheduleError::Io(
-        "unable to allocate unique schedule ID".into(),
-    ))
+    Err(ScheduleError::Io("unable to allocate unique schedule ID".into()))
 }
 
 #[derive(Debug)]
 pub struct ScheduleStore {
+    fleet_epoch: Mutex<Option<u64>>,
     pub(super) path: Option<PathBuf>,
     items: Mutex<ScheduleSnapshot>,
     // Guarded in items -> revision order. Never use metadata as evidence of equality.
@@ -60,6 +63,8 @@ pub struct ScheduleStore {
     #[cfg(test)]
     parses: AtomicUsize,
     due_hint: crate::due_hint::DueHint,
+    claim_logs: claims::ClaimLogs,
+    pub(super) memory_state: state_db::MemoryState,
     #[cfg(test)]
     pub(super) fail_persist: AtomicBool,
     #[cfg(test)]
@@ -71,14 +76,27 @@ pub struct ScheduleStore {
 }
 
 impl ScheduleStore {
+    /// The directory of a durable store, for files that live beside it.
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        let parent = self.path.as_deref()?.parent().unwrap_or(Path::new("."));
+        Some(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    }
+
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            fleet_epoch: Mutex::default(),
             revision: Mutex::default(),
+            memory_state: Default::default(),
             #[cfg(test)]
             parses: AtomicUsize::new(0),
             items: Mutex::default(),
             due_hint: crate::due_hint::DueHint::new(),
+            claim_logs: Default::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
             #[cfg(test)]
@@ -91,13 +109,40 @@ impl ScheduleStore {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_at(path.as_ref(), None)
+    }
+
+    /// Bind this writer to a fleet lease. Cadence runs use fleet_once IDs.
+    pub fn open_fleet_once(path: impl AsRef<Path>, epoch: u64) -> Result<Self, ScheduleError> {
+        Self::open_at(path.as_ref(), Some(epoch))
+    }
+
+    fn open_at(path: &Path, fleet_epoch: Option<u64>) -> Result<Self, ScheduleError> {
         let store = Self {
-            path: Some(path),
+            path: Some(path.to_owned()),
+            fleet_epoch: Mutex::new(fleet_epoch),
             ..Self::in_memory()
         };
-        drop(store.snapshot(true)?);
+        let current = store.snapshot(true)?.max_fence_epoch;
+        // Leftover rows are only clutter. A database that cannot be read, or a
+        // writer that holds the lock, must not stop schedules that need neither.
+        if current == fleet_epoch.unwrap_or_default()
+            && let Err(err) = store.prune_orphan_state()
+        {
+            eprintln!("warning: stale schedule notes and monitor rows were not removed: {err}");
+        }
         Ok(store)
+    }
+
+    pub(super) fn fleet_epoch(&self) -> Option<u64> {
+        *self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep one epoch across the writer check, occurrence IDs and durable commit.
+    pub fn set_fleet_epoch(&self, epoch: u64) {
+        let _items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.fleet_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Some(epoch.max(current.unwrap_or_default()));
     }
 
     fn read_records(path: &Path) -> Result<ScheduleSnapshot, ScheduleError> {
@@ -140,6 +185,7 @@ impl ScheduleStore {
                     return Err(ScheduleError::Io("invalid schedule recovery targets".into()));
                 }
             }
+            snapshot.max_fence_epoch = parsed.max_fence_epoch;
             snapshot.orphan_retries = parsed.orphan_retries;
             let map = &mut snapshot.records;
             for mut item in parsed.items {
@@ -152,7 +198,8 @@ impl ScheduleStore {
                 {
                     item.status = ScheduleStatus::Paused;
                     item.next_run_at_ms = None;
-                    item.last_outcome = Some(format_error_outcome(&ScheduleError::InvalidInput(
+                    item.retry = None;
+                    item.last_outcome = Some(format_error_outcome(&ScheduleError::invalid_input(
                         format!("invalid_routing: {why}"),
                     )));
                 }
@@ -245,12 +292,14 @@ impl ScheduleStore {
         #[derive(Serialize)]
         struct BorrowedSchedules<'a> {
             version: u32,
+            max_fence_epoch: u64,
             items: Vec<&'a ScheduleRecord>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             orphan_retries: &'a BTreeMap<String, Vec<String>>,
         }
         let payload = BorrowedSchedules {
             version: SCHEDULES_FILE_VERSION,
+            max_fence_epoch: snapshot.max_fence_epoch,
             items: snapshot.records.values().collect(),
             orphan_retries: &snapshot.orphan_retries,
         };
@@ -296,10 +345,12 @@ impl ScheduleStore {
             None
         };
         let mut map = self.snapshot(true)?;
+        self.check_writer(map.max_fence_epoch)?;
         let mut staged = map.clone();
+        staged.max_fence_epoch = self.fleet_epoch().unwrap_or_default();
         let (changed, result) = f(&mut staged)?;
         if changed {
-            self.persist_locked(&staged)?;
+            self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_outputs(&map.records, &staged.records);
@@ -334,9 +385,7 @@ impl ScheduleStore {
             return self.create_reserved(body.schedule, now_ms, None, body.auto_retire);
         };
         let dir = self
-            .path
-            .as_deref()
-            .and_then(Path::parent)
+            .state_dir()
             .ok_or_else(|| ScheduleError::Io("durable schedule store required".into()))?;
         // Serialize keyed creates through publication, so simultaneous retries
         // see the committed record, never a transient missing schedule.
@@ -349,6 +398,7 @@ impl ScheduleStore {
         let id = generate_schedule_id(&BTreeMap::new())?;
         let target = schedule_target(&body.schedule)?;
         let scope = format!("schedule/{}", target.as_deref().unwrap_or_default());
+        self.check_writer(self.snapshot(true)?.max_fence_epoch)?;
         let admission = if body.auto_retire {
             Ticket::begin_submitted(dir, &scope, &key, &(&body.schedule, true), &id, None)?
         } else {
@@ -401,6 +451,7 @@ impl ScheduleStore {
         let model = validate_optional_id(req.model, "model")?;
         let reasoning_effort = validate_reasoning_effort(req.reasoning_effort)?;
         let next_run_at_ms = compute_next_run_ms(&req.cadence, now_ms)?;
+        let monitor = req.monitor.map(StoredMonitor::accept).transpose()?;
 
         self.mutate_and_persist(|staged| {
             staged.retain(|_, record| !record.retired(now_ms));
@@ -413,8 +464,13 @@ impl ScheduleStore {
                 None => generate_schedule_id(staged)?,
             };
             let mut record = ScheduleRecord {
+                read_only: req.read_only,
+                target_node: req.target_node,
                 auto_retire,
                 stall: None,
+                monitor,
+                retry: None,
+                free_runs: 0,
                 compute: req.compute,
                 route: req.route,
                 actions_mode: req.actions_mode,
@@ -481,6 +537,10 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Active {
                 record.status = ScheduleStatus::Paused;
+                record.retry = None;
+                true
+            } else if record.status == ScheduleStatus::Paused && record.retry.is_some() {
+                record.retry = None;
                 true
             } else {
                 false
@@ -496,6 +556,7 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Paused {
                 record.auto_retire = false;
+                record.retry = None;
                 record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
                 record.status = ScheduleStatus::Active;
                 true
@@ -538,6 +599,8 @@ impl ScheduleStore {
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
             compute,
+            monitor,
+            read_only, target_node,
             execution_mode,
             route,
             actions_mode,
@@ -562,10 +625,12 @@ impl ScheduleStore {
         let target_given = explicit_target(target_thread_id.as_deref());
         let target = target_thread_id.map(schedule_output::target).transpose()?;
         if compute.is_none()
+            && monitor.is_none()
             && route.is_none()
             && actions_mode.is_none()
             && backlog_repo.is_none()
             && core_id.is_none()
+            && read_only.is_none() && target_node.is_none()
             && execution_mode.is_none()
             && use_schedule_provider.is_none()
             && target.is_none()
@@ -581,6 +646,9 @@ impl ScheduleStore {
         {
             return Err(ScheduleError::InvalidInput("no fields to update".into()));
         }
+        let monitor = monitor
+            .map(|change| change.map(StoredMonitor::accept).transpose())
+            .transpose()?;
         let name = name
             .map(|raw| validate_short_label(&raw, "name", MAX_NAME_LEN))
             .transpose()?;
@@ -619,6 +687,12 @@ impl ScheduleStore {
             {
                 record.legacy_target = false;
             }
+            if let Some(flag) = read_only {
+                record.read_only = flag;
+            }
+            if let Some(node) = target_node {
+                record.target_node = node;
+            }
             if let Some(mode) = execution_mode {
                 record.execution_mode = mode;
             }
@@ -650,6 +724,9 @@ impl ScheduleStore {
                 record.compute = compute;
                 stall::replace(record);
             }
+            if let Some(monitor) = monitor {
+                record.monitor = monitor;
+            }
             if let Some(provider) = provider {
                 record.provider = provider;
             }
@@ -669,13 +746,19 @@ impl ScheduleStore {
             record.validate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
+            let paused = status == Some(ScheduleStatus::Paused);
             if let Some(status) = status {
                 record.status = status;
             }
+            if paused {
+                record.retry = None;
+            }
             if let Some(cadence) = cadence {
                 record.cadence = cadence;
+                record.retry = None;
                 record.next_run_at_ms = cadence_next_ms;
             } else if resumed {
+                record.retry = None;
                 record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
             }
             Ok((*record != before, record.clone()))
@@ -698,12 +781,6 @@ impl ScheduleRecord {
         };
         since.is_some_and(|at| now_ms.saturating_sub(at) >= GRACE_MS)
     }
-}
-
-fn schedule_target(req: &CreateScheduleRequest) -> Result<Option<String>, ScheduleError> {
-    (req.route == RunRoute::Thread)
-        .then(|| schedule_output::target(req.target_thread_id.clone().unwrap_or_default()))
-        .transpose()
 }
 
 #[test]

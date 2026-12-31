@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn enabled_host_can_serve_embedded_dashboard_without_a_disk_bundle() {
+    use crate::web_host_routes::respond_web_ui_index;
+    let disabled = WebHostRuntimeConfig::default();
+    assert!(disabled.build_web_host_config().unwrap().is_none());
+    let config = WebHostRuntimeConfig { enabled: true, ..disabled };
+    let host = config.build_web_host_config().unwrap().unwrap();
+    assert!(host.bundled_web_ui && host.has_web_ui());
+    assert!(host.effective_web_ui_index_path().is_none());
+    let page = respond_web_ui_index(None, Some(&host));
+    assert_eq!(page.status, 200);
+    let html = std::str::from_utf8(&page.body).unwrap();
+    assert!(html.contains("<title>Orbis</title>"));
+    assert!(!html.contains(r#"<html data-fw-demo-mode="true""#));
+    assert!(html.contains("assets/peer_nodes.js"));
+    let empty = crate::web_host_routes::WebHostConfig::default();
+    assert!(!empty.has_web_ui());
+    assert_eq!(respond_web_ui_index(None, Some(&empty)).status, 404);
+}
+
+#[test]
 fn web_host_runtime_config_supports_ui_dir_and_env_override() {
     let root = temp_root("web-host-ui-dir");
     let skill = root.join("skill");
@@ -24,6 +44,7 @@ fn web_host_runtime_config_supports_ui_dir_and_env_override() {
     assert_eq!(cfg.ui_dir.as_deref(), Some(dist.as_path()));
     let built = cfg.build_web_host_config().unwrap().unwrap();
     assert_eq!(built.ui_dir.as_deref(), Some(dist.as_path()));
+    assert!(!built.bundled_web_ui);
 
     // 2. `FW_WEB_UI_DIR` env override enables web host when not explicitly disabled,
     //    and overrides `daemon_web_host.ui_dir`.

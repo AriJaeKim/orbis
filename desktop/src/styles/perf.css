@@ -1,0 +1,20 @@
+/* Perf P-4: retained views and off-screen list rows cost no layout or paint. */
+.fw-view[hidden] { display: none; }
+.fw-view { display: contents; }
+.scheduled-tasks__task { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 160px; }
+
+/* Repeated cards never blur what is behind them. */
+.ts-card { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+
+@media (pointer: coarse), (max-width: 768px) {
+  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

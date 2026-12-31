@@ -3,7 +3,7 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn exclude_claude_before_ranking_and_fallbacks() {
+fn ml_prefers_astra_then_helium_and_permits_current_claude() {
     let snap = healthy_meters(5.0, 40.0, 50.0);
     let base = req(TaskKind::Implementation, RiskLevel::High);
     let decide = |r: &DispatchEvalRequest| evaluate_at(r, &snap, &json!({}), None, now());
@@ -21,19 +21,19 @@ fn exclude_claude_before_ranking_and_fallbacks() {
         let d = decide(&r);
         assert_eq!(d.provider, Some(ProviderKind::Codex));
         assert_eq!(d.model.as_deref(), Some(ASTRA_MODEL));
-        assert_eq!(d.fallback.as_ref().unwrap().model, "gemini-4-neon");
+        assert_eq!(d.fallback.as_ref().unwrap().model, "gemini-helium");
         assert!(
             d.eligible_fallbacks
                 .iter()
-                .all(|f| f.provider != ProviderKind::Claude)
+                .any(|f| f.provider == ProviderKind::Claude && f.model=="claude-opus-5-6")
         );
         let claude = d
             .considered_providers
             .iter()
             .find(|c| c.provider == ProviderKind::Claude)
             .unwrap();
-        assert!(!claude.eligible);
-        assert_eq!(claude.reason, "claude_ml_context_excluded");
+        assert!(claude.eligible);
+        assert_eq!(claude.reason, "eligible");
         let policy = crate::auto_router::AutoRoutePolicy {
             claude_ml_context_isolation: false,
             ..Default::default()
@@ -51,6 +51,14 @@ fn exclude_claude_before_ranking_and_fallbacks() {
             |_| true,
         );
         assert_eq!(disabled.provider, Some(ProviderKind::Claude));
+        assert_eq!(disabled.model.as_deref(), Some("claude-opus-5-6"));
+        let disabled_claude = disabled
+            .considered_providers
+            .iter()
+            .find(|c| c.provider == ProviderKind::Claude)
+            .unwrap();
+        assert!(disabled_claude.eligible);
+        assert_eq!(disabled_claude.reason, "eligible");
     }
 }
 
@@ -84,6 +92,11 @@ fn markers_are_case_and_separator_independent() {
         "fine_tune",
         "training",
         "Tokenizer",
+        "GLiClass",
+        "GLiClassClassifier",
+        "runGLiClass",
+        "GliClassClassifier",
+        "src/onnx_gliclass.rs",
         "inference",
         "machine learning",
         "src/colab.rs",
@@ -105,10 +118,23 @@ fn auto_endpoint_isolation_precedes_risk_and_provider_aliases() {
         policy.is_high_risk = high;
         policy.claude_ml_context_isolation = true;
         for alias in ["claude", "claudeAgent", "anthropic", " CLAUDE "] {
-            assert!(!policy.allows_endpoint(alias), "{alias} high={high}");
+            assert!(policy.allows_endpoint(alias), "{alias} high={high}");
         }
         assert!(policy.allows_endpoint("codex"));
         policy.claude_ml_context_isolation = false;
-        assert!(policy.allows_endpoint("claude"));
+        assert!(policy.allows_endpoint("claude"), "high={high}");
+        for non_cloud in ["qwen4", "bonsai", "colab"] {
+            assert!(!policy.allows_endpoint(non_cloud), "{non_cloud} high={high}");
+        }
+    }
+    policy.is_high_risk = false;
+    policy.allowed_providers = vec!["local".into(), "colab".into(), "cloud".into()];
+    policy.claude_ml_context_isolation = true;
+    for excluded in ["qwen4", "bonsai", "colab"] {
+        assert!(!policy.allows_endpoint(excluded), "isolated {excluded}");
+    }
+    policy.claude_ml_context_isolation = false;
+    for allowed in ["claude", "qwen4", "bonsai", "colab"] {
+        assert!(policy.allows_endpoint(allowed), "unisolated {allowed}");
     }
 }

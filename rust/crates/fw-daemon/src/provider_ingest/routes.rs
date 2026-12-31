@@ -1,7 +1,7 @@
 use super::*;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -28,6 +28,7 @@ fn parse_safe_json_body<T: for<'de> Deserialize<'de>>(
 
 fn map_provider_error(err: ProviderIngestError) -> Response {
     match err {
+        ProviderIngestError::EstopActive => error(503, crate::estop::BLOCKED),
         ProviderIngestError::StoreUnavailable => error(503, "custom_providers_unavailable"),
         ProviderIngestError::InvalidInput(code) => error(400, code),
         ProviderIngestError::NotFound => error(404, "not_found"),
@@ -114,6 +115,8 @@ pub(crate) fn respond_provider_ingest(
     store: Option<&CustomProviderStore>,
     transport: Option<&dyn ProviderIngestTransport>,
     secrets: Option<&dyn SecretLookup>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.method != "POST" {
@@ -132,11 +135,21 @@ pub(crate) fn respond_provider_ingest(
         };
     let default_transport = LoopbackIngestTransport;
     let default_secrets = EnvSecretLookup;
-    match ingest_provider_models(
+    let fallback_drift;
+    let effective_drift = match drift {
+        Some(d) => Some(d),
+        None => {
+            fallback_drift = crate::model_drift::ModelDriftStore::new(store.state_dir());
+            Some(&fallback_drift)
+        }
+    };
+    match ingest::ingest_provider_models_with_drift(
         store,
         input,
         transport.unwrap_or(&default_transport),
         secrets.unwrap_or(&default_secrets),
+        effective_drift,
+        events,
         now,
     ) {
         Ok(report) => match serde_json::to_value(&report) {

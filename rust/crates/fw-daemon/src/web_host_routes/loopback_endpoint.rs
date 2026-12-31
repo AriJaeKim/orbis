@@ -1,6 +1,10 @@
 //! Loopback OpenAI-compatible fallback endpoints and Colab warm-server keys.
 
 use super::*;
+use crate::native_harness::{
+    DEFAULT_QWEN4_ABLITERATED_COLAB_A100_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_G4_BASE_URL,
+    DEFAULT_QWEN4_ABLITERATED_COLAB_H100_BASE_URL,
+};
 
 /// One loopback-only (`http://127.0.0.1:<port>`) OpenAI-compatible fallback
 /// candidate for [`HarnessPromptExecutor`].
@@ -15,6 +19,10 @@ pub struct LoopbackPromptEndpoint {
 }
 
 impl LoopbackPromptEndpoint {
+    pub(super) fn selected_model<'a>(&'a self, request: &'a ResolvedPromptRequest) -> &'a str {
+        request.model.as_deref().filter(|m| !m.eq_ignore_ascii_case("auto")).unwrap_or(&self.model)
+    }
+
     /// Construct a loopback endpoint candidate (`base_url` must be `http://127.0.0.1:<port>`).
     #[must_use]
     pub fn new(
@@ -32,7 +40,7 @@ impl LoopbackPromptEndpoint {
 
 /// Default loopback OpenAI-compatible inference servers probed by [`HarnessPromptExecutor`]
 /// in priority order: Qwen4 local (`:8096`), Bonsai local (`:8089`),
-/// Colab T4 (`:8099`), and Colab L4 (`:8098`).
+/// then the five managed Colab tiers.
 #[must_use]
 pub fn default_loopback_prompt_endpoints() -> Vec<LoopbackPromptEndpoint> {
     vec![
@@ -52,6 +60,9 @@ pub fn default_loopback_prompt_endpoints() -> Vec<LoopbackPromptEndpoint> {
             DEFAULT_QWEN4_ABLITERATED_COLAB_L4_BASE_URL,
             DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL,
         ),
+        LoopbackPromptEndpoint::new("colab", DEFAULT_QWEN4_ABLITERATED_COLAB_A100_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL),
+        LoopbackPromptEndpoint::new("colab", DEFAULT_QWEN4_ABLITERATED_COLAB_H100_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL),
+        LoopbackPromptEndpoint::new("colab", DEFAULT_QWEN4_ABLITERATED_COLAB_G4_BASE_URL, DEFAULT_QWEN4_ABLITERATED_COLAB_MODEL),
     ]
 }
 

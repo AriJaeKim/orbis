@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(start, end) {
   const i = html.indexOf(start), j = html.indexOf(end, i);
   assert.ok(i >= 0 && j > i, start);
@@ -158,6 +158,25 @@ test("switching A, B and idle C keeps each live bubble and its own timer", async
   assert.equal(turns.get("b").startedAt, START_MS + TICK_MS);
 });
 
+test("Open in Full Chat selects the inspector target and preserves the previous active turn", async () => {
+  const { ctx, window, turns, start } = harness();
+  start("a", "pa");
+  start("b", "pb");
+  ctx.dlg = { open: true, close() { this.open = false; } };
+  window.__fwLoadChatThread = ctx.loadThread;
+  vm.runInContext(section("async function openThreadInFullChat(th)", "async function loadDetail("), ctx);
+  await ctx.openThreadInFullChat({ thread_id: "a", title: "Thread A" });
+  assert.equal(ctx.dlg.open, false);
+  assert.equal(window.__fwActiveChatThreadId, "a");
+  assert.equal(window.__fwWorkingTurn, turns.get("a"));
+  assert.equal(turns.get("b").abortController.signal.aborted, false);
+  const selected = [];
+  window.__fwLoadChatThread = id => selected.push(id);
+  ctx.openThreadInFullChat({ thread_id: "worker", delegate_id: "worker" });
+  ctx.openThreadInFullChat({ thread_id: "t3:abc" });
+  assert.deepEqual(selected, ["delegate:worker", "t3:abc"]);
+});
+
 test("the trace store follows the thread on screen and replays what it missed", async () => {
   const { ctx, store, start, emit } = harness();
   start("a", "pa");
@@ -168,6 +187,110 @@ test("the trace store follows the thread on screen and replays what it missed", 
   assert.equal(store.getSnapshot().events.at(-1).title, "Write-Output");
   await ctx.loadThread("a");
   assert.deepEqual(Array.from(store.getSnapshot().events, (e) => e.title), ["Get-ChildItem", "Get-Date"]);
+});
+
+function deferredSends(ctx) {
+  const { window, document } = ctx;
+  const paints = [];
+  const replies = Promise.withResolvers();
+  Object.assign(ctx, {
+    draft: {}, inline: {}, state: { attachments: [] }, demoRunning: false,
+    addEntry: () => ({ row: document.createElement("article") }), jumpToLatest() {}, setStatus() {},
+    updateGoalClarity() {}, syncRunningComposerButtons() {}, afterSendPaint: fn => paints.push(fn),
+    fwReadThread: async () => ({ ok: false }), submitComposer: () => replies.promise
+  });
+  vm.runInContext(section("function setOrchSendRunning(", "window.__fwSyncComposerButtons =") +
+    section("const liveDispatchKeys = new Set();", "const STEER_STATE_WAITING"), ctx);
+  const send = (threadId, promptId, text) => {
+    window.__fwActiveChatThreadId = threadId;
+    return window.__fwOrchDispatchPrompt(text, { targetThreadId: threadId, promptId, skipEnsureThread: true });
+  };
+  return { send, paint: () => paints.splice(0).forEach(fn => fn()), replies };
+}
+
+test("delayed paints, adoption and polling keep each turn's own prompt", async () => {
+  const { ctx, window, store, turns, advance } = harness();
+  const { send, paint, replies } = deferredSends(ctx);
+  const starts = [], polls = [];
+  const dispatch = window.dispatchEvent.bind(window);
+  window.dispatchEvent = event => {
+    if (event.type === "fw:orch-working-state" && event.detail.active) {
+      starts.push([event.detail.promptId, event.detail.prompt]);
+    }
+    if (event.type === "fw:orch-poll-snapshot") polls.push([event.detail.promptId, event.detail.prompt]);
+    dispatch(event);
+  };
+  const a = send("a", "pa", "First prompt");
+  const b = send("b", "pb", "Second prompt");
+  paint();
+  await new Promise(setImmediate);
+  assert.deepEqual(starts, [["pa", "First prompt"], ["pb", "Second prompt"]]);
+  assert.equal(store.getSnapshot().prompt, "Second prompt");
+  await ctx.loadThread("a");
+  assert.equal(store.getSnapshot().prompt, "First prompt");
+  // An idle thread has no working turn. The trace store still follows A.
+  await ctx.loadThread("c");
+  ctx.document.hidden = false;
+  advance();
+  await new Promise(setImmediate);
+  assert.deepEqual(polls, [["pb", "Second prompt"], ["pa", "First prompt"]]);
+  await ctx.loadThread("b");
+  assert.equal(store.getSnapshot().prompt, "Second prompt");
+  replies.resolve({ ok: true });
+  assert.equal((await a).ok, true);
+  assert.equal((await b).ok, true);
+  assert.equal(turns.size, 0);
+  assert.equal(window.__fwLastPromptText, "");
+});
+
+test("returning to A before B's first paint keeps A's Timeline and poll stream", async t => {
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const { window } = new JSDOM('<div id="stream"></div>', { pretendToBeVisual: true });
+  t.after(() => window.close());
+  const { document } = window;
+  const stream = document.getElementById("stream");
+  const polls = [];
+  window.addEventListener("fw:orch-poll-snapshot", e => polls.push([e.detail.promptId, e.detail.prompt]));
+  const ctx = vm.createContext({
+    window, document, stream, AbortSignal, AbortController, CustomEvent: window.CustomEvent,
+    $: id => document.getElementById(id), ORCH_PAGE: { bottomGap: 0 },
+    createEngCopyButton: () => document.createElement("button"),
+    getLiveRoutingTelemetry: () => ({ routeChip: "Auto" }), syncStageAdhoc() {},
+    fwVisibleInterval: fn => fn, fwStopInterval() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) })
+  });
+  vm.runInContext('const SVG_NS = "http://www.w3.org/2000/svg"; const offlineQueue = [];\n' +
+    section("const ICON_PATHS = Object.freeze({", "/* ── Standalone Delegate Finished") +
+    section('window.addEventListener("fw:orch-working-state"', 'window.addEventListener("fw:orch-prompt-finished"') +
+    section("const fwWorkingTurns =", "function getTraceIconMeta(") +
+    section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons("), ctx);
+  const { send, paint, replies } = deferredSends(ctx);
+  const a = send("a", "pa", "First prompt");
+  paint();
+  const first = window.__fwWorkingTurn;
+  const b = send("b", "pb", "Second prompt");
+  const second = window.__fwWorkingTurn;
+  stream.replaceChildren();
+  window.__fwActiveChatThreadId = "a";
+  stream.append(first.wrap);
+  window.__fwAdoptWorkingTurn(first);
+  paint();
+  assert.equal(first.wrap.querySelectorAll(".fw-p3-view-toggle").length, 1);
+  first.wrap.querySelector(".fw-p3-view-toggle").click();
+  const timeline = first.wrap.querySelector(".fw-p3-timeline-host");
+  assert.equal(timeline.hidden, false);
+  assert.match(timeline.textContent, /Prompt: First prompt/);
+  assert.doesNotMatch(timeline.textContent, /Second prompt/);
+  assert.equal(window.PromptTraceStore.getSnapshot().prompt_id, "pa");
+  await new Promise(setImmediate);
+  assert.deepEqual(polls, [["pa", "First prompt"]]);
+  window.__fwActiveChatThreadId = "b";
+  stream.replaceChildren(second.wrap);
+  window.__fwAdoptWorkingTurn(second);
+  assert.equal(window.PromptTraceStore.getSnapshot().prompt, "Second prompt");
+  assert.match(second.wrap.querySelector(".fw-p3-timeline-host").textContent, /Prompt: Second prompt/);
+  replies.resolve({ ok: true });
+  await Promise.all([a, b]);
 });
 
 test("stopping B aborts only B while A keeps streaming and completes cleanly", async () => {
@@ -250,6 +373,19 @@ test("the main console keeps its own turn alongside chat threads", () => {
 
 test("the daemon still rejects a second prompt on the same thread", () => {
   const routes = require("node:fs").readFileSync(
-    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes.rs"), "utf8");
+    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes/prompt_api.rs"), "utf8");
   assert.match(routes, /thread_prompt_already_running/);
+});
+
+test("terminal error stops the dot and a changed thread key releases only the matching prompt", () => {
+  const { start, emit, turns, ctx, sources } = harness();
+  start("a", "pa");
+  const a = turns.get("a");
+  emit("pa", 1, { kind: "error", title: "cli_empty_output" });
+  assert.equal(a.wrap.querySelector(".fw-gem-dot").className, "fw-gem-dot is-warn");
+  start("b", "pb");
+  ctx.syncOrchWorkingBubble(false, "pa", "b");
+  assert.equal(turns.has("a"), false);
+  assert.equal(sources.get("pa").readyState, 2);
+  assert.equal(turns.get("b").promptId, "pb");
 });

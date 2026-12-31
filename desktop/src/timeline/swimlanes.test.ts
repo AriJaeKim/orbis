@@ -39,7 +39,7 @@ describe("delegateTask", () => {
     expect(task.label).toBe("Fix tests");
   });
 
-  it.each(["blocked", "no_change"] as const)("ends a %s bar at completion", (state) => {
+  it.each(["blocked", "no_change", "continued"] as const)("ends a %s bar at completion", (state) => {
     const task = delegateTask(run({ state }), NOW)!;
     expect(task.status).toBe("done");
     expect(task.label).toBe("d1 (" + state.replace("_", " ") + ")");

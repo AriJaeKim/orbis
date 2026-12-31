@@ -24,14 +24,15 @@ const baseTask: ScheduledTask = {
 afterEach(cleanup);
 
 describe("ScheduledTasksPanel interaction", () => {
-  it("mounts the live panel from the Schedules tab with a loading state", async () => {
+  it("mounts the live panel from Work with a loading state", async () => {
     localStorage.setItem("fw_desktop_onboarding_v1", JSON.stringify({ completed: true }));
     try {
       render(<App />);
-      fireEvent.click(screen.getByRole("tab", { name: "Schedules" }));
+      fireEvent.click(screen.getByRole("tab", { name: "Work" }));
+      fireEvent.click(screen.getByRole("button", { name: "Schedules & loops" }));
       expect(await screen.findByText("Loading schedules…")).toBeTruthy();
       const panel = screen.getByRole("tabpanel");
-      expect(panel.id).toBe("panel-schedules");
+      expect(panel.id).toBe("panel-work");
       expect(panel.textContent).toContain("Scheduled Tasks");
       expect(screen.getByRole("button", { name: "+ New Schedule" })).toBeTruthy();
     } finally {

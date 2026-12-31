@@ -29,13 +29,11 @@ impl std::error::Error for ToggleError {}
 #[derive(Debug, Clone)]
 pub struct ToggleStore {
     state_dir: PathBuf,
-    policy_path: PathBuf,
+    pub(super) policy_path: PathBuf,
 }
 
-// Assume one daemon process per state directory. This mutex is process-local.
-// Independently constructed route and worker stores must serialize read-modify-write.
-// Atomic replacement already gives readers a complete old or new snapshot.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+mod write_guard;
+pub(super) use write_guard::{WRITE_LOCK, WriteGuard};
 
 // Legacy provider fields are a projection only. In particular, an old
 // providers.colab.always_active value cannot turn keep-warm back on.
@@ -78,12 +76,16 @@ impl ToggleStore {
         self.load_with_policy(policy.as_ref())
     }
 
-    fn policy(&self) -> Result<Option<fw_core::managed_policy::ManagedPolicy>, ToggleError> {
+    pub(super) fn policy(
+        &self,
+    ) -> Result<Option<fw_core::managed_policy::ManagedPolicy>, ToggleError> {
+        #[cfg(test)]
+        super::config_hub::DISK_READS.set(super::config_hub::DISK_READS.get() + 1);
         fw_core::managed_policy::read_managed_policy_file(&self.policy_path)
             .map_err(|_| ToggleError::StoreUnavailable)
     }
 
-    fn load_with_policy(
+    pub(super) fn load_with_policy(
         &self,
         policy: Option<&fw_core::managed_policy::ManagedPolicy>,
     ) -> Result<ToggleState, ToggleError> {
@@ -138,15 +140,20 @@ impl ToggleStore {
         patch: &TogglePatch,
         now_ms: i64,
     ) -> Result<ToggleState, ToggleError> {
+        self.apply_patch_with_mirror(patch, now_ms, |_| Ok(None))
+    }
+
+    pub(crate) fn apply_patch_with_mirror<'a>(
+        &self,
+        patch: &TogglePatch,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<Option<ContextWrite<'a>>, ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
-        let _guard = WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.write_guard()?;
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
-        if let Some(settings) = &patch.maximize_usage {
-            next.maximize_usage = Some(settings.clone());
-        }
+        next.apply_maximize_usage(patch)?;
         if let Some(v) = patch.auto_clear {
             next.auto_clear = v;
         }
@@ -159,11 +166,16 @@ impl ToggleStore {
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
         }
-        if let Some(v) = patch.token_cache_economics_enabled {
-            next.token_cache_economics_enabled = v;
-        }
+        next.token_cache_economics_enabled = patch.token_cache_economics_enabled.unwrap_or(next.token_cache_economics_enabled);
+        next.agy_warm_sessions_enabled = patch.agy_warm_sessions_enabled.unwrap_or(next.agy_warm_sessions_enabled);
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
+        }
+        if let Some(enabled) = patch.oss_reuse_check {
+            next.oss_reuse_check = enabled;
+        }
+        if let Some(ids) = &patch.oss_reuse_licenses {
+            next.oss_reuse_licenses.clone_from(ids);
         }
         if let Some(v) = patch.auto_dispatch_feature_requests {
             next.auto_dispatch_feature_requests = v;
@@ -177,21 +189,7 @@ impl ToggleStore {
                 next.fleet_sharing.local_llms = v;
                 next.share_tailscale_local_llms = v;
             }
-            if let Some(v) = fs_patch.rag {
-                next.fleet_sharing.rag = v;
-            }
-            if let Some(v) = fs_patch.skills {
-                next.fleet_sharing.skills = v;
-            }
-            if let Some(v) = fs_patch.services {
-                next.fleet_sharing.services = v;
-            }
-            if let Some(v) = fs_patch.schedules {
-                next.fleet_sharing.schedules = v;
-            }
-            if let Some(v) = fs_patch.updates {
-                next.fleet_sharing.updates = v;
-            }
+            next.fleet_sharing.merge_fields(fs_patch);
             if let Some(ref peers_patch) = fs_patch.peers {
                 for (key, maybe_peer_patch) in peers_patch {
                     match maybe_peer_patch {
@@ -264,7 +262,11 @@ impl ToggleStore {
             }
         }
         if let Some(settings) = &patch.engine_settings {
-            next.engine_settings = Some(settings.clone());
+            next.engine_settings = Some(
+                settings
+                    .clone()
+                    .keeping_lists(&next.engine_settings, &patch.preserve_pool_refill_modes),
+            );
         }
         if let Some(mode) = patch.pq_tls {
             next.pq_tls = mode;
@@ -303,6 +305,33 @@ impl ToggleStore {
         }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
+                // Keep aliases in step. Clears and deletions only retire sibling bypasses/burn;
+                // burn clears non-hold siblings instead of copying burn onto them.
+                let update = match maybe_patch {
+                    None => Some(None),
+                    Some(patch) => patch.mode.clone(),
+                };
+                if let Some(mode) = update {
+                    let sibling_mode = if mode.as_deref() == Some("burn") {
+                        None
+                    } else {
+                        mode.clone()
+                    };
+                    for &alias in crate::web_host_routes::provider_name_aliases(key) {
+                        if !matches!(pacing.get(alias), Some(None))
+                            && !pacing.get(alias).and_then(Option::as_ref).is_some_and(|p| p.mode.is_some())
+                            && let Some(saved) = next.provider_pacing.get_mut(alias)
+                            && super::providers::sibling_mode_follows(
+                                key, alias, saved.mode.as_deref(), mode.as_deref(),
+                            )
+                        {
+                            saved.mode = sibling_mode.clone();
+                        }
+                    }
+                    if mode.as_deref() != Some("burn") {
+                        super::providers::clear_provider_burn_mode(patch, key, &mut next.providers);
+                    }
+                }
                 match maybe_patch {
                     None => {
                         next.provider_pacing.remove(key);
@@ -315,6 +344,7 @@ impl ToggleStore {
                         if let Some(pct) = pacing_patch.reserve_5h_pct {
                             entry.reserve_5h_pct = pct.map(normalize_zero);
                         }
+                        if let Some(at) = pacing_patch.burn_deadline_at { entry.burn_deadline_at = at; }
                         if let Some(pct) = pacing_patch.hard_cap_pct {
                             entry.hard_cap_pct = pct.map(normalize_zero);
                         }
@@ -326,6 +356,12 @@ impl ToggleStore {
                         }
                         if let Some(v) = pacing_patch.always_active {
                             entry.always_active = v;
+                        }
+                        if let Some(cap) = pacing_patch.per_runtime_cu_cap {
+                            entry.per_runtime_cu_cap = cap;
+                        }
+                        if let Some(limit) = pacing_patch.max_concurrent_runtimes {
+                            entry.max_concurrent_runtimes = Some(limit);
                         }
                         if let Some(cap) = pacing_patch.daily_cu_cap {
                             entry.daily_cu_cap = cap.map(normalize_zero);
@@ -351,6 +387,9 @@ impl ToggleStore {
                     }
                 }
             }
+        }
+        if let Some(mode) = patch.peer_verify_mode {
+            next.peer_verify_mode = mode;
         }
         if let Some(prefer) = patch.prefer_local_colab_mesh_delegates {
             next.prefer_local_colab_mesh_delegates = prefer;
@@ -401,24 +440,43 @@ impl ToggleStore {
         {
             return Err(ToggleError::TooManyProviders);
         }
+        self.commit(&guard, next, policy.as_ref(), now_ms, mirror)
+    }
+
+    /// Finish a change that was read under `guard`.
+    pub(super) fn commit<'a>(
+        &self,
+        _guard: &WriteGuard,
+        mut next: ToggleState,
+        policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<Option<ContextWrite<'a>>, ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         next.schema_version = TOGGLES_SCHEMA_VERSION;
-        next.persisted_revision = next
-            .persisted_revision
-            .checked_add(1)
-            .ok_or(ToggleError::StoreUnavailable)?;
+        let base = next.persisted_revision;
+        next.persisted_revision = base.checked_add(1).ok_or(ToggleError::StoreUnavailable)?;
         next.updated_at_ms = now_ms;
         project_colab(&mut next);
         next.validate()?;
-        let next = managed_settings(next, policy.as_ref(), false, true)?;
+        let next = managed_settings(next, policy, false, true)?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
-        let path = self.path();
-        let _ = regular_exists_no_follow(&path).map_err(|_| ToggleError::StoreUnavailable)?;
+        let _ = regular_exists_no_follow(&self.path()).map_err(|_| ToggleError::StoreUnavailable)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| ToggleError::StoreUnavailable)?;
         if bytes.len() > MAX_TOGGLES_FILE_BYTES {
             return Err(ToggleError::StoreUnavailable);
         }
-        atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
+        let pending = mirror(&next)?;
+        // An older version writes without the sidecar lock. Never replace its newer revision.
+        let unchanged = || match self.load_with_policy(policy) {
+            Ok(disk) if disk.persisted_revision == base => Ok(()),
+            _ => Err(std::io::Error::other("toggle store changed")),
+        };
+        let saved = std::path::absolute(&self.state_dir)
+            .and_then(|dir| fw_core::storage::VerifiedDir::strict(&dir))
+            .and_then(|dir| dir.atomic_replace_checked(TOGGLES_FILE_NAME, &bytes, unchanged));
+        let undo = ContextWrite::finish(pending, saved)?;
+        super::config_hub::committed(self, &next, undo);
         Ok(next)
     }
 }
@@ -426,7 +484,10 @@ impl ToggleStore {
 #[path = "managed.rs"]
 mod managed;
 use managed::managed_settings;
+pub(super) mod config_sync;
 
+#[cfg(test)]
+mod legacy_pins_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

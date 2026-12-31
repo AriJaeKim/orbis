@@ -1,0 +1,106 @@
+/* === 4-ITEM MICROPASS POLISH (2026-12-10) === */
+
+/* 1. Desktop Chats topbar clearance (>= 1024px): keep .fw-chats-shell cleanly below .app-header */
+@media (min-width: 1024px) {
+  body.fw-on-chats-tab {
+    overflow: hidden !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+  }
+  body.fw-on-chats-tab .app-main,
+  .app-main:where(.fw-ov-active):not(#_._) {
+    padding: 12px 20px 12px !important;
+    margin-top: 0 !important;
+    height: calc(100dvh - var(--fw-desktop-header-h, 58px)) !important;
+    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px)) !important;
+    overflow-y: auto !important;
+    box-sizing: border-box !important;
+  }
+  #tab-overview .fw-chats-shell,
+  #tab-overview .fw-chats-main,
+  #tab-overview .fw-chats-sidebar {
+    height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px) !important;
+    min-height: 0 !important;
+    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px) !important;
+  }
+}
+
+/* 2. Chats header Devices button (#orchDevicesBtn) — unified pill styling on desktop + mobile */
+html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 11px !important;
+  border-radius: var(--u-r-pill, 999px) !important;
+  border: 1px solid var(--u-line-strong) !important;
+  background: var(--u-card) !important;
+  color: var(--u-ink) !important;
+  font-family: var(--u-font-ui) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  flex: 0 0 auto !important;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:hover {
+  background: var(--u-thumb) !important;
+  border-color: var(--u-accent) !important;
+  color: var(--u-ink) !important;
+}
+html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:focus-visible {
+  outline: 2px solid var(--u-accent) !important;
+  outline-offset: 2px !important;
+}
+html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn svg {
+  flex-shrink: 0;
+  color: var(--u-ink-2);
+}
+html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:hover svg {
+  color: var(--u-accent);
+}
+@media (max-width: 1023px) {
+  html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn {
+    height: 36px !important;
+    min-height: 36px !important;
+    padding: 0 10px !important;
+    font-size: 12px !important;
+  }
+}
+
+/* 3. Welcome greeting follows active theme tokens (Dark, Light & Theme Studio) */
+html body #orchStream .fw-gemini-hello,
+html body .fw-gemini-hello {
+  background: linear-gradient(95deg, var(--accent, var(--gem-accent)) 0%, var(--violet, var(--accent-2, var(--ink))) 52%, var(--orbit-accent, var(--ink)) 100%) !important;
+  -webkit-background-clip: text !important;
+  background-clip: text !important;
+  color: transparent !important;
+}
+
+/* 4. Suggest toggle in Tools popover + empty-state visibility */
+html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  min-height: 38px !important;
+  padding: 8px 14px !important;
+  border-radius: var(--u-r-pill, 999px) !important;
+  border: 1px solid var(--u-line-strong) !important;
+  background: var(--u-recess) !important;
+  color: var(--u-ink-2) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+}
+html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest.is-active,
+html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest.is-on,
+html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
+  background: var(--u-accent-soft) !important;
+  border-color: var(--u-accent) !important;
+  color: var(--u-ink) !important;
+}

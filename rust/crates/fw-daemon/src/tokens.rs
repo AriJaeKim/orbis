@@ -246,7 +246,7 @@ struct FileState {
     tail: Vec<u8>,
     records: Vec<Record>,
     /// Compacted message IDs from records strictly older than `pruned_before`.
-    pruned_ids: Vec<NonZeroU128>,
+    pruned_ids: HashSet<NonZeroU128>,
     pruned_none_id: bool,
     pruned_before: Option<f64>,
     /// Rows of a final line with no newline yet: counted now, parsed again next time.
@@ -257,6 +257,10 @@ struct FileState {
     last_lines_parsed: usize,
 }
 
+// At the cap, discard the cache entry and rescan on demand. Forgetting just
+// the IDs could count later duplicates in this file or another transcript.
+const MAX_PRUNED_IDS: usize = 65_536;
+
 impl FileState {
     /// Evict records strictly older than `cutoff` into compact ID-only dedup state
     /// so long-lived transcripts do not retain full `Record` entries in RAM.
@@ -266,7 +270,17 @@ impl FileState {
             let record = self.records[read];
             if record.at_opt().is_some_and(|at| at < cutoff) {
                 match record.id {
-                    Some(id) => self.pruned_ids.push(id),
+                    Some(id) => {
+                        if self.pruned_ids.len() == MAX_PRUNED_IDS {
+                            // Force a full parse before this file can participate
+                            // in any future aggregate. Drop the allocation too.
+                            self.identity = None;
+                            self.pruned_ids = HashSet::new();
+                            self.records = Vec::new();
+                            return;
+                        }
+                        self.pruned_ids.insert(id);
+                    }
                     None => self.pruned_none_id = true,
                 }
             } else {
@@ -276,8 +290,9 @@ impl FileState {
         }
         if write < self.records.len() {
             self.records.truncate(write);
-            self.records.shrink_to_fit();
-            self.pruned_ids.shrink_to_fit();
+            if self.records.capacity() > 1024 && self.records.capacity() > write * 4 {
+                self.records.shrink_to_fit();
+            }
         }
         self.pruned_before = Some(self.pruned_before.map_or(cutoff, |prev| prev.max(cutoff)));
     }
@@ -337,7 +352,7 @@ fn scan_file(path: &Path, cached: Option<FileState>, changed: &mut bool) -> io::
         head: Vec::new(),
         tail: Vec::new(),
         records: Vec::new(),
-        pruned_ids: Vec::new(),
+        pruned_ids: HashSet::new(),
         pruned_none_id: false,
         pruned_before: None,
         partial: Vec::new(),
@@ -417,7 +432,9 @@ fn scan_file(path: &Path, cached: Option<FileState>, changed: &mut bool) -> io::
     }
     state.head.shrink_to_fit();
     state.tail.shrink_to_fit();
-    state.records.shrink_to_fit();
+    if state.records.capacity() > 1024 && state.records.capacity() > state.records.len() * 4 {
+        state.records.shrink_to_fit();
+    }
     state.partial.shrink_to_fit();
     state.identity = identity;
     state.size = size;
@@ -1308,6 +1325,28 @@ mod tests {
         assert_eq!(state.last_start_offset, first_offset);
         assert_eq!(state.last_lines_parsed, 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compacted_ids_deduplicate_and_overflow_forces_rescan() {
+        let (root, mut scan) = scanner("fw-tokens-id-limit");
+        let path = root.join("proj-a").join("bounded.jsonl");
+        let old = row("old", "2026-12-04T22:00:01Z", "claude-opus-5-5", usage(1, 0, 0, 0));
+        fs::write(&path, old.repeat(3)).unwrap();
+        let mut state = scan_file(&path, None, &mut false).unwrap();
+        state.records.push(state.records[0]);
+        state.prune_before(T0 + 2.0);
+        assert_eq!(state.pruned_ids.len(), 1);
+        let mut state = scan_file(&path, None, &mut false).unwrap();
+        state.pruned_ids.extend((1..=MAX_PRUNED_IDS as u128).filter_map(NonZeroU128::new));
+        state.prune_before(T0 + 2.0);
+        assert!(state.identity.is_none() && state.pruned_ids.is_empty());
+        scan.files.insert(path.clone(), state);
+        scan.load(T0 + 2.0).unwrap();
+        assert_eq!(scan.files[&path].pruned_ids.len(), 1);
+        let beyond_file = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() + 60.0;
+        scan.load(beyond_file).unwrap();
+        assert!(!scan.files.contains_key(&path));
     }
 
     #[test]

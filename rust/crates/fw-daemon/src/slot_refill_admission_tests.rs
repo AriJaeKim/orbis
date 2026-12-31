@@ -3,7 +3,33 @@ use crate::runner::{AgentRunner, SessionService, StubAgentRunner, StubBehavior};
 use crate::threads::ThreadStore;
 use std::sync::Arc;
 
-fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
+#[test]
+fn never_hold_skips_only_meter_pacing_across_aliases() {
+    use fw_contract::settings::ProviderPacingMode;
+    let bypasses = ProviderPacingMode::ALL.iter().filter(|mode| mode.skips_meter_pacing());
+    assert_eq!(bypasses.map(|mode| check_meter_bypass(mode.as_str())).count(), 3);
+}
+
+fn check_meter_bypass(mode: &str) {
+    let bypass = json!({"provider_pacing_modes":{"openai":mode}});
+    let mut paced = normal();
+    paced["meters"]["codex"]["pacing_mode"] = json!("slow");
+    assert_eq!(pacing_gate(&paced, &json!({}), "codex"), ProviderGateDecision::StepDown);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["pacing_mode"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["hold"] = json!(true);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+    assert_eq!(pacing_gate(&json!({}), &bypass, "codex"), ProviderGateDecision::Hold);
+    let mut capped = normal();
+    capped["meters"]["codex"]["weekly"]["pct"] = json!(85.0);
+    assert_eq!(pacing_gate(&capped, &bypass, "codex"), ProviderGateDecision::Hold);
+    paced["meters"]["codex"]["hold"] = json!(false);
+    paced["provider_pacing_modes"]["codex"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+}
+
+pub(super) fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
     let id = ledger
         .upsert(&crate::backlog::Entry {
@@ -26,6 +52,28 @@ fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
 }
 
 #[test]
+fn slot_refill_estop_suppresses_advisory_until_clear() {
+    let root = crate::storage::tests::TempDir::new("refill-estop");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let publish = || {
+        let outcome = tick(&dir, &normal(), Some(epoch_now()), || Some(1), None, || Some(40.)).unwrap();
+        assert_eq!(outcome, Outcome::Published);
+        fw_hooks::auto_refill::advisory(root.path())
+    };
+    assert!(publish().is_some());
+    crate::estop::engage(&dir, None, chrono::Utc::now()).unwrap();
+    assert!(publish().is_none());
+    let file: Value = serde_json::from_slice(&std::fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+    assert_eq!(file["candidates"], json!([]));
+    assert_eq!(file["summary"]["dispatch_status"], "estop_active");
+    assert_eq!(file["summary"]["planned_refills"], 0);
+    crate::estop::clear(&dir).unwrap();
+    assert!(publish().is_some());
+}
+
+#[test]
 fn slot_refill_counts_other_permits_acquired_after_claim() {
     let root = crate::storage::tests::TempDir::new("refill-permits");
     let dir = root.path().join("daemon");
@@ -37,7 +85,7 @@ fn slot_refill_counts_other_permits_acquired_after_claim() {
     let mut samples = vec![];
     let result = ledger
         .refill(
-            &mut Default::default(),
+            &mut crate::worktrees::RefillChecks::unverified(),
             &id,
             |load| {
                 samples.push(load);
@@ -74,7 +122,7 @@ fn slot_refill_preserves_persisted_parent_when_launch_query_fails() {
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
     let mut calls = 0;
     let result = ledger.refill(
-        &mut Default::default(),
+        &mut crate::worktrees::RefillChecks::unverified(),
         &id,
         |_| {
             calls += 1;
@@ -126,12 +174,25 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     t.default_schedule_model = Some("unknown-model".into());
     let mut denied = Routes::new(&dir, &t, &status, None);
     let scan = |routes: &mut Routes| {
-        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), routes)
+        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, routes)
             .unwrap()
             .candidates
     };
     assert!(scan(&mut denied).is_empty());
     assert_eq!(denied.checks.remaining_probes(), 8);
+    assert!(denied.deferred);
+    let mut next = Routes::new(&dir, &t, &status, None);
+    next.cursor = denied.cursor.take();
+    assert_eq!(next.cursor.as_ref().unwrap().1, routing::CLASSIFICATIONS_PER_PHASE as i64);
+    next.classifications = denied.classifications;
+    assert!(scan(&mut next).is_empty());
+    assert!(!next.deferred);
+    assert!(next.cursor.is_none());
+    // A full re-scan now fits only because both prior batches are cached.
+    let mut warm = Routes::new(&dir, &t, &status, None);
+    warm.classifications = next.classifications;
+    assert!(scan(&mut warm).is_empty());
+    assert!(!warm.deferred);
     let checks = denied.checks;
     t.default_schedule_model = None;
     let mut allowed = Routes::new(&dir, &t, &status, None);
@@ -143,6 +204,8 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -158,6 +221,8 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -353,7 +418,12 @@ fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
 
 #[test]
 fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
-    for expected in ["stream_limit", "ram_guard"] {
+    use crate::execution_journal::{Admission, Ticket, tests::t3_assignment, worker};
+    for (expected, slow, journal) in [
+        ("stream_limit", false, false), ("ram_guard", false, false),
+        ("stream_limit", true, false), ("stream_limit", true, true),
+        ("occupancy_unavailable", true, true),
+    ] {
         let root = crate::storage::tests::TempDir::new("refill-tighten");
         let dir = root.path().join("daemon");
         let (_ledger, _, _, _) = queued(&dir);
@@ -372,14 +442,30 @@ fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
         tick(&dir, &normal(), Some(epoch_now()), || {
             samples += 1;
             if samples == 2 {
-                if expected == "stream_limit" {
+                if slow {
+                    let patch = serde_json::from_value(json!({"provider_pacing":{
+                        "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
+                        "gemini":{"mode":"never_hold_slow"}
+                    }})).unwrap();
+                    store.apply_patch(&patch, 456).unwrap();
+                } else if expected == "stream_limit" {
                     engine["limits"]["max_concurrent_agents"] = json!(1);
                 } else {
                     engine["slot_refill"]["max_ram_pct"] = json!(35);
                 }
                 apply(&engine);
+                if journal {
+                    if expected == "stream_limit" {
+                        let Admission::New(ticket) = Ticket::begin_submitted(
+                            &dir, worker::SCOPE, "busy", &"review", "busy", None,
+                        ).unwrap() else { panic!("expected new worker") };
+                        assert!(ticket.assign(t3_assignment(false)).unwrap());
+                    } else {
+                        fs::write(dir.join("execution-journal.json"), b"{").unwrap();
+                    }
+                }
             }
-            Some(1)
+            Some(usize::from(!journal))
         }, Some(&svc), || Some(40.)).unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         assert_eq!(doc["summary"]["dispatch_status"], expected);
@@ -425,17 +511,6 @@ fn slot_refill_resumes_after_approval_held_project_batch() {
 }
 
 #[test]
-fn slot_refill_held_cursor_uses_scan_order_only_without_launches() {
-    let mut held = HeldCursor::default();
-    // BL-10000 sorts before BL-9999 by task ID, after it by sequence.
-    held.record(&("P0".into(), 10000));
-    held.record(&("P0".into(), 9999));
-    assert_eq!(held.continuation(1, true), None);
-    assert_eq!(held.continuation(0, false), None);
-    assert_eq!(held.continuation(0, true), Some(("P0".into(), 10000)));
-}
-
-#[test]
 fn slot_refill_configured_disable_overrides_healthy_meter() {
     let root = crate::storage::tests::TempDir::new("refill-registry");
     let dir = root.path().join("daemon");
@@ -448,6 +523,9 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             crate::auto_policy::AutoPolicyStore::new(&dir),
             json!({"codex":{"enabled":enabled}}),
         );
+        runtime.repos = crate::worktrees::RefillRepos::unverified();
+        runtime.sample_heavy = || Some(0);
+        runtime.sample_cpu = || Some(20.);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));
@@ -500,5 +578,199 @@ fn slot_refill_resumes_after_missing_directories_without_git_probes() {
             assert_eq!(doc["candidates"][0]["task_id"], id);
             assert!(runtime.cursor.is_none());
         }
+    }
+}
+
+#[test]
+fn slot_refill_route_and_live_allow_gemini_helium_and_honor_disabled_ml_isolation() {
+    let root = crate::storage::tests::TempDir::new("refill-ml-helium");
+    let dir = root.path().join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    set(&dir, true);
+    let ts = chrono::Utc::now().to_rfc3339();
+    let status = json!({
+        "provider_pacing_modes": {"claude": "normal", "antigravity": "normal"},
+        "meters": {
+            "claude": {"as_of": ts, "ok": true, "stale": false, "five_hour": {"pct": 5.0}, "seven_day": {"pct": 10.0}},
+            "antigravity": {"as_of": ts, "ok": true, "stale": false, "five_hour": {"pct": 20.0}, "weekly": {"pct": 25.0}}
+        }
+    });
+
+    // 1. slot_refill_route: gemini-helium allowed on ML work when isolated; claude blocked until toggle off.
+    let mut t = ToggleStore::new(&dir).load().unwrap();
+    t.default_schedule_provider = Some("antigravity".into());
+    t.default_schedule_model = Some("gemini-helium".into());
+    let mut routes = Routes::new(&dir, &t, &status, None);
+    let snap = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap().snapshot;
+    let selected = routes.select("ml-1", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always);
+    assert_eq!(selected.as_deref(), Some("antigravity"));
+    assert_eq!(routes.selected.get("ml-1").map(|r| r.model.as_str()), Some("gemini-helium"));
+
+    t.default_schedule_provider = Some("claude".into());
+    t.default_schedule_model = Some("claude-opus-5-5".into());
+    let mut blocked_routes = Routes::new(&dir, &t, &status, None);
+    assert_eq!(
+        blocked_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always),
+        None
+    );
+
+    t.safety_guardrails.claude_ml_context_isolation = false;
+    let mut unisolated_routes = Routes::new(&dir, &t, &status, None);
+    let selected = unisolated_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap, fw_core::elastic_pools::RefillMode::Always);
+    assert_eq!(selected.as_deref(), Some("claude"));
+    assert_eq!(unisolated_routes.selected.get("ml-2").map(|r| r.model.as_str()), Some("claude-opus-5-5"));
+
+    // 2. slot_refill_live: tick launches gemini-helium when isolated and claude when toggle is off.
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let wt1 = checkout(&dir, "ml-repo-1");
+    ledger.upsert(&crate::backlog::Entry {
+        repo: "ml-repo-1".into(),
+        title: "Tune Qwen RAG embeddings".into(),
+        worktree: Some(wt1),
+        branch: Some("ml-1".into()),
+        ..Default::default()
+    }).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let apply = |patch: Value, ts_ms: i64| {
+        ToggleStore::new(&dir)
+            .apply_patch(&serde_json::from_value(patch).unwrap(), ts_ms)
+            .unwrap();
+    };
+    apply(json!({
+        "default_schedule_provider": "antigravity",
+        "default_schedule_model": "gemini-helium",
+        "auto_delegation": {"enabled": true, "mode": "smart"},
+        "safety_guardrails": {"claude_ml_context_isolation": true}
+    }), 500);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].provider.as_str(), "agy");
+    assert_eq!(runs[0].model, "gemini-helium");
+    runner.finish_success(&runs[0].run_id, "done").unwrap();
+
+    let wt2 = checkout(&dir, "ml-repo-2");
+    ledger.upsert(&crate::backlog::Entry {
+        repo: "ml-repo-2".into(),
+        title: "Tune Qwen RAG embeddings 2".into(),
+        worktree: Some(wt2),
+        branch: Some("ml-2".into()),
+        ..Default::default()
+    }).unwrap();
+    apply(json!({
+        "default_schedule_provider": "claude",
+        "default_schedule_model": "claude-opus-5-5",
+        "safety_guardrails": {"claude_ml_context_isolation": true}
+    }), 501);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    assert_eq!(runner.recorded_runs().len(), 1, "claude must remain blocked while isolated");
+
+    apply(json!({"safety_guardrails": {"claude_ml_context_isolation": false}}), 502);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].provider.as_str(), "claude");
+    assert_eq!(runs[1].model, "claude-opus-5-5");
+}
+
+#[test]
+fn slot_refill_ram_stop_precedes_disabled_and_missing_sample_returns() {
+    for enabled in [false, true] {
+        let root = crate::storage::tests::TempDir::new("refill-ram-stop");
+        let dir = root.path().join("daemon");
+        let _queue = queued(&dir);
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let run = |at, ram| tick(&dir, &normal(), at, || Some(0), Some(&svc), || Some(ram)).unwrap();
+        run(Some(epoch_now()), 40.);
+        assert_eq!(runner.active_write_count(), Some(1));
+        set(&dir, enabled);
+        let at = (!enabled).then_some(epoch_now());
+        assert_eq!(run(at, 90.), Outcome::Cleared);
+        assert_eq!(runner.active_write_count(), Some(1));
+        assert_eq!(run(at, 90.1), Outcome::Cleared);
+        assert_eq!(runner.active_write_count(), Some(0));
+    }
+}
+
+#[test]
+fn slot_refill_heavy_recheck_rejects_missing_cpu() {
+    let root = crate::storage::tests::TempDir::new("refill-no-cpu");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut rt = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    rt.sample_cpu = || None;
+    super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(summary(&dir)["dispatch_status"], "cpu_guard");
+}
+
+/// Refills one item under an optional managed limit. Returns the outcome, the parent's
+/// saved ceiling with the worker's arguments, and whether the item can be retried.
+fn refill_permission(
+    title: &str, provider: &str, model: &str, limit: Option<&str>,
+) -> (&'static str, Option<(String, Vec<String>)>, bool) {
+    let root = crate::storage::tests::TempDir::new("refill-permission");
+    let dir = root.path().join("daemon");
+    let (mut ledger, db, id, rev) = queued(&dir);
+    db.execute("UPDATE backlog_items SET title=? WHERE id=?", [title, id.as_str()]).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let mut svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    svc.managed_policy_path = root.path().join("policy.json");
+    if let Some(limit) = limit {
+        let policy = json!({"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":limit}});
+        fs::write(&svc.managed_policy_path, policy.to_string()).unwrap();
+    }
+    let before = svc.list_threads().unwrap();
+    let outcome = ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &id, |_| Ok(()), &svc, provider, (model, None), &rev).unwrap();
+    let launched = runner.recorded_runs().pop().map(|run| {
+        let ceiling = svc.thread_store().lock().unwrap().permission_ceiling(&run.parent_thread_id).unwrap();
+        (ceiling, run.plan.args)
+    });
+    let released = svc.list_threads().unwrap() == before && db.query_row(
+        "SELECT status='todo' AND NOT EXISTS(SELECT 1 FROM refill_claims) FROM backlog_items WHERE id=?",
+        [&id], |r| r.get(0)).unwrap();
+    (outcome, launched, released)
+}
+
+#[test]
+fn slot_refill_permission_follows_task_kind_and_managed_limit() {
+    const CODEX: (&str, &str) = ("codex", "gpt-6.3-astra");
+    const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-5");
+    const AGY: (&str, &str) = ("antigravity", "gemini-4-neon");
+    const WRITE: &str = "Improve documentation";
+    let edits = Some("auto-accept-edits");
+    for (title, limit, (provider, model), arg) in [
+        (WRITE, None, CODEX, "workspace-write"),
+        (WRITE, None, CLAUDE, "acceptEdits"),
+        (WRITE, None, AGY, "accept-edits"),
+        (WRITE, edits, CODEX, "workspace-write"),
+        (WRITE, edits, CLAUDE, "acceptEdits"),
+        (WRITE, edits, AGY, "accept-edits"),
+        ("[read-only] Review documentation", None, CODEX, "read-only"),
+        ("[read-only] Review documentation", None, CLAUDE, "plan"),
+        ("[read-only] Review documentation", None, AGY, "plan"),
+        // The first word does not decide access. Only the prefix does.
+        ("[read-only] Investigate crash", None, CODEX, "read-only"),
+        ("[read-only] Investigate crash", Some("approval-required"), CLAUDE, "plan"),
+        ("[portable read-only] Summarize PR", None, CODEX, "read-only"),
+        (" [Portable Read-Only] Summarize PR", None, AGY, "plan"),
+    ] {
+        let (outcome, launched, _) = refill_permission(title, provider, model, limit);
+        assert_eq!(outcome, "launched", "{title} {provider} {limit:?}");
+        let (saved, args) = launched.unwrap();
+        let ceiling = if title == WRITE { "auto_accept_edits" } else { "supervised" };
+        assert_eq!(saved, ceiling, "{title} {provider}");
+        assert!(args.iter().any(|a| a == arg), "{title} {provider}: {args:?}");
+    }
+    // A stricter limit starts nothing and leaves no parent thread or claim.
+    for (provider, model) in [CODEX, CLAUDE, AGY] {
+        assert_eq!(refill_permission(WRITE, provider, model, Some("approval-required")),
+            (crate::managed::MODE_DENIED, None, true), "{provider}");
     }
 }

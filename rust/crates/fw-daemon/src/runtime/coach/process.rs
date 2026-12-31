@@ -9,7 +9,7 @@ use fw_meters::ChildGuard;
 use serde_json::Value;
 use std::{
     io::{self, Read},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -95,7 +95,7 @@ pub(super) fn invoke(runner: &Runner, cfg: &Config) -> Result<Option<Value>, Str
     {
         return Err("coach_intake script missing or unsafe".into());
     }
-    let mut command = Command::new(&cfg.python);
+    let mut command = fw_core::child_env::command(&cfg.python, fw_core::child_env::Child::Operator);
     command
         .args(["-I", "-B", "-X", "utf8", "-c", BRIDGE])
         .arg(&cfg.script)

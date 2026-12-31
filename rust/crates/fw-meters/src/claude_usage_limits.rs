@@ -72,6 +72,48 @@ impl UsageLimits {
     }
 }
 
+/// Window name and measured (percent, Unix seconds), or an idle session.
+pub type ProbeWindow = (&'static str, Option<(f64, i64)>);
+
+/// The daemon persists both global windows atomically. Unlike the display
+/// parser, reject missing, implausible or clamped readings before saving.
+pub fn probe_windows(body: &Value, now: f64) -> Result<[ProbeWindow; 2], &'static str> {
+    if !valid_epoch(now) {
+        return Err("invalid clock epoch");
+    }
+    let data = body["rate_limits"]
+        .as_object()
+        .ok_or("missing Claude rate limits")?;
+    let mut windows = [(SESSION_ID, None), (WEEKLY_ID, None)];
+    for ((key, slot), minutes) in windows.iter_mut().zip([FIVE_HOUR, WEEKLY]) {
+        let span = f64::from(minutes) * 60.0;
+        let window = data.get(*key).ok_or("missing Claude usage window")?;
+        let pct = window.get("utilization");
+        let reset = window.get("resets_at");
+        if *key == SESSION_ID
+            && (window.is_null()
+                || (reset.is_some_and(Value::is_null)
+                    && pct.is_some_and(|p| p.is_null() || p.as_f64() == Some(0.0))))
+        {
+            continue;
+        }
+        let pct = pct
+            .and_then(Value::as_f64)
+            .filter(|n| (0.0..=FULL_PERCENT).contains(n))
+            .ok_or("invalid Claude utilization")?;
+        let reset = reset
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .filter(|t| {
+                let reset_secs = t.timestamp_millis() as f64 / 1000.0;
+                valid_epoch(reset_secs) && (now - 3600.0..=now + span + 3600.0).contains(&reset_secs)
+            })
+            .ok_or("invalid Claude reset timestamp")?;
+        *slot = Some((pct + 0.0, reset.timestamp()));
+    }
+    Ok(windows)
+}
+
 /// Parse the SDK get_usage reply. An unsupported reply is unavailable. A
 /// supported reply can carry idle or unknown readings, including spend-only plans.
 pub fn parse_usage_response(json: &[u8]) -> Result<UsageLimits, MeterError> {
@@ -228,6 +270,36 @@ fn spend_percent(limits: &Value) -> Option<f64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn probe_body(reset: &str) -> Value {
+        json!({"rate_limits": {"five_hour": null,
+            "seven_day": {"utilization": -0.0, "resets_at": reset}}})
+    }
+
+    #[test]
+    fn probe_rejects_invalid_clock() {
+        let body = probe_body("1970-01-01T00:00:02Z");
+        for now in [0.0, -1.0, f64::NAN] {
+            assert_eq!(probe_windows(&body, now), Err("invalid clock epoch"));
+        }
+    }
+
+    #[test]
+    fn probe_rejects_invalid_reset() {
+        for reset in ["bad", "1969-12-31T23:59:59Z", "1970-01-01T00:00:00Z"] {
+            assert_eq!(
+                probe_windows(&probe_body(reset), 1.0),
+                Err("invalid Claude reset timestamp")
+            );
+        }
+    }
+
+    #[test]
+    fn probe_normalizes_negative_zero() {
+        let body = probe_body("1970-01-01T00:00:02Z");
+        let windows = probe_windows(&body, 1.0).unwrap();
+        assert_eq!(windows[1].1.unwrap().0.to_bits(), 0.0_f64.to_bits());
+    }
 
     #[test]
     fn reads_global_and_model_scoped_windows() {

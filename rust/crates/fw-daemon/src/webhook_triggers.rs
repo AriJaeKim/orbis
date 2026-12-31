@@ -8,13 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use aws_lc_rs::{constant_time::verify_slices_are_equal, hmac};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-
-/// SHA-256 block size in bytes (the HMAC block size).
-const HMAC_BLOCK_BYTES: usize = 64;
-const HMAC_IPAD: u8 = 0x36;
-const HMAC_OPAD: u8 = 0x5c;
 
 /// Random bytes behind a webhook URL token (256 bits).
 pub const URL_TOKEN_BYTES: usize = 32;
@@ -25,7 +20,6 @@ const FRAME_ID_BYTES: usize = 8;
 /// Hex digits in the `/v1/hooks/<id>` segment of a webhook URL.
 const HOOK_ID_HEX_LEN: usize = 16;
 const V1_HOOKS_PREFIX: &str = "/v1/hooks/";
-const API_HOOKS_PREFIX: &str = "/api/hooks/";
 
 /// Default replay window: seven days, as upstream.
 pub const DEFAULT_DEDUPE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -84,31 +78,15 @@ impl WebhookRequest {
 /// Length is not secret (tags and tokens have fixed public lengths).
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    std::hint::black_box(diff) == 0
+    verify_slices_are_equal(a, b).is_ok()
 }
 
 /// HMAC-SHA256 (RFC 2104) of `message` under `key`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut block = [0u8; HMAC_BLOCK_BYTES];
-    if key.len() > HMAC_BLOCK_BYTES {
-        let hashed = Sha256::digest(key);
-        block[..hashed.len()].copy_from_slice(&hashed);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|byte| byte ^ HMAC_IPAD));
-    inner.update(message);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(block.map(|byte| byte ^ HMAC_OPAD));
-    outer.update(inner_hash);
-    outer.finalize().into()
+    let mut tag = [0; 32];
+    tag.copy_from_slice(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message).as_ref());
+    tag
 }
 
 /// How a sender encodes its signature tag.
@@ -823,8 +801,6 @@ fn webhook_url_head_len(text: &str) -> Option<usize> {
             return None;
         }
         id_end + 1
-    } else if text.starts_with(API_HOOKS_PREFIX) {
-        API_HOOKS_PREFIX.len()
     } else {
         return None;
     };
@@ -879,7 +855,7 @@ mod tests {
     fn request(headers: &[(&str, &str)], body: &str) -> WebhookRequest {
         WebhookRequest {
             method: "POST".into(),
-            path: "/api/hooks/task-1".into(),
+            path: "/v1/hooks/0123456789012345/task-1".into(),
             query: "source=github".into(),
             headers: headers
                 .iter()
@@ -1404,25 +1380,26 @@ mod tests {
     fn webhook_url_tokens_are_withheld() {
         let id = "0123456789abcdef";
         let text = format!(
-            "see https://h.example/v1/hooks/{id}/task-1/AbC_-9z and http://x/api/hooks/task-2/tok123 done; /api/hooks/t/ is bare"
+            "see https://h.example/v1/hooks/{id}/task-1/AbC_-9z and http://x/v1/hooks/{id}/task-2/tok123 done; /v1/hooks/{id}/t/ is bare"
         );
         assert_eq!(
             without_webhook_url_token(&text),
             format!(
-                "see https://h.example/v1/hooks/{id}/task-1/[withheld] and http://x/api/hooks/task-2/[withheld] done; /api/hooks/t/ is bare"
+                "see https://h.example/v1/hooks/{id}/task-1/[withheld] and http://x/v1/hooks/{id}/task-2/[withheld] done; /v1/hooks/{id}/t/ is bare"
             )
         );
         for untouched in [
             "/v1/hooks/short/t/tok",
-            "/api/hooks//tok",
+            "/v1/hooks/0123456789abcdef//tok",
+            "/api/hooks/task-2/tok123",
             "/other/hooks/t/tok",
-            "é/api/hooks",
+            "é/v1/hooks",
         ] {
             assert_eq!(without_webhook_url_token(untouched), untouched);
         }
         assert_eq!(
-            without_webhook_url_token("é /api/hooks/t/ü"),
-            "é /api/hooks/t/ü"
+            without_webhook_url_token(&format!("é /v1/hooks/{id}/t/ü")),
+            format!("é /v1/hooks/{id}/t/ü")
         );
     }
 }

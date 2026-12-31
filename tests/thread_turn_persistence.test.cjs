@@ -1,9 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
 
-const html = readFileSync(join(__dirname, "..", "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function extractFunction(name) {
   const start = html.indexOf(`function ${name}(`);
@@ -31,7 +29,7 @@ test("ordinary chat sends ask the daemon to save the turn in the thread", () => 
 });
 
 test("reopening a thread prefers the server's turns over the browser copy", () => {
-  assert.match(html, /const msgs = fwPickThreadMessages\(serverMsgs, cachedMsgs, thread\);/);
+  assert.match(html, /msgs = fwPickThreadMessages\(serverMsgs, cachedMsgs, thread\);/);
   const pick = extractFunction("fwPickThreadMessages");
   const hi = { role: "user", content: "hi" };
   const hello = { role: "assistant", content: "hello" };
@@ -43,6 +41,11 @@ test("reopening a thread prefers the server's turns over the browser copy", () =
   assert.deepEqual(pick([hi], [old, hi, hello], {}), [hi]);
   const note = { role: "system", content: "Prompt failed: offline (HTTP 503)" };
   assert.deepEqual(pick([hi, note], [hi, hello, hi], {}), [hi, note]);
+  // Identical captions alone cannot prove that two image-only turns match.
+  const photo = { role: "user", content: "", metadata: { upload_ids: ["att-current.png"] } };
+  const stale = { role: "user", content: "", metadata: { upload_ids: ["att-old.png"] } };
+  assert.deepEqual(pick([photo], [stale, hello], {}), [photo]);
+  assert.deepEqual(pick([photo], [photo, hello], {}), [photo, hello]);
   // A manually cleared thread is never refilled from the browser cache.
   assert.deepEqual(pick([], [old, hello], { clear_events: [{ at: "2026-12-14T00:00:00Z" }] }), []);
   // A never-cleared thread with nothing on the server still shows the local turns.
@@ -84,7 +87,7 @@ test("daemon notes render as system rows, not replies", () => {
   assert.equal(kind("user"), "user");
   assert.equal(kind("assistant"), "assistant");
   assert.equal(kind(undefined), "assistant");
-  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\]\)/);
+  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\], false, localThr\?\.traces, null,\s*\{ keepDelegates: prevTid === tid, unavailable: true \}\)/);
   assert.match(html, /const kind = fwThreadMessageKind\(m.role\)/);
 });
 
@@ -105,7 +108,9 @@ test("failure and stop notes are never sent back to the model as history", () =>
     row("assistant", "an answer"),
   ];
   const document = { querySelectorAll: () => rows };
-  const history = new Function("document", "prompt", "submitOpts", `${source} return historyPayload;`)(document, "next question");
+  const readHistory = new Function("document", "prompt", "submitOpts", "ownsView", `${source} return historyPayload;`);
+  const history = readHistory(document, 'next question', undefined, () => true);
+  assert.deepEqual(readHistory(document, 'next question', undefined, () => false), []);
   assert.deepEqual(history, [
     { role: "user", content: "first question" },
     { role: "user", content: "try again" },

@@ -21,6 +21,23 @@ impl SchedulePromptExecutor {
             Self::Harness(executor) => executor.execute(request),
         }
     }
+
+    /// `handoff` is called when a provider may have taken the prompt.
+    pub(super) fn execute_with_trace_and_handoff(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace: &PromptTraceStore,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        match self {
+            Self::Custom(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
+            Self::Harness(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
+        }
+    }
 }
 
 /// Supplies the live `(status, providers)` JSON used to pick the quota-aware tool-capable
@@ -133,6 +150,13 @@ impl PromptExecutorScheduleDispatcher {
         }
     }
 
+    pub(crate) fn with_colab_controller(mut self, controller: Arc<dyn ColabController>) -> Self {
+        if let SchedulePromptExecutor::Harness(exec) = self.executor {
+            self.executor = SchedulePromptExecutor::Harness(exec.with_colab_controller(controller));
+        }
+        self
+    }
+
     /// Return the scheduled CLI runner timeout when constructed via [`Self::for_harness`].
     #[must_use]
     pub fn cli_timeout(&self) -> Option<Duration> {
@@ -148,6 +172,8 @@ impl PromptExecutorScheduleDispatcher {
         &self,
         req: &ResolvedPromptRequest,
         is_orchestrator: bool,
+        exclude_provider: Option<&str>,
+        evidence: &schedule_runner::tool_evidence::ToolEvidence,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -155,36 +181,62 @@ impl PromptExecutorScheduleDispatcher {
             .as_ref()
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
+        if let Some(excluded) = exclude_provider {
+            disable_provider_in_map(&mut providers, excluded);
+        }
         let memory = (self.memory_fn)();
-        let state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        let toggles = self.toggles.as_ref().map(ToggleStore::load).transpose();
+        let toggle_unavailable = toggles.is_err();
+        let state = toggles.ok().flatten();
+        if toggle_unavailable && !is_orchestrator {
+            return Err(no_provider());
+        }
+        let status = schedule_runner::admission::overlay_pacing_status(
+            &status,
+            state.as_ref(),
+            toggle_unavailable,
+        )
+        .unwrap_or(status);
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
         let mut last = None;
         // A Settings default is preferred only while eligible. Explicit pins bypass Auto.
-        let preferred = (req.provider != "auto").then(|| (req.provider.clone(), req.model.clone()));
-        let mut preferred = preferred.filter(|(provider, model)| {
-            let admitted = schedule_runner::admission::admit_pin(
+        let mut preferred = None;
+        if req.provider != "auto" {
+            match schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), &policy, Default::default(),
-                is_orchestrator, memory, (self.now_fn)(),
-            ).is_ok();
-            if !admitted {
-                disable_provider_in_map(&mut providers, provider);
+                &req.provider, req.model.as_deref(), req.effort.as_deref(), &policy,
+                state.as_ref(), toggle_unavailable, Default::default(), is_orchestrator,
+                memory, (self.now_fn)(),
+            ) {
+                Ok(model) => preferred = Some(ResolvedPromptRequest { model, ..req.clone() }),
+                Err(_) => disable_provider_in_map(&mut providers, &req.provider),
             }
-            admitted
-        });
+        }
         let attempts = SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() + usize::from(preferred.is_some());
-        for _ in 0..attempts {
-            let Some((provider, model)) = preferred.take().or_else(|| {
-                schedule_runner::admission::auto_cli(
-                    &status, &providers, memory, is_orchestrator, (self.now_fn)(), &policy,
-                )
-            }) else { break };
-            let cloud_req = ResolvedPromptRequest {
-                provider: provider.clone(),
-                model,
-                ..req.clone()
+        for attempt in 0..attempts {
+            let cloud_req = if let Some(preferred) = preferred.take() {
+                preferred
+            } else {
+                let Some(route) = schedule_runner::admission::auto_cli(
+                    &status, &providers, state.as_ref(), toggle_unavailable,
+                    memory, is_orchestrator, (self.now_fn)(), &policy,
+                ) else { break };
+                let provider = route.provider.as_str();
+                // Retries use their own admitted effort, including quota failover.
+                let requested = req.effort.as_deref().filter(|level| {
+                    attempt == 0 && exclude_provider.is_none() && *level != "auto"
+                });
+                let effort = prompt_provider_selection::supported_thread_effort(
+                    requested, Some(&route.model), provider, &providers,
+                );
+                ResolvedPromptRequest {
+                    provider: provider.into(),
+                    model: Some(route.model),
+                    effort: Some(effort.unwrap_or_else(|| route.effort.as_str().into())),
+                    ..req.clone()
+                }
             };
-            let result = self.executor.execute(&cloud_req).and_then(|out| {
+            let result = evidence.execute(&self.executor, &cloud_req).and_then(|out| {
                 if out.reply.trim().is_empty() {
                     Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
                 } else {
@@ -198,7 +250,7 @@ impl PromptExecutorScheduleDispatcher {
             if !matches!(&err, PromptError::Unavailable(m) if m == "cli_not_found") {
                 last = Some(err);
             }
-            disable_provider_in_map(&mut providers, &provider);
+            disable_provider_in_map(&mut providers, &cloud_req.provider);
         }
         Err(last.unwrap_or_else(no_provider))
     }
@@ -207,9 +259,23 @@ impl PromptExecutorScheduleDispatcher {
 /// A rejected login or unavailable transport may change endpoints within Auto.
 pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
     match err {
-        PromptError::Unavailable(_) | PromptError::Busy(_) => true,
+        PromptError::Unavailable(code) => matches!(
+            code.as_str(),
+            "cli_not_found" | "cli_spawn_failed" | "cli_shell_unavailable"
+                | "provider_home_unavailable" | "codex_api_unavailable"
+                | "codex_api_profile_unavailable" | "harness_secret_missing"
+                | "harness service unavailable" | "upstream_connect_failed"
+                | "claude_ml_context_excluded" | "ml_provider_excluded"
+        ) || code.starts_with("cli_spawn_failed: "),
+        PromptError::Busy(_) => true,
         // A quota rejection before launch is safe. A CLI may exhaust quota mid-task.
-        PromptError::QuotaExhausted(raw) => CliExit::parse(raw).is_none(),
+        PromptError::QuotaExhausted(raw) => raw == "quota_exhausted",
+        // Harness 502 responses carry a machine code. A generic backend error,
+        // nonzero CLI exit, or write/read failure cannot prove non-execution.
+        PromptError::Backend(raw) if matches!(
+            raw.as_str(), "quota_exhausted" | "cli_not_found" | "cli_spawn_failed" | "launch_failed"
+                | "upstream_connect_failed"
+        ) => true,
         PromptError::Backend(raw) => CliExit::parse(raw).is_some_and(|exit| {
             matches!(exit.failure_category.as_str(), "auth_error" | "authentication")
         }),
@@ -218,11 +284,16 @@ pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
     }
 }
 
-/// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
+/// Marks `provider` (and its aliases) disabled for this request so re-selection skips it.
+/// An operator disable stays an operator disable.
 pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
+    let for_request = !ProviderKind::ALL.into_iter().any(|kind| {
+        provider_aliases(kind).contains(&provider)
+            && crate::dispatch_eval::provider_is_disabled_by_operator(providers, kind)
+    });
     let Some(map) = providers.as_object_mut() else {
         return;
     };
@@ -238,15 +309,7 @@ pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
         }
     }
     for name in names {
-        let entry = map
-            .entry(name.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-        } else {
-            let mut obj = Map::new();
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-            *entry = Value::Object(obj);
-        }
+        let entry = map.entry(name.to_owned()).or_insert(Value::Null);
+        crate::dispatch_eval::disable_provider_entry(entry, for_request);
     }
 }

@@ -83,6 +83,8 @@ export interface DataSource {
 export interface SourcedSnapshot {
   snapshot: DashboardSnapshot;
   source: DataSource;
+  /** Clock used to interpret the live response's age, before other panel requests settle. */
+  receivedAtMs?: number;
 }
 
 /** Badge text per source. */
@@ -324,7 +326,10 @@ export async function fetchSourcedDashboard(
       throw snapshotErr;
     }
   }
-  if (view.source === "live") return { snapshot: liveViewToSnapshot(view), source: { kind: "live", reason: null } };
+  if (view.source === "live") {
+    const receivedAtMs = Date.now();
+    return { snapshot: liveViewToSnapshot(view, receivedAtMs), source: { kind: "live", reason: null }, receivedAtMs };
+  }
   const reason = liveSourceText(view);
   return { snapshot: view.snapshot ?? (await fetchSnapshot()), source: { kind: "snapshot", reason } };
 }
@@ -337,7 +342,8 @@ export function sourceFromResult(
 ): DataSource | null {
   if (result.status === "fulfilled") return result.value.source;
   if (offlineEnv && isOfflineError(result.reason)) return { kind: "demo", reason: DEMO_SOURCE_TEXT };
-  return previous;
+  // Once a host answers, a failed load clears the demo metrics as well as their badge.
+  return previous?.kind === "demo" ? null : previous;
 }
 
 // Step 13: feed each dashboard refresh into the connection runtime (connectionRuntime.ts). Pure; unit-tested in
@@ -378,7 +384,8 @@ export function connectionOutcome(result: PromiseSettledResult<SourcedSnapshot>,
   if (source.kind === "demo") return null;
   if (source.kind === "live") {
     const age = snapshot.snapshot_age_s;
-    const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? nowMs - age * MS_PER_S : null;
+    const receivedAtMs = result.value.receivedAtMs ?? nowMs;
+    const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? receivedAtMs - age * MS_PER_S : null;
     return { ok: true, dataAsOfMs: asOf };
   }
   return { ok: false, kind: fallbackFailureKind(fallbackReasonOf(source)) };
@@ -452,6 +459,8 @@ export interface FleetPeer {
 export interface FleetPeersResponse {
   schema_version?: number;
   ok: boolean;
+  /** Peer inventory can be usable even when the daemon omitted sharing settings. */
+  sharingAvailable?: boolean;
   share_tailscale_local_llms: boolean;
   fleet_sharing: FleetSharingConfig;
   peers: FleetPeer[];
@@ -570,23 +579,33 @@ function normalizeFleetPeer(raw: unknown): FleetPeer | null {
   };
 }
 
+function hasSharingSettings(raw: Obj): boolean {
+  const sharing = raw.fleet_sharing;
+  if (sharing === undefined) return typeof raw.share_tailscale_local_llms === "boolean";
+  if (!isObj(sharing) || !FLEET_CAPABILITIES.every(cap => typeof sharing[cap] === "boolean")) return false;
+  const peers = sharing.peers;
+  return peers === undefined || (isObj(peers) && Object.values(peers).every(
+    overrides => isObj(overrides) && Object.values(overrides).every(value => typeof value === "boolean"),
+  ));
+}
+
 export function normalizeFleetPeersResponse(raw: unknown): FleetPeersResponse {
   if (!isObj(raw)) {
     return createEmptyFleetPeersResponse();
   }
   const shareLocalLlms = typeof raw.share_tailscale_local_llms === "boolean" ? raw.share_tailscale_local_llms : true;
-  const hasFleetSharing = isObj(raw.fleet_sharing);
-  const fleetSharing = normalizeFleetSharingConfig(raw.fleet_sharing, shareLocalLlms);
+  const sharingAvailable = hasSharingSettings(raw);
   const rawPeers = Array.isArray(raw.peers) ? raw.peers : Array.isArray(raw.nodes) ? raw.nodes : [];
   const peers = rawPeers.map(normalizeFleetPeer).filter((item): item is FleetPeer => item !== null);
   const schemaVersion = finite(raw.schema_version);
   return {
     ...(schemaVersion !== null ? { schema_version: schemaVersion } : {}),
-    ok: typeof raw.ok === "boolean" ? raw.ok : peers.length > 0,
+    ok: raw.ok === undefined ? peers.length > 0 : raw.ok === true,
+    sharingAvailable,
     share_tailscale_local_llms: shareLocalLlms,
-    fleet_sharing: fleetSharing,
+    fleet_sharing: normalizeFleetSharingConfig(raw.fleet_sharing, shareLocalLlms),
     peers,
-    legacy: !hasFleetSharing,
+    legacy: !isObj(raw.fleet_sharing),
   };
 }
 
@@ -633,18 +652,27 @@ export async function fetchFleetPeers(): Promise<FleetPeersResponse> {
   }
 }
 
+function toggleSettings(raw: unknown): Obj | null {
+  if (!isObj(raw) || (raw.ok !== undefined && raw.ok !== true)) return null;
+  const settings = raw.toggles === undefined ? raw : raw.toggles;
+  return isObj(settings) && (settings.ok === undefined || settings.ok === true) ? settings : null;
+}
+
+function confirmedFleetSharing(raw: unknown, patch: FleetSharingPatch): FleetSharingConfig {
+  const settings = toggleSettings(raw);
+  if (!settings || !hasSharingSettings(settings) ||
+      (settings.fleet_sharing === undefined && settings.share_tailscale_local_llms !== patch.local_llms)) {
+    throw new Error("The daemon did not confirm fleet sharing settings.");
+  }
+  return normalizeFleetSharingConfig(settings.fleet_sharing, settings.share_tailscale_local_llms === true);
+}
+
 export async function patchFleetSharing(patch: FleetSharingPatch): Promise<FleetSharingConfig> {
   const payload = buildFleetSharingTogglePayload(patch);
   if (isLiveTauri()) {
     try {
       const raw = await invoke<unknown>("daemon_patch_toggles", { payload });
-      const rawObj = isObj(raw) ? raw : {};
-      const container = isObj(rawObj.toggles) ? rawObj.toggles : rawObj;
-      const legacyLlms =
-        typeof container.share_tailscale_local_llms === "boolean"
-          ? container.share_tailscale_local_llms
-          : patch.local_llms;
-      return normalizeFleetSharingConfig(container.fleet_sharing, legacyLlms);
+      return confirmedFleetSharing(raw, patch);
     } catch (err) {
       if (!isMissingTauriCommandError(err)) {
         throw err;
@@ -663,14 +691,7 @@ export async function patchFleetSharing(patch: FleetSharingPatch): Promise<Fleet
   if (!res.ok) {
     throw new Error(`Failed to update fleet sharing (${res.status})`);
   }
-  const raw: unknown = await res.json();
-  const rawObj = isObj(raw) ? raw : {};
-  const container = isObj(rawObj.toggles) ? rawObj.toggles : rawObj;
-  const legacyLlms =
-    typeof container.share_tailscale_local_llms === "boolean"
-      ? container.share_tailscale_local_llms
-      : patch.local_llms;
-  return normalizeFleetSharingConfig(container.fleet_sharing, legacyLlms);
+  return confirmedFleetSharing(await res.json(), patch);
 }
 
 // ---------------------------------------------------------------------------
@@ -685,47 +706,34 @@ export interface BurnModeModelsResponse {
   burn_mode_models: BurnModeModelsMap;
 }
 
-function extractBurnModeModelsFromToggles(raw: unknown): BurnModeModelsMap | null {
-  if (!isObj(raw)) return null;
-  const container = isObj(raw.toggles) ? raw.toggles : raw;
-  if (!isObj(container.burn_mode_models)) return null;
-  const out: BurnModeModelsMap = {};
-  for (const [key, value] of Object.entries(container.burn_mode_models)) {
-    if (typeof value === "boolean") {
-      out[key] = value;
-    }
+function extractBurnModeModelsFromToggles(raw: unknown): BurnModeModelsMap {
+  const models = toggleSettings(raw)?.burn_mode_models;
+  if (!isObj(models) || Object.values(models).some(value => typeof value !== "boolean")) {
+    throw new Error("The daemon did not confirm per-model burn overrides.");
   }
-  return out;
+  return models as BurnModeModelsMap;
 }
 
 export async function fetchBurnModeModels(): Promise<BurnModeModelsResponse> {
+  const unavailable = { ok: false, burn_mode_models: {} };
   if (isLiveTauri()) {
     try {
       const raw = await invoke<unknown>("daemon_get_toggles");
-      const models = extractBurnModeModelsFromToggles(raw);
-      return { ok: models !== null, burn_mode_models: models ?? {} };
+      return { ok: true, burn_mode_models: extractBurnModeModelsFromToggles(raw) };
     } catch (err) {
-      if (!isMissingTauriCommandError(err)) {
-        return { ok: false, burn_mode_models: {} };
-      }
+      if (!isMissingTauriCommandError(err)) return unavailable;
     }
   }
-  if (typeof fetch !== "function") {
-    return { ok: false, burn_mode_models: {} };
-  }
+  if (typeof fetch !== "function") return unavailable;
   try {
     const res = await fetch(V1_ROUTES.getToggles, {
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     });
-    if (!res.ok) {
-      return { ok: false, burn_mode_models: {} };
-    }
-    const raw: unknown = await res.json();
-    const models = extractBurnModeModelsFromToggles(raw);
-    return { ok: models !== null, burn_mode_models: models ?? {} };
+    if (!res.ok) return unavailable;
+    return { ok: true, burn_mode_models: extractBurnModeModelsFromToggles(await res.json()) };
   } catch {
-    return { ok: false, burn_mode_models: {} };
+    return unavailable;
   }
 }
 
@@ -734,7 +742,7 @@ export async function patchBurnModeModels(patch: BurnModeModelsPatch): Promise<B
   if (isLiveTauri()) {
     try {
       const raw = await invoke<unknown>("daemon_patch_toggles", { payload });
-      return extractBurnModeModelsFromToggles(raw) ?? {};
+      return extractBurnModeModelsFromToggles(raw);
     } catch (err) {
       if (!isMissingTauriCommandError(err)) {
         throw err;
@@ -753,6 +761,5 @@ export async function patchBurnModeModels(patch: BurnModeModelsPatch): Promise<B
   if (!res.ok) {
     throw new Error(`Failed to update burn_mode_models (${res.status})`);
   }
-  const raw: unknown = await res.json();
-  return extractBurnModeModelsFromToggles(raw) ?? {};
+  return extractBurnModeModelsFromToggles(await res.json());
 }

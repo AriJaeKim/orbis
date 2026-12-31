@@ -319,8 +319,8 @@
   #promptComposer #composerVoiceBtn { order: 2; flex: 0 0 auto; }
   #promptComposer #composerTargetWrap {
     order: 3;
-    flex: 1 1 118px;
-    min-width: 0;
+    flex: 1 1 max-content;
+    min-width: min(100%, 210px);
     max-width: 100%;
     display: flex;
   }

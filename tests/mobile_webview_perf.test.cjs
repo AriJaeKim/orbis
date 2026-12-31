@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const from = html.indexOf(start);
@@ -64,7 +64,7 @@ test("desktop keeps its frame budget while scrolling", t => {
 test("identical thread polls keep buttons but refresh metadata and recover after replacement", () => {
   let writes = 0, mounted = false;
   const listEl = { set innerHTML(value) { writes++; mounted = true; },
-    querySelector: sel => sel === "[data-chat-tid]" && mounted, querySelectorAll: () => [] };
+    querySelector: sel => sel === "[data-chat-tid]" && mounted || null, querySelectorAll: () => [] };
   const row = { id: "a", title: "A", archived: true };
   const renderedThreads = new Map();
   const render = vm.runInNewContext(section("let lastThreadMarkup =", "function openScheduleAsThread") +
@@ -72,11 +72,14 @@ test("identical thread polls keep buttons but refresh metadata and recover after
     collectRunningIdSet: () => new Set(), allThreads: [], archivedThreads: [row], listEl,
     isRunningStatus: () => false, isFailedStatus: () => false, normStatus: () => "done", isScheduledThreadRecord: () => false,
     formatThreadSource: () => "test", isMainConsoleThread: () => false, activeThreadId: "",
-    THREAD_LIST_LIMIT: 10, esc: String, t3Recent() {}, window: {} });
+    THREAD_LIST_LIMIT: 10, esc: String, t3Recent() {}, window: { __fwT3Threads: [{ id: "t3:x", title: "Saved", archived: true }, { id: "t3:y" }] } });
   render();
   renderedThreads.clear();
   render();
   assert.equal(writes, 1);
+  assert.equal(renderedThreads.get("t3:x").archived, true);
+  assert.equal(renderedThreads.get("t3:x").persisted, true);
+  assert.equal(renderedThreads.has("t3:y"), false);
   assert.equal(renderedThreads.get("a").title, "A");
   row.title = "B";
   render();

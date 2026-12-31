@@ -1,14 +1,11 @@
 //! Manual backlog, retries, built-in loops and tick orchestration.
 
 use super::*;
+use crate::logging::LogThrottle;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 mod catalog;
@@ -26,6 +23,7 @@ struct LoopScheduleState {
 /// handlers only touch the store and the backlog; every dispatch happens in
 /// [`ScheduleService::tick`], with no store or backlog lock held.
 pub struct ScheduleService {
+    pub(crate) failover: std::sync::OnceLock<Arc<crate::workload_balancer::WorkloadBalancer>>,
     pub(super) store: ScheduleStore,
     pub(super) dispatcher: Box<dyn ScheduleDispatcher>,
     pending: Mutex<VecDeque<DueScheduleRun>>,
@@ -33,6 +31,9 @@ pub struct ScheduleService {
     last_tick: Mutex<Option<ScheduleTickReport>>,
     modular_choices: Option<crate::modular_choices::ModularChoicesStore>,
     loop_states: Mutex<BTreeMap<String, LoopScheduleState>>,
+    catalog_log: LogThrottle,
+    loop_logs: [LogThrottle; crate::modular_choices::LOOP_CATALOG.len()],
+    recovery_logs: worker::RecoveryLogs,
     loop_counts: Mutex<BTreeMap<String, u64>>,
     pub(super) keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
     limits: ScheduleResourceLimits,
@@ -47,29 +48,41 @@ pub struct ScheduleService {
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
     pub(super) running: BTreeSet<String>,
-    /// First refused admission, preserved across repeated busy responses.
-    pub(super) busy_since: BTreeMap<String, i64>,
+    /// Boot milliseconds at first refusal. Zero marks an expired admission
+    /// awaiting settlement and is never a valid boot-clock reading.
+    pub(super) busy_since: BTreeMap<String, u64>,
+    #[cfg(test)]
+    pub(super) test_clock: Option<Arc<fw_core::boot_clock::FakeBootClock>>,
+    /// Monitor result of a run refused as busy, so the next try reuses it.
+    pub(super) monitor_seen: BTreeMap<String, super::prompt_context::Seen>,
+    /// Occurrences refused as busy after this process reserved them. The replicated fence
+    /// refuses the same stamp twice, so the next try must not reserve again. Never saved: after
+    /// a restart nothing proves that the earlier try did not start.
+    pub(super) lease_reserved: BTreeSet<String>,
     pub(super) recover_orphans: bool,
     orphan_retries: BTreeMap<String, RecoveredOrphan>,
     /// Occurrences that already used their retry.
     pub(super) attempted: BTreeSet<String>,
     /// Completed outcomes awaiting retry of store persistence (never re-dispatched).
     pub(super) pending_commits: Vec<(DispatchedOccurrenceOutcome, super::schedule_output::Output)>,
+    /// Reply effects withheld while the original lease vote was unavailable.
+    pub(super) pending_effects: BTreeMap<String, (DueScheduleRun, String, Option<super::prompt_context::Seen>)>,
     /// Output files whose atomic write failed and should be retried without re-dispatching.
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
     /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
     pub(super) manual_occurrences: BTreeSet<String>,
-    /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
+    /// Pre-acquired manual claims and locks awaiting a terminal commit.
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 
 pub(super) struct RetryEntry {
     pub(super) run: DueScheduleRun,
     pub(super) ready_at_ms: i64,
+    pub(super) admission_retry_boot_ms: Option<u64>,
 }
 
 /// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
-pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
+pub(crate) fn is_transient_cli_failure(reason: &str) -> bool {
     // The console adds an HTTP context before the same bounded CLI receipt as Direct.
     if let Some(start) = reason.find("cli_failed {") {
         return crate::web_host_routes::CliExit::parse(&reason[start..])
@@ -92,12 +105,16 @@ impl ScheduleService {
         Self {
             store,
             dispatcher,
+            failover: Default::default(),
             pending: Mutex::new(VecDeque::new()),
             worker_lock: Mutex::new(None),
             wake: Condvar::new(),
             last_tick: Mutex::new(None),
             modular_choices: None,
             loop_states: Mutex::new(BTreeMap::new()),
+            catalog_log: Default::default(),
+            loop_logs: std::array::from_fn(|_| LogThrottle::default()),
+            recovery_logs: Default::default(),
             loop_counts: Mutex::new(BTreeMap::new()),
             keep_awake: None,
             limits: ScheduleResourceLimits::default(),
@@ -128,7 +145,7 @@ impl ScheduleService {
         self
     }
 
-    /// Why cadence runs were last held back (`"ram_ceiling"`), for status.
+    /// Last cadence deferral reason, including RAM pressure and lease fencing.
     pub fn last_deferred_reason(&self) -> Option<String> {
         self.last_deferred_reason
             .lock()
@@ -153,7 +170,7 @@ impl ScheduleService {
         &self,
         run: &DueScheduleRun,
         reason: &str,
-        now_ms: i64,
+        failed_at_ms: i64,
     ) -> bool {
         if MAX_TRANSIENT_RETRIES == 0 || !is_transient_cli_failure(reason) {
             return false;
@@ -166,7 +183,8 @@ impl ScheduleService {
         }
         state.waiting.push(RetryEntry {
             run: run.clone(),
-            ready_at_ms: now_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
+            ready_at_ms: failed_at_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
+            admission_retry_boot_ms: None,
         });
         true
     }
@@ -188,25 +206,24 @@ impl ScheduleService {
                 state.waiting.push(RetryEntry {
                     run,
                     ready_at_ms: now_ms,
+                    admission_retry_boot_ms: None,
                 });
             } else {
                 runs.push(run);
             }
         }
         drop(pending);
-        if !state.waiting.iter().any(|e| e.ready_at_ms <= now_ms) {
+        if state.waiting.is_empty() {
             return runs;
         }
+        let boot_ms = state.boot_ms();
         let mut catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK;
         let config = OnceCell::new();
         state.waiting.sort_by_key(|entry| entry.ready_at_ms);
         for mut entry in std::mem::take(&mut state.waiting) {
             // A failed timeout commit leaves the expired run queued for settlement only.
-            if entry.ready_at_ms > now_ms
-                || state.busy_since.get(&entry.run.occurrence_id).is_some_and(|start| {
-                    now_ms.saturating_sub(*start)
-                        >= crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64
-                })
+            if state.admission_expired_at(&entry.run.occurrence_id, boot_ms)
+                || entry.wait_ms(now_ms, boot_ms) > 0
             {
                 state.waiting.push(entry);
                 continue;
@@ -238,7 +255,7 @@ impl ScheduleService {
                     .filter(|item| !retry || (item.enabled && item.opted_in))
                 else {
                     state.attempted.remove(&run.occurrence_id);
-                    state.busy_since.remove(&run.occurrence_id);
+                    state.forget_busy(&run.occurrence_id);
                     continue;
                 };
                 // Use the queued provider, even if routing has changed since submission.
@@ -255,7 +272,7 @@ impl ScheduleService {
                 }
             } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
                 state.attempted.remove(&run.occurrence_id);
-                state.busy_since.remove(&run.occurrence_id);
+                state.forget_busy(&run.occurrence_id);
                 state.manual_claims.remove(&run.occurrence_id);
                 state.manual_occurrences.remove(&run.occurrence_id);
                 continue;
@@ -271,6 +288,7 @@ impl ScheduleService {
                 report.deferred_cap += 1;
             } else if let Some(recovery) = recovery {
                 entry.ready_at_ms = recovery;
+                entry.admission_retry_boot_ms = None;
             } else {
                 if catalog_id.is_some() {
                     catalog_slots -= 1;
@@ -413,6 +431,7 @@ impl ScheduleService {
     }
 
     fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+        self.check_lease().map_err(|reason| ScheduleError::Io(reason.into()))?;
         let pending = self.lock_pending();
         if pending
             .len()
@@ -473,37 +492,45 @@ impl ScheduleService {
         ram_blocked: &dyn Fn() -> bool,
         report: &mut ScheduleTickReport,
     ) -> Result<Vec<DueScheduleRun>, String> {
-        let catalog = modular_choices.resolved_catalog(None).map_err(|err| {
-            let msg = format!("failed to load loops-config.json: {err}");
-            eprintln!("fw-daemon: {msg}; skipping built-in loops");
-            msg
-        })?;
+        let catalog = modular_choices.resolved_catalog(None);
+        self.catalog_log
+            .report("fw-daemon: loading loops-config.json", catalog.as_ref().err());
+        let catalog = catalog.map_err(|err| format!("failed to load loops-config.json: {err}"))?;
         let mut states = self
             .loop_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut due = Vec::new();
-        for entry in catalog.loops {
+        // The unfiltered catalog always follows the fixed LOOP_CATALOG order.
+        for (index, entry) in catalog.loops.into_iter().enumerate() {
+            let log = &self.loop_logs[index];
             // Opt-in gate: only dispatch built-in loops explicitly opted in via
             // `loops-config.json` (`entry.opted_in == true`), matching `/v1/loops/catalog`.
             if !entry.opted_in || !entry.enabled {
+                log.report(&entry.id, None::<&str>);
                 states.remove(&entry.id);
                 continue;
             }
             let cadence = match crate::modular_choices::parse_loop_cadence(&entry.cadence) {
                 Ok(cadence) => cadence,
                 Err(err) => {
-                    eprintln!(
-                        "fw-daemon: invalid cadence {:?} for loop {}: {err}; skipping",
-                        entry.cadence, entry.id
+                    log.report(
+                        format_args!("fw-daemon: loop {}", entry.id),
+                        Some(format_args!("invalid cadence {:?}: {err}; skipping", entry.cadence)),
                     );
                     states.remove(&entry.id);
                     continue;
                 }
             };
+            let next_run = |cadence: &ScheduleCadence| {
+                let next = compute_next_run_ms(cadence, now_ms);
+                let label = format_args!("fw-daemon: next run for loop {}", entry.id);
+                log.report(label, next.as_ref().err());
+                next
+            };
             match states.get_mut(&entry.id) {
-                None => match compute_next_run_ms(&cadence, now_ms) {
-                    Ok(next_run_at_ms) => {
+                None => {
+                    if let Ok(next_run_at_ms) = next_run(&cadence) {
                         states.insert(
                             entry.id,
                             LoopScheduleState {
@@ -513,25 +540,15 @@ impl ScheduleService {
                             },
                         );
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "fw-daemon: failed to compute next run for loop {}: {err}; skipping",
-                            entry.id
-                        );
-                    }
-                },
+                }
                 Some(state) if state.cadence_str != entry.cadence => {
-                    match compute_next_run_ms(&cadence, now_ms) {
+                    match next_run(&cadence) {
                         Ok(next_run_at_ms) => {
                             state.cadence_str = entry.cadence;
                             state.cadence = cadence;
                             state.next_run_at_ms = next_run_at_ms;
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "fw-daemon: failed to recompute cadence for loop {}: {err}; skipping",
-                                entry.id
-                            );
+                        Err(_) => {
                             states.remove(&entry.id);
                         }
                     }
@@ -561,19 +578,15 @@ impl ScheduleService {
                         state.next_run_at_ms = recovery_ms;
                         continue;
                     }
-                    let next_run_at_ms = match compute_next_run_ms(&state.cadence, now_ms) {
+                    let next_run_at_ms = match next_run(&state.cadence) {
                         Ok(next_ms) => next_ms,
-                        Err(err) => {
-                            eprintln!(
-                                "fw-daemon: failed to advance next run for loop {}: {err}; skipping",
-                                entry.id
-                            );
+                        Err(_) => {
                             states.remove(&entry.id);
                             continue;
                         }
                     };
                     state.next_run_at_ms = next_run_at_ms;
-                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms));
+                    due.push(self.catalog_run(modular_choices, &entry, scheduled_for_ms, false));
                 }
             }
         }
@@ -588,20 +601,8 @@ impl ScheduleService {
         if !state.recover_orphans && state.busy_since.is_empty() && self.store.path.is_none() {
             return;
         }
-        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-        let RetryState {
-            waiting,
-            busy_since,
-            ..
-        } = &mut *state;
-        let queued: BTreeSet<_> = waiting.iter().map(|e| &e.run.occurrence_id).collect();
-        busy_since.retain(|id, _| queued.contains(id));
-        let mut expired: BTreeSet<_> = state
-            .busy_since
-            .iter()
-            .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
-            .map(|(id, _)| id.clone())
-            .collect();
+        state.forget_unqueued_busy();
+        let mut expired = state.expired_admissions();
         let owned: BTreeSet<_> = pending
             .iter()
             .map(|run| &run.occurrence_id)
@@ -629,12 +630,15 @@ impl ScheduleService {
             self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
             return;
         }
-        match self.store.reconcile_pending(now_ms, &owned, &mut expired, report) {
+        // Our own claim on a refused run must not read as another owner's.
+        let self_held: BTreeSet<String> =
+            state.manual_claims.keys().filter(|id| !owned.contains(id)).cloned().collect();
+        match self.store.reconcile_pending(now_ms, &owned, &self_held, &mut expired, report) {
             Ok((failed, active, settled)) => {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
-                for id in &expired {
-                    state.busy_since.remove(id);
+                for id in expired.union(&self_held) {
+                    state.forget_settled(id, active);
                 }
                 state.recover_orphans = active;
                 recovered.extend(settled);
@@ -660,6 +664,12 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if let Err(reason) = self.check_lease() {
+            report.skipped = true;
+            *self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(reason.into());
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
         if let Err(err) = self.store.retire_one_shots(now_ms) {
             report.store_error.get_or_insert_with(|| format_error_outcome(&err));
@@ -742,9 +752,7 @@ impl ScheduleService {
             }
         }
         if report.deferred_ram > 0 {
-            *self
-                .last_deferred_reason
-                .lock()
+            *self.last_deferred_reason.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(SCHEDULE_DEFER_REASON_RAM.to_owned());
         }
@@ -761,7 +769,15 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if self.failover.get().is_some() && self.check_lease().is_err() {
+            report.skipped = true;
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
+        if self.estopped() {
+            report.skipped = true;
+            return report;
+        }
         let windows = OnceCell::new();
         let ram = OnceCell::new();
         let runs = self.take_queued(
@@ -771,21 +787,6 @@ impl ScheduleService {
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
         self.dispatch_runs(runs, now_ms, started, report)
-    }
-
-    /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
-    fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
-        let pending = self.lock_pending();
-        let _ = self.wake.wait_timeout_while(pending, timeout, |pending| {
-            pending.is_empty() && !stop.load(Ordering::Relaxed)
-        });
-    }
-
-    /// Wake a waiting scheduler thread. Taking the backlog lock first closes the
-    /// gap between the waiter's check and its wait, so a stop is never missed.
-    fn wake_waiter(&self) {
-        let _pending = self.lock_pending();
-        self.wake.notify_all();
     }
 }
 

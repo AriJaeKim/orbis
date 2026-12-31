@@ -1,10 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const start = html.indexOf("async function loadGitPanel()");
 const end = html.indexOf("// Mount Files & Git panels", start);
 assert.ok(start >= 0 && end > start);
@@ -26,7 +25,7 @@ async function render(snapshot, response, gitResponse) {
   const gBody = element();
   const requests = [];
   await panel.runInNewContext({
-    AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
+    AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemoMode: () => false, curRoot: "", liveData: snapshot,
     async fetch(url, options) {
       if (url === "/v1/live") {
         assert.ok(options.signal instanceof AbortSignal);

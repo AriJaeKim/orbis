@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import chatThreadSelection from "./chat_thread_selection.cjs";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "..", "web", "index.html");
-const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
+const html = dashboardPage();
 
 test("all 401 cookie refresh and ETag root fetches use HEAD / instead of downloading index.html", () => {
   const rootFetchMatches = [...html.matchAll(/(?:fetch|origFetch)\(\s*["']\/["']/g)];

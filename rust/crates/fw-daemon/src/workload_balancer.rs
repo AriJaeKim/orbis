@@ -1,6 +1,10 @@
 //! Capacity-aware delegation placement and editable daemon policy.
 #![forbid(unsafe_code)]
 
+mod claims;
+mod host_limits;
+pub(crate) mod linked;
+mod peer_health;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -22,7 +26,7 @@ use std::{
 
 pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
 pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
-pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = 2;
+pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = fw_core::pacing::burn_plan::MAX_HEAVY;
 pub const DEFAULT_ANTI_PIN_SPREAD_PENALTY: f64 = 15.0;
 const POLICY_FILE: &str = "delegation-balance.json";
 pub(crate) const MAX_POLICY_BYTES: usize = 16 * 1024;
@@ -30,7 +34,7 @@ const CLAIMS_FILE: &str = "delegation-placement-claims.json";
 const MAX_CLAIMS_BYTES: usize = 128 * 1024;
 const MAX_PLACEMENT_CLAIMS: usize = 256;
 const MAX_HEAVY_JOBS_PER_NODE: usize = 256;
-const MAX_CONFIGURED_PEERS: usize = 8;
+pub(crate) const MAX_CONFIGURED_PEERS: usize = 8;
 const MAX_NODE_WEIGHTS: usize = 64;
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_BYTES: usize = 64;
@@ -64,6 +68,9 @@ pub struct BalancePolicy {
     pub local_capabilities: Vec<String>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerConfig>,
+    /// Saved with the engine settings and read again for each decision.
+    #[serde(skip)]
+    pub host_guards: Vec<fw_core::host_guards::HostGuard>,
 }
 
 impl Default for BalancePolicy {
@@ -76,11 +83,12 @@ impl Default for BalancePolicy {
             node_weights: BTreeMap::new(),
             local_capabilities: Vec::new(),
             peers: BTreeMap::new(),
+            host_guards: Vec::new(),
         }
     }
 }
 
-fn tailnet_name(name: &str) -> bool {
+pub(crate) fn tailnet_name(name: &str) -> bool {
     name.ends_with(".ts.net")
         && name == name.to_ascii_lowercase()
         && name.parse::<TailnetHost>().is_ok()
@@ -105,7 +113,43 @@ pub(crate) fn valid_capabilities(values: &[String]) -> bool {
         })
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BalancePolicyPatch {
+    pub max_ram_pct: Option<f64>,
+    pub max_cpu_pct: Option<f64>,
+    pub max_heavy_jobs: Option<usize>,
+    pub anti_pin_spread_penalty: Option<f64>,
+    pub node_weights: Option<BTreeMap<String, f64>>,
+    pub local_capabilities: Option<Vec<String>>,
+    pub peers: Option<BTreeMap<String, PeerConfig>>,
+}
+
 impl BalancePolicy {
+    fn apply_patch(&mut self, patch: BalancePolicyPatch) {
+        if let Some(v) = patch.max_ram_pct {
+            self.max_ram_pct = v;
+        }
+        if let Some(v) = patch.max_cpu_pct {
+            self.max_cpu_pct = v;
+        }
+        if let Some(v) = patch.max_heavy_jobs {
+            self.max_heavy_jobs = v;
+        }
+        if let Some(v) = patch.anti_pin_spread_penalty {
+            self.anti_pin_spread_penalty = v;
+        }
+        if let Some(v) = patch.node_weights {
+            self.node_weights = v;
+        }
+        if let Some(v) = patch.local_capabilities {
+            self.local_capabilities = v;
+        }
+        if let Some(v) = patch.peers {
+            self.peers = v;
+        }
+    }
+
     fn valid(&self) -> bool {
         valid_pct(self.max_ram_pct)
             && self.max_ram_pct > 0.0
@@ -170,46 +214,16 @@ pub fn select_balanced_node(
             candidates_checked: nodes.len(),
         };
     }
-    let score = |node: &NodeCapacitySample| {
-        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
-        if !node.reachable
-            || !valid_weight(node.weight)
-            || !valid_pct(ram)
-            || !valid_pct(cpu)
-            || ram >= policy.max_ram_pct
-            || cpu >= policy.max_cpu_pct
-            || node.active_heavy_jobs >= policy.max_heavy_jobs
-            || !requirements
-                .iter()
-                .all(|required| node.capabilities.contains(required))
-        {
-            return None;
-        }
-        let jobs_pct = PERCENT_SCALE * node.active_heavy_jobs as f64 / policy.max_heavy_jobs as f64;
-        Some(
-            (ram + cpu + jobs_pct) / (LOAD_COMPONENTS * node.weight)
-                + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches),
-        )
-    };
-    let selected = nodes
-        .iter()
-        .filter_map(|node| score(node).map(|score| (node, score)))
-        .min_by(|(a, a_score), (b, b_score)| {
-            a_score
-                .total_cmp(b_score)
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
-    match selected {
-        Some((node, score)) => BalanceDecision::Selected {
-            node_id: node.node_id.clone(),
-            score,
-            reason: "lowest_weighted_load",
-        },
-        None => BalanceDecision::Saturated {
-            reason: "no_reachable_node_with_verified_capacity_and_capabilities",
-            candidates_checked: nodes.len(),
-        },
-    }
+    peer_health::decision(&ranked_nodes(policy, nodes, requirements, true), nodes.len())
+}
+
+fn ranked_nodes<'a>(
+    policy: &BalancePolicy,
+    nodes: &'a [NodeCapacitySample],
+    requirements: &[String],
+    allow_scale_up: bool,
+) -> Vec<(&'a NodeCapacitySample, f64)> {
+    peer_health::ranked_nodes_with_derp(policy, nodes, requirements, allow_scale_up, &BTreeMap::new())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -222,7 +236,7 @@ pub(crate) struct Capacity {
 }
 
 impl Capacity {
-    fn local(
+    pub(crate) fn local(
         policy: &BalancePolicy,
         sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
@@ -238,7 +252,7 @@ impl Capacity {
         Self {
             ram_pct,
             cpu_pct,
-            active_heavy_jobs: sessions.and_then(SessionService::active_delegate_count),
+            active_heavy_jobs: host_limits::heavy_load(sessions),
             capabilities,
         }
     }
@@ -246,6 +260,7 @@ impl Capacity {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PeerEndpoint {
+    pub session: Option<Arc<crate::http::BearerToken>>,
     pub name: String,
     pub ip: String,
     pub config: PeerConfig,
@@ -266,9 +281,26 @@ struct PeerObservation {
 
 #[derive(Default)]
 struct PeerCache {
+    links_unavailable: bool,
+    state_dir: Option<PathBuf>,
+    links: BTreeMap<String, PeerEndpoint>,
+    reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
-    last_refresh: Option<Instant>,
-    refreshing: bool,
+    backoff: peer_health::PeerBackoffTracker,
+    link_refresh: Refresh,
+    fleet_refresh: Refresh,
+}
+
+#[derive(Default)]
+struct Refresh {
+    last: Option<Instant>,
+    running: bool,
+}
+
+impl PeerCache {
+    fn refresh_state(&mut self, linked: bool) -> &mut Refresh {
+        if linked { &mut self.link_refresh } else { &mut self.fleet_refresh }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -284,14 +316,21 @@ pub(crate) struct WorkloadBalancer {
     peers: Arc<Mutex<PeerCache>>,
     policy_write: Mutex<()>,
     claim_write: Mutex<()>,
+    pub(crate) fence: crate::failover_leases::Fence,
+    pub(crate) config_sync: crate::config_sync::ConfigSync,
+    pub(crate) fleet_threads: Arc<crate::live_routes::fleet_threads::Cache>,
 }
 
 impl WorkloadBalancer {
     pub(crate) fn new(state_dir: PathBuf) -> Self {
+        let cache = PeerCache::restore(&state_dir);
         Self {
+            fence: crate::failover_leases::Fence::new(&state_dir),
+            fleet_threads: Arc::default(),
+            config_sync: crate::config_sync::ConfigSync::new(&state_dir),
             state_dir,
             recent: Mutex::default(),
-            peers: Arc::default(),
+            peers: Arc::new(Mutex::new(cache)),
             policy_write: Mutex::default(),
             claim_write: Mutex::default(),
         }
@@ -312,11 +351,11 @@ impl WorkloadBalancer {
         let config = PeerConfig { port: 9000 };
         let mut policy = BalancePolicy::default();
         policy.peers.insert(name.clone(), config.clone());
-        self.replace_policy(&policy).unwrap();
+        self.replace_policy_for_test(&policy).unwrap();
         let mut cache = self.peers.lock().unwrap();
-        cache.refreshing = true; // Never contact the synthetic host.
+        cache.fleet_refresh.running = true; // Never contact the synthetic host.
         cache.observations.insert(name.clone(), PeerObservation {
-            endpoint: PeerEndpoint { name, ip: "100.64.0.10".into(), config },
+            endpoint: PeerEndpoint { session: None, name, ip: "100.64.0.10".into(), config },
             capacity: Capacity {
                 ram_pct: Some(20.0), cpu_pct: Some(20.0), active_heavy_jobs: Some(0),
                 capabilities: vec!["provider:codex".into()],
@@ -326,96 +365,82 @@ impl WorkloadBalancer {
         LiveServices::new().with_fleet_peers(Arc::new(Peers))
     }
 
+    fn allow_scale_up(&self) -> bool {
+        crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(&self.state_dir)
+    }
+
+    pub(crate) fn allows_implicit_local(&self, provider: &str, sessions: &SessionService,
+        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
+        let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
+        let local = Capacity::local(&policy, Some(sessions), telemetry);
+        Ok(self.local_allowed(provider, &policy, &local, admitted_ram_pct))
+    }
+
+    fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
+        admitted_ram_pct: Option<f64>) -> bool {
+        let scaling = policy.node_slots(
+            "local", local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
+        );
+        // Transport admission supplies provider support until an allowlist is configured.
+        let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
+        (providers.peek().is_none() || providers.any(|name| name == provider))
+            && !scaling.gated
+            && local.active_heavy_jobs.is_some_and(|jobs| jobs < scaling.effective_slots)
+    }
+
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
-        self.policy().map(|policy| policy.local_capabilities)
-            .map_err(|_| error(503, "balance_policy_unavailable"))
+        self.policy().map(|p| p.local_capabilities).map_err(|_| error(503, "balance_policy_unavailable"))
     }
 
     fn policy(&self) -> io::Result<BalancePolicy> {
         verify_dir_no_reparse(&self.state_dir)?;
         let path = self.state_dir.join(POLICY_FILE);
+        let host_guards = host_limits::saved(&self.state_dir)?;
         if !regular_exists_no_follow(&path)? {
-            return Ok(BalancePolicy::default());
+            return Ok(BalancePolicy { host_guards, ..Default::default() });
         }
         let bytes = read(&path, MAX_POLICY_BYTES)?;
-        let policy: BalancePolicy = parse_json_body_with_limit(&bytes, MAX_POLICY_BYTES)
+        let mut policy: BalancePolicy = parse_json_body_with_limit(&bytes, MAX_POLICY_BYTES)
             .map_err(|_| io::Error::other("invalid delegation balance policy"))?;
         if !policy.valid() {
             return Err(io::Error::other("invalid delegation balance policy"));
         }
+        policy.host_guards = host_guards;
         Ok(policy)
     }
 
-    fn replace_policy(&self, policy: &BalancePolicy) -> io::Result<()> {
-        let _write = self
-            .policy_write
-            .lock()
-            .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
+    fn replace_policy(
+        &self,
+        _write: &std::sync::MutexGuard<'_, ()>,
+        policy: &BalancePolicy,
+    ) -> io::Result<()> {
         verify_dir_no_reparse(&self.state_dir)?;
         let bytes = serde_json::to_vec(policy).map_err(io::Error::other)?;
         atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)
     }
 
-    /// Pin outbound request IDs before sending. An ambiguous response must not cause
-    /// the same ID to start on a different target after a client retry or daemon restart.
-    pub(crate) fn check_remote_claim(
-        &self,
-        id: &str,
-        claim_for: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<(), Response> {
-        let unavailable = || error(503, "balance_claims_unavailable");
-        let _guard = self.claim_write.lock().map_err(|_| unavailable())?;
-        verify_dir_no_reparse(&self.state_dir).map_err(|_| unavailable())?;
-        let path = self.state_dir.join(CLAIMS_FILE);
-        let mut claims: BTreeMap<String, PlacementClaim> =
-            if regular_exists_no_follow(&path).map_err(|_| unavailable())? {
-                let bytes = read(&path, MAX_CLAIMS_BYTES).map_err(|_| unavailable())?;
-                parse_json_body_with_limit(&bytes, MAX_CLAIMS_BYTES).map_err(|_| unavailable())?
-            } else {
-                BTreeMap::new()
-            };
-        if claims.len() > MAX_PLACEMENT_CLAIMS
-            || claims.iter().any(|(id, claim)| {
-                crate::threads::validate_id(id).is_err()
-                    || !tailnet_name(&claim.target_node)
-                    || claim.claimed_at_secs < 0
-            })
-        {
-            return Err(unavailable());
-        }
-        let now = now.timestamp();
-        claims.retain(|_, claim| {
-            now.saturating_sub(claim.claimed_at_secs) < REQUEST_RETENTION_SECS as i64
-        });
-        if let Some(claim) = claims.get(id) {
-            return Err(json_response(
-                409,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "error": {"code": "delegate_already_dispatched"},
-                    "delegate_id": id,
-                    "target_node": claim.target_node,
-                }),
-            ));
-        }
-        if let Some(target_node) = claim_for {
-            if claims.len() >= MAX_PLACEMENT_CLAIMS {
-                return Err(error(503, "balance_claims_at_capacity"));
-            }
-            claims.insert(
-                id.to_owned(),
-                PlacementClaim {
-                    target_node: target_node.into(),
-                    claimed_at_secs: now,
-                },
-            );
-            let bytes = serde_json::to_vec(&claims).map_err(|_| unavailable())?;
-            atomic(&path, &bytes, None).map_err(|_| unavailable())?;
-        }
-        Ok(())
+    #[cfg(test)]
+    fn replace_policy_for_test(&self, policy: &BalancePolicy) -> io::Result<()> {
+        let write = self
+            .policy_write
+            .lock()
+            .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
+        self.replace_policy(&write, policy)
     }
 
+    pub(crate) fn patch_policy(&self, patch: BalancePolicyPatch) -> Result<BalancePolicy, Response> {
+        let unavailable = || error(503, "balance_policy_unavailable");
+        let write = self.policy_write.lock().map_err(|_| unavailable())?;
+        let mut policy = self.policy().map_err(|_| unavailable())?;
+        policy.apply_patch(patch);
+        if !policy.valid() {
+            return Err(error(400, "invalid_balance_policy"));
+        }
+        self.replace_policy(&write, &policy).map_err(|_| unavailable())?;
+        Ok(policy)
+    }
+
+    /// Count a dispatch for load balancing. Durable placement claims handle duplicate prevention.
     pub(crate) fn record_dispatch(&self, id: &str) {
         let mut recent = self
             .recent
@@ -427,7 +452,7 @@ impl WorkloadBalancer {
         recent.push_back((Instant::now(), id.to_owned()));
     }
 
-    fn refresh(&self, endpoints: Vec<PeerEndpoint>) {
+    fn refresh(&self, endpoints: Vec<PeerEndpoint>, linked: bool) {
         if endpoints.is_empty() {
             return;
         }
@@ -435,45 +460,71 @@ impl WorkloadBalancer {
             .peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.refreshing
-            || cache
-                .last_refresh
-                .is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL)
-        {
+        let now = Instant::now();
+        let due: Vec<PeerEndpoint> = endpoints
+            .into_iter()
+            .filter(|ep| cache.backoff.is_due(&ep.name, now))
+            .collect();
+        if due.is_empty() {
             return;
         }
-        cache.refreshing = true;
-        cache.last_refresh = Some(Instant::now());
+        let state = cache.refresh_state(linked);
+        if state.running || state.last.is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL) {
+            return;
+        }
+        state.running = true;
+        state.last = Some(now);
         let shared_cache = Arc::clone(&self.peers);
         let store = crate::toggles::ToggleStore::new(&self.state_dir);
-        struct RefreshResetGuard(Arc<Mutex<PeerCache>>);
+        struct RefreshResetGuard(Arc<Mutex<PeerCache>>, bool);
         impl Drop for RefreshResetGuard {
             fn drop(&mut self) {
                 self.0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refreshing = false;
+                    .refresh_state(self.1).running = false;
             }
         }
         if std::thread::Builder::new()
             .name("fw-delegation-peer-sampler".into())
             .spawn(move || {
-                let _reset = RefreshResetGuard(Arc::clone(&shared_cache));
-                for endpoint in endpoints {
+                let _reset = RefreshResetGuard(Arc::clone(&shared_cache), linked);
+                for endpoint in due {
+                    let name = endpoint.name.clone();
+                    if endpoint.session.is_some() {
+                        let history = shared_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .agent_history(&endpoint);
+                        let tag = history.as_ref().map(|h| h.tag.as_str());
+                        let reply = crate::tailnet_dispatch::report(&store, &endpoint, tag);
+                        let mut cache = shared_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.observe_report(endpoint, reply, history);
+                        if cache.observations.contains_key(&name) {
+                            cache.backoff.record_success(&name);
+                        } else {
+                            cache.backoff.record_failure(&name, Instant::now());
+                        }
+                        continue;
+                    }
                     let capacity = crate::tailnet_dispatch::probe(&store, &endpoint);
                     let mut cache = shared_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache.observations.remove(&endpoint.name);
+                    if cache.links.contains_key(&name) {
+                        continue; // A link superseded this Tailscale sample while the probe ran.
+                    }
+                    cache.observations.remove(&name);
                     if let Some(capacity) = capacity {
+                        cache.backoff.record_success(&name);
                         cache.observations.insert(
-                            endpoint.name.clone(),
-                            PeerObservation {
-                                endpoint,
-                                capacity,
-                                at: Instant::now(),
-                            },
+                            name,
+                            PeerObservation { endpoint, capacity, at: Instant::now() },
                         );
+                    } else {
+                        cache.backoff.record_failure(&name, Instant::now());
                     }
                     cache
                         .observations
@@ -482,7 +533,7 @@ impl WorkloadBalancer {
             })
             .is_err()
         {
-            cache.refreshing = false;
+            state.running = false;
         }
     }
 
@@ -494,14 +545,22 @@ impl WorkloadBalancer {
         scope: PlacementScope,
         requirements: &[String],
     ) -> Result<Placement, Response> {
-        let policy = self
-            .policy()
-            .map_err(|_| error(503, "balance_policy_unavailable"))?;
+        self.filtered_snapshot(live, sessions, telemetry, scope, requirements, |_, _| true)
+    }
+
+    pub(crate) fn filtered_snapshot(
+        &self, live: Option<&LiveServices>, sessions: Option<&SessionService>,
+        telemetry: Option<&ResourceTelemetry>, scope: PlacementScope, requirements: &[String],
+        allow: impl Fn(&str, &linked::Report) -> bool,
+    ) -> Result<Placement, Response> {
+        let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, sessions, telemetry);
         let mut nodes = Vec::new();
         let mut views = Vec::new();
         let mut endpoints = BTreeMap::new();
         let mut observed_peers = BTreeMap::new();
+        let mut derp_peers = BTreeMap::new();
+        let may_send = scope == PlacementScope::Local || crate::http::onboarding::policy::may_send(&self.state_dir);
         if scope != PlacementScope::Local {
             if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
                 for peer in backend
@@ -516,21 +575,19 @@ impl WorkloadBalancer {
                         .map(|dns| dns.trim_end_matches('.').to_ascii_lowercase())
                         .filter(|name| tailnet_name(name))
                     {
-                        let endpoint =
-                            policy
-                                .peers
-                                .get(&name)
-                                .filter(|_| peer.online)
-                                .and_then(|config| {
-                                    let ip = peer.tailscale_ips.iter().chain(peer.ip.iter()).find(
-                                        |ip| crate::live_routes::is_tailscale_cgnat_ipv4(ip),
-                                    )?;
-                                    Some(PeerEndpoint {
-                                        name: name.clone(),
-                                        ip: ip.clone(),
-                                        config: config.clone(),
-                                    })
-                                });
+                        derp_peers.insert(name.clone(), peer.is_derp_relayed());
+                        let endpoint = policy
+                            .peers
+                            .get(&name)
+                            .filter(|_| peer.online)
+                            .and_then(|config| {
+                                let ip = peer.tailscale_ips.iter().chain(peer.ip.iter()).find(
+                                    |ip| crate::live_routes::is_tailscale_cgnat_ipv4(ip),
+                                )?;
+                                Some(PeerEndpoint {
+                                    session: None, name: name.clone(), ip: ip.clone(), config: config.clone(),
+                                })
+                            });
                         if let Some(endpoint) = endpoint {
                             endpoints.insert(name.clone(), endpoint);
                         }
@@ -541,7 +598,10 @@ impl WorkloadBalancer {
             for name in policy.peers.keys() {
                 observed_peers.entry(name.clone()).or_insert(false);
             }
-            self.refresh(endpoints.values().cloned().collect());
+            self.add_links(&mut endpoints, &mut observed_peers);
+            let (links, fleet) = endpoints.values().cloned().partition(|e| e.session.is_some());
+            self.refresh(links, true);
+            self.refresh(fleet, false);
         }
         let mut recent = self
             .recent
@@ -552,6 +612,7 @@ impl WorkloadBalancer {
         for (_, id) in recent.iter() {
             *counts.entry(id).or_default() += 1;
         }
+        let allow_scale_up = self.allow_scale_up();
         let mut add = |id: &str, reachable: bool, capacity: Option<&Capacity>| {
             let ram_pct = capacity
                 .and_then(|sample| sample.ram_pct)
@@ -565,6 +626,8 @@ impl WorkloadBalancer {
                 .unwrap_or_default();
             let weight = policy.weight(id);
             let recent_dispatches = counts.get(id).copied().unwrap_or_default();
+            let scaling = (ram_pct.is_some() && cpu_pct.is_some())
+                .then(|| policy.node_slots(id, ram_pct, cpu_pct, allow_scale_up, true));
             if let Some(active_heavy_jobs) = active_heavy_jobs {
                 nodes.push(NodeCapacitySample {
                     node_id: id.into(),
@@ -579,8 +642,12 @@ impl WorkloadBalancer {
             }
             views.push(json!({
                 "node_id": id, "reachable": reachable,
+                "active_delegates": (id == "local").then(|| sessions.and_then(SessionService::active_delegate_count)).flatten(),
+                "derp_relayed": derp_peers.get(id).copied().unwrap_or(false),
                 "load_status": if ram_pct.is_some() && cpu_pct.is_some() && active_heavy_jobs.is_some() { "known" } else { "unknown" },
                 "ram_pct": ram_pct, "cpu_pct": cpu_pct, "active_heavy_jobs": active_heavy_jobs,
+                "effective_max_heavy_jobs": scaling.map(|s| s.effective_slots),
+                "resource_headroom_slots": scaling.map(|s| s.headroom_bonus_slots),
                 "capabilities": capabilities, "weight": weight, "recent_dispatches": recent_dispatches,
                 "credential_env": policy.peers.get(id).map(|peer| crate::tailnet_dispatch::credential_env(id, peer.port)),
             }));
@@ -597,37 +664,59 @@ impl WorkloadBalancer {
                 .observations
                 .get(&id)
                 .filter(|sample| {
-                    endpoints.get(&id) == Some(&sample.endpoint)
+                    (sample.endpoint.session.is_none() || cache.reports.get(&id).is_some_and(|r| allow(&id, r)))
+                        && endpoints.get(&id) == Some(&sample.endpoint)
                         && sample.at.elapsed() < MAX_PEER_SAMPLE_AGE
                 })
                 .map(|sample| &sample.capacity);
             // A mesh heartbeat alone only establishes mesh visibility, not daemon reachability.
-            let reachable = online && capacity.is_some();
+            let reachable = online && may_send && capacity.is_some();
             add(&id, reachable, capacity);
         }
-        let mut decision = select_balanced_node(&policy, &nodes, requirements);
-        if let BalanceDecision::Saturated {
-            candidates_checked, ..
-        } = &mut decision
-        {
+        let (mut decision, alternatives) = if scope == PlacementScope::Local {
+            let local_decision = if allow_scale_up {
+                select_balanced_node(&policy, &nodes, requirements)
+            } else {
+                peer_health::decision(&ranked_nodes(&policy, &nodes, requirements, false), views.len())
+            };
+            (local_decision, Vec::new())
+        } else {
+            let ranked = peer_health::ranked_nodes_with_derp(
+                &policy, &nodes, requirements, allow_scale_up, &derp_peers,
+            );
+            let decision = peer_health::decision(&ranked, views.len());
+            let alternatives = ranked.into_iter().skip(1)
+                .map(|(node, _)| node.node_id.clone()).collect();
+            (decision, alternatives)
+        };
+        if let BalanceDecision::Saturated { candidates_checked, .. } = &mut decision {
             *candidates_checked = views.len();
         }
+        let local_scaling = local.ram_pct.filter(|p| valid_pct(*p))
+            .zip(local.cpu_pct.filter(|p| valid_pct(*p)))
+            .map(|(r, c)| policy.node_slots("local", Some(r), Some(c), allow_scale_up, true));
         Ok(Placement {
             policy,
             local,
+            effective_max_heavy_jobs: local_scaling.map(|s| s.effective_slots),
+            resource_headroom_slots: local_scaling.map(|s| s.headroom_bonus_slots),
             views,
             decision,
+            alternatives,
             endpoints,
         })
     }
 }
 
 pub(crate) struct Placement {
+    pub alternatives: Vec<String>,
     pub decision: BalanceDecision,
     pub endpoints: BTreeMap<String, PeerEndpoint>,
-    policy: BalancePolicy,
-    local: Capacity,
-    views: Vec<serde_json::Value>,
+    pub(crate) policy: BalancePolicy,
+    pub(crate) local: Capacity,
+    effective_max_heavy_jobs: Option<usize>,
+    resource_headroom_slots: Option<usize>,
+    pub(crate) views: Vec<serde_json::Value>,
 }
 
 pub(crate) fn respond(
@@ -644,19 +733,16 @@ pub(crate) fn respond(
         if head.query.is_some() {
             return error(400, "invalid_balance_query");
         }
-        let policy: BalancePolicy = match parse_json_body_with_limit(head.body, MAX_POLICY_BYTES) {
-            Ok(policy) => policy,
+        let patch: BalancePolicyPatch = match parse_json_body_with_limit(head.body, MAX_POLICY_BYTES) {
+            Ok(patch) => patch,
             Err(response) => return response,
         };
-        if !policy.valid() {
-            return error(400, "invalid_balance_policy");
-        }
-        return match balancer.replace_policy(&policy) {
-            Ok(()) => json_response(
+        return match balancer.patch_policy(patch) {
+            Ok(policy) => json_response(
                 200,
                 &json!({"schema_version": SCHEMA_VERSION, "policy": policy}),
             ),
-            Err(_) => error(503, "balance_policy_unavailable"),
+            Err(response) => response,
         };
     }
     let local_only = match head.query {
@@ -676,6 +762,8 @@ pub(crate) fn respond(
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION, "policy": snapshot.policy,
+                "effective_max_heavy_jobs": snapshot.effective_max_heavy_jobs,
+                "resource_headroom_slots": snapshot.resource_headroom_slots,
                 "nodes": snapshot.views, "decision": snapshot.decision,
             }),
         ),
@@ -684,102 +772,18 @@ pub(crate) fn respond(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    fn node(id: &str) -> NodeCapacitySample {
-        NodeCapacitySample {
-            node_id: id.into(),
-            reachable: true,
-            ram_pct: Some(20.0),
-            cpu_pct: Some(20.0),
-            active_heavy_jobs: 0,
-            capabilities: vec!["provider:codex".into()],
-            weight: 1.0,
-            recent_dispatches: 0,
-        }
+// Only the sender knows which ranked candidates failed admission. Never trust
+// a peer-supplied reason or attempt list.
+pub(crate) fn routed_response(response: Response, routing: Option<fw_contract::work::DelegateRouting>) -> Response {
+    if (200..300).contains(&response.status)
+        && let Some(route) = routing
+        && let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body)
+        && body.is_object()
+    {
+        body["routing"] = serde_json::json!(route);
+        return crate::http::json_response(response.status, &body);
     }
-
-    #[test]
-    fn spreads_consecutive_dispatches_across_equal_nodes() {
-        let policy = BalancePolicy::default();
-        let mut nodes = [node("a"), node("b"), node("c")];
-        for expected in ["a", "b", "c", "a"] {
-            let BalanceDecision::Selected { node_id, .. } =
-                select_balanced_node(&policy, &nodes, &[])
-            else {
-                panic!("expected an eligible node");
-            };
-            assert_eq!(node_id, expected);
-            nodes
-                .iter_mut()
-                .find(|node| node.node_id == node_id)
-                .unwrap()
-                .recent_dispatches += 1;
-        }
-    }
-
-    #[test]
-    fn rejects_saturated_unreachable_incompatible_and_unknown_nodes() {
-        let policy = BalancePolicy::default();
-        let mut nodes = [
-            NodeCapacitySample {
-                ram_pct: Some(policy.max_ram_pct),
-                ..node("ram")
-            },
-            NodeCapacitySample {
-                cpu_pct: Some(policy.max_cpu_pct),
-                ..node("cpu")
-            },
-            NodeCapacitySample {
-                active_heavy_jobs: policy.max_heavy_jobs,
-                ..node("jobs")
-            },
-            NodeCapacitySample {
-                reachable: false,
-                ..node("offline")
-            },
-            NodeCapacitySample {
-                capabilities: vec!["provider:claude".into()],
-                ..node("other")
-            },
-            NodeCapacitySample {
-                ram_pct: None,
-                ..node("unknown-ram")
-            },
-            NodeCapacitySample {
-                cpu_pct: None,
-                ..node("unknown-cpu")
-            },
-            NodeCapacitySample {
-                cpu_pct: Some(f64::NAN),
-                ..node("invalid-cpu")
-            },
-            node("healthy"),
-        ];
-        let required = ["provider:codex".into()];
-        assert!(matches!(select_balanced_node(&policy, &nodes, &required),
-            BalanceDecision::Selected { node_id, .. } if node_id == "healthy"));
-        nodes.last_mut().unwrap().reachable = false;
-        assert!(matches!(select_balanced_node(&policy, &nodes, &required),
-            BalanceDecision::Saturated { candidates_checked, .. } if candidates_checked == nodes.len()));
-    }
-
-    #[test]
-    fn recent_claim_survives_restart_and_refuses_a_different_target() {
-        let root = crate::storage::tests::temp_root("fw-balance-claims");
-        let now = Utc::now();
-        let first = WorkloadBalancer::new(root.clone());
-        first
-            .check_remote_claim("delegate-1", Some("first.net.ts.net"), now)
-            .unwrap();
-        let restarted = WorkloadBalancer::new(root.clone());
-        let duplicate = restarted
-            .check_remote_claim("delegate-1", Some("second.net.ts.net"), now)
-            .unwrap_err();
-        assert_eq!(duplicate.status, 409);
-        let body: serde_json::Value = serde_json::from_slice(&duplicate.body).unwrap();
-        assert_eq!(body["target_node"], "first.net.ts.net");
-        let _ = std::fs::remove_dir_all(root);
-    }
+    response
 }

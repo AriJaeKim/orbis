@@ -14,9 +14,11 @@ ROUTES = "./assets/generated/v1-routes.js"
 CLIENT = "generated/v1-client"
 TRANSPORT = "browserDaemonTransport"
 ROUTE = re.compile(r"/(?:api|v1)/[a-z0-9_/-]+")
-HELPERS = {"request", "requestRag", "mountRagAdmin", "apiJson", "apiJsonLive", "api",
+HELPERS = {"request", "requestJson", "requestRag", "mountRagAdmin", "apiJson", "apiJsonLive", "api",
            "loadList", "policyApi", "mutate", "putSettings", "readJson", "save",
-           "browserDaemonFetchJson", "fetchWithTimeout", "fwPanelRead"}
+           "browserDaemonFetchJson", "authenticatedRequest", "fetchWithTimeout", "fwPanelRead", "thumbnail",
+           "createController", "mount"}
+GLOBAL_ROOTS = {"root", "window", "globalThis", "self"}
 FREEZE = ["Object", ".", "freeze"]
 FETCH = object()
 UNKNOWN = frozenset()
@@ -117,12 +119,27 @@ def _value(expr, env):
             return {f[0]: _value(f[2:], env) for f in _fields(expr) if f[1:2] == [":"]}
         text = _string(expr)
         return {text} if text is not None else env.get(word, UNKNOWN)
+    if len(expr) == 2 and isinstance(route := env.get(expr[0]), _RouteFn) and _is(expr[1], "("):
+        args = list(_split(expr[1].body))
+        paths = route.routes.get(_string(args[0]) if args else None, UNKNOWN)
+        return {re.sub(r"\{\w+\}", DYNAMIC, path) for path in paths} if len(args) > 1 else UNKNOWN
     if len(expr) == 3 and expr[1] == ".":
         table = env.get(expr[0])
         return table.get(expr[2], UNKNOWN) if isinstance(table, dict) else UNKNOWN
-    if "?" in expr and ":" in expr:
+    if "?" in expr and ":" in expr and expr.index("?") < expr.index(":"):
         start, end = expr.index("?"), expr.index(":")
         return _paths(_value(expr[start+1:end], env)) | _paths(_value(expr[end+1:], env))
+    for idx in range(len(expr) - 1):
+        if expr[idx] == "|" and expr[idx + 1] == "|":
+            left = _value(expr[:idx], env)
+            if isinstance(left, (set, frozenset)):
+                truthy = {v for v in left if v}
+                if not truthy:
+                    return _value(expr[idx + 2:], env)
+                if "" in left:
+                    return truthy | _paths(_value(expr[idx + 2:], env))
+                return truthy
+            return left
     if "+" in expr:
         parts = iter(_split(expr, "+"))
         values = _paths(_value(next(parts), env))
@@ -133,6 +150,12 @@ def _value(expr, env):
             values = {base + suffix for base in values for suffix in suffixes}
         return values
     return UNKNOWN
+
+
+@dataclass(eq=False)
+class _RouteFn:
+    """The generated `v1Route(operation, id)`. Each path parameter is dynamic."""
+    routes: dict
 
 
 @dataclass(eq=False)
@@ -211,18 +234,25 @@ class _Scan:
     def declaration(self, words, i, env, skip):
         name = words[i+1]
         env[name] = UNKNOWN
-        if words[i] != "const" or words[i+2:i+3] != ["="]:
+        if words[i] not in {"const", "let", "var"} or words[i+2:i+3] != ["="]:
             return
         end = i + 3
         while end < len(words) and words[end] not in {";", ","}:
             end += 1
         expr = words[i+3:end]
-        if name in HELPERS and expr[1:3] == ["=", ">"]:
+        if words[i] == "const" and name in HELPERS and expr[1:3] == ["=", ">"]:
             params = list(_split(expr[0].body)) if _is(expr[0], "(") else [[expr[0]]]
             env[name] = _Helper(params, expr[3:], env)
             skip.update(range(i+3, end))
         elif name == "fetchFn" and env.get("fetch") is FETCH and _bound_fetch(expr):
             env[name] = FETCH
+        elif (_is(name, "{") and expr[:2] == ["await", "import"] and len(expr) == 3 and _is(expr[2], "(")
+              and _string(expr[2].body) == self.module):
+            fields = list(_split(name.body))
+            if ["v1Route"] in fields:
+                env["v1Route"] = _RouteFn(self.routes)
+            if ["V1_ROUTES"] in fields:
+                env["V1_ROUTES"] = self.routes
         elif name == "CFG":
             env[name] = {f[0]: _value(f[2:], env) for f in _fields(expr) if f[1:2] == [":"]}
         else:
@@ -267,6 +297,8 @@ class _Scan:
                     if i >= 3 and env.get(words[i-3]) is self.methods and name in self.methods and args:
                         method, route = self.methods[name]
                         self.call(_value(args[0], env), [{method}, self.routes.get(route, UNKNOWN)])
+                    elif i >= 3 and words[i-3] in GLOBAL_ROOTS and name in {"fetch", "fwPrivateFetch"}:
+                        self.call(FETCH, [_value(arg, env) for arg in args])
                 elif (fn := env.get(name)) is FETCH or isinstance(fn, _Helper):
                     self.call(fn, [_value(arg, env) for arg in args])
             if any(isinstance(part, _Group) for part in word.body):
@@ -276,9 +308,15 @@ class _Scan:
 def _bound_fetch(expr):
     if expr[:5] == ["cfg", ".", "fetch", "|", "|"] and len(expr) == 6 and _is(expr[-1], "("):
         expr = expr[-1].body
-        if expr[:4] != ["typeof", "fetch", "=", "="] or expr[-2:] != [":", "null"]:
+        if expr[:4] == ["typeof", "fetch", "=", "="] and expr[-2:] == [":", "null"]:
+            expr = expr[expr.index("?")+1:-2] if "?" in expr else []
+        elif len(expr) >= 5 and expr[:2] == ["typeof", "root"] and "?" in expr:
+            branch = expr[expr.index("?")+1:]
+            branch = branch[:branch.index(":")] if ":" in branch else branch
+            return (len(branch) == 6 and branch[:5] == ["root", ".", "fwPrivateFetch", ".", "bind"]
+                    and _is(branch[-1], "(") and branch[-1].body == ["root"])
+        else:
             return False
-        expr = expr[expr.index("?")+1:-2] if "?" in expr else []
     return (len(expr) == 4 and expr[:3] == ["fetch", ".", "bind"] and _is(expr[-1], "(")
             and expr[-1].body == ["globalThis"])
 
@@ -303,6 +341,47 @@ def web_callers(page, scripts, web=WEB):
         if any(key in block for key in ("/api/", "/v1/", "V1_ROUTES", "fwPrivateFetch")):
             scan.walk(_parse(block), {"fetch": FETCH, "fwPanelRead": FETCH, "fwPrivateFetch": FETCH})
     return scan.paths
+
+
+def peer_callers(owner, transport):
+    """Trace owner actions to direct route arguments in the peer transport."""
+    change = re.search(r"(?ms)^pub\(super\) fn change\(.*?^}", owner)
+    if not change or not re.search(r'\("POST",\s*None\)\s*=>\s*change\(', owner):
+        return set()
+    targets = set(re.findall(r"\btailnet_dispatch::(\w+)\s*\(", change[0]))
+    paths = set()
+    for function in re.finditer(r"(?ms)^pub\(crate\) fn (\w+)\(.*?^}", transport):
+        if function[1] in targets:
+            paths.update(re.findall(
+                r'\brequest\(\s*store,\s*endpoint,\s*"(/v1/[\w/-]+)(?:\?[^"]*)?"\s*,',
+                function[0]))
+    return paths
+
+
+def deadline_callers(source):
+    """Trace a fallible Rust path builder into the native transport in its own function."""
+    if "exchange_with_stage_deadline(" not in source:
+        return set()
+    constants = dict(re.findall(r'(?m)^const (\w+): &str = "(' + ROUTE.pattern + r'(?:\{id\})?)";', source))
+    bodies = dict(re.findall(r"(?ms)^(?:pub(?:\(crate\))?\s+)?fn (\w+)\([^)]*\)[^{]*\{(.*?)^}", source))
+    exchange = r'\bexchange_with_stage_deadline\(\s*\w+,\s*"(?:GET|POST|PATCH|DELETE|PUT)",\s*&(\w+)\s*,'
+    paths = set()
+    for body in bodies.values():
+        for call in re.finditer(exchange, body):
+            # Only follow a direct binding, with no intervening statements or shadowing.
+            bind = re.search(r'\blet ' + call[1] + r' = (\w+)\([^;]*\)\?;\s*(?:let \w+ = )?$', body[:call.start()])
+            if not bind:
+                continue
+            builder = bodies.get(bind[1], "")
+            for name in re.findall(r'\bOk\((\w+)\.replace\("\{id\}",\s*\w+\)\)', builder):
+                route = constants.get(name, "")
+                if route.endswith("/{id}"):
+                    paths.add(route.removesuffix("{id}"))
+            for var, name in re.findall(r'\blet (\w+) = format!\("\{(\w+)\}\?[^"]*"\);', builder):
+                route = constants.get(name)
+                if route and "{" not in route and re.search(r'\bOk\(' + var + r'\)', builder):
+                    paths.add(route)
+    return paths
 
 
 def desktop_callers(graph):

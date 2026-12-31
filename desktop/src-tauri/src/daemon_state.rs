@@ -49,7 +49,11 @@ pub(crate) fn allowlisted_code(raw: &str) -> Option<(&'static str, DaemonNextAct
         ),
         "invalid_provider_id" => ("invalid_provider_id", Configure, "The provider id is not valid. Use lowercase letters, digits, - or _."),
         "invalid_display_name" => ("invalid_display_name", Configure, "The provider name is not valid."),
-        "invalid_api_key_env" => ("invalid_api_key_env", Configure, "The API key variable name is not valid. Enter the variable name, not the key."),
+        "invalid_api_key_env" => (
+            "invalid_api_key_env",
+            Configure,
+            "The API key variable name is not valid. Enter a variable name (not the key) starting with ORBIS_CUSTOM_PROVIDER_KEY_ or FW_CUSTOM_KEY_.",
+        ),
         "invalid_model_id" => ("invalid_model_id", Configure, "The default model id is not valid."),
         "missing_base_url" => ("missing_base_url", Configure, "This provider kind needs a base URL."),
         "raw_secret_forbidden" => (
@@ -151,10 +155,21 @@ struct CustomProviderRequest {
 const CUSTOM_KINDS: [&str; 8] =
     ["openai_compatible", "anthropic_compatible", "ollama", "llamacpp", "openrouter", "groq", "deepseek", "custom_cli"];
 
-/// An env var NAME only: `[A-Z][A-Z0-9_]{1,127}`. A pasted key (`sk-...`, lowercase, dashes) never passes.
+/// Dedicated custom-provider key prefixes, mirroring the daemon's `CUSTOM_API_KEY_ENV_PREFIXES`.
+const CUSTOM_KEY_ENV_PREFIXES: [&str; 2] = ["ORBIS_CUSTOM_PROVIDER_KEY_", "FW_CUSTOM_KEY_"];
+
+/// An env var NAME only: `[A-Z][A-Z0-9_]{1,127}` with a dedicated custom-provider prefix and an
+/// alphanumeric suffix. A pasted key (`sk-...`, lowercase, dashes) or an ambient name
+/// (`GROQ_API_KEY`) never passes.
 fn is_env_var_name(name: &str) -> bool {
     let b = name.as_bytes();
-    (2..=128).contains(&b.len()) && b[0].is_ascii_uppercase() && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+    let syntax_ok = (2..=128).contains(&b.len())
+        && b[0].is_ascii_uppercase()
+        && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+    syntax_ok
+        && CUSTOM_KEY_ENV_PREFIXES.iter().any(|p| {
+            name.strip_prefix(p).is_some_and(|s| s.bytes().any(|c| c.is_ascii_alphanumeric()))
+        })
 }
 
 fn is_plain_text(text: &str, max: usize) -> bool {
@@ -334,6 +349,10 @@ mod tests {
             with("api_key_env", json!("sk-ant-api03-abcdefghijklmnop")),
             with("api_key_env", json!("lowercase_name")),
             with("api_key_env", json!("MY KEY")),
+            with("api_key_env", json!("MY_LLM_API_KEY")),
+            with("api_key_env", json!("GROQ_API_KEY")),
+            with("api_key_env", json!("FW_CUSTOM_KEY_")),
+            with("api_key_env", json!("ORBIS_CUSTOM_PROVIDER_KEY___")),
             with("kind", json!("mystery")),
             with("id", json!("../x")),
             with("base_url", json!("https://user:pass@x.test/v1")),
@@ -352,9 +371,12 @@ mod tests {
         }
         assert_eq!(save_custom_provider(&api, &json!([1])).unwrap_err().code, DaemonErrorCode::InvalidInput);
         // A clean payload passes validation (and then fails only because nothing listens).
-        let ok = with("api_key_env", json!("MY_LLM_API_KEY"));
+        let ok = with("api_key_env", json!("ORBIS_CUSTOM_PROVIDER_KEY_MY_LLM"));
         assert!(checked_custom_provider(&ok).is_ok());
+        assert!(checked_custom_provider(&with("api_key_env", json!("FW_CUSTOM_KEY_LOCAL"))).is_ok());
         assert_ne!(save_custom_provider(&api, &ok).unwrap_err().code, DaemonErrorCode::InvalidInput);
+        let (_, _, env_msg) = allowlisted_code("invalid_api_key_env").unwrap();
+        assert!(env_msg.contains("ORBIS_CUSTOM_PROVIDER_KEY_") && env_msg.contains("FW_CUSTOM_KEY_"));
     }
 
     #[test]

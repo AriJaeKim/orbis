@@ -10,6 +10,7 @@ use super::hooks_config::{
 };
 use super::hooks_custom::CustomHooksStore;
 use super::*;
+use fw_core::child_checkpoint::module_threshold;
 use fw_hooks::registry::{self as hook_registry, Client, ConfigSource, HookKind, HookMode};
 use std::collections::BTreeSet;
 
@@ -20,6 +21,7 @@ pub const ALLOWED_HOOK_NAMES: &[&str] = &[
     fw_hooks::guards::COMMANDS,
     fw_hooks::prompt_cache_guard::MODULE_NAME,
     fw_hooks::surgical_read_guard::MODULE_NAME,
+    fw_hooks::write_security_scan::MODULE_NAME,
 ];
 /// Only supported `hooks_toggles.json` schema.
 const TOGGLES_SCHEMA_VERSION: u8 = 1;
@@ -128,56 +130,28 @@ pub struct HookSignals {
     pub observed: BTreeMap<String, String>,
 }
 
-fn split_command_tokens(command: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for ch in command.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-fn is_shim_binary(token: &str) -> bool {
-    let base = token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(token)
-        .to_ascii_lowercase();
-    base.strip_suffix(".exe").unwrap_or(&base) == hook_registry::SHIM_BINARY
-}
-
-fn parse_shim_module(command: &str) -> Option<String> {
-    let mut tokens = split_command_tokens(command.trim()).into_iter();
-    if !is_shim_binary(&tokens.next()?) {
-        return None;
-    }
-    let (name, _) = fw_hooks::cli::parse_cli(tokens.map(Into::into))?;
-    hook_registry::find(&name).map(|_| name)
+fn parse_shim_module(command: &str, event: &str, antigravity: bool) -> Option<String> {
+    let args = fw_core::context_precedence::hook_command::arguments(command)?;
+    let (name, _) = fw_hooks::cli::parse_cli(args)?;
+    let mode = hook_registry::find(&name)?;
+    (!antigravity || mode.supported_events(Client::Antigravity).contains(&event)).then_some(name)
 }
 
 /// Collect `fw-hook-shim --module` registrations from one client hook document.
 #[must_use]
-pub fn registered_modules(doc: &Value) -> BTreeMap<String, BTreeSet<String>> {
+fn registered_modules(doc: &Value, antigravity: bool) -> BTreeMap<String, BTreeSet<String>> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut record = |event: &str, command: Option<&str>| {
-        if let Some(name) = command.and_then(parse_shim_module) {
+        if let Some(name) = command.and_then(|cmd| parse_shim_module(cmd, event, antigravity)) {
             found.entry(name).or_default().insert(event.to_owned());
         }
     };
+    if antigravity {
+        for (event, command) in fw_core::context_precedence::hook_command::antigravity_handlers(doc) {
+            record(event, Some(command));
+        }
+        return found;
+    }
     record(
         hook_registry::STATUS_LINE,
         doc[hook_registry::STATUS_LINE]["command"].as_str(),
@@ -213,7 +187,11 @@ pub fn read_host_registrations(files: &[PathBuf]) -> Option<BTreeMap<String, BTr
             continue;
         };
         let merged = merged.get_or_insert_with(BTreeMap::new);
-        for (name, events) in registered_modules(&doc) {
+        let agy = path.ends_with(".gemini/config/hooks.json")
+            || path.ends_with("antigravity-acp/hooks.json")
+            || path.ends_with("antigravity-acp/config/hooks.json")
+            || (path.ends_with("config/hooks.json") && path.iter().any(|p| p == "antigravity"));
+        for (name, events) in registered_modules(&doc, agy) {
             merged.entry(name).or_default().extend(events);
         }
     }
@@ -253,7 +231,7 @@ pub(super) fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTog
         return Ok(None);
     }
     let bytes = storage_read(path, MAX_HOOKS_TOGGLES_FILE_BYTES)?;
-    let parsed = parse_strict(
+    let parsed = fw_core::json::parse_config(
         &bytes,
         Limits {
             max_bytes: MAX_HOOKS_TOGGLES_FILE_BYTES,
@@ -529,9 +507,12 @@ pub(crate) fn respond_hooks_config(
         | "guard_protected_branches"
         | "prompt_cache_guard"
         | "surgical_read_guard"
+        | "write_security_scan"
         | "rag_inject"
         | "lesson_prompt_inject"
-        | "handoff_snapshot" => None,
+        | "handoff_snapshot"
+        | "post_build_hygiene"
+        | "child_checkpoint" => None,
         _ => return error(400, "invalid_hook"),
     };
     let (dir, filename) = if skill_key.is_some() {
@@ -556,6 +537,12 @@ pub(crate) fn respond_hooks_config(
         return error(400, "invalid_hook_config");
     }
     if is_valid_hook_name(&req.hook) && fw_hooks::guards::config(&doc, &req.hook).is_err() {
+        return error(400, "invalid_hook_config");
+    }
+    // The hook turns itself off on a bad threshold, so refuse to save one.
+    if req.hook == fw_hooks::child_checkpoint::MODULE_NAME
+        && module_threshold(&doc["modules"][&req.hook]).is_none()
+    {
         return error(400, "invalid_hook_config");
     }
     let Ok(mut encoded) = serde_json::to_vec_pretty(&doc) else {

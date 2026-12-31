@@ -86,6 +86,7 @@ fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     request.permission_mode = Some(PermissionMode::AutoAcceptEdits);
     let (_, accepted) = svc.create_delegate(request, now).unwrap();
     assert_eq!(accepted.env["FW_PERMISSION_MODE"], "auto_accept_edits");
+    assert_eq!(accepted.env["FW_MCP_TOOL_PROFILE"], "implementation");
 
     set_parent(PermissionMode::ReadOnly);
     let mut request = delegate_request("child-plan", parent);
@@ -93,6 +94,7 @@ fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     request.parent_permission_ceiling = Some(PermissionMode::FullAccess);
     let (_, planned) = svc.create_delegate(request, now).unwrap();
     assert_eq!(planned.env["FW_PERMISSION_MODE"], "read_only");
+    assert_eq!(planned.env["FW_MCP_TOOL_PROFILE"], "research");
 
     fs::write(
         &svc.managed_policy_path,

@@ -534,7 +534,7 @@ jobs:
   publish-release:
     name: Publish Release
     needs: [linux, windows, macos, android-apk, ios-ipa]
-    if: ${{ always() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android-apk.result == 'success' && needs.macos.result != 'failure' && needs.ios-ipa.result != 'failure' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android-apk.result == 'success' && needs.macos.result == 'success' && needs.ios-ipa.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -43,12 +43,13 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         .execute_batch(
             r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
                INSERT INTO events VALUES
-               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust"}',1.0),
-               (2,'L000001',2,'verified','TC','{}',2.0),
-               (3,'L000001',3,'active','coach','{}',3.0),
-               (4,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
-               (5,'L000002',2,'verified','TC','{}',5.0),
-               (6,'L000002',3,'l2_pending','coach','{}',6.0);"#,
+               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust","pinned":true}',1.0),
+               (2,'L000001',2,'verified','TC','{"pinned":true}',2.0),
+               (3,'L000001',3,'classified','coach','{"level":"L3"}',2.5),
+               (4,'L000001',4,'active','coach','{}',3.0),
+               (5,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
+               (6,'L000002',2,'verified','TC','{}',5.0),
+               (7,'L000002',3,'l2_pending','coach','{}',6.0);"#,
         )
         .unwrap();
     std::fs::write(
@@ -78,7 +79,11 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         ]"#,
     )
     .unwrap();
-    std::fs::write(fw_dir.join("index").join("symbols.sqlite3"), b"sqlite-stub").unwrap();
+    {
+        let conn = rusqlite::Connection::open(fw_dir.join("index").join("symbols.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TABLE files(repo TEXT, file TEXT, language TEXT);")
+            .unwrap();
+    }
 
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
@@ -98,6 +103,7 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         last_seen: None,
         is_self: true,
         local_llms: Vec::new(),
+        ..Default::default()
     };
     let services = LiveServices::new()
         .with_daemon_dir(&daemon_dir)
@@ -153,7 +159,9 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
     // Missing/corrupt/oversized team_gate, scheduled_tasks, and missing RAG fail closed cleanly.
     std::fs::write(daemon_dir.join("team_gate.json"), b"{corrupt").unwrap();
     std::fs::write(&t3_sched_file, b"{corrupt").unwrap();
-    std::fs::remove_file(fw_dir.join("index").join("symbols.sqlite3")).unwrap();
+    let symbols_path = fw_dir.join("index").join("symbols.sqlite3");
+    crate::rag_sqlite::reader::release_fixture(&symbols_path);
+    std::fs::remove_file(&symbols_path).unwrap();
     let fail_resp = route_with_live_services(
         &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
@@ -384,7 +392,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let mut head = crate::http::parse_head(&raw).unwrap();
     for group in ["X25519MLKEM768", "X25519", "unknown"] {
         head.tls_group = group;
-        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, now);
+        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, None, None, now);
         let mut expected = b1.clone();
         expected["tls_group"] = json!(group);
         assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), expected);

@@ -5,6 +5,9 @@ export {
   type RefillHookPanelViewProps,
 } from "./RefillHookPanel";
 
+export { ProjectPoolsSection } from "./ProjectPoolsSection";
+export type { PoolSettings } from "./projectPoolsModel";
+
 export {
   applyDraft,
   cloneRefillHookConfig,

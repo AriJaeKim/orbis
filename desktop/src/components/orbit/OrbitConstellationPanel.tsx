@@ -1,14 +1,13 @@
-// Live 2D SVG Orbital Constellation Panel with directional arrowheads, animated trailing flow dots,
-// screen-space label collision avoidance, responsive toolbar, Node Inspector, and ? Guide modal.
-
+// Live fleet constellation with a flat or perspective SVG projection.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useReducedMapMotion } from "./mapMotion";
 import { OrbitAndFleetGuideModal } from "./OrbitAndFleetGuideModal";
 import {
   MAX_ZOOM,
   MIN_ZOOM,
   ZOOM_STEP,
   clampZoom,
-  layoutOrbitConstellation,
+  layoutOrbitConstellation, projectedRing,
   resolveOrbitLabels,
   type PlacedOrbitNode,
   type ResolvedOrbitLabel,
@@ -51,6 +50,7 @@ export interface OrbitConstellationPanelProps extends OrbitLiveFeedCallbacks {
   routes?: readonly OrbitRoute[];
   title?: string;
   subtitle?: string;
+  yaw?: number;
   initialLabelMode?: OrbitLabelMode;
   initialViewMode?: OrbitViewMode;
   initialRouteFilter?: OrbitRouteFilter;
@@ -65,10 +65,12 @@ export interface OrbitConstellationPanelProps extends OrbitLiveFeedCallbacks {
 }
 
 export interface OrbitConstellationViewProps {
+  reduced?: boolean;
   nodes: readonly OrbitNode[];
   routes: readonly OrbitRoute[];
   title?: string;
   subtitle?: string;
+  yaw?: number;
   labelMode: OrbitLabelMode;
   viewMode?: OrbitViewMode;
   routeFilter?: OrbitRouteFilter;
@@ -145,14 +147,12 @@ function NodeGlyph({ placed }: { placed: PlacedOrbitNode }) {
   return <circle className="orbit-node-body" r={r} />;
 }
 
-/**
- * Pure stateless view for the 2D Orbital Constellation Panel.
- * Hook-free so Vitest tests in Node can expand and invoke every toolbar, node, and modal handler directly.
- */
+/** Keep the orbit view hook-free so tests can invoke its handlers directly. */
 export function OrbitConstellationView({
   nodes,
   routes,
   title = "Live Visualizer",
+  yaw, reduced = false,
   subtitle = "Interactive 2D fleet routing view. Click or tap any node to inspect live status and route activity.",
   labelMode,
   viewMode = "2d",
@@ -186,7 +186,7 @@ export function OrbitConstellationView({
   onCloseGuide,
   onGuideTabChange,
 }: OrbitConstellationViewProps) {
-  const layout = layoutOrbitConstellation(nodes, routes);
+  const layout = layoutOrbitConstellation(nodes, routes, yaw);
   const clampedZoom = clampZoom(zoom);
   const zoomPct = Math.round(clampedZoom * 100);
 
@@ -260,7 +260,7 @@ export function OrbitConstellationView({
             data-testid="orbit-mode-2d"
             onClick={() => onViewModeChange?.("2d")}
           >
-            2D
+            {yaw === undefined ? "2D" : "3D"}
           </button>
 
           <button
@@ -545,7 +545,7 @@ export function OrbitConstellationView({
               className="orbit-svg"
               viewBox={`0 0 ${layout.width} ${layout.height}`}
               role="group"
-              aria-label="2D Fleet Visualizer"
+              aria-label={yaw === undefined ? "2D Fleet Visualizer" : "3D Fleet Visualizer"}
               preserveAspectRatio="xMidYMid meet"
               data-testid="orbit-svg"
             >
@@ -588,15 +588,9 @@ export function OrbitConstellationView({
               <g transform={transform} data-testid="orbit-viewport-group">
                 {/* Concentric orbital rings */}
                 <g aria-hidden="true">
-                  {layout.rings.map((radius, idx) => (
-                    <circle
-                      key={`ring-${idx + 1}`}
-                      className="orbit-ring"
-                      cx={layout.cx}
-                      cy={layout.cy}
-                      r={radius}
-                    />
-                  ))}
+                  {layout.rings.map((radius) => yaw === undefined
+                    ? <circle key={radius} className="orbit-ring" cx={layout.cx} cy={layout.cy} r={radius} />
+                    : <polygon key={radius} className="orbit-ring" points={projectedRing(radius, yaw)} />)}
                 </g>
 
                 {/* Directional routes + animated trailing flow dots on active routes */}
@@ -622,7 +616,7 @@ export function OrbitConstellationView({
                           markerEnd={markerId}
                           onClick={onRouteClick ? () => onRouteClick(route) : undefined}
                         />
-                        {route.state === "active" &&
+                        {!reduced && route.state === "active" &&
                           FLOW_DOT_OFFSETS.map((dot, dotIdx) => (
                             <circle
                               key={`${route.id}-dot-${dotIdx}`}
@@ -897,6 +891,7 @@ export function OrbitConstellationPanel({
   title,
   subtitle,
   initialLabelMode = "compact",
+  yaw,
   initialViewMode = "2d",
   initialRouteFilter = "all",
   initialSelectedNodeId = null,
@@ -911,6 +906,7 @@ export function OrbitConstellationPanel({
   onEvent,
   subscribeEvents,
 }: OrbitConstellationPanelProps = {}) {
+  const reduced = useReducedMapMotion();
   const [labelMode, setLabelMode] = useState<OrbitLabelMode>(initialLabelMode);
   const [viewMode, setViewMode] = useState<OrbitViewMode>(initialViewMode);
   const [routeFilter, setRouteFilter] = useState<OrbitRouteFilter>(initialRouteFilter);
@@ -1078,6 +1074,7 @@ export function OrbitConstellationPanel({
         routes={liveRoutes}
         title={title}
         subtitle={subtitle}
+        yaw={yaw} reduced={reduced}
         labelMode={labelMode}
         viewMode={viewMode}
         routeFilter={routeFilter}

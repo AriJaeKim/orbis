@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { useOnReshow } from "../../KeepAlive";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { CollapsibleCard } from "../../CollapsibleCard";
+import { isObj } from "../../daemonValues";
 import {
   fetchBurnModeModels,
   patchBurnModeModels,
@@ -9,14 +11,15 @@ import {
 } from "../../daemonApi";
 import {
   BURN_MODE_MODELS_CARD_ID,
+  MAX_BURN_MODE_MODELS,
   MAX_MODEL_KEY_LEN,
   SUGGESTED_BURN_MODE_MODELS,
   addBurnModeModel,
-  normalizeBurnModeModels,
   removeBurnModeModel,
   setBurnModeModel,
   sortedBurnModeModelRows,
   summarizeBurnModeModels,
+  validateModelKey,
 } from "./burnModeModelsModel";
 import "./burnModeModels.css";
 
@@ -32,6 +35,17 @@ export interface BurnModeModelsCardProps {
 }
 
 type DraftBurnChoice = "on" | "off";
+
+function checkedModels(raw: unknown): BurnModeModelsMap | null {
+  if (!isObj(raw) || Object.keys(raw).length > MAX_BURN_MODE_MODELS) return null;
+  // Model IDs such as "__proto__" must be stored as ordinary keys.
+  const models: BurnModeModelsMap = Object.create(null);
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "boolean" || validateModelKey(key).normalizedKey !== key) return null;
+    models[key] = value;
+  }
+  return models;
+}
 
 export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
   const {
@@ -55,58 +69,65 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     [onToggleMinimize],
   );
 
-  const [models, setModels] = useState<BurnModeModelsMap>(() =>
-    initialModels ? normalizeBurnModeModels(initialModels) : {},
-  );
+  const [confirmed, setModels] = useState(() => checkedModels(initialModels));
   const [draftModel, setDraftModel] = useState("");
   const [draftChoice, setDraftChoice] = useState<DraftBurnChoice>("on");
-  const [loading, setLoading] = useState<boolean>(() => !initialModels);
-  const [saving, setSaving] = useState(false);
+  const [readFailed, setReadFailed] = useState(!!initialModels && !confirmed);
+  const loading = !confirmed && !readFailed;
+  const [pending, setPending] = useState<BurnModeModelsMap | null>(null);
+  const models = pending ?? confirmed ?? {};
+  const locked = pending !== null || (readFailed && !confirmed);
+  const readRevision = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   const inputId = useId();
   const selectId = useId();
 
-  useEffect(() => {
+  const refresh = useCallback(async () => {
     if (initialModels) return;
-    let active = true;
-    setLoading(true);
-    void loadModels()
-      .then((res) => {
-        if (!active) return;
-        setModels(normalizeBurnModeModels(res.burn_mode_models));
-      })
-      .catch(() => {
-        if (!active) return;
-        setModels({});
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+    const read = ++readRevision.current;
+    try {
+      const res = await loadModels();
+      if (read !== readRevision.current) return;
+      const next = res.ok === true ? checkedModels(res.burn_mode_models) : null;
+      if (!next) throw new Error("Burn overrides unavailable");
+      setModels(next);
+      setReadFailed(false);
+    } catch {
+      if (read === readRevision.current) setReadFailed(true);
+    }
   }, [initialModels, loadModels]);
 
+  useEffect(() => {
+    void refresh();
+    return () => { readRevision.current += 1; };
+  }, [refresh]);
+  useOnReshow(refresh);
+
   const commitChange = useCallback(
-    async (next: BurnModeModelsMap, patch: BurnModeModelsPatch) => {
-      const previous = models;
-      setModels(next);
-      setSaving(true);
+    async (next: BurnModeModelsMap, patch: BurnModeModelsPatch, clearDraft = false) => {
+      if (locked) return;
+      setPending(next);
       setError(null);
       try {
-        const persisted = await saveModels(patch);
-        const normalized = normalizeBurnModeModels(persisted);
-        // If daemon returns an authoritative map, prefer it; otherwise keep optimistic next.
-        setModels(Object.keys(normalized).length > 0 || Object.keys(next).length === 0 ? normalized : next);
+        const persisted = checkedModels(await saveModels(patch));
+        if (!persisted) throw new Error("The daemon did not confirm per-model burn overrides.");
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null ? Object.prototype.hasOwnProperty.call(persisted, key) : persisted[key] !== value) {
+            throw new Error("The daemon did not confirm the burn override change.");
+          }
+        }
+        readRevision.current += 1;
+        setModels(persisted);
+        setReadFailed(false);
+        if (clearDraft) setDraftModel("");
       } catch (err) {
-        setModels(previous);
         setError(err instanceof Error ? err.message : "Failed to save burn_mode_models.");
       } finally {
-        setSaving(false);
+        setPending(null);
       }
     },
-    [models, saveModels],
+    [locked, saveModels],
   );
 
   const handleToggle = (model: string, nextEnabled: boolean) => {
@@ -133,10 +154,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
       setError(result.error);
       return;
     }
-    if (clearDraft) {
-      setDraftModel("");
-    }
-    void commitChange(result.next, result.patch);
+    void commitChange(result.next, result.patch, clearDraft);
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -146,6 +164,9 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
 
   const rows = useMemo(() => sortedBurnModeModelRows(models), [models]);
   const summary = useMemo(() => summarizeBurnModeModels(models), [models]);
+  const summaryText = confirmed || pending
+    ? `${readFailed ? "Stale · " : ""}${summary.text}`
+    : loading ? "Loading…" : "Unavailable";
   const availablePresets = useMemo(
     () => SUGGESTED_BURN_MODE_MODELS.filter((p) => !Object.prototype.hasOwnProperty.call(models, p.model)),
     [models],
@@ -155,11 +176,11 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     <CollapsibleCard
       id={BURN_MODE_MODELS_CARD_ID}
       title="Per-Model Burn Mode Overrides"
-      summary={summary.text}
+      summary={summaryText}
       headerExtra={
         <div className="bmm-header-pills">
           <span className={`bmm-pill${summary.enabledCount > 0 ? " bmm-pill-on" : ""}`}>
-            {summary.text}
+            {summaryText}
           </span>
         </div>
       }
@@ -172,6 +193,11 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
           models ON or OFF, or add custom model IDs.
         </p>
 
+        {readFailed && (
+          <p className="bmm-error" role="alert">
+            {confirmed ? "Burn overrides are stale. Showing the last confirmed settings." : "Burn overrides are unavailable."}
+          </p>
+        )}
         {error && (
           <p className="bmm-error" role="alert" data-testid="burn-mode-models-error">
             {error}
@@ -180,7 +206,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
 
         {loading ? (
           <p className="muted small">Loading per-model burn overrides…</p>
-        ) : rows.length === 0 ? (
+        ) : !confirmed ? null : rows.length === 0 ? (
           <div className="bmm-empty" data-testid="burn-mode-models-empty">
             No per-model burn overrides yet. Add a model below or pick a quick preset.
           </div>
@@ -205,14 +231,14 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
                     className="bmm-toggle"
                     aria-label={`Burn mode for ${row.model}`}
                     checked={row.enabled}
-                    disabled={saving}
+                    disabled={locked}
                     onChange={(e) => handleToggle(row.model, e.target.checked)}
                   />
                   <button
                     type="button"
                     className="bmm-remove-btn"
                     aria-label={`Remove ${row.model} override`}
-                    disabled={saving}
+                    disabled={locked}
                     onClick={() => handleRemove(row.model)}
                   >
                     Remove
@@ -236,7 +262,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
             placeholder="Custom model ID (e.g. gemini-4-neon)"
             autoComplete="off"
             spellCheck={false}
-            disabled={saving}
+            disabled={locked}
             onChange={(e) => {
               setDraftModel(e.target.value);
               if (error) setError(null);
@@ -250,7 +276,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
             id={selectId}
             className="bmm-select"
             value={draftChoice}
-            disabled={saving}
+            disabled={locked}
             onChange={(e) => setDraftChoice(e.target.value as DraftBurnChoice)}
             data-testid="burn-mode-model-choice"
           >
@@ -260,7 +286,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
           <button
             type="submit"
             className="bmm-btn"
-            disabled={saving}
+            disabled={locked}
             data-testid="burn-mode-model-add-btn"
           >
             Add model
@@ -275,7 +301,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
                 key={preset.model}
                 type="button"
                 className="bmm-preset-btn"
-                disabled={saving}
+                disabled={locked}
                 onClick={() => handleAdd(preset.model, preset.defaultEnabled, false)}
                 data-testid={`burn-mode-preset-${preset.model}`}
               >

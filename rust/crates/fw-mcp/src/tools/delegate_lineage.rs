@@ -17,6 +17,13 @@ use serde_json::{json, Map, Value};
 /// Env var the daemon runner sets to the delegate id for every delegated run.
 pub const RUN_ID_ENV: &str = "FW_RUN_ID";
 
+/// Header line that names the delegated run making a daemon call. Empty outside
+/// one. `None` means the ID is unusable, and the call must not pass as the console.
+pub(super) fn run_id_header(run_id: Option<&std::ffi::OsStr>) -> Option<String> {
+    let id = super::rag_search::validated_run_id(run_id).ok()?;
+    Some(id.map_or_else(String::new, |id| format!("X-FW-Run-Id: {id}\r\n")))
+}
+
 /// Depth of the caller: delegated runs are workers at depth 1, the console is depth 0.
 fn caller_depth(run_id: Option<&str>) -> u8 {
     match run_id {
@@ -129,6 +136,14 @@ mod tests {
         assert!(out.is_error);
         assert_eq!(out.payload["reason"], "delegation_depth_exceeded");
         assert_eq!(out.payload["blocker"]["parent_run_id"], "del_child");
+    }
+
+    #[test]
+    fn daemon_calls_name_the_delegated_run() {
+        let header = |id: Option<&str>| run_id_header(id.map(std::ffi::OsStr::new));
+        assert_eq!(header(None).as_deref(), Some(""));
+        assert_eq!(header(Some("del_child")).as_deref(), Some("X-FW-Run-Id: del_child\r\n"));
+        assert_eq!(header(Some("bad\r\nX-Other: 1")), None, "never sent as the console");
     }
 
     #[test]

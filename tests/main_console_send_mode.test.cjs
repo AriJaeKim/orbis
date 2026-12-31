@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const raw = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const raw = require("./support/web_page.cjs").dashboardPage();
 const MODE_KEY = "fw_send_mode_v1";
 const QUEUE_KEY = "fw_followup_queue_v1";
 const LONG = "x".repeat(161);

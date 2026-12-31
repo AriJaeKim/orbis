@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const { JSDOM, VirtualConsole } = require("node:module").createRequire(path.resolve(__dirname, "../desktop/package.json"))("jsdom");
 
 const read = file => fs.readFileSync(path.resolve(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 const { window } = new JSDOM(html, { virtualConsole: new VirtualConsole() });
 const { document } = window;
 const $ = id => document.getElementById(id);
@@ -237,10 +237,12 @@ test("always delegation saves both transitions and a registered worker receives 
 });
 
 test("Always Delegate omits inferred Web effort and preserves explicit pins", () => {
-  const field = part("effort: sel.effort &&", "mode: (document.documentElement");
+  const field = part("effort: threadEffort.effort &&", "mode: (document.documentElement");
   const state = { delegation: { enabled: true, always: true } };
   const sel = { provider: "Auto", model: "Auto", effort: "Auto", resolvedEffort: "Medium" };
-  const send = () => JSON.parse(vm.runInNewContext("JSON.stringify({" + field + "})", { sel, state }));
+  let threadEffort;
+  const send = () => JSON.parse(vm.runInNewContext("JSON.stringify({" + field + "})",
+    { sel, state, threadEffort: threadEffort || { effort: sel.effort, saved: false } }));
   for (const routed of [true, false]) {
     sel.routed = routed;
     assert.deepEqual(send(), {});
@@ -251,4 +253,6 @@ test("Always Delegate omits inferred Web effort and preserves explicit pins", ()
   sel.effort = "Auto";
   sel.routed = true;
   assert.deepEqual(send(), { effort: "Medium" });
+  threadEffort = { effort: "Auto", saved: true };
+  assert.deepEqual(send(), { effort: "Auto" }, "a saved thread level beats the route's own");
 });

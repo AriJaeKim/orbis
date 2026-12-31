@@ -190,8 +190,9 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
 
 pub(crate) mod documents;
 pub(crate) mod memory_profile;
-mod project_scope;
+pub(crate) mod project_scope;
 pub(crate) mod read_cache;
+pub(crate) mod reader;
 use project_scope::ProjectScope;
 
 pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
@@ -233,22 +234,27 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
-    let left = deadline.checked_duration_since(Instant::now())?;
-    conn.busy_timeout(left.min(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)))
-        .ok()?;
+    reset_deadline(&mut conn, deadline)?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
-    conn.pragma_update(None, "trusted_schema", false).ok()?;
-    conn.pragma_update(None, "query_only", "ON").ok()?;
-    // Device-tier mmap_size / temp_store / cache_size (desktop keeps the original values).
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;").ok()?;
+    conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;").ok()?;
+    // Device-tier mmap_size / temp_store / cache_size. Low-memory tiers go back to FILE.
     memory_profile::active_profile()
         .apply_to_connection(&conn)
         .ok()?;
+    Some(conn)
+}
+
+pub(crate) fn reset_deadline(conn: &mut Connection, deadline: Instant) -> Option<()> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    conn.busy_timeout(left.min(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)))
+        .ok()?;
     conn.progress_handler(
         SQLITE_PROGRESS_VM_STEPS,
-        Some(move || Instant::now() >= deadline),
+        Some(move || crate::dynamic_rag::cancel::cancelled() || Instant::now() >= deadline),
     )
     .ok()?;
-    Some(conn)
+    Some(())
 }
 
 fn load_table_names(conn: &Connection) -> Option<BTreeSet<String>> {
@@ -375,7 +381,8 @@ pub(crate) fn vector_encoding(conn: &Connection) -> Option<&'static str> {
 pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
     const MAX_MODEL_BYTES: i64 = 256;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_VECTOR_COUNT_DEADLINE_MS);
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
     let mut stats = VectorStats {
         quantization: vector_encoding(&conn),
@@ -418,6 +425,30 @@ pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
     Some(stats)
 }
 
+fn infer_language_from_path(path: &Path) -> Option<&'static str> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "md" | "markdown" => "markdown",
+            "txt" => "text",
+            "rst" => "rst",
+            "rs" => "rust",
+            "py" => "python",
+            "ts" | "tsx" => "typescript",
+            "js" | "jsx" | "mjs" | "cjs" => "javascript",
+            "kt" => "kotlin",
+            "java" => "java",
+            "json" => "json",
+            "yaml" | "yml" => "yaml",
+            "toml" => "toml",
+            "html" | "htm" => "html",
+            "css" => "css",
+            "sql" => "sql",
+            "sh" | "ps1" => "shell",
+            _ => return None,
+        },
+    )
+}
+
 /// Inspect SQLite index metadata stats in-process without unbounded full-table `GROUP BY` scans.
 pub(crate) fn probe_sqlite_stats_native(db_path: &Path) -> Option<RagSqliteStats> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_STATS_DEADLINE_MS);
@@ -428,7 +459,8 @@ pub(crate) fn probe_sqlite_stats_native_until(
     db_path: &Path,
     deadline: Instant,
 ) -> Option<RagSqliteStats> {
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
 
     let mut stats = RagSqliteStats::default();
@@ -475,6 +507,10 @@ pub(crate) fn probe_sqlite_stats_native_until(
         None
     };
 
+    #[cfg(test)]
+    if let Some(change) = tests::AFTER_TOTALS.take() {
+        change();
+    }
     if has_chunks {
         stats.chunks = total_chunks;
         if has_col(&ccols, "embed_digest") {
@@ -506,6 +542,9 @@ pub(crate) fn probe_sqlite_stats_native_until(
     if has_files {
         stats.files_indexed = query_u64_scalar(&conn, "SELECT COUNT(*) FROM \"files\"");
 
+        let src_col = first_col(&fcols, &["repo", "root"]);
+        let path_col = first_col(&fcols, &["file", "path"]);
+
         if has_col(&fcols, "language") {
             let lang_sql = "SELECT \"language\", COUNT(*) FROM \"files\" WHERE \"language\" != '' GROUP BY \"language\" ORDER BY \"language\" LIMIT ?";
             if let Ok(mut stmt) = conn.prepare(lang_sql)
@@ -519,10 +558,23 @@ pub(crate) fn probe_sqlite_stats_native_until(
                     }
                 }
             }
+        } else if let Some(pcol) = path_col {
+            let ext_sql = format!("SELECT COALESCE(\"{pcol}\", '') FROM \"files\" LIMIT ?");
+            if let Ok(mut stmt) = conn.prepare(&ext_sql)
+                && let Ok(rows) = stmt.query_map([MAX_UNINDEXED_GROUP_ROWS as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+            {
+                for p in rows.flatten() {
+                    if let Some(lang) = infer_language_from_path(Path::new(&p))
+                        && (stats.languages.contains_key(lang)
+                            || stats.languages.len() < MAX_STATS_LANGUAGES)
+                    {
+                        *stats.languages.entry(lang.to_owned()).or_insert(0) += 1;
+                    }
+                }
+            }
         }
-
-        let src_col = first_col(&fcols, &["repo", "root"]);
-        let path_col = first_col(&fcols, &["file", "path"]);
 
         // Precompute table/index capabilities for bounded per-file and per-source chunk counts.
         let (detail_table, detail_src_col, detail_path_col, detail_indexes, detail_total) =
@@ -696,10 +748,15 @@ pub(crate) fn probe_sqlite_stats_native_until(
                         } else {
                             0
                         };
+                        let resolved_lang = if lang.is_empty() {
+                            infer_language_from_path(Path::new(p_key)).unwrap_or("")
+                        } else {
+                            lang.as_str()
+                        };
                         json!({
                             "path": redact_string(p_key),
                             "source": redact_string(s_key),
-                            "language": redact_string(lang),
+                            "language": redact_string(resolved_lang),
                             "chunks": chunks_cnt,
                         })
                     })
@@ -854,15 +911,10 @@ fn next_lexicographic_prefix(prefix: &str) -> Option<String> {
     None
 }
 
-fn sanitize_fts_clause(term: &str) -> Option<String> {
-    // Reject terms containing SQL LIKE wildcard `%` or FTS `*` so literal metacharacter
-    // queries like `%other%` never silently turn into broad matches.
-    if term.contains('%') || term.contains('*') {
-        return None;
-    }
+fn sanitize_fts_segment(segment: &str) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for ch in term.chars() {
+    for ch in segment.chars() {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
             cur.push(ch);
         } else if !cur.is_empty() {
@@ -878,6 +930,67 @@ fn sanitize_fts_clause(term: &str) -> Option<String> {
     }
     let escaped = joined.replace('"', "\"\"");
     Some(format!("\"{escaped}\""))
+}
+
+pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
+    // Reject terms containing SQL LIKE wildcard `%` or FTS `*` so literal metacharacter
+    // queries like `%other%` never silently turn into broad matches.
+    if term.contains('%') || term.contains('*') {
+        return None;
+    }
+    // Never quote `::`-qualified symbol paths as a single adjacent phrase; emit an FTS5
+    // AND conjunction across path/module/symbol segments so cross-column matches succeed.
+    if term.contains("::") {
+        let parts: Vec<String> = term
+            .split("::")
+            .filter_map(sanitize_fts_segment)
+            .collect();
+        return match parts.len() {
+            0 => None,
+            1 => parts.into_iter().next(),
+            _ => Some(format!("({})", parts.join(" AND "))),
+        };
+    }
+    sanitize_fts_segment(term)
+}
+
+fn normalized_ident_contains(haystack: &str, needle: &str) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .map(|c| if c == '-' { '_' } else { c.to_ascii_lowercase() })
+            .collect::<String>()
+    };
+    let n = norm(needle);
+    !n.is_empty() && norm(haystack).contains(&n)
+}
+
+fn qualified_name_bonus(terms: &[String], source: &str, path: &str, name: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for term in terms {
+        let Some((qualifiers, tail)) = crate::dynamic_rag::tokenize::split_qualified_path(term)
+        else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(tail) {
+            continue;
+        }
+        let matched = qualifiers
+            .iter()
+            .filter(|q| {
+                normalized_ident_contains(path, q) || normalized_ident_contains(source, q)
+            })
+            .count();
+        let bonus = if matched == qualifiers.len() {
+            DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS + 2.0
+        } else if matched > 0 {
+            DEFAULT_HIT_SCORE
+                + EXACT_NAME_SCORE_BONUS * (matched as f64 / qualifiers.len() as f64)
+        } else {
+            0.25 * DEFAULT_HIT_SCORE
+        };
+        best = Some(best.map_or(bonus, |prev| prev.max(bonus)));
+    }
+    best
 }
 
 fn is_high_specificity_term(term: &str) -> bool {
@@ -907,10 +1020,12 @@ fn is_specific_term(term: &str) -> bool {
 /// Build `(specific_fts_query, full_fts_query)` so multi-term prompts hit FTS5 on distinctive
 /// identifiers/paths first and only broaden to generic terms if needed.
 fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
+    let mut qualified_clauses = Vec::new();
     let mut high_clauses = Vec::new();
     let mut medium_clauses = Vec::new();
     let mut all_clauses = Vec::new();
     let mut seen_all = HashSet::new();
+    let mut seen_qualified = HashSet::new();
     let mut seen_high = HashSet::new();
     let mut seen_medium = HashSet::new();
 
@@ -918,6 +1033,18 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
         if let Some(clause) = sanitize_fts_clause(term) {
             if all_clauses.len() < MAX_FTS_CLAUSES && seen_all.insert(clause.clone()) {
                 all_clauses.push(clause.clone());
+            }
+            if term.contains("::") {
+                if qualified_clauses.len() < MAX_SPECIFIC_FTS_CLAUSES
+                    && seen_qualified.insert(clause.clone())
+                {
+                    qualified_clauses.push(clause.clone());
+                }
+                for seg in term.split("::").filter_map(sanitize_fts_segment) {
+                    if all_clauses.len() < MAX_FTS_CLAUSES && seen_all.insert(seg.clone()) {
+                        all_clauses.push(seg);
+                    }
+                }
             }
             if is_high_specificity_term(term)
                 && high_clauses.len() < MAX_SPECIFIC_FTS_CLAUSES
@@ -935,7 +1062,9 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     }
 
     let full = (!all_clauses.is_empty()).then(|| all_clauses.join(" OR "));
-    let chosen_specific = if !high_clauses.is_empty() && high_clauses.len() < all_clauses.len() {
+    let chosen_specific = if !qualified_clauses.is_empty() {
+        Some(qualified_clauses.join(" OR "))
+    } else if !high_clauses.is_empty() && high_clauses.len() < all_clauses.len() {
         Some(high_clauses.join(" OR "))
     } else if !medium_clauses.is_empty() && medium_clauses.len() < all_clauses.len() {
         Some(medium_clauses.join(" OR "))
@@ -943,41 +1072,6 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
         None
     };
     (chosen_specific, full)
-}
-
-// Resolve only retained hits. A path alone identifies a file only on legacy
-// schemas without a source column. A missing scoped row means unknown size.
-fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [RawRagProbeHit]) {
-    let Some(path_col) = first_col(fcols, &["file", "path"]) else {
-        return;
-    };
-    if !has_col(fcols, "size") {
-        return;
-    }
-    let source_col = first_col(fcols, &["repo", "root", "source"]);
-    let scope = source_col
-        .map(|col| format!(r#" AND "{col}" COLLATE BINARY = ?"#))
-        .unwrap_or_default();
-    let Ok(mut stmt) = conn.prepare(&format!(
-        r#"SELECT "size" FROM "files" WHERE "{path_col}" COLLATE BINARY = ?{scope} LIMIT 1"#
-    )) else {
-        return;
-    };
-    let mut cache = HashMap::new();
-    for hit in hits.iter_mut().filter(|h| h.file_tokens_est.is_none()) {
-        let source = hit.source.as_str();
-        let path = hit.path.as_str();
-        hit.file_tokens_est = *cache.entry((source, path)).or_insert_with(|| {
-            let args = std::iter::once(path).chain(source_col.map(|_| source));
-            let size = stmt
-                .query_row(params_from_iter(args), |r| r.get::<_, Option<i64>>(0))
-                .ok()
-                .flatten();
-            size.and_then(|sz| u64::try_from(sz).ok())
-                .filter(|&sz| sz > 0)
-                .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1))
-        });
-    }
 }
 
 fn load_repo_scopes(
@@ -990,7 +1084,7 @@ fn load_repo_scopes(
         let rcols = load_table_columns(conn, "repos");
         if has_col(&rcols, "name") {
             let sql = "SELECT \"name\" FROM \"repos\" ORDER BY \"name\" LIMIT ?";
-            if let Ok(mut stmt) = conn.prepare(sql)
+            if let Ok(mut stmt) = conn.prepare_cached(sql)
                 && let Ok(rows) =
                     stmt.query_map([MAX_INDEXED_REPOS_LOOKUP as i64], |r| r.get::<_, String>(0))
             {
@@ -1005,7 +1099,7 @@ fn load_repo_scopes(
         let sql = format!(
             "SELECT DISTINCT \"{src_col}\" FROM \"files\" ORDER BY \"{src_col}\" LIMIT ?"
         );
-        if let Ok(mut stmt) = conn.prepare(&sql)
+        if let Ok(mut stmt) = conn.prepare_cached(&sql)
             && let Ok(rows) =
                 stmt.query_map([MAX_INDEXED_REPOS_LOOKUP as i64], |r| r.get::<_, String>(0))
         {
@@ -1177,16 +1271,19 @@ fn probe_one_db(
     include_docs: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let mut lease = reader::checkout(db_path, deadline)?;
+    let db = lease.reader();
+    let meta = &mut db.meta;
     // Keep the same snapshot after the last candidate cursor is dropped.
-    let conn = db.transaction().ok()?;
-    let tables = load_table_names(&conn)?;
+    let conn = db.conn.transaction().ok()?;
+    if meta.tables.is_none() { meta.tables = load_table_names(&conn); }
+    let tables = meta.tables.clone()?;
     // Playground responses never use per-file token estimates. Keep file
     // columns for repo scoping but avoid the size SELECT for each candidate.
     let has_files = tables.contains("files");
     let load_file_sizes = !excerpts && has_files;
     let fcols = if has_files {
-        load_table_columns(&conn, "files")
+        meta.columns(&conn, "files")
     } else {
         Vec::new()
     };
@@ -1198,7 +1295,7 @@ fn probe_one_db(
 
     // 1. Symbols table: indexed exact/prefix lookup + FTS5 MATCH (bounded fallback only if no FTS5).
     if tables.contains("symbols") {
-        let scols = load_table_columns(&conn, "symbols");
+        let scols = meta.columns(&conn, "symbols");
         if let Some(pcol) = first_col(&scols, &["file", "path"]) {
             let scol = first_col(&scols, &["repo", "root", "source"]);
             let kcol = first_col(&scols, &["kind"]);
@@ -1247,18 +1344,88 @@ fn probe_one_db(
             let candidate_limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
             let mut sym_hits_found = false;
 
+            let demote_tests = !crate::dynamic_rag::symbols_rank::asks_for_tests(terms);
+            let has_is_test = has_col(&scols, "is_test");
+            let exact_order = if has_is_test && demote_tests {
+                "ORDER BY COALESCE(s.\"is_test\", 0) ASC "
+            } else {
+                ""
+            };
+            let push_indexed_row =
+                |row: (String, String, String, i64, i64, i64, String, String),
+                 base_bonus: f64,
+                 hits: &mut Vec<RawRagProbeHit>,
+                 seen: &mut HashMap<blake3::Hash, usize>| {
+                    let (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) = row;
+                    if r_path.is_empty() {
+                        return false;
+                    }
+                    let src = if r_src.is_empty() {
+                        default_source.to_owned()
+                    } else {
+                        r_src
+                    };
+                    let lines = calc_lines(r_sl, r_el, 0);
+                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
+                    let tokens_est = MIN_SYMBOL_TOKENS_EST
+                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
+                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
+                    let score = qualified_name_bonus(terms, &src, &r_path, &r_name)
+                        .unwrap_or(DEFAULT_HIT_SCORE + base_bonus);
+                    let symbol = if excerpts {
+                        r_name
+                            .chars()
+                            .take(crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
+                            .collect()
+                    } else {
+                        String::new()
+                    };
+                    upsert_hit(
+                        hits,
+                        seen,
+                        RawRagProbeHit {
+                            symbol,
+                            snippet: r_snippet,
+                            path: r_path,
+                            source: src,
+                            kind: if r_kind.is_empty() {
+                                default_kind.to_owned()
+                            } else {
+                                r_kind
+                            },
+                            lines,
+                            score: Some(round_score(score)),
+                            tokens_est,
+                            file_tokens_est: None,
+                        },
+                    );
+                    true
+                };
+            let read_sym_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            };
+
             // 1a. Indexed exact / prefix lookup on `symbols.name` when backed by an index.
             if has_name {
-                let sym_indexes = load_table_indexes(&conn, "symbols");
+                let sym_indexes = meta.indexes.get_or_insert_with(|| load_table_indexes(&conn, "symbols"));
                 let has_repo_name_idx =
-                    scol.is_some_and(|sc| has_index_prefix(&sym_indexes, &[sc, "name"]));
-                let has_name_idx = has_index_prefix(&sym_indexes, &["name"]);
+                    scol.is_some_and(|sc| has_index_prefix(sym_indexes, &[sc, "name"]));
+                let has_name_idx = has_index_prefix(sym_indexes, &["name"]);
 
                 if has_repo_name_idx || has_name_idx {
                     let repos = if has_repo_name_idx && let Some(id) = project_id {
                         vec![id.to_owned()]
                     } else if has_repo_name_idx {
-                        scol.map(|sc| load_repo_scopes(&conn, &tables, &fcols, sc))
+                        scol.map(|sc| meta.repos.get_or_insert_with(|| load_repo_scopes(&conn, &tables, &fcols, sc)).clone())
                             .unwrap_or_default()
                     } else {
                         Vec::new()
@@ -1267,14 +1434,14 @@ fn probe_one_db(
                     let exact_sql = if has_repo_name_idx && let Some(sc) = scol {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
-                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"{sc}\" = ? AND s.\"name\" = ? AND {joined_scope} {exact_order}LIMIT ?"
                         ))
                     } else if has_name_idx {
                         Some(format!(
                             "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {display_name}, {snippet} \
-                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} LIMIT ?"
+                             LENGTH({sel_sig}) + LENGTH({sel_doc}), {sel_name}, {snippet} \
+                             FROM \"symbols\" s WHERE s.\"name\" = ? AND {joined_scope} {exact_order}LIMIT ?"
                         ))
                     } else {
                         None
@@ -1297,121 +1464,39 @@ fn probe_one_db(
                     };
 
                     if let Some(ref esql) = exact_sql
-                        && let Ok(mut estmt) = conn.prepare(esql)
+                        && let Ok(mut estmt) = conn.prepare_cached(esql)
                     {
                         for term in terms {
                             if term.contains('%') || term.contains('*') {
                                 continue;
                             }
+                            let (lookup_name, exact_limit) =
+                                match crate::dynamic_rag::tokenize::split_qualified_path(term) {
+                                    Some((_, tail)) => (tail, (candidate_limit * 4).max(64)),
+                                    None => (term.as_str(), candidate_limit),
+                                };
                             if has_repo_name_idx {
                                 for repo in &repos {
                                     if let Ok(rows) = estmt.query_map(
-                                        &*joined_scope.params(&[repo, term], &[&candidate_limit]),
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, String>(1)?,
-                                                r.get::<_, String>(2)?,
-                                                r.get::<_, i64>(3)?,
-                                                r.get::<_, i64>(4)?,
-                                                r.get::<_, i64>(5)?,
-                                                r.get::<_, String>(6)?,
-                                                r.get::<_, String>(7)?,
-                                            ))
-                                        },
+                                        &*joined_scope
+                                            .params(&[repo, &lookup_name], &[&exact_limit]),
+                                        read_sym_row,
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
-                                            rows.flatten()
-                                        {
-                                            if r_path.is_empty() {
-                                                continue;
+                                        for row in rows.flatten() {
+                                            if push_indexed_row(row, EXACT_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                                sym_hits_found = true;
                                             }
-                                            let src = if r_src.is_empty() {
-                                                default_source.to_owned()
-                                            } else {
-                                                r_src
-                                            };
-                                            let lines = calc_lines(r_sl, r_el, 0);
-                                            let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                            let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                                .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                                .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            upsert_hit(
-                                                &mut hits,
-                                                &mut seen,
-                                                RawRagProbeHit {
-                                                    symbol: r_name,
-                                                    snippet: r_snippet,
-                                                    path: r_path,
-                                                    source: src,
-                                                    kind: if r_kind.is_empty() {
-                                                        default_kind.to_owned()
-                                                    } else {
-                                                        r_kind
-                                                    },
-                                                    lines,
-                                                    score: Some(round_score(
-                                                        DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
-                                                    )),
-                                                    tokens_est,
-                                                    file_tokens_est: None,
-                                                },
-                                            );
-                                            sym_hits_found = true;
                                         }
                                     }
                                 }
-                            } else if let Ok(rows) =
-                                estmt.query_map(&*joined_scope.params(&[term], &[&candidate_limit]), |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, String>(1)?,
-                                        r.get::<_, String>(2)?,
-                                        r.get::<_, i64>(3)?,
-                                        r.get::<_, i64>(4)?,
-                                        r.get::<_, i64>(5)?,
-                                        r.get::<_, String>(6)?,
-                                        r.get::<_, String>(7)?,
-                                    ))
-                                })
-                            {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
-                                {
-                                    if r_path.is_empty() {
-                                        continue;
+                            } else if let Ok(rows) = estmt.query_map(
+                                &*joined_scope.params(&[&lookup_name], &[&exact_limit]),
+                                read_sym_row,
+                            ) {
+                                for row in rows.flatten() {
+                                    if push_indexed_row(row, EXACT_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                        sym_hits_found = true;
                                     }
-                                    let src = if r_src.is_empty() {
-                                        default_source.to_owned()
-                                    } else {
-                                        r_src
-                                    };
-                                    let lines = calc_lines(r_sl, r_el, 0);
-                                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                    let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    upsert_hit(
-                                        &mut hits,
-                                        &mut seen,
-                                        RawRagProbeHit {
-                                            symbol: r_name,
-                                            snippet: r_snippet,
-                                            path: r_path,
-                                            source: src,
-                                            kind: if r_kind.is_empty() {
-                                                default_kind.to_owned()
-                                            } else {
-                                                r_kind
-                                            },
-                                            lines,
-                                            score: Some(round_score(
-                                                DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS,
-                                            )),
-                                            tokens_est,
-                                            file_tokens_est: None,
-                                        },
-                                    );
-                                    sym_hits_found = true;
                                 }
                             }
                         }
@@ -1420,12 +1505,13 @@ fn probe_one_db(
                     // Indexed prefix lookup when exact hits haven't already filled `top_k`.
                     if hits.len() < top_k
                         && let Some(ref psql) = prefix_sql
-                        && let Ok(mut pstmt) = conn.prepare(psql)
+                        && let Ok(mut pstmt) = conn.prepare_cached(psql)
                     {
                         for term in terms {
                             if term.len() < MIN_PREFIX_TERM_LEN
                                 || term.contains('%')
                                 || term.contains('*')
+                                || term.contains("::")
                             {
                                 continue;
                             }
@@ -1436,112 +1522,23 @@ fn probe_one_db(
                                 for repo in &repos {
                                     if let Ok(rows) = pstmt.query_map(
                                         &*joined_scope.params(&[repo, term, &upper], &[&candidate_limit]),
-                                        |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, String>(1)?,
-                                                r.get::<_, String>(2)?,
-                                                r.get::<_, i64>(3)?,
-                                                r.get::<_, i64>(4)?,
-                                                r.get::<_, i64>(5)?,
-                                                r.get::<_, String>(6)?,
-                                                r.get::<_, String>(7)?,
-                                            ))
-                                        },
+                                        read_sym_row,
                                     ) {
-                                        for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in
-                                            rows.flatten()
-                                        {
-                                            if r_path.is_empty() {
-                                                continue;
+                                        for row in rows.flatten() {
+                                            if push_indexed_row(row, PREFIX_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                                sym_hits_found = true;
                                             }
-                                            let src = if r_src.is_empty() {
-                                                default_source.to_owned()
-                                            } else {
-                                                r_src
-                                            };
-                                            let lines = calc_lines(r_sl, r_el, 0);
-                                            let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                            let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                                .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                                .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                            upsert_hit(
-                                                &mut hits,
-                                                &mut seen,
-                                                RawRagProbeHit {
-                                                    symbol: r_name,
-                                                    snippet: r_snippet,
-                                                    path: r_path,
-                                                    source: src,
-                                                    kind: if r_kind.is_empty() {
-                                                        default_kind.to_owned()
-                                                    } else {
-                                                        r_kind
-                                                    },
-                                                    lines,
-                                                    score: Some(round_score(
-                                                        DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
-                                                    )),
-                                                    tokens_est,
-                                                    file_tokens_est: None,
-                                                },
-                                            );
-                                            sym_hits_found = true;
                                         }
                                     }
                                 }
                             } else if let Ok(rows) = pstmt.query_map(
                                 &*joined_scope.params(&[term, &upper], &[&candidate_limit]),
-                                |r| {
-                                    Ok((
-                                        r.get::<_, String>(0)?,
-                                        r.get::<_, String>(1)?,
-                                        r.get::<_, String>(2)?,
-                                        r.get::<_, i64>(3)?,
-                                        r.get::<_, i64>(4)?,
-                                        r.get::<_, i64>(5)?,
-                                        r.get::<_, String>(6)?,
-                                        r.get::<_, String>(7)?,
-                                    ))
-                                },
+                                read_sym_row,
                             ) {
-                                for (r_src, r_path, r_kind, r_sl, r_el, meta_len, r_name, r_snippet) in rows.flatten()
-                                {
-                                    if r_path.is_empty() {
-                                        continue;
+                                for row in rows.flatten() {
+                                    if push_indexed_row(row, PREFIX_NAME_SCORE_BONUS, &mut hits, &mut seen) {
+                                        sym_hits_found = true;
                                     }
-                                    let src = if r_src.is_empty() {
-                                        default_source.to_owned()
-                                    } else {
-                                        r_src
-                                    };
-                                    let lines = calc_lines(r_sl, r_el, 0);
-                                    let meta_u64 = u64::try_from(meta_len).unwrap_or(0);
-                                    let tokens_est = MIN_SYMBOL_TOKENS_EST
-                                        .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
-                                        .max(meta_u64 / CHARS_PER_TOKEN_EST);
-                                    upsert_hit(
-                                        &mut hits,
-                                        &mut seen,
-                                        RawRagProbeHit {
-                                            symbol: r_name,
-                                            snippet: r_snippet,
-                                            path: r_path,
-                                            source: src,
-                                            kind: if r_kind.is_empty() {
-                                                default_kind.to_owned()
-                                            } else {
-                                                r_kind
-                                            },
-                                            lines,
-                                            score: Some(round_score(
-                                                DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS,
-                                            )),
-                                            tokens_est,
-                                            file_tokens_est: None,
-                                        },
-                                    );
-                                    sym_hits_found = true;
                                 }
                             }
                         }
@@ -1549,13 +1546,25 @@ fn probe_one_db(
                 }
             }
 
-            // 1b. FTS5 MATCH with BM25 scoring.
+            // 1b. FTS5 MATCH with schema-guarded BM25F weights and pre-LIMIT test demotion.
             let mut fts_succeeded = false;
             if tables.contains("symbols_fts") && has_id {
+                let ftscols = meta.columns(&conn, "symbols_fts");
+                let rank_clause =
+                    crate::dynamic_rag::symbols_rank::symbols_fts_rank_clause(&ftscols);
                 // ORDER BY rank scores every match before LIMIT. When indexed
                 // names already fill the page, only rerank a bounded supplement.
                 let saturated = hits.len() >= top_k;
-                let order = if saturated { "" } else { "ORDER BY symbols_fts.rank" };
+                let order = if saturated {
+                    String::new()
+                } else {
+                    crate::dynamic_rag::symbols_rank::pre_limit_order_clause(
+                        "s.",
+                        pcol,
+                        has_is_test,
+                        demote_tests,
+                    )
+                };
                 let limit = if saturated {
                     candidate_limit * SATURATED_FTS_MULTIPLIER
                 } else {
@@ -1563,12 +1572,12 @@ fn probe_one_db(
                 };
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(s.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
-                     LENGTH({sel_sig}) + LENGTH({sel_doc}), bm25(symbols_fts), {sel_name}, {snippet} \
+                     LENGTH({sel_sig}) + LENGTH({sel_doc}), \"symbols_fts\".rank, {sel_name}, {snippet} \
                      FROM \"symbols_fts\" JOIN \"symbols\" s ON s.\"id\" = \"symbols_fts\".rowid \
-                     WHERE \"symbols_fts\" MATCH ? AND {joined_scope} {order} LIMIT ?"
+                     WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {joined_scope} {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
-                    let mut stmt = conn.prepare(&fts_sql)?;
+                    let mut stmt = conn.prepare_cached(&fts_sql)?;
                     let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -1600,7 +1609,11 @@ fn probe_one_db(
                             .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                             .max(meta_u64 / CHARS_PER_TOKEN_EST);
                         let base_score = symbol_relevance(rank_opt);
-                        let name_bonus = if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
+                        let name_bonus = if let Some(qbonus) =
+                            qualified_name_bonus(terms, &src, &r_path, &r_name)
+                        {
+                            qbonus
+                        } else if has_name && terms.iter().any(|t| t.eq_ignore_ascii_case(&r_name)) {
                             DEFAULT_HIT_SCORE + EXACT_NAME_SCORE_BONUS
                         } else if terms.iter().any(|t| t.len() >= MIN_PREFIX_TERM_LEN && r_name.starts_with(t)) {
                             DEFAULT_HIT_SCORE + PREFIX_NAME_SCORE_BONUS
@@ -1775,7 +1788,7 @@ fn probe_one_db(
     } else if tables.contains("symbols_fts")
         && let Some(fts_q) = specific_fts_q.as_ref().or(full_fts_q.as_ref())
     {
-        let ftscols = load_table_columns(&conn, "symbols_fts");
+        let ftscols = meta.columns(&conn, "symbols_fts");
         if let Some(pcol) = first_col(&ftscols, &["path", "file"]) {
             let scol = first_col(&ftscols, &["repo", "root", "source"]);
             let kcol = first_col(&ftscols, &["kind"]);
@@ -1790,12 +1803,21 @@ fn probe_one_db(
                 || format!("'{default_kind}'"),
                 |c| format!("COALESCE(\"{c}\", '{default_kind}')"),
             );
+            let rank_clause =
+                crate::dynamic_rag::symbols_rank::symbols_fts_rank_clause(&ftscols);
+            let demote_tests = !crate::dynamic_rag::symbols_rank::asks_for_tests(terms);
+            let order = crate::dynamic_rag::symbols_rank::pre_limit_order_clause(
+                "",
+                pcol,
+                false,
+                demote_tests,
+            );
             let sql = format!(
                 "SELECT {sel_src}, COALESCE(\"{pcol}\", ''), {sel_kind}, \"symbols_fts\".rank, {display_name}, {snippet} \
-                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? AND {scope} ORDER BY \"symbols_fts\".rank LIMIT ?"
+                 FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {scope} {order} LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
-            if let Ok(mut stmt) = conn.prepare(&sql)
+            if let Ok(mut stmt) = conn.prepare_cached(&sql)
                 && let Ok(rows) = stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1850,7 +1872,7 @@ fn probe_one_db(
 
     // 2. Chunks table (`docs.sqlite3`): FTS5 MATCH with `ORDER BY rank` (bounded fallback only if no FTS5).
     if tables.contains("chunks") {
-        let ccols = load_table_columns(&conn, "chunks");
+        let ccols = meta.columns(&conn, "chunks");
         if let Some(pcol) = first_col(&ccols, &["file", "path"]) {
             let scol = first_col(&ccols, &["root", "repo", "source"]);
             let kcol = first_col(&ccols, &["kind"]);
@@ -1892,7 +1914,7 @@ fn probe_one_db(
             let mut chunk_hits_found = false;
 
             if tables.contains("chunks_fts") && has_id {
-                let rank_clause = crate::rag_chunks_rank::chunks_fts_rank_clause(&load_table_columns(&conn, "chunks_fts"));
+                let rank_clause = crate::rag_chunks_rank::chunks_fts_rank_clause(&meta.columns(&conn, "chunks_fts"));
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
                      {sel_tok}, {sel_blen}, \"chunks_fts\".rank, {snippet} \
@@ -1900,7 +1922,7 @@ fn probe_one_db(
                      WHERE \"chunks_fts\" MATCH ?{rank_clause} AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
-                    let mut stmt = conn.prepare(&fts_sql)?;
+                    let mut stmt = conn.prepare_cached(&fts_sql)?;
                     let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&candidate_limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -2195,7 +2217,7 @@ fn probe_one_db(
         if let Some(change) = tests::BEFORE_FILE_SIZES.take() {
             change();
         }
-        fill_file_tokens(&conn, &fcols, &mut hits);
+        reader::fill_file_tokens(&conn, &fcols, &mut hits);
     }
     conn.commit().ok()?;
     Some(hits)
@@ -2204,6 +2226,7 @@ fn probe_one_db(
 #[cfg(test)]
 pub(crate) mod tests {
     thread_local! {
+        pub(super) static AFTER_TOTALS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_FILE_SIZES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     }
 
@@ -2645,6 +2668,37 @@ pub(crate) mod tests {
         // runners can preempt individual iterations without changing true latency.
         let budget = Duration::from_secs_f64(WARM_LATENCY_BUDGET_MS / 1000.0);
         assert!(probes[0] < budget && stages[0] < budget);
+    }
+
+    #[test]
+    fn stats_keep_one_wal_snapshot_across_counts() {
+        let path = crate::storage::tests::temp_root("rag-stats-wal").join("docs.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE files(path TEXT, language TEXT);
+             CREATE TABLE chunks(path TEXT, embed_digest TEXT);
+             INSERT INTO files VALUES ('a.md', 'markdown');
+             INSERT INTO chunks VALUES ('a.md', 'a'), ('a.md', '');",
+            )
+            .unwrap();
+        AFTER_TOTALS.set(Some(Box::new(move || {
+            writer
+                .execute_batch(
+                    "BEGIN;
+                 INSERT INTO files VALUES ('b.md', 'markdown');
+                 INSERT INTO chunks VALUES ('b.md', 'b');
+                 COMMIT;",
+                )
+                .unwrap();
+        })));
+        let counts = || {
+            let stats = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+            (stats.chunks, stats.vectors, stats.files_indexed)
+        };
+        assert_eq!(counts(), (Some(2), Some(1), Some(1)));
+        assert_eq!(counts(), (Some(3), Some(2), Some(2)));
     }
 
     #[test]

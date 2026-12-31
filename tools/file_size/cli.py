@@ -1,10 +1,12 @@
 """Git object interface shared by the PR workflow and the local merge guard."""
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import sys
 
 from .constants import BOOTSTRAP_PRE_GATE_SHA, EXPECTED_SEED, POLICY, BASELINE, WAIVERS, require
-from .git_io import Tree
+from .git_io import Tree, worktree
+from .scan_cache import ScanCache
 from .release_check import release
 from .state import Snapshot, verify
 from .waivers import allowance
@@ -26,8 +28,17 @@ def self_check(tree):
 
 
 def run(args):
-    now = datetime.now(timezone.utc)
-    tree = Tree(args.candidate_tree)
+    cache = ScanCache() if args.base_sha and not args.full else None
+    if args.base_sha and args.candidate_tree is None:
+        candidate = worktree(cache)
+    else:
+        ref = "HEAD" if args.candidate_tree is None else args.candidate_tree
+        candidate = nullcontext(Tree(ref, cache=cache))
+    with candidate as tree:
+        check(args, tree, datetime.now(timezone.utc))
+
+
+def check(args, tree, now):
     if args.self_check:
         self_check(tree)
         return
@@ -38,14 +49,14 @@ def run(args):
                 print(f"warning: {p}: expired waiver")
         print(f"{len(snapshot.files)} legacy files, {len(snapshot.active)} active records")
         return
-    base = Tree(args.dev_sha if args.release_mode else args.base_sha)
+    base = Tree(args.dev_sha if args.release_mode else args.base_sha, cache=tree.cache)
     policy = base.json(POLICY)
     trusted = Snapshot.read(base, policy)
     candidate = Snapshot.read(tree, policy)
     ref = args.main_sha if args.release_mode else args.main_ref
     main = None
     if ref:
-        parent = Tree(ref)
+        parent = Tree(ref, cache=tree.cache)
         has_state = BASELINE in parent.entries
         require(has_state or WAIVERS not in parent.entries, "incomplete main state")
         main = Snapshot.read(parent, policy, pre_gate=not has_state)
@@ -63,10 +74,12 @@ def main():
     modes.add_argument("--audit", action="store_true")
     modes.add_argument("--release-mode", action="store_true")
     modes.add_argument("--base-sha")
+    parser.add_argument("--full", action="store_true",
+                        help="Disable per-blob scan reuse across --base-sha, candidate and main")
     parser.add_argument("--dev-sha")
     parser.add_argument("--main-sha")
     parser.add_argument("--main-ref")
-    parser.add_argument("--candidate-tree", default="HEAD")
+    parser.add_argument("--candidate-tree", help="Git tree (default for --base-sha is the local worktree)")
     args = parser.parse_args()
     if args.release_mode and not (args.dev_sha and args.main_sha):
         parser.error("release requires both --dev-sha and --main-sha")

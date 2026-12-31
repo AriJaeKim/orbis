@@ -17,7 +17,11 @@ pub mod doctor_format;
 pub mod dry_run;
 mod harness;
 mod hooks;
+mod hooks_doctor;
+mod token_efficiency;
 mod ops;
+mod backlog;
+mod onboard;
 pub mod json_strict;
 pub mod license;
 pub mod pace;
@@ -25,6 +29,7 @@ pub mod path_safety;
 pub mod providers;
 pub mod ready;
 pub mod redact;
+mod skill_config;
 pub mod status;
 pub mod update;
 pub mod watch;
@@ -129,6 +134,10 @@ pub(crate) fn resolve_now(raw: Option<&str>) -> Result<DateTime<FixedOffset>, St
 }
 
 pub(crate) fn take_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    // A wrapper's trailing default must never silently replace an explicit profile.
+    if flag == "--skill-dir" && args[..*idx].iter().any(|arg| arg == flag) {
+        return Err("duplicate --skill-dir".into());
+    }
     if args.get(*idx + 1)
         .is_none_or(|v| v.trim().is_empty() || v.starts_with("--") || v == "-h")
     {
@@ -159,9 +168,12 @@ fn global_help() -> String {
            auth         Manage local browser login and recovery codes\n\
            demo         Zero-key synthetic Demo mode preview (no disk writes)\n\
            doctor       Plain-English preflight check (`orbis doctor`); --dry-run / --plan preview setup\n\
+           token-efficiency  Inspect, apply or restore provider token settings\n\
            hooks        Install or preview client hook registrations\n\
            update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           backlog      Claim, renew, release or complete a shared task lease\n\
+           onboard      Set up this computer for linked read-only work\n\
            ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
            version     Print Fleet Watch version and runtime metadata\n\
@@ -195,7 +207,7 @@ fn run_version(args: &[String]) -> CliOutput {
             "version": PKG_VERSION,
             "runtime": "rust",
             "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
+            "arch": std::env::consts::ARCH, "architecture": fw_core::windows_host::architecture(),
         });
         let text = json_strict::to_pretty_sorted_json(&payload).unwrap_or_default();
         ok_out(text)
@@ -645,6 +657,8 @@ fn run_diagnostics_cmd(args: &[String]) -> CliOutput {
 }
 
 fn run_doctor_cmd(args: &[String]) -> CliOutput {
+    use fw_hooks::doctor::ReportMode;
+    let mut mode = ReportMode::Full;
     let json_hint = has_json_flag(args);
     let mut as_json = false;
     let mut plan = false;
@@ -664,6 +678,8 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
             "--plan" => plan = true,
             "--dry-run" => dry_run = true,
             "--soak-check" => soak_check = true,
+            "--compact" if mode == ReportMode::Full => mode = ReportMode::Compact,
+            "--summary" if mode == ReportMode::Full => mode = ReportMode::Summary,
             "--select" => match take_value(args, &mut i, "--select").and_then(doctor::parse_selection) {
                 Ok(v) => selected = Some(v),
                 Err(e) => return invalid_args(&e, json_hint),
@@ -692,7 +708,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
             },
             "-h" | "--help" => {
                 return ok_out(format!(
-                    "Usage: {BINARY_NAME} doctor [--json] [--dry-run | --plan [--select LIST] | --soak-check]\n\
+                    "Usage: {BINARY_NAME} doctor [--json] [--compact | --summary | --dry-run | --plan [--select LIST] | --soak-check]\n\
                      [--skill-dir DIR] [--config PATH] [--bin-dir DIR]... [--max-snapshot-age SECONDS] [--now ISO]\n\n\
                      Plain-English preflight diagnostics (also documented as `orbis doctor`): config, provider auth names,\n\
                      daemon heartbeat, local-api.json + /v1/health reachability, native binaries, and state dir permissions.\n\
@@ -708,6 +724,9 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
         i += 1;
     }
 
+    if mode != ReportMode::Full && (plan || dry_run || soak_check) {
+        return invalid_args("--compact and --summary require a standard doctor report", json_hint);
+    }
     if (plan && soak_check) || (dry_run && (plan || soak_check)) {
         return invalid_args("--dry-run, --plan, and --soak-check cannot be combined", json_hint);
     }
@@ -741,7 +760,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
     } else if soak_check {
         doctor::run_soak_check(&inputs)
     } else {
-        doctor::run_doctor(&inputs)
+        doctor::run_doctor(&inputs).with_mode(mode)
     };
     // Both verdicts go to stdout so probes can parse the reasons, like status --check-ready.
     let text = if as_json {
@@ -760,7 +779,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, backlog, onboard, compact-output, version)",
             false,
         );
     }
@@ -788,12 +807,16 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "auth" => auth::run(&args[1..]),
         "demo" => demo::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
+        "token-efficiency" => token_efficiency::run(&args[1..]),
         "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "ops" => ops::run(&args[1..]),
+        "backlog" => backlog::run(&args[1..]),
+        "onboard" => onboard::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, \
+              harness, ops, backlog, onboard, compact-output, version)"),
             has_json_flag(args),
         ),
     }
@@ -825,13 +848,15 @@ where
 }
 
 /// Like [`run_os_args`], but `watch` streams its frames to `out` as they are produced
-/// (the returned `CliOutput` then carries only help / argument errors).
+/// (the returned `CliOutput` then carries only help / argument errors), and `compact-output`
+/// in text wrap mode writes its `Raw log:` line to `out` before the command starts.
 pub fn run_os_args_streaming<I>(iter: I, out: &mut dyn std::io::Write) -> CliOutput
 where
     I: IntoIterator<Item = OsString>,
 {
     match utf8_args(iter) {
         Ok(args) if args.first().map(String::as_str) == Some("watch") => watch::run_streaming(&args[1..], out),
+        Ok(args) if args.first().map(String::as_str) == Some("compact-output") => compact_output::run_streaming(&args[1..], out),
         Ok(args) => run_args(&args),
         Err(o) => o,
     }

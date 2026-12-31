@@ -1,6 +1,7 @@
 //! Auto provider selection for prompt requests.
 
 use super::*;
+use crate::dispatch_eval::FallbackRoute;
 
 /// Trims a requested project id once, before assignment lookup, backlog, ad-hoc and execution,
 /// so a whitespace-padded id cannot miss the project's provider assignment and then be trimmed
@@ -61,11 +62,9 @@ pub(crate) fn select_auto_provider_for_policy(
     risk_level: RiskLevel,
     policy: Option<&AutoRoutePolicy>,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
+) -> Result<FallbackRoute, &'static str> {
     let mut overlay = providers_with_hold_overlay(status, providers);
-    if let Some(p) = policy
-        && let Some(map) = overlay.as_object_mut()
-    {
+    if let Some(p) = policy {
         for provider in [
             ProviderKind::Claude,
             ProviderKind::Codex,
@@ -76,18 +75,7 @@ pub(crate) fn select_auto_provider_for_policy(
                 .iter()
                 .any(|alias| p.allows_endpoint(alias));
             if !allowed {
-                for &alias in provider_aliases(provider) {
-                    let entry = map
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                    } else {
-                        let mut obj = Map::new();
-                        obj.insert("enabled".to_owned(), Value::Bool(false));
-                        *entry = Value::Object(obj);
-                    }
-                }
+                disable_provider_in_map(&mut overlay, provider.as_str());
             }
         }
     }
@@ -122,7 +110,11 @@ pub(crate) fn select_auto_provider_for_policy(
     {
         return Err("forbidden_model");
     }
-    Ok((provider.as_str().to_owned(), decision.model))
+    Ok(FallbackRoute {
+        provider,
+        model: decision.model.ok_or("no_eligible_provider")?,
+        effort: decision.effort.ok_or("no_eligible_provider")?,
+    })
 }
 
 /// Select an eligible cloud/auto candidate while honoring hold gates, `AutoRoutePolicy`,
@@ -135,55 +127,13 @@ pub(crate) fn select_cloud_candidate(
     toggles: Option<&ToggleState>,
     exclude_bonsai: bool,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), &'static str> {
+) -> Result<FallbackRoute, &'static str> {
+    // Rank each model and apply holds against the same saved modes and caps.
+    let effective = toggles.map(|t| crate::dispatch_eval::usage::routing_status(status, t));
+    let status = effective.as_ref().unwrap_or(status);
     let mut base_providers = providers_with_effective_holds(status, providers, toggles);
     if exclude_bonsai {
         disable_provider_in_map(&mut base_providers, "bonsai");
-    }
-    let req = route_request(policy, risk_level);
-    let tier = crate::dispatch_eval::select_tier(
-        req.task_kind,
-        crate::dispatch_eval::resolve_risk(&req).0,
-        req.effective_scope(),
-    );
-    let burn_candidates: Vec<ProviderKind> = [
-        ProviderKind::Claude,
-        ProviderKind::Codex,
-        ProviderKind::Antigravity,
-        ProviderKind::Bonsai,
-    ]
-    .into_iter()
-    .filter(|&kind| !(exclude_bonsai && kind == ProviderKind::Bonsai))
-    .filter(|&kind| {
-        if let Some(state) = toggles
-            && let Some((model, _)) = crate::dispatch_eval::model_for(kind, tier)
-            && state
-                .burn_mode_models
-                .keys()
-                .any(|id| id.eq_ignore_ascii_case(model))
-        {
-            return state.is_model_burn_enabled(kind.as_str(), model);
-        }
-        provider_is_burn_mode(status, &base_providers, toggles, kind)
-    })
-    .collect();
-    if !burn_candidates.is_empty() {
-        let mut burn_only = base_providers.clone();
-        for kind in [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-            ProviderKind::Bonsai,
-        ] {
-            if !burn_candidates.contains(&kind) {
-                disable_provider_in_map(&mut burn_only, kind.as_str());
-            }
-        }
-        match select_auto_provider_for_policy(status, &burn_only, risk_level, policy, now) {
-            Ok(choice) => return Ok(choice),
-            Err("forbidden_model") => return Err("forbidden_model"),
-            Err(_) => {}
-        }
     }
     select_auto_provider_for_policy(status, &base_providers, risk_level, policy, now)
 }
@@ -192,6 +142,32 @@ pub(crate) struct TaskRoute {
     pub provider: String,
     pub model: String,
     pub effort: EffortLevel,
+    pub alternatives: Vec<crate::dispatch_eval::FallbackRoute>,
+}
+
+impl TaskRoute {
+    /// Probe only before launch. Never retry an ambiguous submission.
+    pub(crate) fn first_available(
+        mut self,
+        attempted: &mut Vec<String>,
+        mut ready: impl FnMut(&str, &str) -> bool,
+    ) -> Result<Self, &'static str> {
+        if ready(&self.provider, &self.model) {
+            return Ok(self);
+        }
+        attempted.push(self.provider);
+        for next in std::mem::take(&mut self.alternatives) {
+            let name = next.provider.as_str();
+            if ready(name, &next.model) {
+                self.provider = name.into();
+                self.model = next.model;
+                self.effort = next.effort;
+                return Ok(self);
+            }
+            attempted.push(name.into());
+        }
+        Err("delegate_provider_unavailable")
+    }
 }
 
 /// Select a healthy provider within the resolved task tier. An explicit rule model
@@ -200,31 +176,26 @@ pub(crate) fn select_task_route(
     snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    toggles: Option<&ToggleState>,
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    select_task_route_from_providers(
-        snap.status,
-        snap.providers,
-        rule,
-        policy,
-        false,
-        is_orchestrator,
-        now,
-    )
+    select_task_route_from_providers(snap, rule, policy, toggles, false, is_orchestrator, now)
 }
 
+/// Workers follow the same step-down ladder as `POST /v1/dispatch/evaluate` when the
+/// toggles are known. Orchestrators bypass pacing.
 pub(crate) fn select_task_route_from_providers(
-    status: &Value,
-    providers: &Value,
+    snap: &Snapshot<'_>,
     rule: &AutoRoutingRule,
     policy: Option<&AutoRoutePolicy>,
+    toggles: Option<&ToggleState>,
     allow_unpin_on_fallback: bool,
     is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<TaskRoute, &'static str> {
-    let decision = evaluate_worker(
-        &Snapshot { status, providers },
+    let mut decision = evaluate_worker(
+        snap,
         None,
         now,
         TierSelection {
@@ -235,20 +206,35 @@ pub(crate) fn select_task_route_from_providers(
         },
         allow_unpin_on_fallback,
     );
+    if let Some(toggles) = toggles.filter(|_| !is_orchestrator) {
+        let default_policy = AutoRoutePolicy::default();
+        crate::slot_refill_publisher::live::step_down::apply(
+            &mut decision,
+            toggles,
+            snap,
+            rule,
+            policy.unwrap_or(&default_policy),
+            now,
+        );
+    }
     match (decision.allowed, decision.provider, decision.model) {
         (true, Some(provider), Some(model)) => Ok(TaskRoute {
             provider: provider.as_str().into(),
             model,
-            effort: rule.effort,
+            effort: decision.effort.ok_or("missing_task_effort")?,
+            alternatives: decision.eligible_fallbacks,
         }),
         _ => Err("no_eligible_provider_for_task_tier"),
     }
 }
 
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
-    rule.pinned_provider().is_none()
-        && rule.tier != TaskTier::Complex
-        && policy.task.as_ref().is_some_and(|task| task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
+    (!policy.claude_ml_context_isolation || !policy.ml_isolation())
+        && rule.tier.model_tier() != crate::dispatch_eval::ModelTier::Flagship
+        && policy.task.as_ref().is_some_and(|task| {
+            (!policy.claude_ml_context_isolation || !task.has_ml_context())
+                && task.task_kind != crate::dispatch_eval::TaskKind::BlindReview
+        })
 }
 
 /// Preview and execution share admission, task data, ordering and explicit pins.
@@ -263,7 +249,8 @@ pub(crate) fn evaluate_worker(
     let policy = selection.policy;
     let orchestrator = selection.is_orchestrator;
     let req = route_request(policy, RiskLevel::Low);
-    let pinned = selection.rule.and_then(AutoRoutingRule::pinned_provider);
+    let pinned = selection.rule.filter(|r| r.is_pinned())
+        .map(|r| r.pinned_provider(snap.providers));
     evaluate_for_tier(
         &req,
         snap.status,
@@ -273,7 +260,7 @@ pub(crate) fn evaluate_worker(
         selection,
         |kind| {
             SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(&kind)
-                && (allow_unpin || pinned.is_none_or(|wanted| wanted == kind))
+                && pinned.is_none_or(|wanted| wanted == Some(kind) || allow_unpin)
                 && policy.is_none_or(|p| p.allows_endpoint(kind.as_str()))
                 && schedule_runner::admission::available(
                     snap.status,
@@ -287,6 +274,7 @@ pub(crate) fn evaluate_worker(
 
 pub(crate) fn configured_task_route_with_rule(
     config: Option<&WebHostConfig>,
+    toggles: Option<&ToggleState>,
     policy: &AutoRoutePolicy,
     prompt: &str,
     touched_paths: &[String],
@@ -305,19 +293,55 @@ pub(crate) fn configured_task_route_with_rule(
     {
         return Err("auto_policy_unavailable");
     }
-    let rules = match store {
-        Some(store) => {
-            store
-                .load()
-                .map_err(|_| "auto_routing_unavailable")?
-                .auto_routing_rules
+    // Use the same settings revision as the pacing overlay and any fallback.
+    if store.is_some() && toggles.is_none() {
+        return Err("auto_routing_unavailable");
+    }
+    let default_rules;
+    let rules = match toggles {
+        Some(state) => &state.auto_routing_rules,
+        None => {
+            default_rules = crate::auto_task_routing::default_rules();
+            &default_rules
         }
-        None => crate::auto_task_routing::default_rules(),
     };
     let rule = if policy.task.is_some() {
-        crate::auto_task_routing::resolve_task(&rules, prompt, policy)
+        crate::auto_task_routing::resolve_task(rules, prompt, policy)
     } else {
-        resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk)
+        resolve_rule(rules, prompt, touched_paths, policy.is_high_risk)
     };
-    select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
+    select_task_route(
+        snap,
+        &rule,
+        Some(policy),
+        toggles,
+        orchestrator,
+        now,
+    )
+    .map(|route| Some((route, rule)))
+}
+
+#[test]
+fn auto_select_probes_eligible_routes_in_rank_order_before_launch() {
+    let route = TaskRoute {
+        provider: "claude".into(),
+        model: "first".into(),
+        effort: EffortLevel::Medium,
+        alternatives: [ProviderKind::Codex, ProviderKind::Antigravity]
+            .into_iter()
+            .map(|provider| crate::dispatch_eval::FallbackRoute {
+                provider,
+                model: provider.as_str().into(),
+                effort: EffortLevel::High,
+            })
+            .collect(),
+    };
+    let mut failed = Vec::new();
+    let selected = route
+        .first_available(&mut failed, |name, _| name == "antigravity")
+        .unwrap();
+    assert_eq!(failed, ["claude", "codex"]);
+    assert_eq!(selected.provider, "antigravity");
+    assert_eq!(selected.effort, EffortLevel::High);
+    assert!(selected.first_available(&mut failed, |_, _| false).is_err());
 }

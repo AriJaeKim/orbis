@@ -74,6 +74,8 @@ impl WebHostConfig {
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
         self.active_prompt_count.fetch_add(1, Ordering::Release);
         entry.insert(ThreadPromptState {
+            client_request_id: None,
+            prompt_id: None,
             signal: Arc::clone(&signal),
             recorded: false,
         });
@@ -92,6 +94,38 @@ impl WebHostConfig {
         self
     }
 
+    /// Returns `true` when `thread_id` currently has a queued or in-flight usage-limit
+    /// recovery prompt waiting to resume.
+    pub(crate) fn has_held_prompt(&self, thread_id: &str) -> bool {
+        self.held_prompts.as_ref().is_some_and(|held| {
+            held.lock()
+                .map(|map| map.contains_key(thread_id))
+                .unwrap_or(true)
+        })
+    }
+
+    /// Acquire a thread's `.prompt.lock` only when no interactive usage-limit recovery
+    /// prompt is queued or in-flight for `thread_id`, holding the same `held_prompts` ->
+    /// `ThreadStore` lock order as [`Self::take_due_prompt`].
+    pub(crate) fn try_lock_thread_prompt_for_drain(
+        &self,
+        store: &Mutex<ThreadStore>,
+        thread_id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, ()> {
+        let held_guard = match &self.held_prompts {
+            Some(held) => Some(held.lock().map_err(|_| ())?),
+            None => None,
+        };
+        if held_guard
+            .as_ref()
+            .is_some_and(|map| map.contains_key(thread_id))
+        {
+            return Ok(None);
+        }
+        let store_guard = store.lock().map_err(|_| ())?;
+        store_guard.try_lock_thread_prompt(thread_id).map_err(|_| ())
+    }
+
     pub(crate) fn take_due_prompt(
         &self,
         store: &Mutex<ThreadStore>,
@@ -103,7 +137,8 @@ impl WebHostConfig {
         let mut held = self.held_prompts.as_ref()?.lock().ok()?;
         let mut picked = None;
         for (id, prompt) in held.iter() {
-            if self.is_thread_prompt_active(id)
+            if prompt.in_flight_gen.is_some()
+                || self.is_thread_prompt_active(id)
                 || !matches!(
                     limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
                     Some(LimitRecoveryCommand::Resume { .. })
@@ -115,7 +150,9 @@ impl WebHostConfig {
             let Ok(store) = store.lock() else {
                 continue;
             };
-            if !store.allows_limit_recovery(id, now.timestamp_millis()) {
+            if !store.allows_limit_recovery(id, now.timestamp_millis())
+                || store.has_active_thread_restore_lock(id).unwrap_or(true)
+            {
                 continue;
             }
             if let Ok(Some(lock)) = store.try_lock_thread_prompt(id) {
@@ -124,16 +161,51 @@ impl WebHostConfig {
             }
         }
         let (id, lock) = picked?;
-        let prompt = held.remove(&id)?;
-        Some((prompt, lock))
+        let prompt = held.get_mut(&id)?;
+        let generation = held_prompt::next_held_gen();
+        prompt.in_flight_gen = Some(generation);
+        let prompt = prompt.clone();
+        drop(held);
+        self.claim_due_prompt(&prompt, now.timestamp_millis()).then_some((prompt, lock))
     }
 
-    pub(crate) fn restore_held_prompt(&self, prompt: HeldPrompt) {
+    /// Queue a prompt for recovery. Fails when no more prompts can wait.
+    pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) -> Result<(), &'static str> {
+        let generation = prompt.in_flight_gen.take();
+        let saved = prompt.clone();
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
-            && held.len() < MAX_HELD_PROMPTS
         {
-            held.entry(prompt.candidate.id.clone()).or_insert(prompt);
+            let len = held.len();
+            match held.entry(prompt.candidate.id.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let current = entry.get().in_flight_gen;
+                    if current.is_none() || (generation.is_some() && current != generation) {
+                        return Ok(());
+                    }
+                    entry.insert(prompt);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if len < MAX_HELD_PROMPTS => {
+                    entry.insert(prompt);
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {
+                    return Err(held_prompt::HELD_PROMPT_CAPACITY);
+                }
+            }
+            drop(held);
+            self.save_held_prompt(&saved);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_in_flight_held_prompt(&self, id: &str, generation: u64) {
+        if let Some(held) = &self.held_prompts
+            && let Ok(mut held) = held.lock()
+            && held
+                .get(id)
+                .is_some_and(|prompt| prompt.in_flight_gen == Some(generation))
+        {
+            held.remove(id);
         }
     }
 
@@ -154,7 +226,14 @@ impl WebHostConfig {
         (!self.active_thread_prompts.is_poisoned()).then_some(count)
     }
 
-    pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {
+    pub(crate) fn signal_mailbox(&self, id: &str, now: DateTime<Utc>) {
+        let Ok(active) = self.active_thread_prompts.lock() else { return };
+        if active.get(id).is_some_and(|turn| turn.prompt_id.is_some()) {
+            let _ = self.prompt_steer_queue.enqueue(id, "An urgent mailbox message is waiting. Check your inbox.", now);
+        }
+    }
+
+    pub(crate) fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -175,7 +254,7 @@ impl WebHostConfig {
         Ok(())
     }
 
-    pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
+    pub(crate) fn interrupt_thread_prompt(&self, id: &str, expected_prompt_id: Option<&str>) -> Response {
         let mut active = self
             .active_thread_prompts
             .lock()
@@ -183,6 +262,11 @@ impl WebHostConfig {
         let Some(state) = active.get_mut(id) else {
             return error(409, "no_active_thread_prompt");
         };
+        // Check the accepted identity while holding the same lock that protects
+        // cancellation. A replacement turn cannot slip between lookup and signal.
+        if expected_prompt_id.is_some_and(|expected| state.prompt_id.as_deref() != Some(expected)) {
+            return error(409, "interrupt_turn_mismatch");
+        }
         if state.signal.load(Ordering::Acquire) == PROMPT_FINISHING {
             return error(409, "no_active_thread_prompt");
         }
@@ -207,12 +291,25 @@ impl WebHostConfig {
         json_response(202, &json!({"thread_id":id,"interrupt_requested":true}))
     }
 
-    // A scheduled turn already has a durable occurrence claim. It must not be
-    // resubmitted independently by interactive quota recovery.
+    // A scheduled turn already has a durable occurrence claim. It must not arm
+    // or clear interactive quota recovery holds (enforced via `scheduled_turn`),
+    // while keeping `held_prompts` readable so background drains defer to holds.
     pub(crate) fn for_schedule(mut self) -> Self {
         self.scheduled_turn = true;
-        self.held_prompts = None;
         self
+    }
+
+    /// An account-watch turn is a scheduled turn with no read-only option of its own.
+    /// It reads posts written by strangers, so it gets full access only when somebody
+    /// chose full access on the watch thread.
+    pub(crate) fn for_account_watch(self) -> Self {
+        Self { schedule_unattended: true, account_watch: true, ..self.for_schedule() }
+    }
+
+    pub(crate) fn prompt_state_dir(&self) -> Result<Option<std::path::PathBuf>, ()> {
+        self.prompt_threads.as_ref().map(|threads| {
+            threads.lock().map(|store| store.state_dir().to_owned()).map_err(|_| ())
+        }).transpose()
     }
 
     pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
@@ -229,6 +326,7 @@ impl WebHostConfig {
     pub fn new() -> Self {
         Self {
             demo_mode: false,
+            bundled_web_ui: false,
             web_ui_index_path: None,
             ui_dir: None,
             max_web_ui_bytes: DEFAULT_MAX_WEB_UI_BYTES,
@@ -242,15 +340,25 @@ impl WebHostConfig {
             prompt_history_path: None,
             core_dir: None,
             harness_dir: None,
+            journal: None,
+            accept_prompt: None,
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             active_prompt_count: Arc::default(),
+            authenticated_user: false,
+            interactive_browser: false,
             scheduled_turn: false,
             schedule_orchestrator: false,
+            schedule_unattended: false,
+            account_watch: false,
+            schedule_target_limit: None,
             schedule_auto: false,
+            schedule_pinned_quota_fallback: false,
+            schedule_context: Default::default(),
             scheduled_compute: None,
             held_prompts: None,
+            outages: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,
@@ -289,6 +397,13 @@ impl WebHostConfig {
         self
     }
 
+    /// The daemon's state directory, which also holds the login.
+    #[must_use]
+    pub fn with_core_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.core_dir = Some(dir.into());
+        self
+    }
+
     #[must_use]
     pub fn with_web_ui_index_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.web_ui_index_path = Some(path.into());
@@ -313,11 +428,11 @@ impl WebHostConfig {
         self
     }
 
-    /// Returns `true` when either a Vite/Tauri `ui_dir` bundle directory or a
-    /// legacy single-file `web_ui_index_path` is configured.
+    /// Only a configured disk bundle, explicitly enabled embedded UI or demo
+    /// host serves browser content. A default disabled config stays inert.
     #[must_use]
     pub fn has_web_ui(&self) -> bool {
-        self.ui_dir.is_some() || self.web_ui_index_path.is_some()
+        self.bundled_web_ui || self.demo_mode || self.ui_dir.is_some() || self.web_ui_index_path.is_some()
     }
 
     /// Returns the effective `index.html` path (`<ui_dir>/index.html` when present,

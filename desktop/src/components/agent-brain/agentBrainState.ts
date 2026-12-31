@@ -1,10 +1,9 @@
+import { deriveMcpServerId, slugifyMcpServerName } from "./mcpServerKey";
 export const AGENT_BRAIN_STORAGE_KEY = "fw_desktop_agent_brain_v1";
-
 export type AgentBrainTab = "rules" | "personality" | "agents" | "skills" | "mcp";
 
 export type RuleScope = "global" | "project";
 export type RuleCategory = "standing" | "never_do" | "custom";
-
 export interface RuleEntry {
   id: string;
   title: string;
@@ -17,7 +16,6 @@ export interface RuleEntry {
 
 export type PersonaPreset = "direct_peer" | "concise_executive" | "guided_mentor" | "custom";
 export type ReplyVerbosity = "1-3_lines" | "balanced" | "detailed";
-
 export interface PersonalityConfig {
   persona: PersonaPreset;
   verbosity: ReplyVerbosity;
@@ -27,7 +25,6 @@ export interface PersonalityConfig {
 }
 
 export type WorkspaceMode = "inherit" | "worktree" | "isolated";
-
 export interface AgentFileEntry {
   id: string;
   name: string;
@@ -40,11 +37,15 @@ export interface AgentFileEntry {
 }
 
 export interface SkillEntry {
+  trustTier?: "builtin" | "trusted_local" | "untrusted_external";
   id: string;
   name: string;
   path: string;
   triggerDescription: string;
   enabled: boolean;
+}
+export function isSkillTrustTier(value: unknown): value is SkillEntry["trustTier"] {
+  return value === undefined || value === "builtin" || value === "trusted_local" || value === "untrusted_external";
 }
 
 export interface MemoryNote {
@@ -474,7 +475,8 @@ export function agentBrainReducer(state: AgentBrainState, action: AgentBrainActi
         }),
       };
     case "add_mcp_server": {
-      const id = nextId("mcp", state.mcpServers.map((m) => m.id));
+      const ids = state.mcpServers.map((m) => m.id);
+      const id = deriveMcpServerId(action.server.name, ids, () => nextId("mcp", ids), SAMPLE_MCP_IDS);
       const server = parseMcpServer({ ...action.server, id }, false);
       return server ? { ...state, mcpServers: [...state.mcpServers, server] } : state;
     }
@@ -569,6 +571,9 @@ export function containsMcpCredentials(value: string): boolean {
 export function validateMcpDraft(server: Omit<McpServerEntry, "id">): string | null {
   const { name, transport, endpoint, args = [], tools, credentialRef } = server;
   if (!name.trim()) return "Enter a server name.";
+  if (slugifyMcpServerName(name) === null) {
+    return "Enter a server name containing ASCII letters, digits, underscores, or hyphens.";
+  }
   if ([name, endpoint, args.join("\n"), ...tools, credentialRef ?? ""].some(containsMcpCredentials)) {
     return CREDENTIAL_ERROR;
   }
@@ -714,8 +719,9 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
       skills: readRecords(parsed.skills, defaults.skills, (value) => {
         if (!isObject(value) || !textRecord(value, ["id", "name", "path", "triggerDescription"]) ||
           typeof value.enabled !== "boolean") return null;
-        const { id, name, path, triggerDescription, enabled } = value;
-        return { id, name, path, triggerDescription, enabled };
+        const { id, name, path, triggerDescription, enabled, trustTier } = value;
+        if (!isSkillTrustTier(trustTier)) return null;
+        return { id, name, path, triggerDescription, enabled, ...(trustTier === undefined ? {} : { trustTier }) };
       }),
       memoryNotes: readRecords(parsed.memoryNotes, defaults.memoryNotes, (value) => {
         if (!textRecord(value, ["id", "title", "updatedAt", "content"])) return null;

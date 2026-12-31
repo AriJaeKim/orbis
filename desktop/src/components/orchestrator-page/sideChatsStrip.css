@@ -31,7 +31,7 @@
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-  max-width: 180px;
+  max-width: 260px;
   padding: 4px 10px;
   min-height: 28px;
   border-radius: 999px;
@@ -93,6 +93,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.orch-sidechat-host {
+  flex: 0 1 auto;
+  min-width: 3ch;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted, #8b97ad);
+  font-size: 10.5px;
 }
 
 .orch-sidechat-unread {

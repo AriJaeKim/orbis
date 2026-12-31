@@ -92,9 +92,9 @@ html body #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn.is-ac
 html body.fw-right-drawer-open #fwRightDrawerEdgeHandle,
 html body.fw-right-drawer-open #fwMobileCornerTools,
 html body.fw-right-drawer-open .fw-mobile-corner-tools,
-html body:has(#inboxBackdrop.is-open) .fw-mobile-corner-tools,
-html body:has(.sheet-backdrop.is-open) .fw-mobile-corner-tools,
-html body:has(.modal-backdrop.is-open) .fw-mobile-corner-tools {
+html body:where(.fw-inbox-open):not(#_._) .fw-mobile-corner-tools,
+html body.fw-sheet-open.fw-sheet-open .fw-mobile-corner-tools,
+html body.fw-modal-open.fw-modal-open .fw-mobile-corner-tools {
   display: none !important;
 }
 html body #fwRightDrawerEdgeHandle {
@@ -265,7 +265,7 @@ html body #fwChatsSbFooter a {
 /* (8) Mobile Chats top header (< 1024px): zero empty gap above Main Console, centered with left hamburger & right drawer button */
 @media (max-width: 1023px) {
   body.fw-on-chats-tab .app-main,
-  .app-main:has(#tab-overview.is-active) {
+  .app-main:where(.fw-ov-active):not(#_._) {
     padding: 0 !important;
     margin: 0 !important;
   }

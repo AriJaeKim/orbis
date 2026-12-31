@@ -2,6 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
+const { bundle } = require("./support/web_page.cjs");
 
 const ROOT = join(__dirname, "..");
 const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
@@ -9,9 +10,53 @@ const embeddedAssetsRs = readFileSync(
   join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8",
 );
+const embeddedBundlesRs = readFileSync(
+  join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_bundles.rs"),
+  "utf8",
+);
+const bundleNames = [...html.matchAll(/["']\/assets\/bundles\/([^"']+)["']/g)].map(m => m[1]);
+
+test("every bundle the page names is embedded with the parts its list gives, in order", () => {
+  const embedded = new Map([...embeddedBundlesRs.matchAll(/\("bundles\/([^"]+)", (?:JS|CSS), ([\s\S]*?)\.as_bytes\(\)\)/g)]
+    .map(([, name, parts]) => [name, [...parts.matchAll(/web\/assets\/bundles\/([^"]+)"/g)].map(m => m[1])]));
+  assert.equal(new Set(bundleNames).size, bundleNames.length, "a bundle is loaded twice");
+  assert.deepEqual([...embedded.keys()].sort(), [...bundleNames].sort());
+  for (const name of bundleNames) {
+    const list = readFileSync(join(ROOT, "web/assets/bundles", name), "utf8");
+    const parts = [...list.matchAll(/^(?:\/\/|\/\*)#part ([\w./-]+?)(?:\*\/)?\r?$/gm)].map(m => m[1]);
+    assert.deepEqual(embedded.get(name), parts.length ? parts : [name], name);
+    assert.ok(bundle(name).trim(), "empty bundle " + name);
+  }
+});
+
+test("the embedded dashboard includes every local stylesheet, script and dynamic import", () => {
+  const source = join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui");
+  const index = embeddedAssetsRs.match(/EMBEDDED_WEB_UI_INDEX:\s*&\[u8\]\s*=\s*include_bytes!\(\s*"([^"]+)"/);
+  assert.ok(index, "missing embedded entry page");
+  assert.equal(join(source, index[1]), join(ROOT, "web", "index.html"));
+
+  // Check complete tuples so a test-only string or a mismatched include cannot satisfy coverage.
+  const tuple = /\(\s*"([^"]+)",\s*WEB_UI_CONTENT_TYPE_(JS|CSS),\s*include_bytes!\(\s*"([^"]+)"\s*\),?\s*\)/g;
+  const assets = new Map();
+  for (const [, name, type, file] of embeddedAssetsRs.matchAll(tuple)) {
+    assert.ok(!assets.has(name), 'duplicate asset ' + name);
+    assets.set(name, { type, file: join(source, file) });
+  }
+  const text = html + bundleNames.map(name => bundle(name)).join("\n");
+  const refs = new Set([...text.matchAll(/["'](?:\.?\/)?assets\/(?!bundles\/)([^"']+)["']/g)].map(m => m[1]));
+  for (const name of ["peer_nodes.js", "project_pools.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
+    assert.ok(refs.has(name), "expected dashboard dependency " + name);
+  }
+  for (const name of refs) {
+    const file = join(ROOT, "web", "assets", name);
+    const type = name.split(".").at(-1).toUpperCase();
+    assert.deepEqual(assets.get(name), { type, file }, "incorrect or missing embedded asset " + name);
+    assert.ok(readFileSync(file).length > 0, "empty asset " + name);
+  }
+});
 
 test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
-  const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="assets\/(styles\/[^"]+)"[^>]*>/g)]
+  const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?assets\/(styles\/[^"]+)"[^>]*>/g)]
     .map((m) => m[1]);
   assert.ok(links.length >= 34, `expected >= 34 extracted CSS links, got ${links.length}`);
   const unique = new Set(links);
@@ -54,6 +99,7 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
 test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
   const assets = [
     ["paceGoalScript", "pace_goal.js"],
+    ["fwAiRoutingScript", "ai_routing.js"],
     ["fwNotifyBubblePrefs", "notify_bubble_prefs.js"],
     ["fwModelSheetAndMobileFixCss", "styles/model-sheet-and-mobile-fix.css"],
     ["fwPinnedBlocksScript", "pinned_blocks.js"],
@@ -74,8 +120,12 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
   for (const [id, file] of assets) {
     const attr = id ? ` id="${id}"` : "";
     const tag = file.endsWith(".css")
-      ? `<link${attr} rel="stylesheet" href="assets/${file}">`
-      : `<script${attr} src="assets/${file}"></script>`;
+      ? id === "fwModelSheetAndMobileFixCss"
+        ? `<link${attr} rel="stylesheet" href="/assets/${file}">`
+        : `<link${attr} rel="stylesheet" href="assets/${file}">`
+      : id === "fwAiRoutingScript"
+        ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
+        : `<script${attr} src="assets/${file}"></script>`;
     assert.equal(html.split(tag).length, 2, tag);
     assert.ok(html.indexOf(tag) > previous, tag);
     previous = html.indexOf(tag);

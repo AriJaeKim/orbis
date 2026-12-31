@@ -82,7 +82,7 @@ pub fn pulse_spectrum(telemetry: PulseSpectrumTelemetry<'_>) -> PulseSpectrumSna
     let observed_providers = providers.len();
     let total_providers = telemetry.total_providers;
     let coverage_pct = (total_providers > 0 && observed_providers <= total_providers)
-        .then(|| 100.0 * (observed_providers as f64 / total_providers as f64));
+        .then_some(100.0 * (observed_providers as f64 / total_providers as f64));
     let active_agents = telemetry.active_agents;
     let cache_hit_pct = telemetry
         .cache_hit_pct

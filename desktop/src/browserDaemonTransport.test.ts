@@ -15,14 +15,18 @@ import { autoTaskRoutingClient } from "./components/auto-task-routing/autoTaskRo
 import { api, OFFLINE } from "./api";
 import {
   BROWSER_AUTH_REFRESH_MAX_RETRIES,
+  BROWSER_FETCH_TIMEOUT_MS,
   browserCreateSchedule,
+  browserDaemonFetchJson,
   browserDeleteSchedule,
   browserGetDashboardSnapshot,
   browserGetHealth,
   browserGetThread,
+  browserGetThreadPage,
   browserListSchedules,
   browserListThreads,
   browserPatchSchedule,
+  browserSendMailboxMessage,
   browserSendWebPrompt,
   browserTranscribeAudio,
   browserUploadAttachment,
@@ -48,6 +52,12 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const timestamp = "2026-12-19T00:00:00Z";
+const detail = {
+  id: "thr_1", title: "Main", provider: "codex", model: "test",
+  created_at: timestamp, updated_at: timestamp, messages: [],
+};
+
 function setBrowserLocation(protocol: string | null) {
   if (protocol === null) {
     vi.unstubAllGlobals();
@@ -72,6 +82,35 @@ describe("browserDaemonTransport", () => {
   afterEach(() => {
     resetBrowserDaemonProbeCache();
     vi.unstubAllGlobals();
+  });
+
+  it("validates full and paginated details before exposing a transcript", async () => {
+    const message = { id: "m", role: "user", content: "one", created_at: timestamp };
+    const thread = { ...detail, messages: [message] };
+    const page = { schema_version: 1, thread, older_cursor: "aa22", has_more: true };
+    fetchMock.mockResolvedValueOnce(jsonResponse(page));
+    expect(await browserGetThreadPage(detail.id)).toEqual({ thread, older_cursor: "aa22", has_more: true });
+    for (const change of [
+      { id: "another" }, { messages: undefined }, { messages: {} }, { messages: [message, message] },
+      { messages: [{ ...message, role: "invalid" }] }, { messages: [{ ...message, content: [] }] },
+      { messages: [{ ...message, partial: 1 }] }, { messages: [{ ...message, metadata: { upload_ids: 2 } }] },
+      { messages: [{ ...message, id: "" }] }, { messages: [{ ...message, created_at: null }] },
+      { title: {} }, { model: undefined }, { provider: null }, { updated_at: 1 }, { pinned: "true" },
+      { clear_events: [{}] },
+    ]) {
+      const bad = { ...thread, ...change };
+      fetchMock.mockResolvedValueOnce(jsonResponse({ ...page, thread: bad }))
+        .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: bad }));
+      await expect(browserGetThreadPage(detail.id)).rejects.toMatchObject({ code: "malformed_response" });
+      await expect(browserGetThread(detail.id)).rejects.toMatchObject({ code: "malformed_response" });
+    }
+    for (const change of [
+      { older_cursor: null }, { older_cursor: "AA00" }, { older_cursor: "" }, { older_cursor: "12z5" },
+      { older_cursor: "abc" }, { older_cursor: undefined }, { has_more: false }, { thread: detail },
+    ]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse({ ...page, ...change }));
+      await expect(browserGetThreadPage(detail.id, "aa00")).rejects.toMatchObject({ code: "malformed_response" });
+    }
   });
 
   it("detects http:/https: origins and verifies live fw-daemon via GET /v1/health", async () => {
@@ -111,10 +150,14 @@ describe("browserDaemonTransport", () => {
 
   it("uploads attachments and transcribes audio via same-origin POST routes", async () => {
     fetchMock
-      .mockResolvedValueOnce(jsonResponse({ ok: true, upload_id: "20261210T000000Z_abc.png", saved_path: "x", name: "a.png", ext: "png", size: 3 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, schema_version: 1, upload_id: "att-abc.png", name: "a.png", mime: "image/png", bytes: 3 }))
       .mockResolvedValueOnce(jsonResponse({ ok: true, text: "hello world" }));
     const up = await browserUploadAttachment("data:image/png;base64,AAAA", "a.png");
-    expect(up.upload_id).toBe("20261210T000000Z_abc.png");
+    expect(up).toEqual({ upload_id: "att-abc.png", name: "a.png", mime: "image/png", bytes: 3 });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      body: JSON.stringify({ data_url: "data:image/png;base64,AAAA", name: "a.png" }),
+      credentials: "same-origin", redirect: "error", mode: "same-origin",
+    });
     expect(await browserTranscribeAudio("data:audio/webm;base64,AAAA")).toBe("hello world");
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       [V1_ROUTES.postAttachments, "POST"],
@@ -139,7 +182,7 @@ describe("browserDaemonTransport", () => {
         }),
       )
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_1", title: "Main" }] }))
-      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_1", title: "Main", messages: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: detail }))
       .mockResolvedValueOnce(jsonResponse({ ok: true, reply: "pong" }))
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedules: [] }))
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedule: { id: "sched_1" } }, 201))
@@ -262,7 +305,7 @@ describe("browserDaemonTransport", () => {
         }),
       )
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_web" }] }))
-      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_web", messages: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { ...detail, id: "thr_web" } }))
       .mockResolvedValueOnce(
         jsonResponse({
           schema_version: 1,
@@ -393,5 +436,181 @@ describe("browserDaemonTransport", () => {
       });
     }
     expect(connectionOutcome(settled[0], Date.now())).toEqual({ ok: false, kind: "blocked" });
+  });
+
+  it("routes browserSendMailboxMessage through authenticatedRequest with 401 refresh, 409 receipt validation, and error scrubbing", async () => {
+    const req = {
+      to: "orbis:main-console",
+      kind: "note" as const,
+      urgency: "queue" as const,
+      subject: "Hi",
+      body: "Body",
+      dedupe_key: "mb-1",
+    };
+
+    // 401 -> GET / cookie refresh -> 201 Created
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          deduplicated: false,
+          message: { id: "msg_1", seq: 1, from: "orbis:main-console", to: "orbis:main-console", kind: "note", state: "delivered", subject: "Hi", body: "Body", ts: timestamp },
+        }, 201),
+      );
+    const ok = await browserSendMailboxMessage(req);
+    expect(ok.refused).toBe(false);
+    expect(ok.status).toBe(201);
+    expect(fetchMock.mock.calls.map(([u, init]) => [u, init?.method, init?.credentials])).toEqual([
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+      [ROUTE_COOKIE_REFRESH, "GET", "same-origin"],
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+    ]);
+
+    // Valid 409 claude_ml_context_excluded returns scrubbed receipt (omits raw upstream error.message).
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_1", seq: 2, state: "refused", refusal_reason: "claude_ml_context_excluded" },
+      }, 409),
+    );
+    const refused = await browserSendMailboxMessage(req);
+    expect(refused).toMatchObject({
+      refused: true,
+      status: 409,
+      error: { code: "claude_ml_context_excluded" },
+      receipt: { id: "rcpt_1", state: "refused" },
+    });
+    expect(refused.refused).toBe(true);
+    if (refused.refused) {
+      expect("message" in refused.error).toBe(false);
+    }
+
+    // 409 with invalid schema_version or missing receipt fails closed with scrubbed error.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 2,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_bad" },
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: null,
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    // Non-409 daemon error scrubs raw upstream error.message while preserving daemon_code and http_status.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "send_forbidden", message: "internal secret detail" },
+      }, 403),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "send_forbidden",
+      http_status: 403,
+      message: "The Fleet Watch daemon reported HTTP 403.",
+    });
+  });
+
+  it("enforces bounded timeout and aborts when a response body stalls after headers resolve", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const stalledResponse = () =>
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+
+      const sendPromise = browserSendMailboxMessage({
+        to: "orbis:main-console",
+        kind: "note",
+        urgency: "queue",
+        subject: "Stalled",
+        body: "Body",
+        dedupe_key: "mb-stalled-1",
+      });
+      const sendCheck = expect(sendPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "verify_outcome",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await sendCheck;
+      expect(signals[0]?.aborted).toBe(true);
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+      const getPromise = browserDaemonFetchJson({
+        method: "GET",
+        path: ROUTE_THREADS,
+      });
+      const getCheck = expect(getPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "check_status",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await getCheck;
+      expect(signals[1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards a caller abort until the body is read and then removes its listener", async () => {
+    const caller = new AbortController();
+    const add = vi.spyOn(caller.signal, "addEventListener");
+    const remove = vi.spyOn(caller.signal, "removeEventListener");
+    const read = () => browserDaemonFetchJson({ method: "GET", path: ROUTE_THREADS, signal: caller.signal });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ schema_version: 1 }));
+    await read();
+    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    await expect(read()).rejects.toMatchObject({ code: "unreachable" });
+    expect(add).toHaveBeenCalledTimes(2);
+    for (const [index, call] of add.mock.calls.entries()) {
+      expect(remove.mock.calls[index]).toEqual(["abort", call[1]]);
+    }
+
+    let forwarded: AbortSignal | null | undefined;
+    fetchMock.mockImplementationOnce(async (_url, init) => {
+      forwarded = init?.signal;
+      return new Response(new ReadableStream({
+        start(stream) {
+          init?.signal?.addEventListener("abort", () => stream.error(new Error("aborted")));
+        },
+      }), { status: 200 });
+    });
+    const pending = expect(read()).rejects.toMatchObject({ code: "malformed_response" });
+    await vi.waitFor(() => expect(forwarded).toBeDefined());
+    expect(forwarded?.aborted).toBe(false);
+    caller.abort();
+    await pending;
+    expect(forwarded?.aborted).toBe(true);
   });
 });

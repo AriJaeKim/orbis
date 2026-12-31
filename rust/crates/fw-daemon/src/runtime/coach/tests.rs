@@ -152,7 +152,7 @@ fn shutdown_cancels_running_child_before_unlocking() {
     let root = temp_root("coach-stop");
     fixture(&root, "time.sleep(30)");
     let runner = Arc::new(Runner::new(&root, &root));
-    let worker = runner.spawn().unwrap();
+    let worker = runner.spawn(Default::default()).unwrap();
     wait_for(&root.join("calls"));
     assert!(matches!(runner.manual(&root), Err(TickError::Busy)));
     let start = Instant::now();

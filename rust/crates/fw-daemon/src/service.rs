@@ -5,6 +5,8 @@ use crate::{
         verify_dir_no_reparse, verify_file_no_reparse,
     },
 };
+#[cfg(windows)]
+use fw_core::windows_host::system_tool;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -60,7 +62,7 @@ fn control(dir: &Path) -> io::Result<crate::storage::FileLock> {
 
 fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(exe);
+    let mut c = fw_core::child_env::command(exe, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -108,12 +110,24 @@ fn unit_arg(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn unit_text(exe: &Path, dir: &Path) -> io::Result<String> {
+fn unit_text(exe: &Path, dir: &Path, staging: bool) -> io::Result<String> {
+    // The daemon, a child of the supervisor, sends the notifications: `NotifyAccess=all`.
     Ok(format!(
-        "[Unit]\nDescription=Fleet Watch headless daemon\n[Service]\nType=simple\nExecStart={} --run --state-dir {}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Fleet Watch headless daemon\n\
+         [Service]\nType=notify\nNotifyAccess=all\nTimeoutStartSec=120\nWatchdogSec={}s\nExecStart={} --supervise --state-dir {}{}\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus={}\n\
+         [Install]\nWantedBy=default.target\n",
+        notify::WATCHDOG_SEC,
         unit_arg(exe)?,
-        unit_arg(dir)?
+        unit_arg(dir)?,
+        mode_arg(staging),
+        crate::runtime::EXIT_ALREADY_RUNNING,
     ))
+}
+
+/// Appended to the registered command line, which always uses `--state-dir` before it.
+#[cfg(any(windows, target_os = "linux", test))]
+fn mode_arg(staging: bool) -> &'static str {
+    if staging { " --staging" } else { "" }
 }
 
 #[cfg(any(windows, test))]
@@ -127,7 +141,7 @@ fn valid_user_sid(user_sid: &str) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn task_xml(exe: &Path, dir: &Path, user_sid: &str) -> io::Result<String> {
+fn task_xml(exe: &Path, dir: &Path, user_sid: &str, staging: bool) -> io::Result<String> {
     if !valid_user_sid(user_sid) {
         return Err(invalid("invalid task owner SID"));
     }
@@ -154,13 +168,14 @@ fn task_xml(exe: &Path, dir: &Path, user_sid: &str) -> io::Result<String> {
     let trailing_bs = dir_arg.bytes().rev().take_while(|&b| b == b'\\').count();
     dir_arg.extend(std::iter::repeat_n('\\', trailing_bs));
     let dir_arg = xml_escape(&dir_arg);
+    let mode = mode_arg(staging);
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user_sid}</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="Owner"><UserId>{user_sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><Hidden>true</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>
-<Actions Context="Owner"><Exec><Command>{exe_cmd}</Command><Arguments>--background-run --state-dir "{dir_arg}"</Arguments></Exec></Actions></Task>"#
+<Actions Context="Owner"><Exec><Command>{exe_cmd}</Command><Arguments>--supervise --state-dir "{dir_arg}"{mode}</Arguments></Exec></Actions></Task>"#
     ))
 }
 
@@ -175,225 +190,10 @@ fn create_task_args(id: &str, definition: &Path) -> Vec<std::ffi::OsString> {
         definition.as_os_str().into(),
     ]
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::tests::{RedirectGuard, temp_root};
-    use std::ffi::OsString;
-
-    #[test]
-    fn run_child_args_includes_staging_only_when_enabled() {
-        let dir = Path::new("/tmp/usage-ledger/daemon/staging");
-        let expected_run = if cfg!(windows) {
-            "--background-run"
-        } else {
-            "--run"
-        };
-
-        let prod_args = run_child_args(dir, false);
-        assert_eq!(
-            prod_args,
-            vec![
-                OsString::from(expected_run),
-                OsString::from("--state-dir"),
-                dir.as_os_str().to_os_string(),
-            ]
-        );
-
-        let staging_args = run_child_args(dir, true);
-        assert_eq!(
-            staging_args,
-            vec![
-                OsString::from(expected_run),
-                OsString::from("--state-dir"),
-                dir.as_os_str().to_os_string(),
-                OsString::from("--staging"),
-            ]
-        );
-    }
-
-    #[test]
-    fn scheduled_task_is_user_scoped_headless_and_has_no_runtime_limit() {
-        let xml = task_xml(
-            Path::new(r"C:\Fleet & Watch\fw-daemon.exe"),
-            Path::new(r"C:\Fleet & Watch\data"),
-            "S-1-5-21-1",
-        )
-        .unwrap();
-        assert!(xml.contains(r"<Command>C:\Fleet &amp; Watch\fw-daemon.exe</Command>"));
-        assert!(xml.contains(r#"--state-dir "C:\Fleet &amp; Watch\data""#));
-        assert_eq!(xml.matches("<UserId>S-1-5-21-1</UserId>").count(), 2);
-        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
-    }
-
-    #[test]
-    fn scheduled_task_doubles_trailing_backslashes_validates_sid_and_uses_force() {
-        let root_xml = task_xml(
-            Path::new(r"\\?\C:\Fleet Watch\fw-daemon.exe"),
-            Path::new(r"\\?\C:\"),
-            "S-1-5-18",
-        )
-        .unwrap();
-        assert!(root_xml.contains(r"<Command>C:\Fleet Watch\fw-daemon.exe</Command>"));
-        assert!(root_xml.contains(r#"--background-run --state-dir "C:\\""#));
-
-        let double_bs_xml = task_xml(
-            Path::new(r"C:\bin\fw-daemon.exe"),
-            Path::new(r"C:\Fleet & Watch\data\\"),
-            "S-1-5-21-3623811015-1001",
-        )
-        .unwrap();
-        assert!(double_bs_xml.contains(r#"--state-dir "C:\Fleet &amp; Watch\data\\\\""#));
-
-        let unc_xml = task_xml(
-            Path::new(r"\\?\UNC\srv\share\fw-daemon.exe"),
-            Path::new(r"\\?\UNC\srv\share\"),
-            "S-1-5-21-1",
-        )
-        .unwrap();
-        assert!(unc_xml.contains(r"<Command>\\srv\share\fw-daemon.exe</Command>"));
-        assert!(unc_xml.contains(r#"--state-dir "\\srv\share\\""#));
-
-        for bad_sid in [
-            "",
-            "S-1-",
-            "S-1----",
-            "S-1-5-",
-            "S-1--5",
-            "S-1-5--21",
-            "S-1-5-abc",
-            "S-2-5-21-1",
-        ] {
-            assert!(
-                task_xml(
-                    Path::new(r"C:\fw-daemon.exe"),
-                    Path::new(r"C:\state"),
-                    bad_sid,
-                )
-                .is_err(),
-                "expected invalid SID to fail: {bad_sid:?}"
-            );
-        }
-
-        let args = create_task_args("fleet-watch-1234", Path::new(r"C:\state\task.xml"));
-        let strings: Vec<_> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            strings,
-            vec![
-                "/Create",
-                "/F",
-                "/TN",
-                "fleet-watch-1234",
-                "/XML",
-                r"C:\state\task.xml",
-            ]
-        );
-    }
-
-    #[test]
-    fn systemd_unit_uses_plain_exec_start_and_escapes_dollar_and_percent() {
-        let unit = unit_text(
-            Path::new(r#"/opt/fw $HOME/${USER}/bin/%u/a"b\c/fw-daemon"#),
-            Path::new("/home/example-user/state with %n and $VAR and ${X}"),
-        )
-        .unwrap();
-        let exec_line = unit
-            .lines()
-            .find(|l| l.starts_with("ExecStart="))
-            .expect("missing ExecStart line");
-        assert!(
-            exec_line.starts_with("ExecStart=\"/"),
-            "ExecStart must start with quoted absolute path without leading ':' inside quotes: {exec_line}"
-        );
-        assert!(!exec_line.contains("ExecStart=\":"));
-        assert_eq!(
-            exec_line,
-            r#"ExecStart="/opt/fw $$HOME/$${USER}/bin/%%u/a\"b\\c/fw-daemon" --run --state-dir "/home/example-user/state with %%n and $$VAR and $${X}""#
-        );
-        assert!(unit_arg(Path::new("/bad\npath")).is_err());
-    }
-
-    #[test]
-    fn foreground_run_after_stop_clears_the_marker_but_supervised_runs_keep_it() {
-        let dir = temp_root("fw-run-after-stop");
-        let marker = dir.join(STOP_MARKER_FILE);
-        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Clear);
-
-        stop(&dir, Duration::from_secs(1)).unwrap();
-        assert!(marker.is_file(), "--stop must leave its marker");
-        // Task Scheduler, systemd, launchd and the desktop app are not terminals.
-        assert_eq!(
-            gate_run_after_stop(&dir, false).unwrap(),
-            RunGate::BlockedByStopMarker
-        );
-        assert!(marker.is_file(), "a supervised run must not clear the marker");
-
-        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Resumed);
-        assert!(!marker.exists(), "a terminal run resumes after --stop");
-        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Clear);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn foreground_run_keeps_the_marker_while_the_stopped_daemon_still_holds_its_lock() {
-        let dir = temp_root("fw-run-after-stop-held");
-        atomic(&dir.join(STOP_MARKER_FILE), b"{}", None).unwrap();
-        let held = lock(&dir.join("daemon.lock")).unwrap().expect("daemon lock");
-        assert_eq!(
-            gate_run_after_stop(&dir, true).unwrap(),
-            RunGate::BlockedByStopMarker
-        );
-        assert!(dir.join(STOP_MARKER_FILE).is_file());
-        drop(held);
-        assert_eq!(gate_run_after_stop(&dir, true).unwrap(), RunGate::Resumed);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn start_still_clears_the_stop_marker() {
-        let dir = temp_root("fw-start-clears-marker");
-        let marker = dir.join(STOP_MARKER_FILE);
-        atomic(&marker, b"{}", None).unwrap();
-        // Not detached, no registration, bogus runner: start removes the marker before launching.
-        let _ = start(&dir, &dir.join("missing-runner"), true, false, Duration::from_millis(50));
-        assert!(!marker.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn registration_fails_closed_on_redirect_dangling_link_or_dir() {
-        let root = temp_root("fw-service-reg");
-        assert_eq!(registration(&root).unwrap(), None);
-
-        let receipt = root.join("service.json");
-        fs::create_dir(&receipt).unwrap();
-        assert!(registration(&root).is_err());
-        fs::remove_dir(&receipt).unwrap();
-
-        let target = root.join("target-dir");
-        fs::create_dir(&target).unwrap();
-        let _guard = RedirectGuard::new(receipt.clone(), &target);
-        assert!(registration(&root).is_err());
-        fs::remove_dir(&target).unwrap();
-        assert!(registration(&root).is_err());
-        drop(_guard);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-}
 
 #[cfg(windows)]
-fn scheduler() -> Command {
-    command(
-        std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
-        )
-        .join("System32/schtasks.exe"),
-    )
+fn scheduler() -> io::Result<Command> {
+    Ok(command(system_tool("schtasks.exe")?))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -401,8 +201,6 @@ mod launchd;
 
 /// Explicit per-user registration. Registration does not start the service.
 pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = staging;
     let _control = control(dir)?;
     verify_dir_no_reparse(dir)?;
     verify_file_no_reparse(runner)?;
@@ -411,11 +209,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
     let id = name(&dir)?;
     #[cfg(windows)]
     {
-        let whoami = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").ok_or_else(|| invalid("missing SystemRoot"))?,
-        )
-        .join("System32/whoami.exe");
-        let output = command(whoami)
+        let output = command(system_tool("whoami.exe")?)
             .args(["/user", "/fo", "csv", "/nh"])
             .output()?;
         let row = String::from_utf8_lossy(&output.stdout);
@@ -428,18 +222,18 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
         if !output.status.success() {
             return Err(io::Error::other("cannot identify task owner"));
         }
-        let xml = task_xml(&runner, &dir, sid)?;
+        let xml = task_xml(&runner, &dir, sid, staging)?;
         let bytes: Vec<_> = std::iter::once(0xfeff)
             .chain(xml.encode_utf16())
             .flat_map(u16::to_le_bytes)
             .collect();
         let definition = dir.join("task.xml");
         atomic(&definition, &bytes, None)?;
-        checked(scheduler().args(create_task_args(&id, &definition)))?;
+        checked(scheduler()?.args(create_task_args(&id, &definition)))?;
     }
     #[cfg(target_os = "linux")]
     {
-        let unit = unit_text(&runner, &dir)?;
+        let unit = unit_text(&runner, &dir, staging)?;
         let definition = dir.join(format!("{id}.service"));
         atomic(&definition, unit.as_bytes(), None)?;
         checked(
@@ -453,7 +247,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
     launchd::install(&id, &runner, &dir, staging)?;
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (&runner, &id);
+        let _ = (&runner, &id, staging);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "service registration is unavailable on this platform",
@@ -498,8 +292,8 @@ fn launch(
     if !detached && let Some(id) = registration(dir)? {
         #[cfg(windows)]
         {
-            checked(scheduler().args(["/Change", "/TN", &id, "/Enable"]))?;
-            checked(scheduler().args(["/Run", "/TN", &id]))?;
+            checked(scheduler()?.args(["/Change", "/TN", &id, "/Enable"]))?;
+            checked(scheduler()?.args(["/Run", "/TN", &id]))?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -524,7 +318,8 @@ fn launch(
     let mut child = {
         use std::{os::unix::process::CommandExt, process::Stdio};
         verify_file_no_reparse(runner)?;
-        command(runner)
+        // The daemon itself: it keeps the full environment, as on Windows.
+        Command::new(runner)
             .process_group(0)
             .args(run_child_args(dir, staging))
             .stdin(Stdio::null())
@@ -541,6 +336,12 @@ fn launch(
 }
 
 pub mod boot_readiness;
+pub(crate) mod notify;
+pub mod relaunch;
+pub mod restart_request;
+pub mod slots;
+pub mod supervisor;
+pub(crate) use crate::ports::tuf_trust;
 
 /// Opt-in, read-only probe of boot/logout survival for the registered unit (Linux only; unknown
 /// elsewhere). `Ok(None)` means no registration. Independent of current runtime health.
@@ -620,7 +421,7 @@ fn start_inner(
 }
 
 /// Marker file `stop` writes into the state directory.
-const STOP_MARKER_FILE: &str = "stopped.json";
+pub(crate) const STOP_MARKER_FILE: &str = "stopped.json";
 
 /// What a foreground `--run` found about the `--stop` marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -665,11 +466,12 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
         None,
     )?;
     let until = Instant::now() + wait;
-    while lock(&dir.join("daemon.lock"))?.is_none() {
+    // A `--start` right after this must not meet a supervisor that is still ending.
+    while lock(&dir.join("daemon.lock"))?.is_none() || supervisor::running(dir)? {
         if Instant::now() >= until {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "stop requested; daemon still holds its lock",
+                "stop requested; the daemon or its supervisor still holds its lock",
             ));
         }
         thread::sleep(Duration::from_millis(30));
@@ -677,7 +479,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
     #[allow(unused_variables)]
     if let Some(id) = registration(dir)? {
         #[cfg(windows)]
-        checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
+        checked(scheduler()?.args(["/Change", "/TN", &id, "/Disable"]))?;
         #[cfg(target_os = "macos")]
         launchd::stop(&id)?;
         #[cfg(target_os = "linux")]
@@ -692,3 +494,6 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

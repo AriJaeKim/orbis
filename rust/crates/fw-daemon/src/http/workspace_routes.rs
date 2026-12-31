@@ -15,6 +15,7 @@ pub(super) fn respond(
     policy_dir: Option<&std::path::Path>,
     token: Option<&BearerToken>,
     now: DateTime<Utc>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Option<Response> {
     let memory_store = || {
         design_docs
@@ -31,6 +32,7 @@ pub(super) fn respond(
             workspace_roots,
             policy_dir,
             now,
+            live,
         ),
         Resource::ProjectMemories(project) | Resource::ProjectMemory(project, _) => {
             let id = if let Resource::ProjectMemory(_, id) = res {

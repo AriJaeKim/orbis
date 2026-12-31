@@ -24,6 +24,7 @@ const STATE_STATUS: Record<DaemonDelegateRun["state"], SwimlaneTaskStatus> = {
   completed: "done",
   blocked: "done",
   no_change: "done",
+  continued: "done",
   failed: "done",
   cancelled: "done",
 };
@@ -31,6 +32,7 @@ const STATE_STATUS: Record<DaemonDelegateRun["state"], SwimlaneTaskStatus> = {
 const STATE_SUFFIX: Partial<Record<DaemonDelegateRun["state"], string>> = {
   blocked: " (blocked)",
   no_change: " (no change)",
+  continued: " (continued)",
   failed: " (failed)",
   cancelled: " (cancelled)",
 };

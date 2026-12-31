@@ -1,5 +1,5 @@
 #[test]
-fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path() {
+fn ml_dispatch_allows_current_models_and_rejects_legacy_claude() {
     let (root, svc, stub) = session_harness();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let request = |path, task: &Value| {
@@ -22,9 +22,11 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
     };
     let assert_ml_plan = |plan: &Value| {
         let allowed = |route: &Value| {
-            route["provider"] != "claude"
-                && matches!(route["model"].as_str(), Some("gpt-6.3-astra" | "gemini-4-neon"))
+            crate::runner::targets::ml_target(
+                route["provider"].as_str().unwrap(), route["model"].as_str().unwrap(),
+            )
         };
+        assert_eq!(plan["model"], "gpt-6.3-astra");
         assert!(allowed(plan), "{plan}");
         assert!(plan["eligible_fallbacks"].as_array().unwrap().iter().all(allowed), "{plan}");
     };
@@ -36,6 +38,14 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
         task["model"] = json!("gpt-6.2-sol");
         task["parent_thread_id"] = json!("main-console");
         assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
+        task["provider"] = json!("agy");
+        task["model"] = json!("gemini-4-carbon");
+        assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
+        task["model"] = json!("gemini-helium");
+        let helium = request("/v1/delegates", &task);
+        assert_eq!(helium.status, 201, "{}", body(&helium));
+        stub.finish_success(body(&helium)["delegate"]["id"].as_str().unwrap(), "ok")
+            .unwrap();
     }
     for packet in [
         json!({"version":1,"task_id":"p","objective":"Review model-routing","constraints":{"isolation":"none"}}),
@@ -95,7 +105,155 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
 }
 
 #[test]
+fn read_only_prompt_never_drops_pins_or_falls_through_to_inline() {
+    let (root, svc, stub) = session_harness();
+    let now = at(NOW);
+    svc.create_thread(
+        crate::threads::NewThread {
+            id: Some("appointed".into()),
+            title: "Chat".into(),
+            provider: "codex".into(),
+            model: "gpt-6.3-astra".into(),
+            project_id: None,
+        },
+        now,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("projects.json"),
+        json!([{
+            "id":"demo", "orchestrator_thread_id":"appointed", "providers":["codex","gemini"]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let toggles = ToggleStore::new(&root);
+    let mut web = WebHostConfig::new().with_prompt_executor(Arc::new(
+        crate::web_host_routes::tests::StubPromptExecutor::new("inline"),
+    ));
+    web.task_routing_toggles = Some(toggles.clone());
+    let send = |fields: Value, read_only: bool| {
+        let mut payload = json!({"prompt":"Summarize the notes", "read_only":read_only});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        route_full(
+            &post(
+                "/v1/prompt",
+                &auth(&format!("Bearer {TOKEN}")),
+                payload.to_string().as_bytes(),
+            ),
+            &Snapshot {
+                status: &dispatch_status(40., 10., 20.),
+                providers: &json!({"codex":{"enabled":true}}),
+            },
+            RouteServices {
+                web_host: Some(&web),
+                sessions: Some(&svc),
+                toggles: Some(&toggles),
+                auto_policy: Some(&AutoPolicyStore::new(&root)),
+                live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            now,
+        )
+    };
+    let recorded = json!({"thread_id":"appointed", "record_in_thread":true, "provider":"auto"});
+    for always in [true, false] {
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "auto_delegation":{"enabled":true,"mode":"smart","always_delegate":always}
+                }))
+                .unwrap(),
+                now.timestamp_millis(),
+            )
+            .unwrap();
+        for fields in [
+            recorded.clone(),
+            json!({"thread_id":"appointed", "provider":"codex"}),
+            json!({"thread_id":"appointed", "provider":"codex", "model":"gpt-6.3-astra"}),
+            json!({"thread_id":"appointed", "model":"gpt-6.3-astra"}),
+            json!({"thread_id":"appointed", "resolved_model":"gpt-6.3-astra"}),
+            json!({"thread_id":"appointed", "effort":"high"}),
+            json!({"thread_id":"appointed", "delegate_mode":"off"}),
+            json!({"thread_id":"appointed", "permission_mode":"acceptEdits"}),
+            json!({"provider":"codex"}),
+        ] {
+            let response = send(fields, true);
+            assert_eq!(response.status, 409, "{}", body(&response));
+            assert_eq!(code(&response), "read_only_unavailable");
+        }
+        if !always {
+            let disabled = send(json!({"thread_id":"appointed","provider":"auto"}), true);
+            assert_eq!(code(&disabled), "read_only_unavailable");
+        }
+        let chat = svc.get_thread("appointed").unwrap();
+        assert!(chat.messages.is_empty());
+        assert_eq!(chat.provider, "codex");
+        assert_eq!(chat.model, "gpt-6.3-astra");
+        assert!(stub.recorded_runs().is_empty());
+    }
+    let ordinary = body(&send(recorded, false));
+    assert_eq!(ordinary["reply"], "inline", "{ordinary}");
+    assert_eq!(ordinary["provider"], "codex");
+    assert_eq!(ordinary["model"], "gpt-6.3-astra");
+}
+
+#[test]
+fn read_only_console_never_retries_a_failed_loopback_on_cloud() {
+    use crate::web_host_routes::{
+        PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest,
+    };
+    struct Loopback(std::sync::atomic::AtomicUsize);
+    impl PromptExecutor for Loopback {
+        fn supports_local_auto_fallback(&self) -> bool {
+            true
+        }
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            assert_eq!(req.provider, "auto");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PromptError::Unavailable("loopback offline".into()))
+        }
+    }
+    let executor = Arc::new(Loopback(Default::default()));
+    let web = WebHostConfig::new().with_prompt_executor(executor.clone());
+    let response = crate::web_host_routes::respond_api_prompt(
+        None,
+        br#"{"prompt":"Summarize the notes","read_only":true}"#,
+        &Snapshot {
+            status: &dispatch_status(40., 10., 20.),
+            providers: &json!({"codex":{"enabled":true}}),
+        },
+        Some(&web),
+        at(NOW),
+    );
+    assert_eq!(response.status, 503, "{}", body(&response));
+    assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
 fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_history() {
+    check_text_only_routing(0, false);
+}
+
+#[test]
+fn read_only_chat_at_pr_capacity_still_uses_the_text_only_worker() {
+    check_text_only_routing(30, false);
+}
+
+#[test]
+fn read_only_chat_at_pr_capacity_leaves_automatic_clear_pending() {
+    check_text_only_routing(30, true);
+}
+
+fn check_text_only_routing(open_prs: usize, clear: bool) {
     let (root, mut svc, stub) = session_harness();
     let toggles = ToggleStore::new(&root);
     toggles
@@ -113,9 +271,9 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
     let server = LoopbackServer::bind(0, Some(bearer()))
         .unwrap()
         .with_web_host(web)
-        .with_toggle_store(toggles)
+        .with_toggle_store(toggles.clone())
         .with_auto_policy(AutoPolicyStore::new(&root))
-        .with_live_services(delegate_guards::healthy());
+        .with_live_services(delegate_guards::sample(Some(20.), Some(200.), Some(open_prs)));
     let (executor, transport) =
         crate::web_host_routes::tests::captured_text_executor(true, false, false);
     svc.loopback_executor = Some(executor);
@@ -148,11 +306,20 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
     for meter in status["meters"].as_object_mut().unwrap().values_mut() {
         meter["as_of"] = json!(now);
     }
+    let bookmark_key = crate::threads::ThreadKey::parse("automatic").unwrap();
+    if clear {
+        trigger_next_auto_clear(&svc, "automatic");
+    } else if open_prs != 0 {
+        let input: crate::threads::bookmark::ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
+        svc.thread_store().lock().unwrap().save_bookmark(&bookmark_key, input.into(), at(NOW)).unwrap();
+    }
     let send = |read_only: bool, key: &str, prompt: &str, status_code: u16| {
         let raw = post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "prompt":prompt,"thread_id":"automatic","provider":"auto",
             "project":"demo","effort":"Auto","read_only":read_only,"rag_auto_inject":true,"client_request_id":key,
-            "history":[{"role":"user","content":"Earlier private turn"}]
+            "record_in_thread":open_prs != 0,
+            "history":if open_prs == 0 {json!([{"role":"user","content":"Earlier private turn"}])} else {Value::Null}
         }).to_string().as_bytes());
         let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
         socket
@@ -209,6 +376,15 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
         json!({"role":"user","content":expected.prompt})
     );
     drop(captured);
+    if open_prs != 0 {
+        let runtime = svc.thread_store().lock().unwrap().thread_profile(&bookmark_key).unwrap().runtime;
+        assert!(runtime.last_bookmark_sha.is_some());
+        assert!(runtime.restored_bookmark_sha.is_none());
+        assert!(!sent.to_string().contains("Private checkpoint"));
+        // This fixture intentionally has no inline executor.
+        assert!(stub.recorded_runs().is_empty());
+        return;
+    }
     let first = send(false, "cli", original, 200);
     assert!(first.get("rag_trace").is_none());
     // Simulate pruning all expired receipts without waiting five minutes.
@@ -229,5 +405,17 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
         "Summarize the notes",
     ] {
         assert_eq!(prompt.matches(marker).count(), 1, "{prompt}");
+    }
+    assert!(!prompt.contains("oss_reuse_check"));
+    for enabled in [true, false] {
+        toggles.apply_patch(&serde_json::from_value(json!({
+            "oss_reuse_check":enabled, "oss_reuse_licenses":["ISC"]
+        })).unwrap(), at(NOW).timestamp_millis()).unwrap();
+        send(false, if enabled { "build-on" } else { "build-off" }, "Implement a parser", 200);
+        let runs = stub.recorded_runs();
+        let plan = &runs.last().unwrap().plan;
+        let prompt = format!("{:?} {:?}", plan.stdin_prompt, plan.args);
+        assert_eq!(prompt.contains("oss_reuse_check"), enabled, "{prompt}");
+        assert_eq!(prompt.contains("ISC"), enabled, "{prompt}");
     }
 }

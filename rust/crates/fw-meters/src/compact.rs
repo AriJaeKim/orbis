@@ -154,21 +154,28 @@ impl Serialize for CompactMeter<'_> {
     }
 }
 
+/// Numeric pair shared by compact snapshots and daemon quota transports.
+/// Invalid readings have no pair. Callers retain their own missing-slot policy.
+pub fn compact_window(w: &Window) -> Option<[f64; 2]> {
+    ((0.0..=MAX_PERCENT).contains(&w.usage_percent) && valid_epoch(w.reset_at))
+        .then_some([w.usage_percent + 0.0, w.reset_at])
+}
+
 struct Slot(Option<Window>);
 
 impl Serialize for Slot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             None => serializer.serialize_none(),
-            Some(w)
-                if (0.0..=MAX_PERCENT).contains(&w.usage_percent) && valid_epoch(w.reset_at) =>
-            {
+            Some(w) => {
+                let Some([percent, reset]) = compact_window(&w) else {
+                    return serializer.serialize_str(UNKNOWN);
+                };
                 let mut seq = serializer.serialize_seq(Some(2))?;
-                seq.serialize_element(&Number(w.usage_percent + 0.0))?;
-                seq.serialize_element(&Number(w.reset_at))?;
+                seq.serialize_element(&Number(percent))?;
+                seq.serialize_element(&Number(reset))?;
                 seq.end()
             }
-            Some(_) => serializer.serialize_str(UNKNOWN),
         }
     }
 }

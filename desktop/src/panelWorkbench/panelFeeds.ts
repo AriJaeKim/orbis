@@ -15,7 +15,7 @@ export { mapBacklog, mapProviderAuth, mapRagContents, type ProviderAuthFeed, typ
 import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
 import {
   DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig, toSlotRefillConfig,
-  validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
+  validateBurnMinStreams, validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
 } from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
 import { isProRule, taskTiers, type RoutingRule, type StoredRule } from "../components/auto-task-routing/autoTaskRoutingClient";
@@ -27,14 +27,16 @@ import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from
 /// shows its unavailable state instead of invented values.
 
 type Json = Record<string, unknown>;
-type Method = "GET" | "POST" | "PUT";
+type Method = "GET" | "POST" | "PUT" | "PATCH";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
+const stamped = (route: string) =>
+  !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: !UNSTAMPED.has(route) });
+    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
   }
   return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
 }
@@ -132,7 +134,7 @@ function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
 
 export const loadAirGap = async () => airGapSetting(await toggles());
 
-function engineSettings(state: Json) {
+export function engineSettings(state: Json): Engine {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);
   const slot = object(engine.slot_refill);
@@ -144,6 +146,9 @@ function engineSettings(state: Json) {
       !count(slot.min_active_streams) ||
       (slot.max_active_streams != null && (typeof slot.max_active_streams !== "number" ||
         !validateMaxActiveStreams(slot.max_active_streams, Number(slot.min_active_streams)).valid)) ||
+      (slot.burn_min_streams != null && (typeof slot.burn_min_streams !== "number" ||
+        !validateMaxActiveStreams(slot.burn_min_streams).valid ||
+        (slot.max_active_streams != null && slot.burn_min_streams > Number(slot.max_active_streams)))) ||
       (slot.max_ram_pct !== undefined && (typeof slot.max_ram_pct !== "number" || !validateRamCeilingPct(slot.max_ram_pct).valid)) ||
       optional.some((v) => v !== null && !count(v))) {
     throw new Error("Invalid engine settings");
@@ -161,14 +166,22 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
+/// The daemon keeps omitted pool and guard lists, so other panels neither compare nor resend them.
+function withoutPools(engine: Engine): Engine {
+  const { project_pools: _pools, host_guards: _guards, ...slot_refill } = engine.slot_refill;
+  return { ...engine, slot_refill };
+}
+const engineText = (state: Json) => state.engine_settings === undefined
+  ? undefined : JSON.stringify(withoutPools(engineSettings(state)));
+
 async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
-  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+  if (engineText(current) !== engineText(state) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
     throw new Error("Settings changed");
   }
   return toggles({
-    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: withoutPools(next) }),
     ...(rules && { auto_routing_rules: rules }),
   });
 }
@@ -176,11 +189,14 @@ async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
 type Refill = ReturnType<typeof fromSlotRefillConfig>;
 function refillSetting(state: Json): Setting<Refill> {
   const engine = engineSettings(state);
-  const value = fromSlotRefillConfig(engine.slot_refill);
   return {
-    value,
+    value: fromSlotRefillConfig(engine.slot_refill),
     async save(next) {
-      return refillSetting(await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next) }));
+      const burn = validateBurnMinStreams(next.burnMinStreams, next.maxActiveStreams);
+      if (!burn.valid) throw new Error(burn.error);
+      return refillSetting(
+        await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next, engine.slot_refill) }),
+      );
     },
   };
 }
@@ -361,10 +377,12 @@ export function mapRagPolicy(reply: Json): Setting<DynamicRagConfig> {
 export const loadRagPolicy = async () => mapRagPolicy(await apiJson("GET", RAG_POLICY));
 
 // Approval decisions are bound to the revision shown and the controller's unique attempt.
+// The runtime-request listing returns every request waiting for input, with its kind,
+// state and thread, prompt and run binding. The inbox sorts it by risk.
 export async function loadApprovals() {
-  const reply = await apiJson("GET", V1_ROUTES.getApprovals);
-  if (reply.ok !== true || !Array.isArray(reply.pending)) throw new Error("Approval inbox unavailable");
-  return reply.pending;
+  const reply = await V1_CLIENT.getRuntimeRequests(apiJson);
+  if (reply.ok !== true || !Array.isArray(reply.requests)) throw new Error("Approval inbox unavailable");
+  return reply.requests;
 }
 
 export const decideApproval: SubmitDecisionHandler = async (id, decision, { revision, attemptId }) => {
@@ -374,6 +392,19 @@ export const decideApproval: SubmitDecisionHandler = async (id, decision, { revi
   if (result.id !== id || result.ok !== true) throw new Error("Unconfirmed decision");
   return result;
 };
+
+// An operator closes a waiting request; the daemon refuses any later decision or execution.
+export async function cancelRuntimeRequest(id: string) {
+  if (!/^apr-[a-zA-Z0-9_.-]{1,60}$/.test(id)) throw new Error("Invalid request");
+  const body = { reason: "operator_cancelled" } satisfies V1Requests["postRuntimeRequestsIdCancel"];
+  const request = (method: Method, path: string) => apiJson(method, path, body);
+  const result = await V1_CLIENT.postRuntimeRequestsIdCancel(request, id);
+  const receipt = object(result.request);
+  if (result.ok !== true || receipt.id !== id || receipt.state !== "cancelled") {
+    throw new Error("Unconfirmed cancel");
+  }
+  return result;
+}
 
 export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision, decision }) => {
   const unknown = { status: "unconfirmed", attemptId, revision };
@@ -449,7 +480,7 @@ export async function loadHud(): Promise<XrealHudTelemetry> {
       return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
     }),
     ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && hud.diskHeadroomGb >= 0 ? hud.diskHeadroomGb : null,
+    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
     diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
     nextApprovalAlert: text(hud.nextApprovalAlert),
   };

@@ -7,7 +7,7 @@
 
   const UNKNOWN = "\u2014";
   const ACTIVE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
-  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "blocked", "no_change"]);
+  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "blocked", "no_change", "continued"]);
   const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
   const REFRESH_INTERVAL_MS = 30000;
   // Served by fw-daemon (http.rs) but absent from docs/openapi.v1.json and so V1_ROUTES; the raw-literal
@@ -114,13 +114,12 @@
     ]), ...(known ? [note(known[1])] : []));
   }
 
-  async function showDetail(pre, fn) {
+  async function showDetail(pre, fn, heading) {
     try {
       const data = await fn();
-      if (data !== undefined) { pre.hidden = false; pre.textContent = JSON.stringify(data, null, 2); }
+      if (data !== undefined) { pre.hidden = false; pre.textContent = [heading?.(data), JSON.stringify(data, null, 2)].filter(Boolean).join("\n\n"); }
     } catch (err) {
-      pre.hidden = false;
-      pre.textContent = formatErr(err);
+      pre.hidden = false; pre.textContent = formatErr(err);
     }
   }
 
@@ -167,7 +166,9 @@
     }
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
     const wakeCard = makeCard("fwOpsWake", "Wake Router & Inbox", () => loadWake());
+    const deliveries = window.fwDeliveryPanel?.mount(wakeCard.card);
     async function loadWake() {
+      void deliveries?.load();
       const [statusRes, inboxRes] = await Promise.allSettled([
         request("/v1/wake/status"),
         request("/v1/wake/inbox")
@@ -189,6 +190,7 @@
           catch (err) { wakeCard.body.append(note(formatErr(err))); }
         })
       ])];
+      if (st && st.delivery_holds === null) rows.push(kv("Holds", UNKNOWN));
       for (const h of (st && Array.isArray(st.delivery_holds) ? st.delivery_holds : [])) {
         rows.push(el("div", { className: "list-row" }, [
           el("span", { className: "mono", textContent: "Hold: " + fmtText(h.target) + " (" + fmtText(h.reason) + ")" }),
@@ -224,7 +226,7 @@
         const url = String(urlInput.value || "").trim();
         if (!url) return;
         return showDetail(prDetail, async () => {
-          await request("/v1/prs/watch", { method: "POST", body: { url } });
+          await request("/v1/prs/watch", { method: "POST", body: window.FWOperatorPanel.prWatchBody(url) });
           if (urlInput.value.trim() === url) urlInput.value = "";
           await loadPrs();
         });
@@ -259,7 +261,7 @@
     async function loadDelegates() {
       const gen = (delegatesCard.gen = (delegatesCard.gen || 0) + 1);
       try {
-        const data = await request("/v1/delegates");
+        const data = await request("/v1/delegates" + "?limit=200");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
         if (!list) throw new Error("invalid_delegates_payload");
         const states = list.map(d => String(d?.state || "").toLowerCase());
@@ -269,8 +271,9 @@
         for (const d of list.slice(0, 12)) {
           const actions = [btn("Inspect", () => showDetail(delegateDetail, async () => {
             const res = await request("/v1/delegates/" + encodeURIComponent(d.id));
-            return res && res.delegate ? res.delegate : res;
-          }))];
+            const { delegate, structured_output, provider_outage } = res || {};
+            return delegate ? { ...delegate, structured_output, provider_outage } : res;
+          }, d => window.FwChatsDelegateRecovery?.outageText(d?.provider_outage)))];
           if (ACTIVE_STATES.has(String(d && d.state || "").toLowerCase()) && d.id) {
             actions.push(btn("Cancel", () => showDetail(delegateDetail, async () => {
               await request("/v1/delegates/" + encodeURIComponent(d.id) + "/cancel", { method: "POST", body: {} });
@@ -279,9 +282,9 @@
           }
           nodes.push(el("div", { className: "list-row" }, [
             el("span", { className: "mono", textContent: fmtText(d.id) + " · " + fmtText(d.provider) + " · " + fmtText(d.state) }),
-            el("span", {}, actions)
-          ]));
+            el("span", {}, actions)]));
         }
+        if (list.length > 12) nodes.push(note("Showing 12 of " + (data.total ?? list.length) + " delegates."));
         renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
       } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }

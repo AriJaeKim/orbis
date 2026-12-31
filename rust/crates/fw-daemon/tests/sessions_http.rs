@@ -17,6 +17,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn delegate_status(pct: f64) -> Value {
+    let now = chrono::Utc::now();
+    let meter = json!({
+        "ok": true, "as_of": now,
+        "five_hour": {"pct": pct}, "seven_day": {"pct": pct}
+    });
+    json!({
+        "snapshot_at": now, "weekly_pct": pct,
+        "meters": {"claude": meter, "codex": meter, "antigravity": meter}
+    })
+}
+
 struct TempState(PathBuf);
 impl TempState {
     fn new() -> Self {
@@ -214,7 +226,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 12.0})),
+            || Ok(delegate_status(12.0)),
             &opts,
             runner_arg,
         )
@@ -265,6 +277,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         "parent_thread_id": thread_id,
         "provider": "claude",
         "model": "claude-opus-4-6",
+        "permission_mode": "read_only",
         "prompt": "Check schema",
         "worktree": "C:/wt/check"
     })
@@ -291,6 +304,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
         "parent_thread_id": thread_id,
         "provider": "codex",
         "model": "gpt-5.3-codex",
+        "permission_mode": "read_only",
         "prompt": "Long running task"
     })
     .to_string();
@@ -312,7 +326,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir2,
             Duration::from_millis(50),
             &flag2,
-            || Ok(json!({"weekly_pct": 13.0})),
+            || Ok(delegate_status(13.0)),
             &options,
             Arc::new(StubAgentRunner::new()),
         )
@@ -328,7 +342,25 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     // Thread, message, and delegates survived restart cleanly.
     let (status, list) = http_exchange(port2, "GET", "/v1/threads", &bearer2, b"");
     assert_eq!(status, 200);
-    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    let rows = list["threads"].as_array().unwrap();
+    // The unfiltered list includes both delegate links. The isolated test
+    // runner must not append real T3 chats from the machine running CI.
+    assert_eq!(rows.len(), 4);
+    for query in ["limit=100", "view=summary"] {
+        let (status, native) = http_exchange(port2, "GET", &format!("/v1/threads?{query}"), &bearer2, b"");
+        assert_eq!(status, 200);
+        assert_eq!(native["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(native["threads"][0]["id"], "main-console");
+        assert_eq!(native["threads"][1]["id"], thread_id);
+    }
+    assert_eq!(rows.iter().filter(|row| row.get("parent_thread_id").is_none()).count(), 2);
+    let delegates: Vec<_> = rows.iter().filter(|row| row["source"] == "delegate").collect();
+    assert_eq!(delegates.len(), 2);
+    for id in [&del1_id, &del2_id] {
+        assert!(delegates.iter().any(|row| {
+            row["id"] == format!("delegate:{id}") && row["parent_thread_id"] == thread_id
+        }));
+    }
     assert_eq!(list["threads"][0]["id"], "main-console");
     assert_eq!(list["threads"][1]["id"], thread_id);
 
@@ -368,6 +400,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     assert!(d2_after["delegate"]["restart_continuation"].is_null());
 
     let policy = json!({
+        "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
         "auto_compact_enabled": true,
         "auto_compact_threshold_pct": 90,
         "auto_clear_enabled": true,
@@ -471,7 +504,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 5.0})),
+            || Ok(delegate_status(5.0)),
             &opts,
             runner_arg,
         )
@@ -493,6 +526,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
     );
     assert_eq!(status, 201, "{created}");
 
+    // These stubs stay active together. Test CLI dispatch independently of host write slots.
     for (provider, model, expected_program, uses_stdin) in [
         ("claude", "claude-opus-4-6", "claude", true),
         ("codex", "gpt-5.3-codex", "codex", true),
@@ -502,6 +536,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
             "parent_thread_id": "thr_providers",
             "provider": provider,
             "model": model,
+            "permission_mode": "read_only",
             "prompt": format!("Task for {provider}")
         })
         .to_string();
@@ -527,7 +562,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert!(packet.contains("Return a receipt"));
     }
     for (provider, model, mode, expected, code) in [
-        ("freehand", "claude-opus-4-6", "supervised", 400, "invalid_request"),
+        ("freehand", "claude-opus-4-6", "read_only", 400, "invalid_request"),
         ("bonsai", "bonsai-2.5-27b", "supervised", 400, "invalid_text_only"),
         ("bonsai", "bonsai-2.5-27b", "read_only", 503, "bonsai_unavailable"),
     ] {
@@ -555,6 +590,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         "parent_thread_id": "thr_providers",
         "provider": "claude",
         "model": "claude-opus-4-6",
+        "permission_mode": "read_only",
         "prompt": "Will fail start"
     })
     .to_string();
@@ -604,7 +640,7 @@ fn default_runtime_fails_closed_on_delegates_with_501_and_no_phantom_run() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 8.0})),
+            || Ok(delegate_status(8.0)),
             &opts,
         )
     });

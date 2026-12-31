@@ -9,12 +9,20 @@ def code(text):
     return re.sub(r"(?ms)(?<!\S)(?:/\*.*?\*/|//[^\n]*)", "", text)
 
 
-def rust(path):
+def rust(path, ancestors=()):
     source = re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", path.read_text(encoding="utf-8"), maxsplit=1)[0]
     # Some crates put test-only functions or differently named test modules inline.
     source = re.sub(r"(?ms)^#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*(?:pub )?(?:fn|mod) \w+[^\n]*?\{.*?^}",
                     "", source)
-    return code(source)
+    # Module-scope literal includes share their caller's Rust namespace.
+    # Only follow relative source paths, never generated or interpolated input.
+    def expand(match):
+        nested = path.parent / match[1]
+        if nested in ancestors or nested == path:
+            raise ValueError(f"recursive Rust source inclusion at {nested}")
+        return rust(nested, (*ancestors, path))
+
+    return re.sub(r'(?m)^include!\("((?:\w+/)*\w+\.rs)"\);', expand, code(source))
 
 
 def route_constants(root, http):
@@ -30,6 +38,8 @@ def route_constants(root, http):
     )
     for file in root.rglob("*.rs"):
         module = file.relative_to(root).with_suffix("").parts
+        if "tests" in module or module[-1].endswith("_tests"):
+            continue
         if module[-1] in {"mod", "lib", "main"}:
             module = module[:-1]
         source = http if file == root / "http.rs" else rust(file)
@@ -61,6 +71,11 @@ def route_constants(root, http):
                 key = f"{scope}::{module}::{name}"
                 if key in constants:
                     constants[f"{scope}::{name}"] = constants[key]
+
+    if "pub use fw_http_proto::*;" in http:
+        proto = root.parents[1] / "fw-http-proto/src/lib.rs"
+        for name, path in re.findall(r'pub const (\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', rust(proto)):
+            constants[name] = path
 
     # Follow direct and grouped crate imports, including nested groups and aliases.
     for group in re.findall(r"(?m)^use crate::([^;]+);", http):
@@ -124,16 +139,47 @@ def method_policy(http):
     return methods
 
 
-def dispatched_operations(http, constants):
-    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
-    methods = method_policy(http)
-    operations = set()
+def _static_resource_arms(dispatch, constants):
     pattern = rf"(?m)^[ \t]+({KEY}(?:\s*\|\s*{KEY})*)\s*=>\s*\{{?\s*Some\(Resource::(\w+)\)"
     for alternatives, variant in re.findall(pattern, dispatch):
         for name in re.split(r"\s*\|\s*", alternatives):
             path = value(name, constants)
             if path:
-                operations.update((method, path) for method in methods.get(variant, ()))
+                yield path, variant
+
+
+def resource_aliases(root, http):
+    """Derive same-Resource static route alias groups from resource_lookup.rs."""
+    if "fn resource(" not in http:
+        return {}
+    constants = route_constants(root, http)
+    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
+    grouped = {}
+    for path, variant in _static_resource_arms(dispatch, constants):
+        if path.startswith(("/v1/", "/api/")):
+            bucket = grouped.setdefault(variant, [])
+            if path not in bucket:
+                bucket.append(path)
+    return {variant: tuple(sorted(paths)) for variant, paths in sorted(grouped.items()) if len(paths) > 1}
+
+
+def uncalled_resource_aliases(aliases, registered, called):
+    """Report uncalled routes that share a Resource variant with a called route."""
+    pairs = []
+    for paths in aliases.values():
+        reg = [p for p in paths if p in registered]
+        live = [p for p in reg if p in called]
+        if live:
+            pairs.extend((path, live[0]) for path in reg if path not in called)
+    return sorted(pairs)
+
+
+def dispatched_operations(http, constants):
+    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
+    methods = method_policy(http)
+    operations = set()
+    for path, variant in _static_resource_arms(dispatch, constants):
+        operations.update((method, path) for method in methods.get(variant, ()))
     # A decision path requires exactly one nonempty segment between its collection and suffix.
     parameterized = (
         r"if let Some\(id\) = path.strip_prefix\(([\w:]+)\)"
@@ -175,6 +221,7 @@ def auth_operations(http, auth, constants):
     allowed = set(re.findall(r"\w+", routes[1]))
     first = set(re.findall(r"\w+", rule[1]))
     handlers = set(re.findall(r"(?m)^\s*(\w+) => \{", body("handle")))
+    handlers |= set(re.findall(r"if head\.path == (\w+) \{[^{}]*\{[^{}]*\};\s*init::respond\(&head,", respond))
     operations = set()
     for name, alias in re.findall(r"(AUTH_\w+) as (\w+)", auth):
         path = constants.get("crate::http::" + name)
@@ -222,7 +269,7 @@ def item_operations(dispatch, constants, methods):
         if match := re.search(r'match rest.strip_suffix\("([^"]+)"\).*?=> Resource::(\w+)\(id\),\s*'
                               r'_ => Resource::(\w+)\(.*?Thread\(rest\)', block, re.S):
             for path, variant in ((item + match[1], match[2]), (item, match[3])):
-                for verb in methods[variant]:
+                for verb in methods.get(variant, ()):
                     yield verb, path
 
     guards = [
@@ -233,13 +280,18 @@ def item_operations(dispatch, constants, methods):
     ]
     for pattern, template in guards:
         for *parts, variant in re.findall(pattern, dispatch):
-            for verb in methods[variant]:
+            for verb in methods.get(variant, ()):
                 yield verb, template.format(*parts)
-    if match := re.search(r'let rest = path.strip_prefix\("([^"]+)"\)\?;\s*let \(id, export\) = '
-                          r'rest.strip_suffix\("([^"]+)"\).*?Resource::(\w+)\(id\).*?Resource::(\w+)\(id\)', dispatch, re.S):
-        for suffix, variant in ((match[2], match[3]), ("", match[4])):
-            for verb in methods[variant]:
+    if match := re.search(r'let rest = path.strip_prefix\("([^"]+)"\)\?;\s*let \(id, action\) = rest.split_once\(\'/\'\)'
+                          r'[^;]*;\s*let resource = match action \{(.*?)\};', dispatch, re.S):
+        for action, variant in re.findall(r'(None|Some\("[\w-]+"\)) => Resource::(\w+)\(id\)', match[2]):
+            suffix = "" if action == "None" else "/" + action[6:-2]
+            for verb in methods.get(variant, ()):
                 yield verb, match[1] + "{id}" + suffix
+    for base, variant in re.findall(r'let id = path.strip_prefix\("([^"]+/)"\)\?;\s*'
+                                    r'[\w:]+valid_id\(id\).then_some\(Resource::(\w+)\(id\)\)', dispatch):
+        for verb in methods.get(variant, ()):
+            yield verb, base + "{id}"
 
 
 def helper_policy(source, name):
@@ -251,6 +303,22 @@ def helper_policy(source, name):
         for key in re.findall(r'Self::(\w+)', keys) or ["_"]:
             policy[key] = strings.get(token, token.strip('"')).split(", ")
     return policy
+
+
+def t3_message_operations(root, dispatch, http, mounted):
+    # The T3 read mount delegates a second path split to the history parser.
+    mount = re.search(
+        r'if let Some\(rest\) = path\.strip_prefix\("([^"]+/)"\) \{[^}]+'
+        r'Resource::T3Read\(crate::t3_chat::Target::Thread\(rest\)\)', dispatch)
+    if mount and ("GET", mount[1] + "{id}") in mounted and "crate::t3_chat::respond(" in http:
+        chat = rust(root / "t3_chat.rs")
+        if "history::Request::parse(target, head)" in chat:
+            history = rust(root / "t3_chat/history.rs")
+            nested = re.search(
+                r'Target::Thread\(rest\) => \{\s*let \(raw, message\) = match rest\.split_once\("(/[\w-]+/)"\)'
+                r' \{\s*Some\(\(id, msg\)\) if head\.method != "POST" => \(id, Some\(msg\)\)', history)
+            if nested and "return Ok(Self::Message(id, mid))" in history:
+                yield "GET", mount[1] + "{id}" + nested[1] + "{message_id}"
 
 
 def helper_operations(root, dispatch, constants):
@@ -293,6 +361,22 @@ def helper_operations(root, dispatch, constants):
             for key, variant in re.findall(r'rest.strip_suffix\((\w+)\).*?Self::(\w+)\(id\)', source, re.S):
                 for verb in policy[variant]:
                     yield verb, item + constants["crate::experiment_routes::" + key]
+    if "misc_routes::DeliveryRoute::parse(path)" in dispatch and "Resource::Deliveries(" in dispatch:
+        source = rust(root / "http/misc_routes/deliveries.rs")
+        contract = rust(root.parent.parent / "fw-contract/src/delivery.rs")
+        paths = dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', contract))
+        policy = helper_policy(source, "allow")
+        for key, variant in re.findall(r"(\w+) => return Some\(Self::(\w+)\)", source):
+            for verb in policy[variant]:
+                yield verb, paths[key]
+        for action, variant in re.findall(r'"([\w-]+)" => Some\(Self::(\w+)\(id\)\)', source):
+            for verb in policy[variant]:
+                yield verb, paths["DELIVERIES"] + "/{id}/" + action
+    if "updater_restart_routes::RestartRoute::from_path(path)" in dispatch:
+        source = rust(root / "updater_restart_routes.rs")
+        verb = re.search(r'head\.method != "(\w+)"', source)[1]
+        for key in re.findall(r"(\w+_PATH) => Self::\w+,", source):
+            yield verb, constants["crate::updater_restart_routes::" + key]
     if "cores::suffix(p)" in dispatch:
         source = rust(root / "cores.rs")
         prefix = re.search(r'path.strip_prefix\("([^"]+)"\)', source)[1]
@@ -310,13 +394,49 @@ def helper_operations(root, dispatch, constants):
             yield verb, prefix + "/{id}" + suffix
 
 
+def contract_operations(root, http):
+    """Browser pairing, readiness and onboarding paths are declared once, in fw-contract."""
+    if "OnboardingRoute::lookup(path)" in http and "Resource::Onboarding(" in http:
+        paths = rust(root.parent.parent / "fw-contract/src/onboarding.rs")
+        source = rust(root / "http/onboarding.rs").split("fn lookup(", 1)[1]
+        reads = re.search(r'fn allow\(.*?Self::(\w+) => "GET, HEAD",\s*_ => "POST"', source, re.S)[1]
+        for key, variant in re.findall(r"(ONBOARDING_\w+) => Some\(Self::(\w+)\)", source):
+            yield ("GET" if variant == reads else "POST"), re.search(rf'const {key}: &str = "([^"]+)"', paths)[1]
+    contract = root.parent.parent / "fw-contract/src/pairing.rs"
+    if not contract.is_file():
+        return
+    paths = dict(re.findall(r'pub const (\w+): &str = "(' + ROUTE + r')";', rust(contract)))
+    if "fw_contract::DOCTOR => Some(Resource::Doctor)" in http:
+        yield "GET", paths["DOCTOR"]
+    if "pairing_routes::is_route(" in http:
+        for name, path in paths.items():
+            if name.startswith("PAIRING_"):
+                yield ("GET" if name == "PAIRING_SESSIONS" else "POST"), path
+
+
+def backlog_lease_operations(root, dispatch, http):
+    """Read the paths that the mounted backlog lease parser accepts."""
+    if "crate::backlog::is_lease_path(path) => Some(Resource::BacklogLease)" not in dispatch:
+        return
+    source = rust(root / "backlog/distributed_claims.rs").split("fn parse_path(", 1)[1].split("\n}", 1)[0]
+    prefix = re.search(r'path.strip_prefix\("([^"]+)"\)', source)[1]
+    for verb in method_policy(http)["BacklogLease"]:
+        for name in re.findall(r'"([a-z-]+)" => \(Op::\w+, None\)', source):
+            yield verb, prefix + name
+        for name in re.findall(r'"([a-z-]+)" => Op::\w+,', source):
+            yield verb, prefix + "{id}/" + name
+
+
 def operations(root, http):
     result = set()
+    result.update(contract_operations(root, http))
     if "fn resource(" in http:
         constants = route_constants(root, http)
         dispatch = http.split("fn resource(", 1)[1].split("\\n}", 1)[0]
         result.update(dispatched_operations(http, constants))
+        result.update(t3_message_operations(root, dispatch, http, result))
         result.update(helper_operations(root, dispatch, constants))
+        result.update(backlog_lease_operations(root, dispatch, http))
         if "auth::is_route(" in http:
             result.update(auth_operations(http, rust(root / "http/auth.rs"), constants))
     if ".nest(" in http or ".route(" in http or ".merge(" in http:

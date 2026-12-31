@@ -86,6 +86,87 @@ mod project_memory {
     }
 
     #[test]
+    fn project_memory_requires_signed_in_browser_and_no_worker_identity() {
+        use sha2::{Digest, Sha256};
+        let mut token = BearerToken::new(TOKEN).unwrap();
+        let cookie = token.legacy_browser_cookie();
+        let raw = format!(
+            "POST /v1/prompt HTTP/1.1\r\nHost: localhost\r\nCookie: {}={cookie}\r\nContent-Length: 0\r\n\r\n",
+            token.session_cookie()
+        );
+        let mut head = parse_head(raw.as_bytes()).ok().unwrap();
+        assert!(!prompt_routes::user_input(&head, None));
+        assert!(!prompt_routes::user_input(&head, Some(&token)));
+        token.browser = auth::Browser::Session(Sha256::digest(cookie.as_bytes()).into());
+        assert!(prompt_routes::user_input(&head, Some(&token)));
+        head.fw_run_id = Some("worker");
+        assert!(!prompt_routes::user_input(&head, Some(&token)));
+        head.fw_run_id = None;
+        head.authorization = Some("Bearer synthetic");
+        assert!(!prompt_routes::user_input(&head, Some(&token)));
+    }
+
+    #[test]
+    fn project_memory_task_archive_is_searchable_and_restorable_only_in_scope() {
+        let (root, svc, _) = session_harness();
+        let capture = crate::project_memory::routine::Capture::parse(
+            Some(&root),
+            "For this task, use tables",
+            Some("a"),
+            Some("thread"),
+        )
+        .unwrap();
+        capture.save(1, None).unwrap();
+        capture.complete().unwrap();
+        let data = body(&send(&svc, "GET", &format!("{A}?q=tables"), Value::Null));
+        let row = &data["routine_memory"][0];
+        assert_eq!(row["status"], "archived");
+        let id = row["id"].as_str().unwrap();
+        let restore = |scope: &str| {
+            send(
+                &svc,
+                "PATCH",
+                &format!("{scope}/{id}"),
+                json!({"restore":true}),
+            )
+        };
+        assert_eq!(restore(B).status, 404);
+        assert_eq!(restore(A).status, 200);
+        assert!(
+            svc.project_memory
+                .preferences(Some("a"), Some("thread"))
+                .contains("tables")
+        );
+    }
+
+    #[test]
+    fn project_memory_strict_rules_block_before_runner_start() {
+        let (root, mut svc, stub) = session_harness();
+        svc.project_rules = Some(crate::project_rules::Source(
+            root.clone(),
+            Default::default(),
+        ));
+        std::fs::write(
+            root.join("projects.json"),
+            json!([{"id":"a","name":"demo",
+            "rules":[{"enabled":true,"text":"x".repeat(513)}]}])
+            .to_string(),
+        )
+        .unwrap();
+        let parent = json!({"id":"scoped","title":"Parent","provider":"codex","model":"gpt-6.2-sol","project_id":"a"});
+        assert_eq!(send(&svc, "POST", "/v1/threads", parent).status, 201);
+        let req = crate::runner::StartDelegateRequest {
+            parent_thread_id: "scoped".into(),
+            provider: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            prompt: "original".into(),
+            ..Default::default()
+        };
+        assert!(svc.create_delegate(req, at(NOW)).is_err());
+        assert!(stub.recorded_runs().is_empty());
+    }
+
+    #[test]
     fn crud_isolated_even_with_foreign_id_and_persistent_evidence() {
         let (root, svc, _) = session_harness();
         let created = send(&svc, "POST", A, entry("cargo build"));
@@ -354,7 +435,10 @@ mod project_memory {
                 assert!(task.contains("src/lib.rs:8") && task.contains(&"a".repeat(SHA1_LENGTH)));
             } else {
                 use fw_core::family_adapter::{ModelFamily, WorkerPacket};
-                let bare = WorkerPacket { task: "cargo", ..Default::default() };
+                let bare = WorkerPacket {
+                    task: "cargo",
+                    ..Default::default()
+                };
                 let expected = ModelFamily::OpenAi.render(&bare, None, "supervised");
                 assert_eq!(task, expected.prompt);
             }
