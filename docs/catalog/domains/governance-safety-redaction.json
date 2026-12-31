@@ -103,7 +103,7 @@
           "write_spill_file_exclusive(&dir, &redacted)"
         ],
         [
-          "rust/crates/fw-hooks/src/usage_hook.rs",
+          "rust/crates/fw-hooks/src/usage_hook/delivery.rs",
           "output_spill::spill_if_oversized("
         ],
         [
