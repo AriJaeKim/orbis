@@ -36,6 +36,9 @@ export const V1_ROUTES = Object.freeze({
   postBacklogIdHeartbeat: "/v1/backlog/{id}/heartbeat",
   postBacklogIdPromote: "/v1/backlog/{id}/promote",
   postBacklogIdRelease: "/v1/backlog/{id}/release",
+  getBlackboard: "/v1/blackboard",
+  postBlackboard: "/v1/blackboard",
+  postBlackboardAck: "/v1/blackboard/ack",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
@@ -308,6 +311,12 @@ export const V1_CLIENT = Object.freeze({
     return request("PUT", V1_ROUTES.putBacklogBookmarks); },
   async postBacklogIdRelease<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postBacklogIdRelease, id)); },
+  async getBlackboard<T>(request: Request<"GET", typeof V1_ROUTES.getBlackboard, T>) {
+    return request("GET", V1_ROUTES.getBlackboard); },
+  async postBlackboard<T>(request: Request<"POST", typeof V1_ROUTES.postBlackboard, T>) {
+    return request("POST", V1_ROUTES.postBlackboard); },
+  async postBlackboardAck<T>(request: Request<"POST", typeof V1_ROUTES.postBlackboardAck, T>) {
+    return request("POST", V1_ROUTES.postBlackboardAck); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
