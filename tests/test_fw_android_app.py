@@ -766,7 +766,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertNotIn("buildQuickBar(", main_java)
         self.assertIn("showSettingsDialog()", main_java)
         self.assertIn('"Server URL"', main_java)
-        self.assertIn('"Reload Page"', main_java)
+        self.assertIn('"Reload"', main_java)
         self.assertIn('"Update APK"', main_java)
         self.assertIsNotNone(root.find(f"uses-permission[@{ns}name='android.permission.RECORD_AUDIO']"))
         mic_feature = root.find(f"uses-feature[@{ns}name='android.hardware.microphone']")

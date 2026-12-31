@@ -1,14 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="orbis_canvas_bg">#0B0F17</color>
-    <color name="orbis_accent">#38BDF8</color>
+    <color name="orbis_canvas_bg">#080A0E</color>
+    <color name="orbis_surface">#12151A</color>
+    <color name="orbis_border">#1E2228</color>
+    <color name="orbis_accent">#7DC9FC</color>
 
     <style name="Theme.FleetWatch" parent="android:Theme.Material.NoActionBar">
         <item name="android:colorPrimary">@color/orbis_canvas_bg</item>
         <item name="android:colorPrimaryDark">@color/orbis_canvas_bg</item>
         <item name="android:colorAccent">@color/orbis_accent</item>
+        <item name="android:alertDialogTheme">@style/Theme.OrbisDialog</item>
         <item name="android:windowBackground">@color/orbis_canvas_bg</item>
         <item name="android:statusBarColor">@color/orbis_canvas_bg</item>
         <item name="android:navigationBarColor">@color/orbis_canvas_bg</item>
+    </style>
+
+    <style name="Theme.OrbisDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorBackground">@color/orbis_surface</item>
+        <item name="android:colorAccent">@color/orbis_accent</item>
     </style>
 </resources>

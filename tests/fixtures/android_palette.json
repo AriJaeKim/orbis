@@ -1,4 +1,12 @@
 {
+  "orbis": {
+    "dark": {
+      "canvas": "#080A0E",
+      "surface": "#12151A",
+      "border": "#1E2228",
+      "accent": "#7DC9FC"
+    }
+  },
   "basic": {
     "light": {
       "surface": "#ffffff",

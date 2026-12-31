@@ -18,6 +18,7 @@ NATIVE = tuple(name for column in NATIVE_SHARDS for name in column)
 # Explicit inventory so a new module cannot silently skip native assertions.
 PURE = (
     "test_android_build.py",
+    "test_android_build_shell.py",
     "test_android_build_smoke.py",
     "test_android_launch_choice.py",
     "test_android_linkcheck.py",
