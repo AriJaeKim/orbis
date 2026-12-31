@@ -124,6 +124,13 @@ For command-line installs, add `export PATH="$HOME/.fleet-watch/bin:$PATH"` to `
 
 Use `fw-daemon --install-service` only when persistent startup is wanted. For a supervised container or a local terminal, run `fw-daemon --run` in the foreground.
 
+### Manual per-user startup
+
+Choose one supervisor per instance. Skip `--install-service` when using these templates.
+
+- Linux: create `~/.fleet-watch` with mode 0700, put the binary in `~/.local/bin`, and copy the [systemd user unit](../deploy/systemd/orbis-daemon.service.txt) to `~/.config/systemd/user/orbis-daemon.service`. Run `systemctl --user daemon-reload` then `systemctl --user enable --now orbis-daemon.service`. The unit sets `FW_SKILL_DIR=%h/.fleet-watch` and reads optional overrides from `~/.fleet-watch/orbis.env`. Keep `ReadWritePaths` aligned with that directory. Filesystem isolation requires user namespaces. The 256 MiB cap includes child processes, and stopping the unit targets only the daemon.
+- macOS: copy the [LaunchAgent](../deploy/launchd/com.orbis.daemon.plist) to `~/Library/LaunchAgents/`. Replace `/usr/local/bin/fw-daemon` with the absolute binary path. In a graphical session run `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.orbis.daemon.plist`. The agent uses the default data folder.
+
 ## Native HTTPS and peer key exchange
 
 With daemon_http enabled, set ORBIS_TLS_PORT to a separate unused port and set
