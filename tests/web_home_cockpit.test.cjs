@@ -245,6 +245,14 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     assert.equal(approvals().children.at(-1).textContent, "1");
   });
 
+  it("shows live prompt counts and legacy arrays only while connected", () => {
+    const { api } = loadCockpit();
+    for (const [active_prompts, expected] of [[3, "3"], [0, "0"], [[{}, {}], "2"], [null, "Unknown"], [-1, "Unknown"]]) {
+      assert.equal(api.buildModel({ active_prompts }, {}, true).workers.promptsText, expected);
+    }
+    assert.equal(api.buildModel({ active_prompts: 3 }, {}, false).workers.promptsText, "Unknown");
+  });
+
   it("omits incomplete RAM figures and distinguishes missing prompts from zero", () => {
     const { api, elements } = loadCockpit();
     const model = api.buildModel({ hardware: { ram: { used_pct: 41, total_gb: 64 } } }, {}, true);
