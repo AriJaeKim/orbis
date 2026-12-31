@@ -51,7 +51,7 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     ];
     let guard = ["host", "max_cpu_pct", "max_ram_pct"];
     let quote = [
-        "provider", "model", "next_turn_probability", "refresh_output_tokens",
+        "provider", "model", "cache_ttl_secs", "next_turn_probability", "refresh_output_tokens",
         "input_usd_per_token", "cache_read_usd_per_token", "output_usd_per_token",
     ];
     for (path, fields) in [

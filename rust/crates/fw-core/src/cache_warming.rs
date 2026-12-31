@@ -25,6 +25,13 @@ pub enum CacheTtl {
 }
 
 impl CacheTtl {
+    /// Accept only provider lifetimes with a corresponding refresh and pricing policy.
+    pub fn from_secs(seconds: u64) -> Option<Self> {
+        [Self::FiveMinutes, Self::OneHour]
+            .into_iter()
+            .find(|ttl| ttl.duration().as_secs() == seconds)
+    }
+
     pub fn duration(self) -> Duration {
         match self {
             Self::FiveMinutes => FIVE_MINUTE_TTL,

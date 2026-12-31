@@ -5,6 +5,7 @@ use crate::guards::{
     advisory, envelope, in_workspace, normalized_tail, tool_path, windows_prefix, Checked, ALLOW,
 };
 use crate::token_guard::History;
+use fw_core::cache_warming::CacheTtl;
 use fw_core::turn_meter::prompt_cache::{CacheIssue, LARGE_PROMPT_TOKENS};
 use serde_json::Value;
 
@@ -109,7 +110,7 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     cwd.map_or(Ok(true), |dir| in_workspace(raw_path, dir))
 }
 
-pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
+pub(crate) fn evaluate(event: &Value, opts: &Value) -> Checked<String> {
     let name = event["hook_event_name"].as_str().unwrap_or_default();
     let tokens = event["active_context_tokens"]
         .as_u64()
@@ -119,7 +120,7 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
             .as_str()
             .is_some_and(|id| !id.trim().is_empty());
     let edit = name == "PreToolUse" && active && prefix_edit(event)?;
-    if edit && strict {
+    if edit && opts["strict"] == true {
         return Ok(envelope(MODULE_NAME, "deny", "prefix_edit", EDIT_HINT));
     }
     let hint = if name == "UserPromptSubmit" {
@@ -132,10 +133,17 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
     } else {
         edit.then_some(EDIT_HINT)
     };
+    // A host serving multiple providers can report the active TTL per turn.
+    let ttl_secs = event["cache_ttl_secs"]
+        .as_u64()
+        .and_then(CacheTtl::from_secs)
+        .map(|ttl| ttl.duration().as_secs())
+        .or_else(|| opts["cache_ttl_secs"].as_u64())
+        .unwrap_or(PROMPT_CACHE_TTL_SECS);
     let cold = tokens.is_some_and(|n| n > PROMPT_CACHE_WARM_CTX_TOKENS)
         && event["idle_secs"]
             .as_u64()
-            .is_some_and(|s| s > PROMPT_CACHE_TTL_SECS);
+            .is_some_and(|s| s > ttl_secs);
     Ok(match (hint, cold) {
         (Some(hint), true) => advisory(name, &format!("{hint} {IDLE_HINT}")),
         (Some(hint), false) => advisory(name, hint),
@@ -321,6 +329,29 @@ mod tests {
         }
         let partial = br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#;
         assert!(crate::event::prefix(partial).1);
+    }
+
+    #[test]
+    fn idle_hint_uses_active_provider_ttl_or_module_default() {
+        let hour = json!({"enabled":true,"cache_ttl_secs":3600});
+        let mut event = json!({"hook_event_name":"UserPromptSubmit","active_context_tokens":100_001});
+        for idle in [600, 3600, 3601] {
+            event["idle_secs"] = json!(idle);
+            let output = decision(&event, hour.clone());
+            if idle == 3601 {
+                assert_eq!(output["hookSpecificOutput"]["additionalContext"], IDLE_HINT);
+            } else {
+                assert_eq!(output, json!({}));
+            }
+        }
+        event["idle_secs"] = json!(301);
+        event["cache_ttl_secs"] = json!(300);
+        assert_eq!(
+            decision(&event, hour)["hookSpecificOutput"]["additionalContext"],
+            IDLE_HINT
+        );
+        event["cache_ttl_secs"] = json!(3600);
+        assert_eq!(decision(&event, json!({"enabled":true})), json!({}));
     }
 
     #[test]

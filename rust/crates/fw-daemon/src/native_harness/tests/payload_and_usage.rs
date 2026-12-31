@@ -66,6 +66,83 @@ impl ChatTransport for PrefixAdapter {
 }
 
 #[test]
+fn reversed_tools_have_identical_wire_bytes_and_prefix_digest() {
+    let adapter = Arc::new(PrefixAdapter::default());
+    *adapter.receipt.lock().unwrap() = Some(String::new());
+    let runner = NativeHarnessRunner::new(adapter.clone(), Arc::new(EnvSecretProvider));
+    let mut req = NativeChatRequest::new(
+        NativeProviderTarget::default(),
+        vec![ChatMessage::system("stable"), ChatMessage::user("question")],
+    );
+    req.prompt_window = Some("tool-order".into());
+    req.tools = vec![
+        json!({"name":"z"}),
+        json!({"function":{"name":"b","description":"second"}}),
+        json!({"name":"a"}),
+        json!({"function":{"description":"first","name":"b"}}),
+    ];
+    runner.complete(&req).unwrap();
+    let first = adapter.sent.lock().unwrap().clone();
+    assert!(first["fw_prefix"]["digest"].is_string());
+    assert_eq!(first["tools"][0]["name"], "a");
+    assert_eq!(first["tools"][1]["function"]["description"], "first");
+    assert_eq!(first["tools"][3]["name"], "z");
+    req.tools.reverse();
+    let reversed = build_chat_completions_payload(&req).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&first["tools"]).unwrap(),
+        serde_json::to_vec(&reversed["tools"]).unwrap()
+    );
+    runner.complete(&req).unwrap();
+    let second = adapter.sent.lock().unwrap();
+    assert_eq!(second["fw_prefix"]["digest"], first["fw_prefix"]["digest"]);
+    assert_eq!(second["fw_prefix"]["tools"], Value::Null);
+    assert!(second.get("tools").is_none());
+}
+
+#[test]
+fn prompt_cache_key_is_window_scoped_and_only_sent_to_openai_chat() {
+    let api = |url: &str| NativeProviderTarget::OpenAiApiKey {
+        base_url: url.into(),
+        model: "gpt-4.1-mini".into(),
+        api_key_env: "OPENAI_API_KEY".into(),
+    };
+    let mut req = NativeChatRequest::new(
+        api("https://api.openai.com/v1"),
+        vec![ChatMessage::user("question")],
+    );
+    let payload = |req: &NativeChatRequest| build_chat_completions_payload(req).unwrap();
+    assert!(payload(&req).get("prompt_cache_key").is_none());
+    req.prompt_window = Some("/private/session-a".into());
+    let first = payload(&req);
+    assert_eq!(
+        first["prompt_cache_key"],
+        "357788a41aa8c552e2691f6f12643694"
+    );
+    assert!(!first.to_string().contains("/private/session-a"));
+    req.messages.push(ChatMessage::user("next"));
+    assert_eq!(payload(&req)["prompt_cache_key"], first["prompt_cache_key"]);
+    req.prompt_window = Some("/private/session-b".into());
+    assert_ne!(payload(&req)["prompt_cache_key"], first["prompt_cache_key"]);
+    for target in [
+        NativeProviderTarget::default(),
+        NativeProviderTarget::ollama_local("local"),
+        NativeProviderTarget::GeminiVertexByok {
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            model: "gemini".into(),
+            api_key_env: "GEMINI_API_KEY".into(),
+        },
+        api("https://api.anthropic.com/v1"),
+        api("https://api.openai.com.example.org/v1"),
+        api("https://api.openai.com/other"),
+        api("https://openrouter.ai/api/v1"),
+    ] {
+        req.target = target;
+        assert!(payload(&req).get("prompt_cache_key").is_none());
+    }
+}
+
+#[test]
 fn threaded_prefix_requires_ack_and_replays_after_compaction_or_reset() {
     let adapter = Arc::new(PrefixAdapter::default());
     let runner = NativeHarnessRunner::new(adapter.clone(), Arc::new(EnvSecretProvider));
@@ -99,10 +176,10 @@ fn threaded_prefix_requires_ack_and_replays_after_compaction_or_reset() {
         json!([{"role":"user","content":"next"}])
     );
     assert!(second.get("tools").is_none());
-    req.tools.insert(1, json!({"name":"c"}));
+    req.tools.insert(1, json!({"name":"ab"}));
     assert_eq!(
         send(&req)["fw_prefix"]["tools"],
-        json!([[0,1],{"name":"c"},[1,1]])
+        json!([[0,1],{"name":"ab"},[1,1]])
     );
     req.tools.remove(0);
     assert_eq!(send(&req)["fw_prefix"]["tools"], json!([[1, 2]]));
@@ -443,7 +520,7 @@ fn prefix_digest_and_patch_replay_track_sanitized_tool_schemas() {
     });
     assert_eq!(
         patched["fw_prefix"]["tools"],
-        json!([[0, 1], expected_second_tool])
+        json!([expected_second_tool, [0, 1]])
     );
 
     // Stale receipt forces full replay with both sanitized tools.
@@ -452,6 +529,6 @@ fn prefix_digest_and_patch_replay_track_sanitized_tool_schemas() {
     assert!(replayed["fw_prefix"].get("base").is_none());
     assert_eq!(
         replayed["tools"],
-        json!([expected_first_tool, expected_second_tool])
+        json!([expected_second_tool, expected_first_tool])
     );
 }
