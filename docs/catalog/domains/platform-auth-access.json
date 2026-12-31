@@ -10,6 +10,9 @@
     "Licensing": [
       "license"
     ],
+    "Private push alerts": [
+      "push"
+    ],
     "Secrets request flow": [
       "secrets"
     ],
@@ -115,6 +118,34 @@
       "status": "Partially Wired / Drifted",
       "summary": "**Secret prompts & desktop owner commands** · Partially Wired / Drifted. OS owner confirmation is unavailable in this build, so nobody can become the confirmed owner who answers a prompt. `POST /v1/secrets/request` and the MCP tool `request_secret` are therefore refused at once: the daemon returns `503 owner_confirmation_unavailable` before it creates a prompt or takes one of the eight waiter slots. The owner gate still refuses the pending, submit and cancel routes and the desktop commands `owner_list_approvals`, `owner_respond_approval`, `owner_check_approval`, `owner_list_secrets`, `owner_submit_secret` and `owner_cancel_secret`.",
       "title": "Secret prompts & desktop owner commands"
+    },
+    {
+      "id": "push-notify",
+      "status": "Live & Wired",
+      "summary": "**Private push alerts** ({status}). Register via POST with `device_id`, `endpoint_url` and `token`. To unregister, POST just `device_id` to the unregister route. Use the operator bearer with a named registration or a device key with its pairing ID or `self`. Mobile users can paste a private HTTPS endpoint under the Push alerts section of System. The daemon sends only a random event ID and severity on ESTOP activation, new high-risk or critical approvals, and critical memory pressure. The owner can set `ORBIS_PUSH_TAILNET_RELAYS` to a JSON array of exact [host, port] pairs at startup. Android distributor registration remains local until the app submits its endpoint.",
+      "title": "Private push alerts",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/server/binding.rs",
+          "PushSender::for_daemon("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "push_routes::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/estop.rs",
+          "push.alert("
+        ],
+        [
+          "rust/crates/fw-daemon/src/approval_inbox.rs",
+          "push.alert("
+        ],
+        [
+          "rust/crates/fw-daemon/src/resource_telemetry.rs",
+          "sender.alert("
+        ]
+      ]
     }
   ],
   "order": 10,
@@ -123,6 +154,7 @@
   "source_modules": [
     "auth_store",
     "tailscale",
-    "secrets_prompt"
+    "secrets_prompt",
+    "push_notify"
   ]
 }

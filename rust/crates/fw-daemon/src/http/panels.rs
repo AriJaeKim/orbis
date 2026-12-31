@@ -32,6 +32,7 @@ pub(super) fn respond(
     sessions: Option<&SessionService>,
     live: Option<&crate::live_routes::LiveServices>,
     telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    push: Option<&Arc<crate::push_notify::PushSender>>,
 ) -> Response {
     // Runtime requests validate their own filter query.
     if head.query.is_some_and(|q| !q.is_empty()) && !matches!(route, Resource::RuntimeRequests) {
@@ -120,7 +121,11 @@ pub(super) fn respond(
             head.method,
             head.query,
             head.body,
-            dir.map(approvals::ApprovalInboxStore::new).as_ref(),
+            dir.map(|dir| {
+                let mut store = approvals::ApprovalInboxStore::new(dir);
+                store.push = push.map(Arc::downgrade).unwrap_or_default();
+                store
+            }).as_ref(),
             now.timestamp_millis(),
         ),
         Resource::RuntimeRequestCancel(id) | Resource::RuntimeRequestConsume(id) => approvals::respond_runtime_request_action(

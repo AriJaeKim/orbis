@@ -115,6 +115,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, "/v1/hygiene/status", Operator, "Read build cleanup policy, disk space and last sweep", true),
     route(POST, HYGIENE_RUN, Operator, "Preview or run build cleanup", true),
     route("PATCH", "/v1/hygiene/config", Operator, "Update build cleanup roots and thresholds", true),
+    route("POST", "/v1/push/register", Operator, "Register or replace a private push endpoint", true),
+    route("POST", "/v1/push/unregister", Operator, "Cancel push deliveries and remove a registration", true),
     route("GET", "/v1/estop", Operator, "Read the global emergency stop", true),
     route("POST", "/v1/estop", Operator, "Pause new work without interrupting existing runs", true),
     route("DELETE", "/v1/estop", Operator, "Resume admission of new work", true),

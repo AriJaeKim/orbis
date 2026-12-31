@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    approval_inbox::{ApprovalError, ApprovalInboxStore},
+    approval_inbox::ApprovalError,
     auto_policy::DelegateReview,
     threads::{DelegateRun, DelegateState, StoreError, ThreadStore},
     wake_inbox::{AccountDispatch, InboxEvent},
@@ -112,7 +112,7 @@ fn retry_notification(
     let Some(policy) = policy else {
         return unavailable();
     };
-    let approvals = ApprovalInboxStore::new(policy.state_dir());
+    let approvals = &policy.approvals;
     match approvals.retry_delegate_review_digest(
         &batch[0].thread_id,
         digest,
@@ -225,6 +225,7 @@ pub(in crate::web_host_routes) fn resume(
 
 #[cfg(test)]
 mod tests {
+    use crate::approval_inbox::ApprovalInboxStore;
     use super::*;
     use crate::approval_inbox::{ApprovalDecision, DecisionInput};
     use crate::{auto_policy::DelegatePolicyInput, dispatch_eval::DispatchEvalRequest,

@@ -123,6 +123,7 @@ pub struct Registry {
     path: PathBuf,
     _lock: storage::FileLock,
     devices: Mutex<Devices>,
+    pub(super) environment: Option<fw_contract::environment::RuntimeEnvironment>,
     test_loopback: bool,
     pub(super) relays: RelayAllowlist,
     #[cfg(test)]
@@ -192,6 +193,7 @@ impl Registry {
         Ok(Self {
             path,
             _lock: lock,
+            environment: None,
             devices: Mutex::new(devices),
             test_loopback,
             relays,
@@ -256,6 +258,35 @@ impl Registry {
                 .delivered = prev.lease.cancel();
         }
         result
+    }
+
+    pub(super) fn active_ids(&self) -> Result<Vec<String>, PushError> {
+        let devices = self.devices.try_lock().map_err(|_| PushError::Busy)?;
+        Ok(devices
+            .iter()
+            .filter(|(_, entry)| !entry.revoked)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    // Check the durable device key again after queueing and on each retry.
+    // An unavailable device store must never fall back to operator access.
+    pub(super) fn authorized(&self, id: &str) -> bool {
+        let Some(environment) = self.environment else {
+            return true;
+        };
+        if id.starts_with("operator:") {
+            return true;
+        }
+        let Some(device) = id.strip_prefix("device:") else {
+            return false;
+        };
+        let Some(dir) = self.path.parent() else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        fw_auth::auth_store::device_credentials::list(dir, environment, now)
+            .is_ok_and(|keys| keys.iter().any(|key| !key.per_launch && key.id == device))
     }
 
     pub fn revoke(&self, id: &str) -> Result<(), PushError> {

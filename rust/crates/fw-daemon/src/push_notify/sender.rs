@@ -64,6 +64,50 @@ impl PushSender {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn loopback(
+        dir: &Path,
+        environment: fw_contract::environment::RuntimeEnvironment,
+    ) -> Self {
+        let mut registry = Registry::open(dir, true).unwrap();
+        registry.environment = Some(environment);
+        Self::start(registry).unwrap()
+    }
+
+    pub(crate) fn for_daemon(
+        dir: &Path,
+        environment: fw_contract::environment::RuntimeEnvironment,
+    ) -> Result<Self, PushError> {
+        let relays = match std::env::var("ORBIS_PUSH_TAILNET_RELAYS") {
+            Err(std::env::VarError::NotPresent) => super::RelayAllowlist::default(),
+            Err(_) => return Err(PushError::InvalidRegistration),
+            Ok(raw) => {
+                let entries: Vec<(&str, u16)> =
+                    serde_json::from_str(&raw).map_err(|_| PushError::InvalidRegistration)?;
+                super::RelayAllowlist::new(&entries)?
+            }
+        };
+        let mut registry = Registry::with_relays(dir, false, relays)?;
+        registry.environment = Some(environment);
+        Self::start(registry)
+    }
+
+    /// Never wait for a relay or let a failed registration block other devices.
+    pub(crate) fn alert(&self, severity: Severity) {
+        let Ok(ids) = self.registry.active_ids() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(payload) = Payload::generate(severity) else {
+            return;
+        };
+        for id in ids {
+            let _ = self.try_send(&id, &payload);
+        }
+    }
+
     fn enqueue(&self, job: Job) -> Result<(), PushError> {
         let mut queues = self.queues.lock().map_err(|_| PushError::Unavailable)?;
         if let Some(queue) = queues.get_mut(&job.id) {
@@ -186,6 +230,9 @@ impl Job {
     }
 
     fn attempt(&self, registry: &Registry) -> Result<u16, PushError> {
+        if !registry.authorized(&self.id) {
+            return Err(PushError::Inactive);
+        }
         let deadline = Instant::now() + ATTEMPT_TIMEOUT;
         let url = &self.url;
         let addrs = if cfg!(test) && url.scheme() == "http" {

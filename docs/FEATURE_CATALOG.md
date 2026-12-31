@@ -7,9 +7,9 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 11 |
-| API route families | 74 |
-| API paths | 320 |
-| API operations (excluding HEAD) | 408 |
+| API route families | 75 |
+| API paths | 322 |
+| API operations (excluding HEAD) | 410 |
 | MCP tools | 77 |
 | CLI commands | 21 |
 | Web tabs | 4 |
@@ -30,11 +30,11 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **270 of 274** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **405** entries. Manifest overrides determine **7** entries.
+Found client requests for **272 of 276** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **406** entries. Manifest overrides determine **7** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 69 | 1 | 4 | 0 | 74 |
+| API route families | 70 | 1 | 4 | 0 | 75 |
 | MCP tools | 77 | 0 | 0 | 0 | 77 |
 | CLI commands | 21 | 0 | 0 | 0 | 21 |
 | Web tabs | 4 | 0 | 0 | 0 | 4 |
@@ -45,13 +45,13 @@ Found client requests for **270 of 274** distinct literals or dynamic prefixes a
 | Hook modes | 16 | 0 | 0 | 0 | 16 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 403 | 3 | 6 | 0 | 412 |
+| **Total** | 404 | 3 | 6 | 0 | 413 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `v1/adhoc`, `v1/analytics`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/blackboard`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/hygiene`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/merge-train`, `v1/messages`, `v1/models`, `v1/onboarding`, `v1/pack-removals`, `v1/packs`, `v1/pairing`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/runtime-requests`, `v1/secrets`, `v1/slot-refill`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/token-efficiency`, `v1/traces`, `v1/turns`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
+| API route families | Live & Wired | `v1/adhoc`, `v1/analytics`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/blackboard`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/hygiene`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/merge-train`, `v1/messages`, `v1/models`, `v1/onboarding`, `v1/pack-removals`, `v1/packs`, `v1/pairing`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/push`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/runtime-requests`, `v1/secrets`, `v1/slot-refill`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/token-efficiency`, `v1/traces`, `v1/turns`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
 | API route families | Built / Unwired | `v1/harness` |
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `blackboard_ack`, `blackboard_post`, `blackboard_read`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
@@ -124,6 +124,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Merge train | `/v1/merge-train/build`, `/v1/merge-train/plan` |
 | PR watch & CI logs | `/v1/prs`, `/v1/prs/links`, `/v1/prs/links/{id}`, `/v1/prs/settings`, `/v1/prs/watch`, `/v1/prs/watch/{id}`, `/v1/prs/{id}/ci-logs`, `/v1/prs/{id}/ci-rerun` |
 | Preview | `/v1/preview/fetch`, `/v1/preview/html/prepare`, `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/snapshot`, `/v1/preview/status` |
+| Private push alerts | `/v1/push/register`, `/v1/push/unregister` |
 | Runtime switches & capabilities | `/v1/capabilities`, `/v1/toggles` |
 | SSE events | `/v1/events/stream`, `/v1/prompt/trace` |
 | Secrets request flow | `/v1/secrets/pending`, `/v1/secrets/request`, `/v1/secrets/{id}/cancel`, `/v1/secrets/{id}/consume`, `/v1/secrets/{id}/submit` |
@@ -141,6 +142,8 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 **Authentication & browser pairing** · Live & Wired. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. The phone app exchanges its pairing token for its own key, which survives restarts and updates until it is disconnected in Settings or unused for 90 days. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.
 
 **Secret prompts & desktop owner commands** · Partially Wired / Drifted. OS owner confirmation is unavailable in this build, so nobody can become the confirmed owner who answers a prompt. `POST /v1/secrets/request` and the MCP tool `request_secret` are therefore refused at once: the daemon returns `503 owner_confirmation_unavailable` before it creates a prompt or takes one of the eight waiter slots. The owner gate still refuses the pending, submit and cancel routes and the desktop commands `owner_list_approvals`, `owner_respond_approval`, `owner_check_approval`, `owner_list_secrets`, `owner_submit_secret` and `owner_cancel_secret`.
+
+**Private push alerts** (Live & Wired). Register via POST with `device_id`, `endpoint_url` and `token`. To unregister, POST just `device_id` to the unregister route. Use the operator bearer with a named registration or a device key with its pairing ID or `self`. Mobile users can paste a private HTTPS endpoint under the Push alerts section of System. The daemon sends only a random event ID and severity on ESTOP activation, new high-risk or critical approvals, and critical memory pressure. The owner can set `ORBIS_PUSH_TAILNET_RELAYS` to a JSON array of exact [host, port] pairs at startup. Android distributor registration remains local until the app submits its endpoint.
 
 **Build hygiene** · Live & Wired. [Preview and enable cleanup](WORKTREE_HYGIENE.md) for merged agent checkouts and idle Cargo targets. The daemon checks disk pressure and accepts authenticated post-build sweeps from the optional PostToolUse hook.
 

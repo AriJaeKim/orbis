@@ -2,6 +2,20 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type EstopRequest = {
+  reason?: string | null;
+};
+export type EstopStatus = {
+  activated_at?: string | null;
+  activated_by?: string | null;
+  active: boolean;
+  corrupt: boolean;
+  reason?: string | null;
+  scope: string;
+};
+export type EstopSummary = {
+  active: boolean;
+};
 export type HtmlPreviewPrepareRequest = {
   html?: string | null;
   path?: string | null;
@@ -75,6 +89,17 @@ export type PreviewSnapshotResponse = {
 export type PreviewViewport = {
   height: number;
   width: number;
+};
+export type PushRegister = {
+  device_id: string;
+  endpoint_url: string;
+  token: string;
+};
+export type PushResponse = {
+  ok: boolean;
+};
+export type PushUnregister = {
+  device_id: string;
 };
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type ThreadContextAction = "clear_and_restore" | "clear_context";

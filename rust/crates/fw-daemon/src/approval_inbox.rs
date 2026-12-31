@@ -276,6 +276,7 @@ fn validate_decision(input: &DecisionInput) -> Result<(), ApprovalError> {
 /// Atomic, fail-closed store for `<state_dir>/approval_inbox.json`.
 #[derive(Debug, Clone)]
 pub struct ApprovalInboxStore {
+    pub(crate) push: std::sync::Weak<crate::push_notify::PushSender>,
     state_dir: PathBuf,
 }
 
@@ -290,6 +291,7 @@ impl ApprovalInboxStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
+            push: Default::default(),
         }
     }
 
@@ -453,8 +455,21 @@ impl ApprovalInboxStore {
             return Ok(existing.clone());
         }
         let record = Self::new_record(&items, new, RequestBinding::default(), now_ms)?;
+        self.save_new(items, record)
+    }
+
+    // Reused requests return before this point. Never notify on a failed write.
+    fn save_new(&self, mut items: Vec<ApprovalRecord>, record: ApprovalRecord)
+        -> Result<ApprovalRecord, ApprovalError>
+    {
         items.push(record.clone());
         self.save(items)?;
+        if record.binding.kind == fw_contract::payload::RuntimeRequestKind::Approval
+            && matches!(record.risk, ApprovalRisk::High | ApprovalRisk::Critical)
+            && let Some(push) = self.push.upgrade()
+        {
+            push.alert(crate::push_notify::Severity::Approval);
+        }
         Ok(record)
     }
 

@@ -39,16 +39,18 @@ export type {
   TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 import type {
-  HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse, MediaProbeResponse, PreviewFetchRequest,
-  PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadContextRequest,
+  EstopRequest, EstopStatus, EstopSummary, HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse,
+  MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest,
+  PreviewSnapshotResponse, PushRegister, PushResponse, PushUnregister, ThreadContextRequest,
   ThreadContextResponse, ThreadLifecycleEvaluation, ThreadLifecycleObservation,
   TraceDeletedResponse, TraceDetailResponse, TraceListResponse, TracePolicyResponse,
   TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse, WorkspaceFileResponse
 } from "./v1-lifecycle";
 export type {
-  DependencyKind, DependencyStatus, HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse,
-  MediaKind, MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest,
-  PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadContextAction,
+  DependencyKind, DependencyStatus, EstopRequest, EstopStatus, EstopSummary,
+  HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse, MediaKind, MediaProbeResponse,
+  PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse,
+  PreviewViewport, PushRegister, PushResponse, PushUnregister, SettlementState, ThreadContextAction,
   ThreadContextRequest, ThreadContextResponse, ThreadLifecycleCacheImpact, ThreadLifecycleCosts,
   ThreadLifecycleDecision, ThreadLifecycleEvaluation, ThreadLifecycleObservation,
   TraceDeletedResponse, TraceDetailResponse, TraceListResponse, TracePolicyResponse,
@@ -181,20 +183,6 @@ export type ErrorEnvelope = {
   error: ErrorDetail;
   retry_after_seconds?: number | null;
   schema_version: number;
-};
-export type EstopRequest = {
-  reason?: string | null;
-};
-export type EstopStatus = {
-  activated_at?: string | null;
-  activated_by?: string | null;
-  active: boolean;
-  corrupt: boolean;
-  reason?: string | null;
-  scope: string;
-};
-export type EstopSummary = {
-  active: boolean;
 };
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type FleetScorecardResponse = {
@@ -336,6 +324,8 @@ export type V1Requests = {
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postPrompt: PromptRequest;
   postProvidersPacingMode: ProviderPacingRequest;
+  postPushRegister: PushRegister;
+  postPushUnregister: PushUnregister;
   postRagEngine: RagEngineUpdate;
   postRagThreadsSearch: ThreadRagQuery;
   postRuntimeRequests: RuntimeRequestInput;
@@ -440,6 +430,8 @@ export type V1Responses = {
   getProviders: ProvidersResponse;
   getProvidersAuth: ProviderAuthResponse;
   postProvidersPacingMode: ProviderPacingResponse;
+  postPushRegister: PushResponse;
+  postPushUnregister: PushResponse;
   getRagEngine: RagEngineResponse;
   postRagEngine: RagEngineUpdated;
   getRagThreadsSearch: ThreadRagSearchResult;
