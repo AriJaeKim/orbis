@@ -466,3 +466,26 @@ fn persist_config_creates_a_missing_file_and_never_clobbers_a_bad_one() {
         assert_eq!(fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), raw);
     }
 }
+
+#[test]
+fn w24_background_rag_respects_probe_estop_and_other_workers() {
+    let fx = AutoFixture::new("rag-budget");
+    let budget = crate::resource_telemetry::Background::default();
+    fx.state.bind_background(budget.clone());
+    let busy = budget.acquire().unwrap();
+    fx.tick(Some(90.));
+    assert_eq!(fx.skipped(), Some(SKIP_RAM_CEILING));
+    fx.tick(Some(20.));
+    assert_eq!(fx.skipped(), Some("background_pressure"));
+    assert_eq!(fx.job().0, 0);
+    assert!(fx.sync().is_ok(), "manual sweep remains available");
+    crate::estop::engage(fx.store.state_dir(), None, chrono::Utc::now()).unwrap();
+    fx.tick(Some(20.));
+    assert_eq!(fx.skipped(), Some(crate::estop::BLOCKED));
+    crate::estop::clear(fx.store.state_dir()).unwrap();
+    drop(busy);
+    fx.tick(Some(20.));
+    assert_eq!(fx.job().0, 1);
+    fx.wait("release after sync", |f| !f.job().1);
+    assert!(budget.acquire().is_some());
+}

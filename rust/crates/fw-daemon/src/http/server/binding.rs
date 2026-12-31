@@ -125,6 +125,9 @@ impl LoopbackServer {
         if self.token.is_some() && balancer.linked() {
             balancer.refresh_links();
         }
+        if let Some(telemetry) = &self.resource_telemetry {
+            balancer.bind_pressure(telemetry.pressure.clone());
+        }
         self.workload_balancer = Some(Arc::new(balancer));
         self
     }
@@ -139,7 +142,14 @@ impl LoopbackServer {
 
     pub(crate) fn with_resource_telemetry(mut self) -> Self {
         if self.token.is_some() {
-            self.resource_telemetry = Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn()));
+            let telemetry = Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn());
+            if let Some(balancer) = &self.workload_balancer {
+                balancer.bind_pressure(telemetry.pressure.clone());
+            }
+            if let Some(live) = &self.live_services {
+                telemetry.pressure.bind_live(live.live_trim());
+            }
+            self.resource_telemetry = Some(telemetry);
         }
         self
     }
@@ -322,6 +332,9 @@ impl LoopbackServer {
     pub fn with_live_services(mut self, services: crate::live_routes::LiveServices) -> Self {
         if self.token.is_some() && let Some(b) = &self.workload_balancer {
             crate::t3_handoff::start(Arc::downgrade(b), services.clone());
+        }
+        if let Some(telemetry) = &self.resource_telemetry {
+            telemetry.pressure.bind_live(services.live_trim());
         }
         self.worktree_activity = services.worktree_activity.clone();
         self.live_services = Some(services);

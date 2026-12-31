@@ -87,6 +87,7 @@ pub use rag::{
 #[allow(unused_imports)]
 pub(crate) use rag_vectors::scan_vector_collections;
 pub(crate) use rag_vectors::vector_file_stats;
+pub(crate) use services::LiveTrim;
 pub use services::{LIVE_SNAPSHOT_CACHE_TTL, LIVE_SNAPSHOT_CACHE_TTL_MS, LiveServices};
 pub use workspace::{MAX_INSTALLED_SKILLS, MAX_SKILL_MD_BYTES, scan_installed_skills};
 

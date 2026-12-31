@@ -351,3 +351,30 @@ fn canonical_store_pass_fails_closed_on_dangling_parent_and_sidecar_redirects() 
     assert!(failure_hint(&reports, "project_memory").contains("SQLITE_CANTOPEN"));
     assert!(failure_hint(&reports, "backlog").contains("SQLITE_CANTOPEN"));
 }
+
+#[test]
+fn w24_background_denied_vacuum_still_checkpoints_and_manual_reclaim_works() {
+    let dir = TempDir::new("pressure-vacuum");
+    let db = Connection::open(dir.path().join("vacuum.sqlite")).unwrap();
+    db.execute_batch("PRAGMA page_size=1024; PRAGMA auto_vacuum=INCREMENTAL;")
+        .unwrap();
+    grow_wal(&db, 3);
+    db.execute_batch("DROP TABLE bulk").unwrap();
+    let before = pragma(&db, "freelist_count");
+    assert!(before > RECLAIM_PAGES_PER_PASS);
+    let budget = crate::resource_telemetry::Background::default();
+    let _busy = budget.acquire().unwrap();
+    let db = std::thread::spawn(move || {
+        RECLAIM_BUDGET.with(|slot| assert!(slot.set(budget).is_ok()));
+        assert_eq!(maintain(&db).unwrap(), Checkpoint::Passive);
+        assert_eq!(pragma(&db, "freelist_count"), before);
+        db
+    })
+    .join()
+    .unwrap();
+    maintain(&db).unwrap();
+    assert_eq!(
+        before - pragma(&db, "freelist_count"),
+        RECLAIM_PAGES_PER_PASS
+    );
+}

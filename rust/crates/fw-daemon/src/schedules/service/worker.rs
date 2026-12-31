@@ -543,6 +543,7 @@ impl ScheduleService {
             now_ms,
             &mut report,
             &|| *ram.get_or_init(|| self.ram_above_ceiling()),
+            self.limits.max_dispatches_per_tick,
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
         if runs.is_empty() {

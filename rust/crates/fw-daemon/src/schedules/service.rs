@@ -38,6 +38,7 @@ pub struct ScheduleService {
     pub(super) keep_awake: Option<Arc<crate::keep_awake::KeepAwake>>,
     limits: ScheduleResourceLimits,
     ram_probe: Option<RamProbe>,
+    pressure: std::sync::OnceLock<crate::resource_telemetry::Cadence>,
     last_deferred_reason: Mutex<Option<String>>,
     retries: Mutex<RetryState>,
     worker_lock: Mutex<Option<crate::storage::FileLock>>,
@@ -120,6 +121,7 @@ impl ScheduleService {
             keep_awake: None,
             limits: ScheduleResourceLimits::default(),
             ram_probe: None,
+            pressure: Default::default(),
             last_deferred_reason: Mutex::new(None),
             retries: Mutex::new(RetryState {
                 recover_orphans: true,
@@ -139,6 +141,10 @@ impl ScheduleService {
         self
     }
 
+    pub(crate) fn bind_pressure(&self, pressure: &crate::resource_telemetry::Pressure) {
+        let _ = self.pressure.set(pressure.cadence(self.limits.max_ram_percent));
+    }
+
     /// Inject the host RAM reader (percent used; `None` = unreadable, never blocks).
     #[must_use]
     pub fn with_ram_probe(mut self, probe: RamProbe) -> Self {
@@ -148,10 +154,7 @@ impl ScheduleService {
 
     /// Last cadence deferral reason, including RAM pressure and lease fencing.
     pub fn last_deferred_reason(&self) -> Option<String> {
-        self.last_deferred_reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.last_deferred_reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn ram_above_ceiling(&self) -> bool {
@@ -197,6 +200,7 @@ impl ScheduleService {
         now_ms: i64,
         report: &mut ScheduleTickReport,
         ram_blocked: &dyn Fn() -> bool,
+        cap: Option<usize>,
         quota_windows: impl Fn() -> &'a ScheduleQuotaWindows,
     ) -> Vec<DueScheduleRun> {
         let mut pending = self.lock_pending();
@@ -280,10 +284,7 @@ impl ScheduleService {
             }
             if ram_blocked() {
                 report.deferred_ram += 1;
-            } else if self
-                .limits
-                .max_dispatches_per_tick
-                .is_some_and(|cap| runs.len() >= cap)
+            } else if cap.is_some_and(|cap| runs.len() >= cap)
                 || (catalog_id.is_some() && catalog_slots == 0)
             {
                 report.deferred_cap += 1;
@@ -658,6 +659,10 @@ impl ScheduleService {
     /// `loops-config.json` (when attached), then dispatch each run and record
     /// all occurrence outcomes in a single batched store write.
     pub fn tick(&self, now_ms: i64) -> ScheduleTickReport {
+        let cap = match self.limits.max_dispatches_per_tick {
+            Some(2..=4) if self.pressure.get().is_some_and(|p| p.reduced()) => Some(1),
+            configured => configured,
+        };
         let started = std::time::Instant::now();
         let mut report = ScheduleTickReport::default();
         if let Err(err) = self.ensure_worker() {
@@ -681,16 +686,13 @@ impl ScheduleService {
         let ram = OnceCell::new();
         let ram_blocked = || *ram.get_or_init(|| self.ram_above_ceiling());
 
-        let mut runs = self.take_queued(now_ms, &mut report, &ram_blocked, quota_windows);
+        let mut runs = self.take_queued(now_ms, &mut report, &ram_blocked, cap, quota_windows);
         let catalog_slots = MAX_BUILTIN_LOOPS_PER_TICK.saturating_sub(
             runs.iter()
                 .filter(|run| run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX))
                 .count(),
         );
-        let mut budget = self
-            .limits
-            .max_dispatches_per_tick
-            .map(|cap| cap.saturating_sub(runs.len()));
+        let mut budget = cap.map(|cap| cap.saturating_sub(runs.len()));
 
         let waiting = self.store.count_due(now_ms);
         if waiting > 0 && ram_blocked() {
@@ -725,10 +727,7 @@ impl ScheduleService {
                 let attempted = runs.len();
                 report = self.dispatch_runs(std::mem::take(&mut runs), now_ms, started, report);
                 spent += attempted - (report.deferred_busy - before);
-                budget = self
-                    .limits
-                    .max_dispatches_per_tick
-                    .map(|cap| cap.saturating_sub(spent));
+                budget = cap.map(|cap| cap.saturating_sub(spent));
                 if budget == Some(0) || report.deferred_busy == before {
                     break;
                 }
@@ -785,6 +784,7 @@ impl ScheduleService {
             now_ms,
             &mut report,
             &|| *ram.get_or_init(|| self.ram_above_ceiling()),
+            self.limits.max_dispatches_per_tick,
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
         self.dispatch_runs(runs, now_ms, started, report)

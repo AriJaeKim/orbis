@@ -251,7 +251,7 @@ pub(crate) fn respond_live(
         policy_dir,
     };
     let Some(services) = live else {
-        return respond(&LiveBody::new(inputs.build(refresh, now)));
+        return respond(&LiveBody::new(inputs.build(refresh, now), Arc::default()));
     };
     if refresh {
         {
@@ -259,7 +259,7 @@ pub(crate) fn respond_live(
             guard.invalidate();
             guard.misses = guard.misses.saturating_add(1);
         }
-        return respond(&LiveBody::new(inputs.build(true, now)));
+        return respond(&LiveBody::new(inputs.build(true, now), services.shedding.clone()));
     }
     let deadline = Instant::now() + LIVE_BUILD_WAIT;
     let mut fp = inputs.fingerprint();
@@ -320,7 +320,7 @@ pub(crate) fn respond_live(
         // A mutation or a changed file stamp requires a fresh lookup.
         fp = current;
     };
-    let body = Arc::new(LiveBody::new(inputs.build(false, now)));
+    let body = Arc::new(LiveBody::new(inputs.build(false, now), services.shedding.clone()));
     services.cache().publish(build, &body);
     respond(&body)
 }

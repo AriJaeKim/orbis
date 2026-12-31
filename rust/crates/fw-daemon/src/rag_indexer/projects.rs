@@ -17,6 +17,7 @@ pub(crate) fn projects_changed(live: Option<&LiveServices>, policy: Option<&RagP
         path.to_owned(),
         live.rag_root().map(Path::to_owned),
         store.clone(),
+        None,
     ) {
         job.error = Some(reason);
     }

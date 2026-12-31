@@ -1,5 +1,7 @@
 use super::*;
 
+mod pressure;
+
 // ---- resource guards: dispatch cap, RAM ceiling, transient retry ----
 
 const TRANSIENT_ERR: &str = "cli_failed (codex, exit 101, process_error)";

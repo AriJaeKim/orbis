@@ -72,6 +72,7 @@ struct AutoStatus {
     /// `FW_RAG_AUTO_SYNC_SECS` is set, so it overrides `config.json` and edits are refused.
     env_locked: bool,
     skipped_reason: Option<&'static str>,
+    background: crate::resource_telemetry::Background,
 }
 
 impl AutoStatus {
@@ -121,7 +122,7 @@ pub(crate) fn respond(
             return error(503, "policy_unavailable");
         };
         let root = live.rag_root().map(Path::to_owned);
-        if let Err(reason) = launch(&mut job, &live.sync, path, root, store) {
+        if let Err(reason) = launch(&mut job, &live.sync, path, root, store, None) {
             return error(503, reason);
         }
     }
@@ -252,6 +253,7 @@ fn launch(
     path: PathBuf,
     fw_dir: Option<PathBuf>,
     store: RagPolicyStore,
+    permit: Option<crate::resource_telemetry::Permit>,
 ) -> Result<(), &'static str> {
     // Manual, timer, project changes and deferred follow-ups all start here.
     if crate::estop::active(store.state_dir()) {
@@ -261,12 +263,14 @@ fn launch(
     thread::Builder::new()
         .name("rag-sync".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(|| sync(&path, &store, &state, fw_dir.as_deref()))
-                .unwrap_or(Err("worker_failed"));
+            let result = std::panic::catch_unwind(|| {
+                let _permit = permit;
+                sync(&path, &store, &state, fw_dir.as_deref())
+            }).unwrap_or(Err("worker_failed"));
             let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
             if job.projects_pending {
                 job.projects_pending = false;
-                if let Err(reason) = launch(&mut job, &state, path, fw_dir, store) {
+                if let Err(reason) = launch(&mut job, &state, path, fw_dir, store, None) {
                     job.running = false;
                     job.error = Some(reason);
                 }
@@ -307,6 +311,10 @@ pub(crate) fn auto_sync_interval(config: &Value, env: Option<&str>) -> Option<Du
 }
 
 impl SyncJob {
+    pub(crate) fn bind_background(&self, background: crate::resource_telemetry::Background) {
+        lock(&self.1).background = background;
+    }
+
     /// Sets the live period (`None` = off), reports it from `GET /v1/rag/sync` and wakes the
     /// worker so the new cadence applies at once.
     pub(crate) fn set_auto_interval(&self, interval: Option<Duration>) {
@@ -428,15 +436,20 @@ fn auto_tick(
         let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
         if job.running {
             Some(SKIP_SYNC_RUNNING)
-        } else {
+        } else if crate::estop::active(store.state_dir()) {
+            Some(crate::estop::BLOCKED)
+        } else if let Some(permit) = lock(&state.1).background.acquire() {
             launch(
                 &mut job,
                 state,
                 path.to_owned(),
                 Some(fw_dir.to_owned()),
                 store.clone(),
+                Some(permit),
             )
             .err()
+        } else {
+            Some("background_pressure")
         }
     };
     lock(&state.1).skipped_reason = skipped;

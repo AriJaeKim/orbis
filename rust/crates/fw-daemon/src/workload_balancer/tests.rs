@@ -284,3 +284,121 @@ fn conditional_report_survives_fleet_sample_expiry_in_flight() {
     assert_eq!(json!(refreshed.agents), agents);
     assert_eq!(refreshed.capacity.ram_pct, Some(42.0));
 }
+
+#[test]
+fn w24_placement_distinct_fresh_readings_on_each_axis() {
+    let t = ResourceTelemetry::with_host_sample_for_test(85., 85.);
+    let held = || t.pressure.placement((85., 85.)).1;
+    let at = Instant::now();
+    for _ in 0..3 {
+        t.sample_at_for_test(Some(82.), Some(82.), at);
+        assert!(held());
+    }
+    t.set_host_sample_for_test(82., 82.1);
+    assert!(held(), "CPU broke its streak");
+    t.set_host_sample_for_test(20., 82.);
+    t.sample_at_for_test(Some(20.), Some(20.), at - Duration::from_secs(16));
+    t.set_host_sample_for_test(20., 82.);
+    assert!(held(), "expired data cannot recover CPU");
+    t.set_host_sample_for_test(20., None);
+    t.set_host_sample_for_test(20., 82.);
+    t.set_host_sample_for_test(20., f64::NAN);
+    t.set_host_sample_for_test(20., 82.);
+    assert!(held());
+    t.set_host_sample_for_test(20., 82.);
+    assert!(!held());
+}
+
+#[test]
+fn w24_placement_binding_and_policy_changes_use_clamped_limits() {
+    let root = crate::storage::tests::TempDir::new("pressure-policy");
+    let b = WorkloadBalancer::new(root.path().into());
+    let t = ResourceTelemetry::with_host_sample_for_test(74., 20.);
+    b.patch_policy(BalancePolicyPatch {
+        max_ram_pct: Some(74.),
+        ..Default::default()
+    })
+    .unwrap();
+    b.bind_pressure(t.pressure.clone());
+    t.set_host_sample_for_test(71., 20.);
+    let held = || {
+        matches!(
+            b.snapshot(None, None, Some(&t), PlacementScope::Local, &[])
+                .unwrap()
+                .decision,
+            BalanceDecision::Saturated { .. }
+        )
+    };
+    assert!(held());
+    b.patch_policy(BalancePolicyPatch {
+        max_cpu_pct: Some(100.),
+        ..Default::default()
+    })
+    .unwrap();
+    t.set_host_sample_for_test(71., 20.);
+    assert!(held(), "changed policy must reset partial recovery");
+    t.set_host_sample_for_test(71., 20.);
+    assert!(!held());
+    b.patch_policy(BalancePolicyPatch {
+        max_ram_pct: Some(100.),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(b.policy().unwrap().local_limits(), (85., 95.));
+    t.set_host_sample_for_test(20., 95.);
+    t.set_host_sample_for_test(20., 94.);
+    assert!(held());
+    b.patch_policy(BalancePolicyPatch {
+        max_ram_pct: Some(20.),
+        ..Default::default()
+    })
+    .unwrap();
+    t.set_host_sample_for_test(19., 10.);
+    t.set_host_sample_for_test(19., 10.);
+    assert!(held(), "fresh RAM was re-evaluated when the limit fell");
+}
+
+#[test]
+fn w24_placement_held_local_is_omitted_without_changing_peer_load() {
+    let root = crate::storage::tests::TempDir::new("pressure-peers");
+    let b = WorkloadBalancer::new(root.path().into());
+    let live = b.simulated_peer();
+    let t = ResourceTelemetry::with_host_sample_for_test(85., 10.);
+    t.set_host_sample_for_test(25., 10.);
+    let p = b
+        .snapshot(Some(&live), None, Some(&t), PlacementScope::Fleet, &[])
+        .unwrap();
+    assert!(
+        matches!(p.decision, BalanceDecision::Selected {node_id, ..} if node_id == "first.net.ts.net")
+    );
+    assert!(p.alternatives.is_empty());
+    assert_eq!(
+        (p.effective_max_heavy_jobs, p.resource_headroom_slots),
+        (Some(0), Some(0))
+    );
+    assert_eq!(p.views[0]["ram_pct"], 25.);
+    assert_eq!(p.views[0]["effective_max_heavy_jobs"], 0);
+    assert_eq!(p.views[0]["resource_headroom_slots"], 0);
+    assert_eq!(p.views[1]["ram_pct"], 20.);
+    assert_eq!(p.views[1]["effective_max_heavy_jobs"], 2);
+}
+
+#[test]
+fn w24_placement_reservation_and_implicit_admission_precede_missing_ram_fallback() {
+    let root = crate::storage::tests::TempDir::new("pressure-write");
+    let b = WorkloadBalancer::new(root.path().into());
+    let svc = SessionService::new(
+        crate::threads::ThreadStore::open(root.path()).unwrap(),
+        Arc::new(crate::runner::StubAgentRunner::new()),
+    );
+    let t = ResourceTelemetry::with_host_sample_for_test(85., 10.);
+    t.sample_at_for_test(None, Some(10.), Instant::now());
+    let allowed = || b.implicit_local(&svc, Some(&t), Some(10.)).unwrap()("codex");
+    assert!(!allowed());
+    assert_eq!(b.reserve_write(&svc, Some(&t)).unwrap_err().status, 503);
+    t.set_host_sample_for_test(82., 10.);
+    assert!(!allowed());
+    t.set_host_sample_for_test(82., 10.);
+    assert!(allowed());
+    assert!(b.reserve_write(&svc, Some(&t)).is_ok());
+}

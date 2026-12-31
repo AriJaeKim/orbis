@@ -132,6 +132,7 @@ pub struct DbMaintenanceTicker {
     interval: Duration,
     next_due: Mutex<Instant>,
     in_flight: Arc<AtomicBool>,
+    background: crate::resource_telemetry::Background,
 }
 
 impl DbMaintenanceTicker {
@@ -151,7 +152,13 @@ impl DbMaintenanceTicker {
             interval,
             next_due: Mutex::new(Instant::now() + interval),
             in_flight: Arc::new(AtomicBool::new(false)),
+            background: Default::default(),
         }
+    }
+
+    pub(crate) fn with_background(mut self, background: crate::resource_telemetry::Background) -> Self {
+        self.background = background;
+        self
     }
 
     /// `permit` is held until the started pass ends.
@@ -173,10 +180,12 @@ impl DbMaintenanceTicker {
         }
         let (dir, fw_dir) = (self.state_dir.clone(), self.fw_dir.clone());
         let flag = Arc::clone(&self.in_flight);
+        let background = self.background.clone();
         let spawned = thread::Builder::new()
             .name("db-maintenance".into())
             .spawn(move || {
                 let _guard = (InFlightGuard(flag), permit);
+                RECLAIM_BUDGET.with(|slot| { let _ = slot.set(background); });
                 for report in maintain_runtime_stores(&dir, fw_dir.as_deref()) {
                     let hint = match report.outcome {
                         StoreOutcome::Failed { hint } => hint,
