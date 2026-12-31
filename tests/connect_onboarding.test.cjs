@@ -379,6 +379,7 @@ test("a session check without a usable answer stays undecided and keeps the toke
     ["an empty list", listing([])],
     ["another session", listing([{ ...OWN, session_id: "s-other" }])],
     ["an expired session", listing([{ ...OWN, expires_at: 2 }])],
+    ["a zero expiry", listing([{ ...OWN, expires_at: 0 }])],
     ["a timeout", timeout],
     // Daemons before 0.9 hide a refusal behind CORS.
     ["a network error", () => { throw new TypeError("Failed to fetch"); }],

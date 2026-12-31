@@ -1134,6 +1134,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `vault/master.key` | state_dir | CanonicalJson | `fw_auth::key_vault` |
+| `vault/master.key.lock` | state_dir | LockOrLog | `fw_auth::key_vault` |
 | `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.

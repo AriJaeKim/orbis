@@ -71,6 +71,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("device_credentials", "device-credentials/devices.enc", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
     store!("device_credentials_key", "device-credentials/devices.key", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
     store!("device_credentials_lock", "device-credentials/auth.lock", LockOrLog, "fw_auth::auth_store::device_credentials", None),
+    store!("key_vault_master_key", "vault/master.key", CanonicalJson, "fw_auth::key_vault", None),
+    store!("key_vault_master_key_lock", "vault/master.key.lock", LockOrLog, "fw_auth::key_vault", None),
     store!("onboarding_policy", "onboarding/policy.json", CanonicalJson, "http::onboarding::policy", None),
     store!("onboarding_lock", "onboarding.lock", LockOrLog, "http::onboarding::apply", None),
     store!("execution_unknown", "execution-unknown-*.json", CanonicalJson, "execution_journal", None),

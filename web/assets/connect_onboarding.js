@@ -202,14 +202,20 @@
     }
 
     // A daemon restart drops temporary pairings, so ask the daemon before trusting a saved token.
-    async function checkPairing() {
+    async function checkPairing(depth = 0) {
       const saved = stored();
       if (!saved) return "needs-pairing";
       const reply = await read(calls.sessions, false, { Authorization: "Bearer " + saved.token });
       // Disconnect, or a new approval, may have replaced the token during the request.
-      if (stored()?.token !== saved.token) return stored() ? "connected" : "needs-pairing";
-      const listed = Array.isArray(reply?.data?.sessions) && reply.data.sessions.some(s => s
-        && s.session_id === saved.session_id && (!s.expires_at || s.expires_at * 1000 > Date.now()));
+      if (stored()?.token !== saved.token) {
+        if (!stored()) return "needs-pairing";
+        return depth < 2 ? checkPairing(depth + 1) : "pairing-unknown";
+      }
+      const hasId = typeof saved.session_id === "string" && saved.session_id.length > 0;
+      const listed = hasId && Array.isArray(reply?.data?.sessions) && reply.data.sessions.some(s => s
+        && s.session_id === saved.session_id
+        && (s.expires_at === null || (typeof s.expires_at === "number"
+          && Number.isFinite(s.expires_at) && s.expires_at * 1000 > Date.now())));
       if (reply?.status === 200 && listed) return "connected";
       if (reply?.status === 401 || reply?.status === 403) {
         forget();
