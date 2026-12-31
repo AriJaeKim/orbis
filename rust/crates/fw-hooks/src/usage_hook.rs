@@ -89,7 +89,7 @@ fn install_cmd(doc: &Map<String, Value>, key: &str) -> String {
 }
 
 // Reserve a slot for the current cursor even on clock rollback or timestamp ties.
-fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
+pub(crate) fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
     let seen = |v: &Value| number(v.get("seen"), Some(0.0));
     sessions.retain(|_, v| seen(v).is_some_and(|t| now - t <= KEEP_S));
     if sessions.len() >= MAX_SESSIONS {
@@ -264,7 +264,7 @@ fn py_str_or(value: Option<&Value>, default: &str) -> String {
     }
 }
 
-fn now_unix() -> f64 {
+pub(crate) fn now_unix() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -377,7 +377,8 @@ where
     let mut me: Map<String, Value>;
     let off: u64;
 
-    let first_look = existing_me.is_none();
+    // RAG can create a session before the usage hook records its first cursor.
+    let first_look = existing_me.as_ref().is_none_or(|me| !me.contains_key("off"));
     if let Some(prev) = existing_me {
         me = prev;
         let saved_off = me.get("off").and_then(strict_u64);

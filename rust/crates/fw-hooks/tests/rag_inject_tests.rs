@@ -329,6 +329,8 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     let secret_owned = leaked_secret.to_owned();
     let home_owned = leaked_home.to_owned();
     let auth_owned = expected_auth.clone();
+    // Only the document changes between the two substantive prompts.
+    let doc_lines = AtomicUsize::new(95);
     let (port, seen, handle) = spawn_mock_daemon(4, Duration::ZERO, move |route, auth| {
         assert_eq!(auth, auth_owned);
         if route == RAG_THREADS_SEARCH_PATH {
@@ -356,7 +358,7 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
                             "path": home_owned,
                             "source": "repo",
                             "kind": "rust",
-                            "lines": 95
+                            "lines": doc_lines.fetch_add(1, Ordering::SeqCst)
                         }
                     ]
                 }),
@@ -415,7 +417,9 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     }
     input["lastUserInput"] = json!("Find the RAG pipeline specification for the deployment");
     let next = invoke(&input);
-    assert!(next["injectSteps"][0]["systemMessage"]["systemMessage"].is_string());
+    let delta = next["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(delta.contains("96 lines"));
+    assert!(!delta.contains("[thread]"));
     assert_eq!(seen.load(Ordering::SeqCst), 4);
     handle.join().expect("mock daemon join");
 
@@ -429,6 +433,114 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     assert!(ctx.len() <= 512, "context exceeded max_bytes: {}", ctx.len());
     assert!(!ctx.contains(leaked_secret), "secret leaked in hook context");
     assert!(!ctx.contains(leaked_home), "home path leaked in hook context");
+}
+
+#[test]
+fn session_injects_only_novel_hits_until_their_individual_ttl_expires() {
+    let tmp = TempDir::new("delta");
+    let turn = AtomicUsize::new(0);
+    let (port, _, handle) = spawn_mock_daemon(6, Duration::ZERO, move |_, _| {
+        let third = if turn.fetch_add(1, Ordering::SeqCst) < 2 {
+            "gamma"
+        } else {
+            "delta"
+        };
+        (
+            200,
+            json!({"hits":[{"snippet":"alpha"},{"snippet":"beta"},{"snippet":third}]}),
+        )
+    });
+    tmp.write(
+        "daemon/local-api.json",
+        &json!({
+            "http_port":port,"token":synthetic_bearer_token()
+        })
+        .to_string(),
+    );
+    let cfg = parse_config_value(
+        &json!({"rag_inject":{"enabled":true,"scope":"threads"}}),
+        Some(&tmp.path),
+    );
+    assert_eq!(cfg.dedup_ttl, Duration::from_secs(1800));
+    let inject = |sid: &str| {
+        let event = json!({"session_id":sid,"prompt":"Find prior context for the regression"});
+        evaluate_event(&event, &cfg).map(|e| {
+            e["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let first = inject("one").unwrap();
+    assert_eq!(first, format!("{CONTEXT_HEADER}\n- [thread] thread: alpha\n- [thread] thread: beta\n- [thread] thread: gamma"));
+    tmp.write("daemon/status.json", r#"{"pace_line":"initial usage"}"#);
+    assert!(fw_hooks::usage_hook::compute(&tmp.path, "one").contains("initial usage"));
+    assert_eq!(inject("one"), None);
+    assert_eq!(
+        inject("one").unwrap(),
+        format!("{CONTEXT_HEADER}\n- [thread] thread: delta")
+    );
+
+    let path = tmp.path.join("daemon/hook_seen.json");
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("alpha"));
+    let mut state: Value = serde_json::from_str(&raw).unwrap();
+    let me = &mut state["sessions"]["one"];
+    assert!(me["off"].is_number());
+    let ring = me[MODULE_NAME].as_array_mut().unwrap();
+    assert_eq!(ring.len(), 4);
+    assert_eq!(
+        ring[0][0],
+        fw_hooks::inject::line_hash("- [thread] thread: alpha")
+    );
+    for entry in ring {
+        entry[1] = json!(entry[1].as_f64().unwrap() - 1801.0);
+    }
+    fs::write(&path, state.to_string()).unwrap();
+    let refreshed = first.replace("gamma", "delta");
+    assert_eq!(inject("one").unwrap(), refreshed);
+    assert_eq!(inject("two").unwrap(), refreshed);
+    fs::write(&path, "{broken").unwrap();
+    assert_eq!(inject("one").unwrap(), refreshed);
+    assert_eq!(fs::read_to_string(path).unwrap(), "{broken");
+    handle.join().unwrap();
+}
+
+#[test]
+fn session_only_records_hits_delivered_within_the_wire_budget() {
+    let tmp = TempDir::new("wire");
+    let (port, _, handle) = spawn_mock_daemon(2, Duration::ZERO, |_, _| {
+        (
+            200,
+            json!({"hits":[{"snippet":"short"},{"snippet":"long ".repeat(40)}]}),
+        )
+    });
+    tmp.write(
+        "daemon/local-api.json",
+        &json!({
+            "http_port":port,"token":synthetic_bearer_token()
+        })
+        .to_string(),
+    );
+    let mut cfg = parse_config_value(
+        &json!({"rag_inject":{"enabled":true,"scope":"threads","dedup_ttl_s":60,"max_bytes":160}}),
+        Some(&tmp.path),
+    );
+    assert_eq!(cfg.dedup_ttl, Duration::from_secs(60));
+    let event = json!({"session_id":"wire","prompt":"Find context for the wire budget"});
+    let first = evaluate_event(&event, &cfg).unwrap();
+    assert!(first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("short"));
+    cfg.max_bytes = 1024;
+    let next = evaluate_event(&event, &cfg).unwrap();
+    let delta = next["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!delta.contains("short"));
+    assert!(delta.contains("long long"));
+    handle.join().unwrap();
 }
 
 #[test]

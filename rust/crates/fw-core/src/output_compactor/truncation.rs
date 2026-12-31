@@ -119,6 +119,7 @@ fn enforce_max_bytes(
         context,
         diagnostic_budget,
         worst_marker_len,
+        diagnostic,
     );
     let expanded = omitted_span(&text, budget - reserved);
     let head_end = expanded.start.max(middle.start);
@@ -177,6 +178,28 @@ fn omitted_span(text: &str, budget: usize) -> Range<usize> {
     head_end..tail_start
 }
 
+/// Match failure lines for tool receipts and hook previews. Unlike the general
+/// compactor, avoid treating arbitrary mentions of "error" as failures.
+pub fn is_failure_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("failed")
+        || (lower.ends_with("failed")
+            && lower.rsplit([';', ',']).next().is_some_and(|s| s.trim() != "0 failed"))
+        || line.contains(" FAILED ")
+        || lower.contains(" failed:")
+        || lower.contains("... failed")
+        || lower.starts_with("failure:")
+        || lower.contains("assertionerror")
+        || lower.contains("panicked at")
+        || lower.starts_with("fail ")
+        || lower.contains(": error")
+        || lower.contains("error[e")
+        || lower.contains("traceback")
+        || lower.contains("syntaxerror")
+}
+
 fn diagnostic(line: &str) -> bool {
     // AssertionError and typed exceptions are covered by their suffixes.
     let lower = line.to_ascii_lowercase();
@@ -194,12 +217,30 @@ fn diagnostic(line: &str) -> bool {
     })
 }
 
+/// Complete failure lines touching an omitted byte range, with up to two
+/// neighbors on each side. Disjoint slices pay for a separating newline.
+pub fn failure_slices(text: &str, middle: Range<usize>, max_bytes: usize) -> Vec<Range<usize>> {
+    if middle.is_empty() || text.get(middle.clone()).is_none() {
+        return Vec::new();
+    }
+    diagnostic_hunks(
+        text,
+        middle,
+        DEFAULT_ERROR_CONTEXT_LINES,
+        max_bytes,
+        1,
+        is_failure_line,
+    )
+    .0
+}
+
 fn diagnostic_hunks(
     text: &str,
     middle: Range<usize>,
     context: usize,
     budget: usize,
     marker: usize,
+    matches_line: fn(&str) -> bool,
 ) -> (Vec<Range<usize>>, usize) {
     let context = context.min(MAX_ERROR_CONTEXT_LINES);
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -228,7 +269,7 @@ fn diagnostic_hunks(
         }
         // No complete line larger than this budget can survive. Avoid a
         // case-folded copy of an arbitrarily long single-line log.
-        if line.trim_end_matches('\n').len() > budget - reserved || !diagnostic(line) {
+        if line.trim_end_matches('\n').len() > budget - reserved || !matches_line(line) {
             continue;
         }
         // Try the full neighborhood first. Fall back to just the error when
@@ -276,6 +317,25 @@ fn diagnostic_hunks(
 mod tests {
     use super::*;
     use crate::output_compactor::compact_output;
+
+    #[test]
+    fn tool_failures_include_rust_and_python_diagnostics() {
+        for line in [
+            "thread 'main' panicked at lib.rs:42",
+            "  error[E0308]: mismatched types",
+            "test foo ... FAILED",
+            "AssertionError: 1 != 2",
+            "Traceback (most recent call last):",
+            "SyntaxError: invalid syntax",
+            "fatal: missing input",
+        ] {
+            assert!(is_failure_line(line), "{line}");
+        }
+        assert!(!is_failure_line("test result: ok. 10 passed; 0 failed; 0 ignored"));
+        assert!(!is_failure_line("test error_handling ... ok"));
+        assert!(!is_failure_line("0 failed"));
+        assert!(is_failure_line("test_foo FAILED [100%]"));
+    }
 
     #[test]
     fn tail_diagnostics_do_not_cut_holes_or_spend_middle_budget() {

@@ -200,6 +200,90 @@ fn exact_secret_runs_before_regex_redaction_so_tail_cannot_leak() {
 }
 
 #[test]
+fn cargo_log_keeps_redacted_middle_failure_and_collapses_only_preview_runs() {
+    let dir = temp_spill_root("cargo");
+    let cfg = HookSpillConfig {
+        max_chars: 768,
+        directory: Some(dir.clone()),
+        ..HookSpillConfig::default()
+    };
+    let exact = "opaque-value-secret-999";
+    let key = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let panic = "thread 'tests::delta' panicked at src/lib.rs:42:9";
+    let noise = "test noise ... ok\n".repeat(414);
+    let mut log = format!(
+        "running tests\n{noise}before two\nbefore one\n{panic}\nafter one {exact}\nafter two api_key={key}\n{}",
+        "test noise ... ok\n".repeat(405)
+    );
+    let footer = "test result: FAILED\n";
+    log.push_str(&".".repeat(15_000 - log.len() - footer.len()));
+    log.push_str(footer);
+    assert_eq!(log.len(), 15_000);
+    assert!(log.find(panic).unwrap().abs_diff(7_500) < 40);
+
+    let preview =
+        spill_if_oversized_with_secrets(&log, Some("cargo"), "test", &cfg, None, &[exact]);
+    assert!(preview.chars().count() <= cfg.max_chars);
+    assert!(preview.contains("running tests"));
+    assert!(preview.contains("test result: FAILED"));
+    assert!(preview.contains("test noise ... ok [x414]"));
+    assert!(preview.contains("test noise ... ok [x405]"));
+    assert_eq!(preview.matches(panic).count(), 1);
+    assert!(preview.contains(&format!(
+        "--- errors ---\nbefore two\nbefore one\n{panic}\nafter one"
+    )));
+    assert!(preview.contains("after two"));
+    let saved = preview
+        .lines()
+        .next()
+        .unwrap()
+        .split_once("full content saved to ")
+        .unwrap()
+        .1;
+    let disk = fs::read_to_string(saved.strip_suffix(']').unwrap()).unwrap();
+    assert_eq!(disk.matches("test noise ... ok\n").count(), 819);
+    assert!(!disk.contains("[x414]"));
+    for redacted in [&disk, &preview] {
+        assert!(!redacted.contains(exact));
+        assert!(!redacted.contains(&key));
+        assert!(redacted.contains("<redacted>"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn previews_bound_unicode_and_merge_overlapping_failure_context() {
+    let log = format!(
+        "{}a\nb\nSyntaxError: 漢\nTraceback\nc\nd\n{}",
+        "先頭あ\n".repeat(300),
+        "末尾い\n".repeat(300),
+    );
+    let cfg = HookSpillConfig::default();
+    for room in 0..256 {
+        let preview = preview::render(String::new(), &log, log.chars().count(), room, &cfg);
+        assert!(preview.chars().count() <= room, "{room}: {preview}");
+        if room >= 160 {
+            assert!(preview.contains("--- errors ---\na\nb\nSyntaxError: 漢\nTraceback\nc\nd"));
+            assert_eq!(preview.matches("Traceback").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn failures_already_visible_at_the_edges_are_not_repeated() {
+    let text = format!(
+        "error[E0308]\n{}AssertionError: mismatch",
+        "abc\n".repeat(500)
+    );
+    let cfg = HookSpillConfig::default();
+    let preview = preview::render(String::new(), &text, text.chars().count(), 256, &cfg);
+    assert!(!preview.contains("--- errors ---"));
+    assert_eq!(preview.matches("error[E0308]").count(), 1);
+    assert_eq!(preview.matches("AssertionError").count(), 1);
+    assert_eq!(preview.matches("[x500]").count(), 1);
+}
+
+#[test]
 fn tiny_spill_budget_does_not_emit_an_incomplete_path() {
     let dir = temp_spill_root("no-overlap");
     let cfg = HookSpillConfig {
