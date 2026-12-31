@@ -2,21 +2,21 @@
 use super::*;
 use crate::turn_budget::{self, Budget, Source};
 
+fn directive(line: &str, tag: &str) -> bool {
+    line.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case(tag))
+}
+
 pub(super) fn critical(line: &str) -> bool {
+    hard(line) || directive(line, "WARN") || directive(line, "WARNING")
+}
+
+pub(super) fn hard(line: &str) -> bool {
     let upper = line.to_ascii_uppercase();
     upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| {
         matches!(
             s,
-            "ESTOP"
-                | "HOLD"
-                | "STOP"
-                | "CRITICAL"
-                | "SAFETY"
-                | "TASKSTOP"
-                | "WARN"
-                | "WARNING"
-                | "HARDSTOP"
-                | "HARDCAP"
+            "ESTOP" | "HOLD" | "STOP" | "CRITICAL" | "SAFETY" | "TASKSTOP" | "HARDSTOP" | "HARDCAP"
         )
     }) || upper.contains("HARD CAP")
         || upper.contains("HARD-CAP")
@@ -43,7 +43,7 @@ pub(super) fn pace(st: &Map<String, Value>, stale: bool) -> Option<(String, bool
     let pct = |key: &str, labels: &[&str]| {
         number(st.get(key), Some(0.0))
             .or_else(|| labels.iter().find_map(|label| percent_after(raw, label)))
-            .filter(|x| (0.0..=100.0).contains(x))
+            .filter(|x| x.is_finite() && *x >= 0.0)
     };
     let week = pct("weekly_pct", &["weekly ~", "weekly ", "wk "]);
     let session = pct("session_pct", &["session (5h)", "5h ", "session "]);
@@ -70,7 +70,7 @@ pub(super) fn pace(st: &Map<String, Value>, stale: bool) -> Option<(String, bool
                 "stop work and check quota before resuming"
             };
             format!("{tag}: {action}")
-        } else if critical(tag) && !raw.to_ascii_uppercase().contains(&tag.to_ascii_uppercase()) {
+        } else if critical(tag) && !directive(raw, tag) {
             format!("{tag}: {raw}")
         } else {
             raw.to_owned()
@@ -125,8 +125,8 @@ pub(super) struct Output<'a> {
 }
 
 impl Output<'_> {
-    /// True only for a complete, flushed delivery. A partial advisory must not
-    /// advance an event cursor or suppress the full text on the next attempt.
+    /// Return whether nominal pacing fit. None leaves safety and cursor state
+    /// pending. Ordinary suffixes are best effort once the writer flushes.
     pub fn deliver(
         &mut self,
         skill: &Path,
@@ -134,25 +134,25 @@ impl Output<'_> {
         alerts: &[String],
         nominal: Option<&str>,
         other: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let event = self.event["hook_event_name"]
             .as_str()
             .unwrap_or("UserPromptSubmit");
-        let mut budget = match event {
+        let budget = match event {
             "SessionStart" => Budget::open(skill, self.event, Source::Start),
             "UserPromptSubmit" => Budget::open(skill, self.event, Source::Usage),
             _ => None,
         };
         let mut protected = alerts.join("\n");
-        if let Some(b) = &mut budget {
-            b.protect(encode(self.wire, event, cfg.compact, &protected).len());
-        }
-        let limit = if event == "PostToolUse" {
-            usize::MAX
-        } else {
-            turn_budget::usage_limit(budget.as_ref())
-        };
         let encode = |text: &str| encode(self.wire, event, cfg.compact, text);
+        let emergency =
+            || encode("ESTOP / HOLD: check daemon/status.json and daemon/events.jsonl.");
+        let limit = match &budget {
+            Some(b) => b.limit(),
+            None if event == "PostToolUse" => usize::MAX,
+            None => 0,
+        };
+        let mut pace_sent = false;
         if let Some(pace) = nominal {
             let combined = if protected.is_empty() {
                 pace.to_owned()
@@ -161,13 +161,15 @@ impl Output<'_> {
             };
             if encode(&combined).len() <= limit {
                 protected = combined;
+                pace_sent = true;
             }
         }
-        let (line, complete) = if encode(&protected).len() > limit {
+        let oversized = encode(&protected).len() > limit;
+        let line = if oversized {
             // A single malformed record can exceed even the entire protocol.
             // Keep the stop effective and leave the cursor unacknowledged.
-            (encode("ESTOP / HOLD: stop work. Check daemon/status.json and daemon/events.jsonl for full safety notices."), false)
-        } else if !other.is_empty() {
+            emergency()
+        } else if !other.is_empty() && limit > 0 {
             let spilled = crate::output_spill::spill_if_oversized(
                 other,
                 self.event["session_id"].as_str(),
@@ -187,12 +189,27 @@ impl Output<'_> {
             let max = cfg
                 .max_bytes
                 .saturating_sub(protected.len() + usize::from(!protected.is_empty()));
-            let (line, full) =
-                turn_budget::fit_suffix(&spilled, max, limit, |suffix| encode(&join(suffix)));
-            (line, full && spilled == other)
+            turn_budget::fit_suffix(&spilled, max, limit, |suffix| encode(&join(suffix))).0
         } else {
-            (encode(&protected), true)
+            encode(&protected)
         };
-        turn_budget::write_usage(budget, &mut self.writer, &line) && complete
+        let written = match budget {
+            Some(b) => b.try_write(&mut self.writer, &line),
+            None if event == "PostToolUse" => Some(
+                self.writer
+                    .write_all(line.as_bytes())
+                    .and_then(|()| self.writer.flush())
+                    .is_ok(),
+            ),
+            None => None,
+        };
+        if written.is_none() && !alerts.is_empty() {
+            // No budget transaction was possible. Never emit uncharged context.
+            let _ = self
+                .writer
+                .write_all(emergency().as_bytes())
+                .and_then(|()| self.writer.flush());
+        }
+        (written == Some(true) && !oversized).then_some(pace_sent)
     }
 }

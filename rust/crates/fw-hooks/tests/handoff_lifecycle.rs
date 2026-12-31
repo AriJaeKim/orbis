@@ -505,6 +505,7 @@ fn compact_restore_emits_only_changes_within_the_budget() {
     let rows: Vec<_> = ids.iter().map(|id| (id.as_str(), "in_flight")).collect();
     host.dispatches(&rows);
     let large = start("compact").expect("large delta");
+    assert!(large.contains(&format!("Snapshot: {}", host.path("handoff.md").display())), "{large}");
     assert!(
         large.contains("pr-10") && large.len() <= MAX_DELTA_BYTES,
         "{large}"

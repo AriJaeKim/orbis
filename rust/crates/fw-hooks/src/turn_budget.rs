@@ -16,7 +16,7 @@ use std::time::Duration;
 
 pub(crate) const GUARD_BYTES: usize = 184;
 const AVAILABLE: usize = TURN_ONE_HOOK_BUDGET_BYTES - GUARD_BYTES - 7 * b"{}\n".len();
-const USAGE_RESERVE: usize = 490;
+pub(crate) const USAGE_RESERVE: usize = 490;
 const FILE: &str = "prompt-inject-dedup.json";
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_SESSIONS: usize = 512;
@@ -69,6 +69,10 @@ pub(crate) enum Source {
 struct Turn {
     bytes: [Option<usize>; 6],
     prompt: Option<String>,
+    #[serde(default)]
+    flushed: u8,
+    #[serde(default)]
+    snapshot: Option<String>,
 }
 
 impl Turn {
@@ -90,15 +94,7 @@ impl Turn {
                         .iter()
                         .all(Option::is_none),
             );
-        // SessionStart may borrow from the next usage slot for a long
-        // safety notice. No optional source may borrow that space.
-        let borrowed = self.bytes[Source::Start as usize].is_some_and(|n| {
-            n + self.bytes[Source::Handoff as usize].unwrap_or(0) > AVAILABLE - USAGE_RESERVE
-                && self.bytes[Source::Usage as usize..]
-                    .iter()
-                    .all(Option::is_none)
-        });
-        (free >= pending * USAGE_RESERVE || borrowed)
+        free >= pending * USAGE_RESERVE
             && self
                 .prompt
                 .as_ref()
@@ -108,10 +104,9 @@ impl Turn {
     fn begin(&mut self, source: Source, event: &Value) {
         if matches!(source, Source::Start | Source::Handoff) {
             // SessionStart can arrive after compaction with an unchanged session ID.
-            if self.bytes[source as usize].is_some()
-                || self.bytes[Source::Usage as usize..]
-                    .iter()
-                    .any(Option::is_some)
+            if self.bytes[Source::Usage as usize..]
+                .iter()
+                .any(Option::is_some)
             {
                 *self = Self::default();
             }
@@ -129,7 +124,7 @@ impl Turn {
 
     fn remaining(&self, source: Source) -> usize {
         let mut slots = self.bytes;
-        slots[source as usize] = None;
+
         // When the usage shim runs last it must still be able to deliver a full
         // stop/hold. Release the unused reservation once it has flushed.
         if source == Source::Handoff {
@@ -154,6 +149,19 @@ pub(crate) struct Budget {
 
 impl Budget {
     pub(crate) fn open(skill: &Path, event: &Value, source: Source) -> Option<Self> {
+        Self::open_inner(skill, event, source, None)
+    }
+
+    pub(crate) fn handoff(skill: &Path, event: &Value, snapshot: Option<&str>) -> Option<Self> {
+        Self::open_inner(skill, event, Source::Handoff, snapshot)
+    }
+
+    fn open_inner(
+        skill: &Path,
+        event: &Value,
+        source: Source,
+        snapshot: Option<&str>,
+    ) -> Option<Self> {
         let root = open_verified_dir(skill).ok()?;
         let daemon = skill.join(DAEMON_DIR_NAME);
         if !daemon.exists() {
@@ -183,6 +191,14 @@ impl Budget {
             .and_then(|value| serde_json::from_value(value).ok())
             .filter(Turn::valid)
             .unwrap_or_default();
+        // Each new PreCompact snapshot starts a distinct restore cycle, even
+        // if there has been no intervening user prompt.
+        if let Some(id) = snapshot {
+            if turn.snapshot.as_deref().is_some_and(|old| old != id) {
+                turn = Turn::default();
+            }
+            turn.snapshot = Some(id.to_owned());
+        }
         turn.begin(source, event);
         let mut limit = turn.remaining(source);
         if !matches!(source, Source::Start | Source::Usage)
@@ -209,60 +225,56 @@ impl Budget {
         self.limit
     }
 
-    pub(crate) fn protect(&mut self, bytes: usize) {
-        if self.source == Source::Start && bytes > self.limit {
-            let free = AVAILABLE - self.turn.bytes[Source::Handoff as usize].unwrap_or(0);
-            if bytes <= free {
-                self.limit = bytes;
-            }
-        }
-    }
-
     pub(crate) fn duplicate(&self, event: &Value) -> bool {
         event[crate::event::PROMPT_DIGEST].is_string()
             && event["session_id"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
-            && self.turn.bytes[self.source as usize].is_some_and(|n| n > 0)
+            && self.turn.flushed & (1 << self.source as usize) != 0
     }
 
-    pub(crate) fn write(mut self, mut out: impl Write, line: &str) -> bool {
-        if line.len() > self.limit()
-            || out
-                .write_all(line.as_bytes())
-                .and_then(|()| out.flush())
-                .is_err()
-        {
-            return false;
-        }
-        self.turn.bytes[self.source as usize] = Some(line.len());
-        if self.sessions.len() == MAX_SESSIONS {
+    fn persist(&mut self) -> bool {
+        if self.sessions.len() == MAX_SESSIONS && !self.sessions.contains_key(&self.key) {
             if let Some(key) = self.sessions.keys().next().cloned() {
                 self.sessions.shift_remove(&key);
             }
         }
-        self.sessions.insert(self.key, serde_json::json!(self.turn));
-        if let Ok(bytes) = serde_json::to_vec(&self.sessions) {
-            if bytes.len() <= MAX_BYTES {
-                let _ = self.dir.atomic_replace(FILE, &bytes);
-            }
-        }
-        true
+        self.sessions
+            .insert(self.key.clone(), serde_json::json!(self.turn));
+        serde_json::to_vec(&self.sessions).is_ok_and(|bytes| {
+            bytes.len() <= MAX_BYTES && self.dir.atomic_replace(FILE, &bytes).is_ok()
+        })
     }
-}
 
-pub(crate) fn write_usage(budget: Option<Budget>, mut out: impl Write, line: &str) -> bool {
-    match budget {
-        Some(budget) => budget.write(out, line),
-        None => out
+    pub(crate) fn write(self, out: impl Write, line: &str) -> bool {
+        self.try_write(out, line).unwrap_or(false)
+    }
+
+    /// None signals a storage failure before any stdout write. Keep the charge
+    /// even on a failed flush: some bytes may already have reached the host.
+    pub(crate) fn try_write(mut self, mut out: impl Write, line: &str) -> Option<bool> {
+        if line.len() > self.limit() {
+            return Some(false);
+        }
+        let index = self.source as usize;
+        *self.turn.bytes[index].get_or_insert(0) += line.len();
+        if !self.persist() {
+            return None;
+        }
+        if out
             .write_all(line.as_bytes())
             .and_then(|()| out.flush())
-            .is_ok(),
+            .is_err()
+        {
+            return Some(false);
+        }
+        if matches!(self.source, Source::Rag | Source::Pack | Source::Lesson) && !line.is_empty() {
+            self.turn.flushed |= 1 << index;
+            // Failure here leaves a charged, retryable delivery.
+            let _ = self.persist();
+        }
+        Some(true)
     }
-}
-
-pub(crate) fn usage_limit(budget: Option<&Budget>) -> usize {
-    budget.map_or(USAGE_RESERVE, Budget::limit)
 }
 
 /// Fit only the optional suffix. Count the final encoded line, including any
@@ -316,6 +328,7 @@ mod tests {
                 let mut state = Turn {
                     bytes: turn.bytes,
                     prompt: turn.prompt.clone(),
+                    ..Turn::default()
                 };
                 state.begin(next, &serde_json::json!({"prompt":"first turn"}));
                 let cap = state.remaining(next);
@@ -344,5 +357,42 @@ mod tests {
             turn.bytes[Rag as usize] = Some(bytes);
             assert!(!turn.valid());
         }
+    }
+
+    #[test]
+    fn repeated_sources_spend_only_the_remaining_bytes() {
+        let event = serde_json::json!({"session_id":"same","prompt":"first"});
+        for source in [Start, Handoff, Usage, Rag, Lesson, Pack] {
+            let mut turn = Turn::default();
+            turn.begin(source, &event);
+            let limit = turn.remaining(source);
+            turn.bytes[source as usize] = Some(111);
+            turn.begin(source, &event);
+            assert_eq!(turn.remaining(source), limit - 111);
+        }
+    }
+
+    #[test]
+    fn persist_failure_prevents_output_and_a_second_charge_is_additive() {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-hooks-budget-{}-{}",
+            std::process::id(),
+            crate::usage_hook::now_unix()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let event = serde_json::json!({"session_id":"test", "prompt":"one"});
+        let open = || Budget::open(&dir, &event, Rag).unwrap();
+        let mut out = Vec::new();
+        let initial = open().limit();
+        assert!(open().write(&mut out, "abc"));
+        assert!(open().write(&mut out, "defgh"));
+        assert_eq!(open().limit(), initial - 8);
+        let budget = open();
+        let file = dir.join(DAEMON_DIR_NAME).join(FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(budget.try_write(&mut out, "must not escape"), None);
+        assert_eq!(out, b"abcdefgh");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

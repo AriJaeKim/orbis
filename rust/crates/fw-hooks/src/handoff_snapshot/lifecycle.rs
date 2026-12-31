@@ -148,10 +148,13 @@ impl Reply {
         skill: Option<&std::path::Path>,
         mut out: impl io::Write,
     ) {
-        use crate::turn_budget::{Budget, Source};
+        use crate::turn_budget::Budget;
         if event_name(event) == SESSION_START && self.pending.is_some() {
             let value = Value::Object(event.clone());
-            let Some(budget) = skill.and_then(|dir| Budget::open(dir, &value, Source::Handoff))
+            let snapshot = self.pending.as_ref()
+                .and_then(|s| s.data.get(SNAPSHOT_SHA256))
+                .and_then(Value::as_str);
+            let Some(budget) = skill.and_then(|dir| Budget::handoff(dir, &value, snapshot))
             else {
                 let _ = out.write_all(b"{}\n");
                 return;

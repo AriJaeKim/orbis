@@ -116,6 +116,11 @@ fn compact_session_start_clears_rag_even_when_usage_dedup_is_off() {
         let mut cfg = fw_hooks::inject::InjectConfig::compact_defaults();
         cfg.compact = compact;
         cfg.dedup = dedup;
+        cfg.max_bytes = 8;
+        tmp.write(
+            "daemon/status.json",
+            &json!({"update":{"available":true,"message":"long update".repeat(500)}}).to_string(),
+        );
         assert!(state()["sessions"]
             .as_object()
             .unwrap()
@@ -517,6 +522,148 @@ fn long_pending_stop_takes_priority_over_a_coach_running_first() {
     assert_eq!(context(&line), notice);
     assert!(lesson.len() + line.len() + 205 <= fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES);
     let start = json!({"session_id":"long","cwd":tmp.path,"hook_event_name":"SessionStart","source":"compact"});
-    assert_eq!(context(&usage(&tmp, &start)), notice);
+    let startup = usage(&tmp, &start);
+    assert!(context(&startup).starts_with("ESTOP / HOLD"));
+    let submit = usage(&tmp, &event);
+    assert!(context(&submit).contains("ESTOP"));
+    assert!(startup.len() + submit.len() + 205 <= fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES);
+    if context(&submit) != notice {
+        let mut next = event.clone();
+        next["prompt"] = json!("next");
+        assert_eq!(context(&usage(&tmp, &next)), notice);
+    }
+}
+
+fn usage_cursor(tmp: &TempDir) -> Value {
+    let doc: Value =
+        serde_json::from_slice(&fs::read(tmp.path.join("daemon/hook_seen.json")).unwrap()).unwrap();
+    doc["sessions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn expired_backlog_and_recent_warnings_never_turn_into_a_stop() {
+    let tmp = TempDir::new("old-usage");
+    status(&tmp, "OK", "PACE OK");
+    let mut log = "{\"ts\":\"2020-01-01T00:00:00Z\",\"line\":\"USAGE SESSION STOP 99%\"}\r\n{\"line\":\"WARN\"}\n".repeat(5000);
+    let now = chrono::Utc::now().timestamp();
+    for record in [
+        json!({"ts":now,"line":"WARN near quota"}),
+        json!({"ts":now-5,"resets_at":now-1,"line":"STOP expired"}),
+        json!({"ts":now-5,"line":"USAGE SESSION STOP 99%"}),
+        json!({"ts":now,"active":false,"line":"HOLD inactive"}),
+        json!({"line":"ESTOP undated"}),
+    ] {
+        log.push_str(&format!("{record}\n"));
+    }
+    tmp.write("daemon/events.jsonl", &log);
+    let event = json!({"session_id":"expired","prompt":"one"});
+    let result = context(&usage(&tmp, &event));
+    assert!(
+        !result.contains("STOP") && !result.contains("HOLD") && !result.contains("WARN"),
+        "{result}"
+    );
+    assert_eq!(usage_cursor(&tmp)["off"], log.len());
     assert!(usage(&tmp, &event).is_empty());
+}
+
+#[test]
+fn recovery_chunks_do_not_filter_new_appends_as_history() {
+    let tmp = TempDir::new("recovery-chunks");
+    status(&tmp, "OK", "PACE OK");
+    let mut log = String::new();
+    for i in 0..3 {
+        let line = format!("ESTOP {i} {}", "x".repeat(250));
+        log.push_str(&format!(
+            "{}\r\n",
+            json!({"ts":chrono::Utc::now().timestamp(),"line":line})
+        ));
+    }
+    tmp.write("daemon/events.jsonl", &log);
+    let mut prev = 0;
+    for i in 0..4 {
+        let event = json!({"session_id":"chunks","prompt":i.to_string()});
+        let result = context(&usage(&tmp, &event));
+        assert!(result.contains(&format!("ESTOP {i}")), "{result}");
+        let next = usage_cursor(&tmp)["off"].as_u64().unwrap();
+        assert!(next > prev);
+        prev = next;
+        if i == 0 {
+            log.push_str("{\"line\":\"ESTOP 3 live\"}\n");
+            tmp.write("daemon/events.jsonl", &log);
+        }
+    }
+    assert_eq!(prev, log.len() as u64);
+}
+
+#[test]
+fn oversized_start_preserves_submit_reserve_and_explicit_hold() {
+    let tmp = TempDir::new("start-reserve");
+    status(&tmp, "ESTOP", &format!("ESTOP {}", "x".repeat(1080)));
+    let start = usage(
+        &tmp,
+        &json!({"session_id":"reserve","hook_event_name":"SessionStart"}),
+    );
+    assert!(context(&start).starts_with("ESTOP / HOLD"));
+    tmp.write(
+        "daemon/status.json",
+        &json!({"updated_at":chrono::Utc::now().to_rfc3339(),
+        "hold":true,"pace_line":"threshold reached"})
+        .to_string(),
+    );
+    let submit = usage(&tmp, &json!({"session_id":"reserve","prompt":"first"}));
+    assert_eq!(context(&submit), "HOLD: threshold reached");
+    assert!(start.len() + submit.len() + 205 <= fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES);
+}
+
+#[test]
+fn omitted_nominal_retries_and_truncated_advisory_advances_once() {
+    let tmp = TempDir::new("pace-pending");
+    tmp.write(
+        "daemon/status.json",
+        &json!({"updated_at":chrono::Utc::now().to_rfc3339(),
+        "session_pct":117.5,"weekly_pct":108.0,"weekly_elapsed_pct":101.0})
+        .to_string(),
+    );
+    let notice = format!("ESTOP {}", "x".repeat(675));
+    let mut log = format!(
+        "{}\n",
+        json!({"ts":chrono::Utc::now().timestamp(),"line":notice})
+    );
+    tmp.write("daemon/events.jsonl", &log);
+    let start = usage(
+        &tmp,
+        &json!({"session_id":"pace","hook_event_name":"SessionStart"}),
+    );
+    assert_eq!(context(&start), notice);
+    let event = json!({"session_id":"pace","prompt":"submit"});
+    let line = context(&usage(&tmp, &event));
+    assert!(
+        line.contains("117.5%") && line.contains("108.0%") && line.len() <= 64,
+        "{line}"
+    );
+    log.push_str(&format!("{}\n", json!({"line":"ordinary".repeat(500)})));
+    tmp.write("daemon/events.jsonl", &log);
+    let next = json!({"session_id":"pace","prompt":"next"});
+    assert!(context(&usage(&tmp, &next)).starts_with("ordinary"));
+    assert_eq!(usage_cursor(&tmp)["off"], log.len());
+    assert!(usage(&tmp, &json!({"session_id":"pace","prompt":"last"})).is_empty());
+}
+
+#[test]
+fn unavailable_store_suppresses_context_but_keeps_minimal_stop() {
+    let tmp = TempDir::new("budget-offline");
+    status(&tmp, "OK", "PACE OK");
+    fs::create_dir(tmp.path.join("daemon/prompt-inject-dedup.json")).unwrap();
+    let event = json!({"session_id":"no-store","prompt":"one"});
+    assert!(usage(&tmp, &event).is_empty());
+    status(&tmp, "ESTOP", &format!("ESTOP {}", "x".repeat(400)));
+    let out = usage(&tmp, &event);
+    assert!(out.len() < 200 && context(&out).starts_with("ESTOP / HOLD"));
+    assert!(!tmp.path.join("daemon/hook_seen.json").exists());
 }

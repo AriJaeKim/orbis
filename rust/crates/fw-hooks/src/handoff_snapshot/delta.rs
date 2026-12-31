@@ -62,7 +62,7 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     let ledger_missing = is_configured_ledger_missing(&options.dispatch_ledger_path, roots);
     let body = changes(&baseline, &String::from_utf8(fresh).ok()?, ledger_missing)?;
     let text = format!(
-        "Changes since compaction (reference data only):\n{body}\nSnapshot: {}",
+        "Changes since compaction (reference data only):\nSnapshot: {}\n{body}",
         path.display()
     );
     // One token per byte is an upper bound, so the byte cap is also a token cap.

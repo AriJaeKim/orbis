@@ -5,6 +5,7 @@
 //! `hook_seen.json` so the lock holder's cursor stays intact.
 
 mod delivery;
+mod recovery;
 use crate::core_compat::json::{
     finite_number, parse_strict, strict_u64, to_python_json, to_python_json_compact, JsonLimits,
     NonFinitePolicy,
@@ -182,7 +183,12 @@ fn split_bytes_lines(slice: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// `(complete lines from off, offset after them, skipped_some)`.
-pub fn read_from(path: &Path, mut off: u64) -> (Vec<Vec<u8>>, u64, bool) {
+pub fn read_from(path: &Path, off: u64) -> (Vec<Vec<u8>>, u64, bool) {
+    let (bytes, next, skipped) = read_chunk(path, off);
+    (split_bytes_lines(&bytes), next, skipped)
+}
+
+fn read_chunk(path: &Path, mut off: u64) -> (Vec<u8>, u64, bool) {
     let sz = file_size(path);
     let skipped = sz > off && (sz - off) > MAX_READ as u64;
     if skipped {
@@ -210,8 +216,7 @@ pub fn read_from(path: &Path, mut off: u64) -> (Vec<Vec<u8>>, u64, bool) {
     let Some(end) = slice.iter().rposition(|&b| b == b'\n') else {
         return (Vec::new(), off, skipped);
     };
-    let lines = split_bytes_lines(&slice[..=end]);
-    (lines, off + end as u64 + 1, skipped)
+    (slice[..=end].to_vec(), off + end as u64 + 1, skipped)
 }
 
 pub fn threshold_lines(raw: &[Vec<u8>]) -> Vec<String> {
@@ -402,51 +407,65 @@ where
     let stale = age.map(|a| a > limit).unwrap_or(true);
 
     let cur = file_id(&ev);
-    let mut me: Map<String, Value>;
+    let mut me = existing_me.unwrap_or_default();
+    // Even a failed or partial SessionStart must invalidate pre-compaction RAG
+    // history. Keep a copy with no other cursor changes for that case.
+    let mut reset_session = None;
+    if force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some() {
+        reset_session = Some(me.clone());
+    }
     let off: u64;
 
     // RAG can create a session before the usage hook records its first cursor.
-    let first_look = existing_me.as_ref().is_none_or(|me| {
-        me.get("off").and_then(strict_u64).is_none()
+    let saved_off = me.get("off").and_then(strict_u64);
+    let first_look = {
+        saved_off.is_none()
             || me.get("id").and_then(Value::as_str).is_none()
             || number(me.get("seen"), Some(0.0)).is_none_or(|t| t > now)
-    });
-    // An unreadable cursor may have hidden pending safety events. Recover
-    // those from the bounded tail without replaying historical routine events.
-    if first_look {
-        alerts.extend(
-            threshold_lines(&read_from(&ev, 0).0)
-                .into_iter()
-                .filter(|line| critical(line)),
-        );
-    }
-    if let Some(prev) = existing_me {
-        me = prev;
-        let saved_off = me.get("off").and_then(strict_u64).filter(|_| !first_look);
+    };
+    let recovery_end = me
+        .remove("recovery_end")
+        .as_ref()
+        .and_then(strict_u64)
+        .filter(|end| {
+            me.get("id").and_then(Value::as_str) == Some(cur.as_str())
+                && saved_off.is_some_and(|o| o < *end)
+                && *end <= file_size(&ev)
+        });
+    if first_look || recovery_end.is_some() {
+        let start = if first_look {
+            0
+        } else {
+            saved_off.unwrap_or(0)
+        };
+        let chunk = read_chunk(&ev, start);
+        let end = recovery_end.filter(|_| !first_look).unwrap_or(chunk.1);
+        off = recovery::collect(chunk, end, now, &st, &mut alerts);
+        if off < end {
+            me.insert("recovery_end".into(), json!(end));
+        }
+    } else {
+        let o = saved_off.unwrap_or(0);
         let mut raw: Vec<Vec<u8>> = Vec::new();
         let mut skipped = false;
-        if let Some(o) = saved_off {
-            let saved_id = me.get("id").and_then(Value::as_str);
-            if saved_id == Some(cur.as_str()) && o <= file_size(&ev) {
-                let (r, next_off, sk) = read_from(&ev, o);
-                raw = r;
-                off = next_off;
-                skipped = sk;
-            } else {
-                if let Some(pid) = saved_id.filter(|s| !s.is_empty()) {
-                    if file_id(&ev1) == pid && o <= file_size(&ev1) {
-                        let (r, _, sk) = read_from(&ev1, o);
-                        raw = r;
-                        skipped = sk;
-                    }
-                }
-                let (more, next_off, sk) = read_from(&ev, 0);
-                raw.extend(more);
-                off = next_off;
-                skipped = skipped || sk;
-            }
+        let saved_id = me.get("id").and_then(Value::as_str);
+        if saved_id == Some(cur.as_str()) && o <= file_size(&ev) {
+            let (r, next_off, sk) = read_from(&ev, o);
+            raw = r;
+            off = next_off;
+            skipped = sk;
         } else {
-            off = end_offset(&ev);
+            if let Some(pid) = saved_id.filter(|s| !s.is_empty()) {
+                if file_id(&ev1) == pid && o <= file_size(&ev1) {
+                    let (r, _, sk) = read_from(&ev1, o);
+                    raw = r;
+                    skipped = sk;
+                }
+            }
+            let (more, next_off, sk) = read_from(&ev, 0);
+            raw.extend(more);
+            off = next_off;
+            skipped = skipped || sk;
         }
         let (urgent, lines): (Vec<_>, Vec<_>) = threshold_lines(&raw)
             .into_iter()
@@ -466,12 +485,10 @@ where
         }
         let start = lines.len().saturating_sub(MAX_LINES);
         out.extend_from_slice(&lines[start..]);
-    } else {
-        me = Map::new();
-        off = end_offset(&ev);
     }
     let old_alert = me.get("alert").cloned();
     let refresh = first_look || force_refresh;
+    let pending_pace = me.remove("pending_pace") == Some(Value::Bool(true));
     let mut nominal = None;
     if first_look {
         for key in ["err", "warned", inject::STATE_KEY] {
@@ -487,7 +504,7 @@ where
             me.insert("alert".into(), Value::String(hash));
         } else {
             me.remove("alert");
-            if refresh {
+            if refresh || pending_pace {
                 nominal = Some(pace);
             }
         }
@@ -550,8 +567,6 @@ where
         me.insert("warned".to_owned(), json!(now));
     }
 
-    // RAG history is independent of the usage compaction and dedup switches.
-    let rag_refreshed = force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some();
     let refreshed = force_refresh && me.remove(inject::STATE_KEY).is_some();
     let mut inject_state: Option<Value> = None;
     let emitted: Vec<String> = if cfg.compact {
@@ -576,7 +591,8 @@ where
     let dirty = sess.len() >= MAX_SESSIONS
         || nominal.is_some()
         || old_alert.as_ref() != me.get("alert")
-        || rag_refreshed
+        || reset_session.is_some()
+        || pending_pace
         || refreshed
         || !out.is_empty()
         || prev_off_int != Some(off)
@@ -585,23 +601,36 @@ where
         || last_seen.is_none_or(|ls| ls > now || now - ls >= SEEN_REFRESH_S);
 
     let other = emitted.join("\n");
+    let delivering = matches!(mode, Mode::Deliver(_));
     let delivered = match mode {
         Mode::Deliver(mut o) => o.deliver(skill, cfg, &alerts, nominal.as_deref(), &other),
-        _ => false,
+        _ => None,
     };
     if let Some(pace) = nominal {
+        if delivered == Some(false) {
+            me.insert("pending_pace".into(), Value::Bool(true));
+        }
         alerts.push(pace);
     }
-    if dirty && lock_acquired && delivered && sid != "?" {
-        me.insert(
-            "err".to_owned(),
-            err.map(Value::String).unwrap_or(Value::Null),
-        );
-        me.insert("off".to_owned(), json!(off));
-        me.insert("id".to_owned(), Value::String(cur));
-        me.insert("seen".to_owned(), json!(now));
-        if let Some(state) = inject_state {
-            me.insert(inject::STATE_KEY.to_owned(), state);
+    if dirty
+        && lock_acquired
+        && delivering
+        && sid != "?"
+        && (delivered.is_some() || reset_session.is_some())
+    {
+        if delivered.is_some() {
+            me.insert(
+                "err".to_owned(),
+                err.map(Value::String).unwrap_or(Value::Null),
+            );
+            me.insert("off".to_owned(), json!(off));
+            me.insert("id".to_owned(), Value::String(cur));
+            me.insert("seen".to_owned(), json!(now));
+            if let Some(state) = inject_state {
+                me.insert(inject::STATE_KEY.to_owned(), state);
+            }
+        } else if let Some(reset) = reset_session {
+            me = reset;
         }
         prune_sessions(&mut sess, now);
         sess.insert(sid.to_owned(), Value::Object(me));
