@@ -1,11 +1,12 @@
 //! Standalone headless Fleet Watch CLI (`fleet-watch`).
 //!
 //! Zero Python, zero Tkinter, zero T3 Code dependencies.
-//! Strict exit codes:
-//! - `0`: ok / healthy / valid
-//! - `1`: unhealthy / validation / license / corrupt-or-missing-file / runtime error
-//! - `2`: invalid CLI arguments
+//! Process codes and JSON output are standardized in `output`.
 
+mod completions;
+mod config;
+mod output;
+pub use output::io_exit;
 pub mod compact;
 pub mod compact_output;
 pub mod demo;
@@ -43,7 +44,10 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::json;
 
 pub const EXIT_OK: i32 = 0;
-pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_TRANSPORT: i32 = 3;
+pub const EXIT_REFUSED: i32 = 4;
+pub const EXIT_RUNTIME: i32 = 5;
+pub const EXIT_ERROR: i32 = EXIT_RUNTIME;
 pub const EXIT_INVALID_ARGS: i32 = 2;
 
 pub const CLI_SCHEMA_VERSION: u32 = 1;
@@ -152,41 +156,6 @@ pub(crate) fn has_json_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--json")
 }
 
-fn global_help() -> String {
-    format!(
-        "{PRODUCT_NAME} ({BINARY_NAME}) {PKG_VERSION} — standalone headless CLI\n\
-         \n\
-         Usage:\n\
-           {BINARY_NAME} <command> [options]\n\
-         \n\
-         Commands:\n\
-           watch        Live terminal/NDJSON view of status and pace\n\
-           status       Inspect watcher snapshot and optional --check-health status\n\
-           pace         Evaluate provider pacing from saved balance input\n\
-           providers    Inspect and validate the BYO-subscription/BYOK/local provider registry\n\
-           license      Verify offline signed license status\n\
-           diagnostics  Inspect or export a read-only, redacted diagnostics bundle\n\
-           auth         Manage local browser login and recovery codes\n\
-           demo         Zero-key synthetic Demo mode preview (no disk writes)\n\
-           doctor       Plain-English preflight check (`orbis doctor`); --dry-run / --plan preview setup\n\
-           token-efficiency  Inspect, apply or restore provider token settings\n\
-           hooks        Install or preview client hook registrations\n\
-           update       Inspect update state or verify an update\n\
-           harness      Check native harness status or submit a prompt\n\
-           colab        Manage Colab OAuth, inspect status and verify teardown\n\
-           backlog      Claim, renew, release or complete a shared task lease\n\
-           onboard      Set up this computer for linked read-only work\n\
-           ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
-           compact-output  Wrap a command or filter output with deterministic compaction\n\
-           version     Print Fleet Watch version and runtime metadata\n\
-         \n\
-         Exit codes:\n\
-           0  OK / healthy / valid\n\
-           1  Unhealthy / validation / license / missing-or-corrupt file / runtime error\n\
-           2  Invalid CLI arguments\n"
-    )
-}
-
 fn run_version(args: &[String]) -> CliOutput {
     let mut as_json = false;
     for arg in args {
@@ -258,9 +227,10 @@ fn run_status_cmd(args: &[String]) -> CliOutput {
             "-h" | "--help" => {
                 return ok_out(format!(
                     "Usage: {BINARY_NAME} status [--json] [--check-health | --check-ready [--max-snapshot-age SECONDS]] [--compact] [--skill-dir DIR] [--now ISO]\n\n\
-                     Inspect the saved watcher snapshot and meter states (exit 1 on unhealthy or corrupt/missing files).\n\
+                     Inspect the saved watcher snapshot and meter states. --check-health exits 5 if unhealthy.\n\
+                     status --json returns the dashboard document. Use --json status for the result envelope.\n\
                      --check-ready is a strict readiness probe: exit 0 only if status.json has a valid zoned snapshot_at\n\
-                     no older than --max-snapshot-age (default {:.0} s, finite and > 0), else exit 1.\n\
+                     no older than --max-snapshot-age (default {:.0} s, finite and > 0), else exit 5.\n\
                      --compact (or FW_COMPACT_CLI=1) prints one line: minified JSON with --json, else a terse summary.",
                     ready::READY_DEFAULT_MAX_AGE_S
                 ));
@@ -779,14 +749,17 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 
 /// Dispatch CLI invocation (excluding argv[0] program name).
 pub fn run_args(args: &[String]) -> CliOutput {
+    output::invoke(args, None)
+}
+
+fn dispatch(args: &[String]) -> CliOutput {
     if args.is_empty() {
-        return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, backlog, colab, onboard, compact-output, version)",
-            false,
-        );
+        return invalid_args("missing subcommand (try --help)", false);
     }
     match args[0].as_str() {
-        "-h" | "--help" => ok_out(global_help()),
+        "-h" | "--help" => ok_out(completions::help()),
+        "completions" => completions::run(&args[1..]),
+        "config" => config::run(&args[1..]),
         "-V" | "--version" => run_version(&args[1..]),
         "version" => run_version(&args[1..]),
         "status" => run_status_cmd(&args[1..]),
@@ -818,8 +791,7 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "onboard" => onboard::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, \
-              harness, ops, backlog, colab, onboard, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (try --help)"),
             has_json_flag(args),
         ),
     }
@@ -830,11 +802,21 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut args = Vec::new();
+    let mut invalid = false;
     for raw in iter.into_iter().skip(1) {
         match raw.into_string() {
             Ok(s) => args.push(s),
-            Err(_) => return Err(invalid_args("CLI arguments must be valid UTF-8", false)),
+            Err(_) => invalid = true,
         }
+    }
+    if invalid {
+        let json = args.iter().take_while(|s| *s != "--").any(|s| s == "--json");
+        let mut result = invalid_args("CLI arguments must be valid UTF-8", json);
+        if json {
+            let payload = serde_json::from_str(&result.stdout).unwrap_or_default();
+            result.stdout = format!("{}\n", output::envelope("unknown", EXIT_INVALID_ARGS, payload, ""));
+        }
+        return Err(result);
     }
     Ok(args)
 }
@@ -858,9 +840,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     match utf8_args(iter) {
-        Ok(args) if args.first().map(String::as_str) == Some("watch") => watch::run_streaming(&args[1..], out),
-        Ok(args) if args.first().map(String::as_str) == Some("compact-output") => compact_output::run_streaming(&args[1..], out),
-        Ok(args) => run_args(&args),
+        Ok(args) => output::invoke(&args, Some(out)),
         Err(o) => o,
     }
 }
@@ -981,13 +961,20 @@ mod tests {
         json_strict::parse_strict(out.stdout.as_bytes()).expect("stdout must be strict JSON")
     }
 
+    fn assert_envelope(out: &CliOutput) -> Value {
+        let doc = assert_pure_ascii_json(out);
+        assert_eq!(doc["code"], out.exit_code);
+        assert_eq!(doc["ok"], out.exit_code == EXIT_OK);
+        doc["data"].clone()
+    }
+
     #[test]
     fn check_health_json_healthy_exits_zero() {
         let skill = TempSkill::new("healthy");
         skill.write_status(&healthy_status());
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_OK);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], true);
         assert_eq!(doc["health"], "healthy");
         assert_eq!(doc["schema"], 1);
@@ -1010,11 +997,11 @@ mod tests {
         let now = status::parse_zoned_iso(NOW_ISO).unwrap();
         let lib = status::run_status(&skill.path, now, true);
         assert_eq!(out.exit_code, lib.exit_code);
-        assert_eq!(assert_pure_ascii_json(&out), lib.json_output);
+        assert_eq!(assert_envelope(&out), lib.json_output);
     }
 
     #[test]
-    fn check_health_json_degraded_unicode_error_exits_one_and_round_trips() {
+    fn check_health_json_degraded_unicode_error_exits_five_and_round_trips() {
         let skill = TempSkill::new("degraded");
         let mut status = healthy_status();
         status["error"] = json!(UNICODE_ERROR);
@@ -1027,7 +1014,7 @@ mod tests {
         for escaped in [r"\u00fc", r"\u2014", r"\u65e5", r"\ud83d\ude00", r"\u2716"] {
             assert!(out.stdout.contains(escaped), "missing {escaped} in:\n{}", out.stdout);
         }
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "degraded");
         assert_eq!(doc["error"], UNICODE_ERROR);
@@ -1049,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn check_health_json_stale_exits_one_with_escaped_middle_dot() {
+    fn check_health_json_stale_exits_five_with_escaped_middle_dot() {
         let skill = TempSkill::new("stale");
         let mut status = healthy_status();
         status["updated_at"] = json!("2026-12-04T15:00:00+00:00");
@@ -1059,7 +1046,7 @@ mod tests {
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
         assert!(out.stdout.contains(r"\u00b7"));
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "stale");
         assert_eq!(doc["watcher"], "not running");
@@ -1067,24 +1054,24 @@ mod tests {
     }
 
     #[test]
-    fn check_health_json_unknown_without_timestamp_exits_one() {
+    fn check_health_json_unknown_without_timestamp_exits_five() {
         let skill = TempSkill::new("unknown");
         let mut status = healthy_status();
         status.as_object_mut().unwrap().remove("updated_at");
         skill.write_status(&status);
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "unknown");
     }
 
     #[test]
-    fn check_health_json_missing_or_malformed_files_exit_one() {
+    fn check_health_json_missing_or_malformed_files_exit_five() {
         let skill = TempSkill::new("missing");
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "unknown");
         assert_eq!(doc["error_code"], "status_missing");
@@ -1092,13 +1079,13 @@ mod tests {
         fs::write(skill.status_path(), b"{\"level\": \"OK\",").unwrap();
         let bad = status_json_health(&skill);
         assert_eq!(bad.exit_code, EXIT_ERROR);
-        assert_eq!(assert_pure_ascii_json(&bad)["error_code"], "status_malformed");
+        assert_eq!(assert_envelope(&bad)["error_code"], "status_malformed");
 
         let gone = skill.path.join("no-such-dir-\u{e9}");
         let gone_arg = gone.to_string_lossy().into_owned();
         let none = run(&["status", "--json", "--check-health", "--skill-dir", &gone_arg, "--now", NOW_ISO]);
         assert_eq!(none.exit_code, EXIT_ERROR);
-        assert_eq!(assert_pure_ascii_json(&none)["error_code"], "skill_dir_missing");
+        assert_eq!(assert_envelope(&none)["error_code"], "skill_dir_missing");
     }
 
     #[test]
@@ -1152,7 +1139,7 @@ mod tests {
         let out = run(&["status", "--json", "--b\u{f6}gus"]);
         assert_eq!(out.exit_code, EXIT_INVALID_ARGS);
         assert!(out.stdout.contains(r"\u00f6"));
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["error"]["code"], "invalid_arguments");
         assert_eq!(doc["error"]["message"], "unknown option for status: --b\u{f6}gus");

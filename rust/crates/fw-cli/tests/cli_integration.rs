@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 const BIN: &str = env!("CARGO_BIN_EXE_fleet-watch");
 const NOW_ISO: &str = "2026-12-04T17:00:00+00:00";
 
+#[path = "portable.rs"]
+mod portable;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -250,7 +253,7 @@ fn status_check_health_exit_codes_and_redaction() {
     assert_eq!(doc["meters"][2]["name"], "Gemini");
     assert_eq!(doc["meters"][2]["live"], false);
 
-    // Degraded with secret + user path in error -> exit 1 and scrubbed!
+    // Degraded with secret + user path in error -> exit 5 and scrubbed!
     let status_path = skill.join("daemon").join("status.json");
     let mut degraded: Value = serde_json::from_slice(&fs::read(&status_path).unwrap()).unwrap();
     degraded["error"] = json!(concat!(
@@ -265,7 +268,7 @@ fn status_check_health_exit_codes_and_redaction() {
         &["status", "--json", "--check-health", "--skill-dir", &skill_s, "--now", NOW_ISO],
         &[],
     );
-    assert_eq!(deg.status.code(), Some(1));
+    assert_eq!(deg.status.code(), Some(5));
     let deg_str = String::from_utf8(deg.stdout).unwrap();
     assert!(!deg_str.contains(["sk-", "ant-api03"].concat().as_str()));
     assert!(!deg_str.contains(r"C:\Users\example"));
@@ -275,7 +278,7 @@ fn status_check_health_exit_codes_and_redaction() {
     assert_eq!(deg_doc["health"], "degraded");
     assert_eq!(deg_doc["ok"], false);
 
-    // Stale heartbeat -> exit 1
+    // Stale heartbeat -> exit 5
     let mut stale: Value = serde_json::from_slice(&fs::read(&status_path).unwrap()).unwrap();
     stale["error"] = Value::Null;
     stale["updated_at"] = json!("2026-12-04T15:00:00+00:00");
@@ -286,18 +289,18 @@ fn status_check_health_exit_codes_and_redaction() {
         &["status", "--json", "--check-health", "--skill-dir", &skill_s, "--now", NOW_ISO],
         &[],
     );
-    assert_eq!(st.status.code(), Some(1));
+    assert_eq!(st.status.code(), Some(5));
     let st_doc: Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_doc["health"], "stale");
     assert_eq!(st_doc["watcher"], "not running");
 
-    // Corrupt duplicate-key JSON -> fail closed exit 1
+    // Corrupt duplicate-key JSON -> fail closed exit 5
     fs::write(&status_path, br#"{"updated_at":"2026-12-04T16:59:00+00:00","level":"OK","level":"HOLD"}"#).unwrap();
     let dup = run_fw(
         &["status", "--json", "--check-health", "--skill-dir", &skill_s, "--now", NOW_ISO],
         &[],
     );
-    assert_eq!(dup.status.code(), Some(1));
+    assert_eq!(dup.status.code(), Some(5));
     let dup_doc: Value = serde_json::from_slice(&dup.stdout).unwrap();
     assert_eq!(dup_doc["ok"], false);
     assert_eq!(dup_doc["health"], "unknown");
@@ -309,7 +312,7 @@ fn status_check_health_exit_codes_and_redaction() {
         &["status", "--json", "--check-health", "--skill-dir", &skill_s, "--now", NOW_ISO],
         &[],
     );
-    assert_eq!(miss.status.code(), Some(1));
+    assert_eq!(miss.status.code(), Some(5));
     let miss_doc: Value = serde_json::from_slice(&miss.stdout).unwrap();
     assert_eq!(miss_doc["ok"], false);
     assert_eq!(miss_doc["error_code"], "status_missing");
@@ -418,9 +421,9 @@ fn pace_subcommand_neutral_labels_and_fail_closed() {
     fs::create_dir_all(&daemon).unwrap();
     let skill_s = skill.to_string_lossy().to_string();
 
-    // Both input files missing -> fail closed exit 1
+    // Both input files missing -> fail closed exit 5
     let miss = run_fw(&["pace", "--json", "--skill-dir", &skill_s, "--now", NOW_ISO], &[]);
-    assert_eq!(miss.status.code(), Some(1));
+    assert_eq!(miss.status.code(), Some(5));
     let miss_doc: Value = serde_json::from_slice(&miss.stdout).unwrap();
     assert_eq!(miss_doc["ok"], false);
     assert_eq!(miss_doc["available"], false);
@@ -562,20 +565,20 @@ fn providers_validation_filtering_and_secret_redaction() {
     assert_eq!(val_text.status.code(), Some(0));
     assert!(String::from_utf8(val_text.stdout).unwrap().contains("OK (schema v1; 2 provider(s))"));
 
-    // Secret passed to --provider is scrubbed in error envelope -> exit 1
+    // Secret passed to --provider is scrubbed in error envelope -> exit 2
     let bad_prov_arg = concat!("sk-", "proj-leakedtoken1234");
     let bad_prov = run_fw(
         &["providers", "--config", &cfg_s, "--provider", bad_prov_arg, "--json"],
         &[],
     );
-    assert_eq!(bad_prov.status.code(), Some(1));
+    assert_eq!(bad_prov.status.code(), Some(2));
     let bad_str = String::from_utf8(bad_prov.stdout).unwrap();
     assert!(!bad_str.contains(bad_prov_arg));
     let bad_doc: Value = serde_json::from_str(&bad_str).unwrap();
     assert_eq!(bad_doc["errors"][0]["code"], "provider_not_found");
     assert_eq!(bad_doc["errors"][0]["path"], "providers.<redacted>");
 
-    // Forbidden secret field fails all-or-nothing -> exit 1
+    // Forbidden secret field fails all-or-nothing -> exit 2
     let bad_key = concat!("sk-", "proj-should-fail-closed-123456");
     let forbidden_cfg = json!({
         "providers": {
@@ -589,7 +592,7 @@ fn providers_validation_filtering_and_secret_redaction() {
     });
     fs::write(&cfg_path, serde_json::to_vec(&forbidden_cfg).unwrap()).unwrap();
     let fail = run_fw(&["providers", "--config", &cfg_s, "--json"], &[]);
-    assert_eq!(fail.status.code(), Some(1));
+    assert_eq!(fail.status.code(), Some(2));
     let fail_str = String::from_utf8(fail.stdout).unwrap();
     assert!(!fail_str.contains(["sk-", "proj-should-fail-closed"].concat().as_str()));
     let fail_doc: Value = serde_json::from_str(&fail_str).unwrap();
@@ -647,21 +650,21 @@ fn license_offline_ed25519_verification() {
     assert_eq!(ok_doc["edition"], "team");
     assert_eq!(ok_doc["seats"], 10);
 
-    // Expired license -> exit 1
+    // Expired license -> exit 4
     let exp = run_fw(
         &["license", "--skill-dir", &skill_s, "--now", "2027-06-01T00:00:00Z", "--json"],
         &[],
     );
-    assert_eq!(exp.status.code(), Some(1));
+    assert_eq!(exp.status.code(), Some(4));
     let exp_doc: Value = serde_json::from_slice(&exp.stdout).unwrap();
     assert_eq!(exp_doc["valid"], false);
     assert_eq!(exp_doc["mode"], "read_only_grace");
     assert_eq!(exp_doc["reason"], "license_expired");
 
-    // Missing license -> exit 1
+    // Missing license -> exit 4
     fs::remove_file(skill.join("license.json")).unwrap();
     let miss = run_fw(&["license", "--skill-dir", &skill_s, "--now", NOW_ISO, "--json"], &[]);
-    assert_eq!(miss.status.code(), Some(1));
+    assert_eq!(miss.status.code(), Some(4));
     let miss_doc: Value = serde_json::from_slice(&miss.stdout).unwrap();
     assert_eq!(miss_doc["reason"], "license_missing");
 }
@@ -767,7 +770,7 @@ fn diagnostics_inspect_and_redacted_deterministic_zip_export() {
         assert_commercial_neutral(&text);
     }
 
-    // Export inside skill_dir is refused (fail closed, exit 1)
+    // Export inside skill_dir is refused (fail closed, exit 4)
     let inside = skill.join("unsafe.zip");
     let refused = run_fw(
         &[
@@ -780,7 +783,7 @@ fn diagnostics_inspect_and_redacted_deterministic_zip_export() {
         ],
         &[],
     );
-    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.status.code(), Some(4));
     assert!(!inside.exists());
     let ref_doc: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(ref_doc["ok"], false);

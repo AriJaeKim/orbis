@@ -90,7 +90,7 @@ fn onboard_discover_and_plan_send_the_reviewed_file() {
     assert_eq!(sent[0].1, desired);
     let blocked = json!({"plan_hash": "aa", "blockers": [{"code": "root_missing"}]});
     let (out, _) = dir.exchange(&plan, vec![(200, blocked)]);
-    assert_eq!(code(&out), 3);
+    assert_eq!(code(&out), 4);
     assert!(String::from_utf8_lossy(&out.stdout).contains("root_missing"));
 }
 
@@ -109,9 +109,9 @@ fn onboard_apply_repeats_one_key_and_maps_every_refusal() {
     assert_eq!(first[1].1["client_request_id"], again[1].1["client_request_id"]);
 
     for (status, stage, exit) in [
-        (400, "review", 2), (403, "review", 3), (409, "review", 3), (422, "review", 3),
-        (403, "shared_projects", 4), (409, "revalidate", 4), (422, "projects", 4),
-        (503, "activate", 4), (500, "review", 4), (404, "review", 4),
+        (400, "review", 2), (403, "review", 4), (409, "review", 4), (422, "review", 4),
+        (403, "shared_projects", 5), (409, "revalidate", 5), (422, "projects", 5),
+        (503, "activate", 5), (500, "review", 5), (404, "review", 5),
     ] {
         let refusal = json!({"error": {"code": "refused"}, "stage": stage, "blockers": []});
         let (out, _) = dir.exchange(&apply, vec![host(), (status, refusal)]);
@@ -121,7 +121,7 @@ fn onboard_apply_repeats_one_key_and_maps_every_refusal() {
     }
     // Discovery failed, so nothing was applied.
     let (out, sent) = dir.exchange(&apply, vec![(503, json!({"error": {"code": "projects_unavailable"}}))]);
-    assert_eq!((code(&out), sent.len()), (4, 1));
+    assert_eq!((code(&out), sent.len()), (5, 1));
     let text = &apply[..5];
     let refusal = json!({"error": {"code": "onboarding_blocked"}, "stage": "review",
         "blockers": [{"code": "root_missing", "subject": "orbis"}]});
@@ -144,7 +144,7 @@ fn onboard_verify_only_asks_for_a_read_only_dry_run() {
         "permission_mode": "read_only"}));
     let refused = json!({"eligible": false, "launched": false, "stage": "project", "blockers": ["project_not_shared"]});
     let (out, _) = dir.exchange(&args, vec![(200, refused)]);
-    assert_eq!(code(&out), 3);
+    assert_eq!(code(&out), 4);
 }
 
 #[test]
@@ -175,5 +175,5 @@ fn onboard_rejects_bad_input_before_contacting_the_daemon() {
     }
     // Valid input, no daemon.
     let file = dir.file(b"{}");
-    assert_eq!(code(&dir.run(&["apply", "--file", &file, "--expect", &hash])), 4);
+    assert_eq!(code(&dir.run(&["apply", "--file", &file, "--expect", &hash])), 3);
 }

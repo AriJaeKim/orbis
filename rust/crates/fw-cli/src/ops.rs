@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::harness::{credentials, exchange, parse_endpoint, render, request, Failure};
+use crate::harness::{credentials, exchange, parse_endpoint, request, Failure};
 use crate::{
     default_skill_dir, has_json_flag, invalid_args, json_strict, ok_out, take_value, CliOutput,
 };
@@ -257,7 +257,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         let route = if action == "analytics-export" && !as_json { "/v1/analytics/export?format=csv" } else { route };
         return match exchange(port, &token, method, route, &body, timeout, true) {
             Ok((200, Value::String(text))) if !as_json && matches!(action, "analytics-export" | "analytics-weekly") => ok_out(text),
-            Ok((200, value)) => ok_out(render(&value)),
+            Ok((200, value)) => crate::output::daemon_reply(value),
             Ok((status, value)) => crate::backlog::refusal(status, value, as_json),
             Err(failure) => failure.output(as_json),
         };
@@ -318,7 +318,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     };
 
     match result {
-        Ok(value) => ok_out(render(&value)),
+        Ok(value) => crate::output::daemon_reply(value),
         Err(err) => err.output(as_json),
     }
 }
@@ -392,7 +392,7 @@ mod tests {
             let route = coded_route(action).unwrap().1;
             let body = r#"{"schema_version":1,"error":{"code":"peer_already_pinned"}}"#;
             let out = serve_action(action, route, "409 Conflict", "application/json", body);
-            assert_eq!(out.exit_code, crate::EXIT_ERROR);
+            assert_eq!(out.exit_code, crate::EXIT_REFUSED);
             if action == "analytics-export" {
                 let error = serde_json::from_str::<Value>(&out.stdout).unwrap();
                 assert_eq!(error["error"], "peer_already_pinned");

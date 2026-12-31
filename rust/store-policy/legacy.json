@@ -22,8 +22,7 @@
     "80994e39568a8fd4d469"
   ],
   "crates/fw-cli/src/lib.rs": [
-    "6338ebe231d4454b2b69",
-    "38b1878711dc8afa9d77"
+    "6338ebe231d4454b2b69"
   ],
   "crates/fw-cli/src/license.rs": [
     "026f5bacc6844d9a7dff",
@@ -89,7 +88,6 @@
     "9d5c4a21888108ab195c"
   ],
   "crates/fw-cli/tests/compact_output_cmd.rs": [
-    "ca04adb13f2b13b6daa8",
     "db6e14d7a4570aa4d74b"
   ],
   "crates/fw-cli/tests/doctor.rs": [

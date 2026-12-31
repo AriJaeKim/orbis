@@ -19,7 +19,7 @@ const HELP: &str = concat!(
     "Install defaults to usage_hook and registers supported events.\n",
     "Guards use hooks-config.json and migrate legacy hooks.json entries.\n",
     "Use a durable skill directory outside ephemeral worktrees.\n",
-    "Doctor checks Claude, Codex, Antigravity and T3. It exits 1 for\n",
+    "Doctor checks Claude, Codex, Antigravity and T3. It exits 5 for\n",
     "missing targets, ephemeral paths or unreadable settings.\n",
     "Repair previews installed adapters, feature tools and shims.\n",
     "Use --apply to back up each file before writing changes.\n",

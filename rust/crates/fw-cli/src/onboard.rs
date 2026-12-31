@@ -39,11 +39,12 @@ Options:
 Exit codes:
   0  Success
   2  Invalid input
-  3  Blocked, or changed since review
-  4  Unavailable, or only partly done";
+  3  Daemon unreachable
+  4  Blocked, or changed since review
+  5  Server error or partial apply";
 
-const EXIT_BLOCKED: i32 = 3;
-const EXIT_UNAVAILABLE: i32 = 4;
+const EXIT_BLOCKED: i32 = crate::EXIT_REFUSED;
+const EXIT_UNAVAILABLE: i32 = crate::EXIT_RUNTIME;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 /// How long `verify` waits for a linked computer that is still coming online.
 const PEER_WAIT: Duration = Duration::from_secs(30);
@@ -198,7 +199,7 @@ fn run_with(args: &[String], wait: Duration, retry: Duration) -> CliOutput {
             out.exit_code = exit_code;
             out
         }
-        Err(failure) => CliOutput { exit_code: EXIT_UNAVAILABLE, ..failure.output(as_json) },
+        Err(failure) => failure.output(as_json),
     }
 }
 
@@ -214,8 +215,8 @@ fn refusal_exit(action: &str, status: u16, value: &Value) -> i32 {
     }
     match status {
         400 | 413 => EXIT_INVALID_ARGS,
-        403 | 409 | 422 => EXIT_BLOCKED,
-        _ => EXIT_UNAVAILABLE,
+        422 => EXIT_BLOCKED,
+        _ => crate::output::refusal_exit(status, value),
     }
 }
 
@@ -273,11 +274,11 @@ mod tests {
     #[test]
     fn onboard_partial_apply_is_distinct_from_review_refusals() {
         for status in [403, 409, 422] {
-            assert_eq!(refusal_exit("apply", status, &json!({"stage":"review"})), 3);
-            assert_eq!(refusal_exit("apply", status, &json!({"stage":"revalidate"})), 4);
+            assert_eq!(refusal_exit("apply", status, &json!({"stage":"review"})), EXIT_BLOCKED);
+            assert_eq!(refusal_exit("apply", status, &json!({"stage":"revalidate"})), EXIT_UNAVAILABLE);
         }
-        assert_eq!(refusal_exit("apply", 409, &json!({})), 3);
-        assert_eq!(refusal_exit("apply", 403, &json!({"stage":"shared_projects"})), 4);
+        assert_eq!(refusal_exit("apply", 409, &json!({})), EXIT_BLOCKED);
+        assert_eq!(refusal_exit("apply", 403, &json!({"stage":"shared_projects"})), EXIT_UNAVAILABLE);
     }
 
     #[test]
@@ -286,7 +287,7 @@ mod tests {
             "stage": "shared_projects",
             "blockers": [{"code": "model_not_advertised"}]
         });
-        assert_eq!(refusal_exit("apply", 422, &refusal), 4);
+        assert_eq!(refusal_exit("apply", 422, &refusal), EXIT_UNAVAILABLE);
     }
 
     #[test]
@@ -294,13 +295,13 @@ mod tests {
         for (action, value, code) in [
             ("discover", json!({}), 0),
             ("plan", json!({"blockers": []}), 0),
-            ("plan", json!({"blockers": [{"code": "root_missing"}]}), 3),
-            ("plan", json!({}), 3),
+            ("plan", json!({"blockers": [{"code": "root_missing"}]}), EXIT_BLOCKED),
+            ("plan", json!({}), EXIT_BLOCKED),
             ("apply", json!({"drift": []}), 0),
-            ("apply", json!({"drift": [{"code": "sender_relinked"}]}), 3),
+            ("apply", json!({"drift": [{"code": "sender_relinked"}]}), EXIT_BLOCKED),
             ("verify", json!({"eligible": true, "launched": false, "blockers": []}), 0),
-            ("verify", json!({"eligible": true, "launched": true, "blockers": []}), 3),
-            ("verify", json!({"eligible": false, "launched": false, "blockers": ["peer_offline"]}), 3),
+            ("verify", json!({"eligible": true, "launched": true, "blockers": []}), EXIT_BLOCKED),
+            ("verify", json!({"eligible": false, "launched": false, "blockers": ["peer_offline"]}), EXIT_BLOCKED),
         ] {
             assert_eq!(verdict(action, &value), code, "{action}: {value}");
         }

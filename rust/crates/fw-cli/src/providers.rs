@@ -1101,7 +1101,7 @@ pub fn run_providers(
     }
 
     let text_output = format_summary(&envelope, validate_only);
-    let exit_code = if envelope.ok { 0 } else { 1 };
+    let exit_code = if envelope.ok { 0 } else { crate::EXIT_INVALID_ARGS };
     ProvidersOutcome {
         exit_code,
         envelope,

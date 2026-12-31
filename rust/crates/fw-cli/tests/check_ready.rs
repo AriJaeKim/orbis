@@ -94,7 +94,7 @@ fn fresh_snapshot_is_ready_with_exact_keys() {
     skill.write(Some(json!(FRESH)));
     let (code, doc, _) = ready_json(&skill, &[]);
     assert_eq!(code, 0);
-    let keys: BTreeSet<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
+    let keys: BTreeSet<&str> = doc["data"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, KEYS.into_iter().collect());
     assert_eq!(verdict(&doc), (true, "ok"));
     assert_eq!(doc["snapshot_age_s"].as_f64(), Some(30.0));
@@ -109,7 +109,7 @@ fn stale_snapshot_fails_despite_fresh_heartbeat() {
     let skill = Skill::new();
     skill.write(Some(json!("2026-12-04T16:50:00+00:00")));
     let (code, doc, _) = ready_json(&skill, &[]);
-    assert_eq!((code, verdict(&doc)), (1, (false, "snapshot_stale")));
+    assert_eq!((code, verdict(&doc)), (5, (false, "snapshot_stale")));
     let (code, doc, _) = ready_json(&skill, &["--max-snapshot-age", "900"]);
     assert_eq!((code, verdict(&doc)), (0, (true, "ok")));
 }
@@ -119,7 +119,7 @@ fn missing_snapshot_at_never_falls_back_to_updated_at() {
     let skill = Skill::new();
     skill.write(None);
     let (code, doc, _) = ready_json(&skill, &[]);
-    assert_eq!((code, verdict(&doc)), (1, (false, "snapshot_at_missing")));
+    assert_eq!((code, verdict(&doc)), (5, (false, "snapshot_at_missing")));
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn bad_snapshot_at_values_fail_closed() {
     for (bad, reason) in cases {
         skill.write(Some(bad.clone()));
         let (code, doc, _) = ready_json(&skill, &[]);
-        assert_eq!((code, verdict(&doc)), (1, (false, reason)), "{bad}");
+        assert_eq!((code, verdict(&doc)), (5, (false, reason)), "{bad}");
     }
 }
 
@@ -152,18 +152,18 @@ fn small_future_skew_is_tolerated() {
 fn missing_or_corrupt_status_fails_closed() {
     let skill = Skill::new();
     let (code, doc, _) = ready_json(&skill, &[]);
-    assert_eq!((code, verdict(&doc)), (1, (false, "status_missing_or_unreadable")));
+    assert_eq!((code, verdict(&doc)), (5, (false, "status_missing_or_unreadable")));
     for body in ["{not json", "[]", "", "{\"snapshot_at\": NaN}"] {
         fs::write(skill.status_path(), body).unwrap();
         let (code, doc, _) = ready_json(&skill, &[]);
-        assert_eq!((code, verdict(&doc)), (1, (false, "status_missing_or_unreadable")), "{body:?}");
+        assert_eq!((code, verdict(&doc)), (5, (false, "status_missing_or_unreadable")), "{body:?}");
     }
     let missing_dir = skill.path.join("does-not-exist");
     let out = run(
         &["status", "--check-ready", "--skill-dir", missing_dir.to_str().unwrap(), "--now", NOW_ISO],
         &[],
     );
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "not ready: status_missing_or_unreadable");
 }
 
@@ -195,7 +195,7 @@ fn custom_max_snapshot_age_tightens_and_accepts_fractions() {
     let skill = Skill::new();
     skill.write(Some(json!(FRESH)));
     let (code, doc, _) = ready_json(&skill, &["--max-snapshot-age", "10"]);
-    assert_eq!((code, verdict(&doc)), (1, (false, "snapshot_stale")));
+    assert_eq!((code, verdict(&doc)), (5, (false, "snapshot_stale")));
     assert_eq!(doc["max_snapshot_age_s"].as_f64(), Some(10.0));
     let (code, doc, _) = ready_json(&skill, &["--max-snapshot-age", "30.5"]);
     assert_eq!((code, verdict(&doc)), (0, (true, "ok")));
@@ -228,7 +228,7 @@ fn text_output_both_verdicts_on_stdout() {
     assert!(out.stderr.is_empty());
     skill.write(Some(json!("2026-12-04T16:00:00+00:00")));
     let out = run(&["status", "--check-ready", "--skill-dir", skill.dir(), "--now", NOW_ISO], &[]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "not ready: snapshot_stale\n");
     assert!(out.stderr.is_empty());
 }
@@ -257,7 +257,7 @@ fn unicode_snapshot_at_is_ascii_escaped_and_round_trips() {
     let raw = "2026-12-04T16:59:30+00:00\u{2716}";
     skill.write(Some(json!(raw)));
     let (code, doc, stdout) = ready_json(&skill, &[]);
-    assert_eq!((code, verdict(&doc)), (1, (false, "snapshot_at_invalid")));
+    assert_eq!((code, verdict(&doc)), (5, (false, "snapshot_at_invalid")));
     assert!(stdout.contains("\\u2716"), "{stdout}");
     assert_eq!(doc["snapshot_at"], raw);
 }

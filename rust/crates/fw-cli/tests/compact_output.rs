@@ -508,7 +508,7 @@ fn compact_unknown_snapshot_and_fail_closed_paths() {
         "level=? watcher=unknown age=? wk=?/even? left=? reset=? ses=? win=? left=?/? | meters=none\n"
     );
 
-    // status --check-health: exit 1, routed like the default text output (stdout).
+    // status --check-health: exit 5, routed like the default text output (stdout).
     let sth = run_fw(
         &[
             "status",
@@ -521,10 +521,10 @@ fn compact_unknown_snapshot_and_fail_closed_paths() {
         ],
         &[],
     );
-    assert_eq!(sth.status.code(), Some(1));
+    assert_eq!(sth.status.code(), Some(5));
     assert!(stdout_of(&sth).contains("health=unknown"));
 
-    // pace: missing input fails closed on stderr with exit 1.
+    // pace: missing input fails closed on stderr with exit 5.
     let pc = run_fw(
         &[
             "pace",
@@ -536,7 +536,7 @@ fn compact_unknown_snapshot_and_fail_closed_paths() {
         ],
         &[],
     );
-    assert_eq!(pc.status.code(), Some(1));
+    assert_eq!(pc.status.code(), Some(5));
     assert!(pc.stdout.is_empty());
     assert_eq!(
         String::from_utf8(pc.stderr).unwrap(),
@@ -564,7 +564,7 @@ fn compact_unknown_snapshot_and_fail_closed_paths() {
         ],
         &[],
     );
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(5));
     let doc: Value = serde_json::from_slice(&bad.stdout).unwrap();
     assert_eq!(doc["error"], "pace_input_malformed");
     assert_eq!(doc["ok"], false);

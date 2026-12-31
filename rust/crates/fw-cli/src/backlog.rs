@@ -4,7 +4,6 @@
 use crate::harness::{credentials, exchange, parse_endpoint, render};
 use crate::{
     default_skill_dir, has_json_flag, invalid_args, ok_out, take_value, CliOutput, BINARY_NAME,
-    EXIT_ERROR,
 };
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -198,7 +197,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         Ok((200, value)) if action == "main" => {
             ok_out(render(&json!({"ok": true, "backlog_main": main_of(&value)})))
         }
-        Ok((200, value)) => ok_out(render(&value)),
+        Ok((200, value)) => crate::output::daemon_reply(value),
         Ok((status, value)) => refusal(status, value, as_json),
         Err(failure) => failure.output(as_json),
     }
@@ -210,15 +209,16 @@ fn main_of(reply: &Value) -> &Value {
 }
 
 pub(crate) fn refusal(status: u16, reply: Value, as_json: bool) -> CliOutput {
+    let exit_code = crate::output::refusal_exit(status, &reply);
     let error = &reply["error"];
     let code = error.as_str().or_else(|| error["code"].as_str()).unwrap_or("daemon_http_error");
     if as_json {
         let mut value = json!({"ok": false, "http_status": status});
         if let (Some(all), Value::Object(fields)) = (value.as_object_mut(), &reply) {
-            all.extend(fields.iter().filter(|(k, _)| *k != "ok").map(|(k, v)| (k.clone(), v.clone())));
+            all.extend(fields.iter().filter(|(k, _)| *k != "ok" && *k != "http_status").map(|(k, v)| (k.clone(), v.clone())));
         }
         value["error"] = json!(code);
-        return CliOutput { exit_code: EXIT_ERROR, stdout: format!("{}\n", render(&value)), stderr: String::new() };
+        return CliOutput { exit_code, stdout: format!("{}\n", render(&value)), stderr: String::new() };
     }
     let mut message = format!("{BINARY_NAME}: {code} (HTTP {status})");
     for (label, field) in [("task", "id"), ("held by", "claimed_by_host"), ("worker", "worker_id"), ("until", "expires_at")] {
@@ -227,5 +227,5 @@ pub(crate) fn refusal(status: u16, reply: Value, as_json: bool) -> CliOutput {
             message.push_str(&format!("; {label} {text}"));
         }
     }
-    CliOutput { exit_code: EXIT_ERROR, stdout: String::new(), stderr: message + "\n" }
+    CliOutput { exit_code, stdout: String::new(), stderr: message + "\n" }
 }

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const HOST: &str = "oauth2.googleapis.com";
+pub(super) const OFFLINE: &str = "Could not connect to the OAuth service.";
+pub(super) const DENIED: &str = "OAuth request refused.";
 const FAILED: &str =
     "Google token exchange failed. Check the client configuration and login again.";
 const MAX_REPLY: usize = 65536;
@@ -28,22 +30,22 @@ pub(super) fn exchange(fields: &[(&str, &str)]) -> Result<Vec<u8>> {
         .map_err(|_| FAILED)?;
     let socket = (HOST, 443)
         .to_socket_addrs()
-        .map_err(|_| FAILED)?
+        .map_err(|_| OFFLINE)?
         .take(6)
         .find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())
-        .ok_or(FAILED)?;
-    socket.set_read_timeout(Some(TIMEOUT)).map_err(|_| FAILED)?;
+        .ok_or(OFFLINE)?;
+    socket.set_read_timeout(Some(TIMEOUT)).map_err(|_| OFFLINE)?;
     socket
         .set_write_timeout(Some(TIMEOUT))
-        .map_err(|_| FAILED)?;
+        .map_err(|_| OFFLINE)?;
     conn.set_buffer_limit(Some(MAX_REPLY));
     let mut tls = StreamOwned::new(conn, socket);
-    write!(tls, "POST /token HTTP/1.0\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len()).map_err(|_| FAILED)?;
-    tls.flush().map_err(|_| FAILED)?;
+    write!(tls, "POST /token HTTP/1.0\r\nHost: {HOST}\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len()).map_err(|_| OFFLINE)?;
+    tls.flush().map_err(|_| OFFLINE)?;
     let mut buf = Vec::new();
     let mut block = [0; 4096];
     loop {
-        let n = tls.read(&mut block).map_err(|_| FAILED)?;
+        let n = tls.read(&mut block).map_err(|_| OFFLINE)?;
         buf.extend_from_slice(&block[..n]);
         if buf.len() > MAX_REPLY {
             return Err(FAILED);
@@ -63,6 +65,7 @@ fn parse(buf: &[u8], eof: bool) -> Result<Option<&[u8]>> {
     let httparse::Status::Complete(offset) = response.parse(buf).map_err(|_| FAILED)? else {
         return Ok(None);
     };
+    if matches!(response.code, Some(401 | 403)) { return Err(DENIED); }
     if response.code != Some(200) {
         return Err(FAILED);
     }

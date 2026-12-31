@@ -134,6 +134,15 @@ fn summary(token: Option<&Token>) -> Value {
     }
 }
 
+pub(super) fn exit_code(reason: &str) -> i32 {
+    match reason {
+        CLIENT => crate::EXIT_INVALID_ARGS,
+        CALLBACK | INVALID | transport::DENIED => crate::EXIT_REFUSED,
+        transport::OFFLINE => crate::EXIT_TRANSPORT,
+        _ => crate::EXIT_RUNTIME,
+    }
+}
+
 pub(super) fn status() -> Result<Value> {
     Ok(summary(read(&path()?)?.as_ref()))
 }

@@ -74,7 +74,7 @@ fn assert_pure_ascii_json(text: &str) -> Value {
 }
 
 #[test]
-fn wrap_mode_preserves_raw_log_and_propagates_nonzero_exit_code() {
+fn wrap_mode_preserves_raw_log_and_reports_nonzero_exit_code() {
     let dir = TempDir::new("wrap-nonzero");
     let log_path = dir.path().join("run.log");
     let log_str = log_path.to_str().unwrap();
@@ -89,7 +89,7 @@ fn wrap_mode_preserves_raw_log_and_propagates_nonzero_exit_code() {
     args.extend(shell_cmd(script));
     let out = run_cli(&args);
 
-    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.status.code(), Some(5));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&format!("Raw log: {}", log_path.display())));
     assert!(stdout.contains("Process status: NONZERO | exit code: 7"));
@@ -115,7 +115,7 @@ fn token_budget_limits_wrapped_text_without_changing_the_raw_log_or_exit_code() 
         "echo complete-output; exit 7"
     }));
     let out = run_cli(&args);
-    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.status.code(), Some(5));
     let doc = assert_pure_ascii_json(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(doc["exit_code"], 7);
     assert_eq!(doc["was_truncated"], true);
@@ -155,7 +155,7 @@ fn wrap_mode_prints_raw_log_path_while_the_child_is_still_running() {
 }
 
 #[test]
-fn wrap_mode_existing_log_fails_closed_with_exit_one_without_running_child() {
+fn wrap_mode_existing_log_fails_closed_with_exit_five_without_running_child() {
     let dir = TempDir::new("existing-log");
     let log_path = dir.path().join("existing.log");
     let marker_path = dir.path().join("child-ran.txt");
@@ -172,7 +172,7 @@ fn wrap_mode_existing_log_fails_closed_with_exit_one_without_running_child() {
     args.extend(sc);
     let out = run_cli(&args);
 
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Error: cannot create raw log:"));
     assert_eq!(fs::read_to_string(&log_path).unwrap(), "do-not-overwrite");
@@ -180,7 +180,7 @@ fn wrap_mode_existing_log_fails_closed_with_exit_one_without_running_child() {
 }
 
 #[test]
-fn wrap_mode_missing_executable_returns_127() {
+fn wrap_mode_missing_executable_reports_spawn_failure() {
     let dir = TempDir::new("missing-exe");
     let log_path = dir.path().join("missing.log");
     let log_str = log_path.to_str().unwrap();
@@ -193,7 +193,7 @@ fn wrap_mode_missing_executable_returns_127() {
         "definitely-nonexistent-fleet-watch-binary-xyz",
     ]);
 
-    assert_eq!(out.status.code(), Some(127));
+    assert_eq!(out.status.code(), Some(5));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("Raw log:"));
@@ -261,10 +261,10 @@ fn filter_mode_stdin_and_input_strip_ansi_and_roundtrip_json() {
 }
 
 #[test]
-fn filter_mode_missing_input_exits_one() {
+fn filter_mode_missing_input_exits_five() {
     let dir = TempDir::new("missing-input");
     let missing = dir.path().join("does-not-exist.log");
     let out = run_cli(&["compact-output", "--input", missing.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Error: cannot read input:"));
 }

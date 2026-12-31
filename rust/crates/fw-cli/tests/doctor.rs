@@ -308,7 +308,7 @@ fn missing_explicit_config_blocks() {
     let fx = Fixture::healthy();
     let missing = fx.root.join("nope.json");
     let (code, doc, stdout) = fx.json(&["--config", missing.to_str().unwrap()], None);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert_eq!(doc["outcome"], "blocked");
     assert_eq!(check(&doc, "config")["reason"], "config_missing");
     assert_eq!(check(&doc, "providers")["state"], "unknown");
@@ -325,7 +325,7 @@ fn missing_skill_dir_blocks() {
         .args(["--bin-dir", fx.bin_dir().to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(check(&doc, "skill_dir")["reason"], "skill_dir_missing");
     assert_eq!(check(&doc, "state_dir")["state"], "blocked");
@@ -338,7 +338,7 @@ fn invalid_json_config_blocks() {
         let fx = Fixture::healthy();
         fx.write_config_raw(raw);
         let (code, doc, _) = fx.json(&[], None);
-        assert_eq!(code, 1, "{raw:?}");
+        assert_eq!(code, 2, "{raw:?}");
         assert_eq!(doc["ok"], false);
         let c = check(&doc, "config");
         assert_eq!(c["state"], "blocked", "{raw:?}");
@@ -351,7 +351,7 @@ fn schema_invalid_config_blocks() {
     let fx = Fixture::healthy();
     fx.write_config(&json!({"integrations": {"t3": {"enabled": "yes"}}, "service": {"mode": "always"}}));
     let (code, doc, _) = fx.json(&[], None);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     let c = check(&doc, "config");
     assert_eq!(c["reason"], "config_schema_invalid");
     let errors: Vec<&str> = c["details"]["errors"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -371,7 +371,7 @@ fn stale_snapshot_blocks_even_with_fresh_heartbeat() {
     let fx = Fixture::healthy();
     fx.write_status(Some(FRESH), Some(STALE));
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     let d = check(&doc, "daemon");
     assert_eq!(d["reason"], "snapshot_stale");
     assert_eq!(d["details"]["heartbeat"], "running");
@@ -387,7 +387,7 @@ fn missing_snapshot_is_unknown_not_zero() {
     let fx = Fixture::healthy();
     fs::remove_file(fx.skill().join("daemon").join("status.json")).unwrap();
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     let d = check(&doc, "daemon");
     assert_eq!(d["reason"], "status_missing_or_unreadable");
     assert_eq!(d["details"]["heartbeat"], "unknown");
@@ -398,7 +398,7 @@ fn missing_snapshot_is_unknown_not_zero() {
     // snapshot_at absent with a live heartbeat: never falls back to updated_at.
     fx.write_status(Some(FRESH), None);
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     let d = check(&doc, "daemon");
     assert_eq!(d["reason"], "snapshot_at_missing");
     assert!(d["details"]["snapshot_age_s"].is_null());
@@ -412,7 +412,7 @@ fn missing_binaries() {
         fs::remove_file(fx.bin_dir().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
     }
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     assert_eq!(binary_check(&doc, "fw-daemon")["reason"], "fw-daemon_missing");
     assert_eq!(binary_check(&doc, "fw-hooks")["state"], "warn");
     assert_eq!(binary_check(&doc, "fw-mcp")["state"], "warn");
@@ -425,7 +425,7 @@ fn missing_binaries() {
     )
     .unwrap();
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     assert_eq!(binary_check(&doc, "fw-hooks")["reason"], "fw-hooks_missing");
     assert_eq!(binary_check(&doc, "fw-mcp")["state"], "warn");
     fx.install_bin("fw-hooks");
@@ -450,7 +450,7 @@ fn secrets_are_redacted_in_json() {
         }
     }));
     let (code, doc, stdout) = fx.json(&[], Some(&secret));
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     let p = check(&doc, "providers");
     assert_eq!(p["reason"], "provider_registry_invalid");
     assert!(!p["details"]["errors"].as_array().unwrap().is_empty());
@@ -533,7 +533,7 @@ fn plan_blocked_on_invalid_config() {
     let fx = Fixture::healthy();
     fx.write_config_raw("{broken");
     let (code, doc, _) = fx.json(&["--plan"], None);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert_eq!(doc["state"], "blocked");
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["mutates"], false);
@@ -587,7 +587,7 @@ fn capability_saved_status_ready_and_registered_mcp_missing_blocks() {
     fs::remove_file(fx.bin_dir().join(format!("fw-mcp{}", std::env::consts::EXE_SUFFIX))).unwrap();
 
     let (code, doc, stdout) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(code, 5, "{stdout}");
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["outcome"], "blocked");
     assert_eq!(doc["capabilities"]["saved_status"]["state"], "ready");
@@ -597,7 +597,7 @@ fn capability_saved_status_ready_and_registered_mcp_missing_blocks() {
     assert_no_private_paths(&stdout, &fx);
 
     let out = fx.run(&[], Some("x"));
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("capabilities:\n"), "{text}");
     assert!(text.contains("  [ready] saved_status: ok\n"), "{text}");
@@ -612,7 +612,7 @@ fn capability_corrupt_saved_snapshot_blocks_saved_status() {
         fx.write_status_raw(raw);
 
         let (code, doc, stdout) = fx.json(&[], Some("x"));
-        assert_eq!(code, 1, "{raw:?}: {stdout}");
+        assert_eq!(code, 5, "{raw:?}: {stdout}");
         assert_eq!(doc["capabilities"]["saved_status"]["state"], "blocked", "{raw:?}");
         assert_eq!(doc["capabilities"]["saved_status"]["reason"], "status_invalid_json", "{raw:?}");
         // native_mcp depends only on its own prerequisites, so it stays ready.
@@ -770,7 +770,7 @@ fn local_api_unreachable_daemon_blocks() {
     }));
 
     let (code, doc, stdout) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(code, 3, "{stdout}");
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["outcome"], "blocked");
     assert_eq!(doc["summary"]["fail"], 1);
@@ -795,7 +795,7 @@ fn local_api_unhealthy_status_and_invalid_body_block() {
     }));
     let (code, doc, stdout) = fx.json(&[], Some("x"));
     h1.join().unwrap();
-    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(code, 5, "{stdout}");
     let api = check(&doc, "local_api");
     assert_eq!(api["reason"], "local_api_unhealthy_status");
     assert_eq!(api["details"]["http_status"], 503);
@@ -812,7 +812,7 @@ fn local_api_unhealthy_status_and_invalid_body_block() {
     }));
     let (code, doc, stdout) = fx.json(&[], Some("x"));
     h2.join().unwrap();
-    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(code, 5, "{stdout}");
     let api = check(&doc, "local_api");
     assert_eq!(api["reason"], "local_api_invalid_health_response");
     assert_eq!(api["details"]["http_status"], 200);
@@ -823,12 +823,12 @@ fn local_api_corrupt_or_invalid_schema_blocks_and_line_only_is_ok() {
     let fx = Fixture::healthy();
     fx.write_local_api_raw("{not json");
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     assert_eq!(check(&doc, "local_api")["reason"], "local_api_invalid_json");
 
     fx.write_local_api(&json!({"port": 0, "token": "short", "instance": "bad"}));
     let (code, doc, _) = fx.json(&[], Some("x"));
-    assert_eq!(code, 1);
+    assert_eq!(code, 5);
     assert_eq!(check(&doc, "local_api")["reason"], "local_api_invalid_schema");
 
     // Valid line-only local-api.json (no http_port) is ok without probing HTTP.

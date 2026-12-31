@@ -198,7 +198,7 @@ fn tampered_manifest_fails() {
     doc["latest"] = json!("9.9.9");
     fs::write(&f.manifest, doc.to_string()).unwrap();
     let out = verify(&f, &[]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "signature_invalid");
 }
 
@@ -208,7 +208,7 @@ fn wrong_key_fails() {
     let other = pub_hex(&key(8));
     let m = f.manifest.to_str().unwrap();
     let out = run(&["update", "--verify-manifest", m, "--pubkey", &other, "--json"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "signature_invalid");
 }
 
@@ -217,12 +217,12 @@ fn missing_or_malformed_signature_fails() {
     let k = key(7);
     let f = fixture(channel_doc("2.0.0", "fw-2.0.0.zip"), &k);
     let bad = verify(&f, &["--signature", "deadbeef"]);
-    assert_eq!(code(&bad), 1);
+    assert_eq!(code(&bad), 2);
     // Unsigned manifest, no detached signature supplied.
     let dir = TempDir::new();
     let unsigned = dir.file("m.json", channel_doc("2.0.0", "fw-2.0.0.zip").to_string().as_bytes());
     let out = run(&["update", "--verify-manifest", unsigned.to_str().unwrap(), "--pubkey", &pub_hex(&k), "--json"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "signature_invalid");
 }
 
@@ -232,7 +232,7 @@ fn sha256_artifact_mismatch_fails() {
     let f = fixture(channel_doc("2.0.0", "fw-2.0.0.zip"), &k);
     let tampered = f.dir.file("fw-2.0.0.zip", b"PK-fake-release-zip-BYTES");
     let out = verify(&f, &["--artifact", tampered.to_str().unwrap()]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "hash_mismatch");
     // Same size, different content is also rejected (hash, not just length).
     assert_eq!(ARTIFACT.len(), b"PK-fake-release-zip-BYTES".len());
@@ -244,7 +244,7 @@ fn artifact_not_listed_in_manifest_fails() {
     let f = fixture(channel_doc("2.0.0", "fw-2.0.0.zip"), &k);
     let other = f.dir.file("unrelated.zip", ARTIFACT);
     let out = verify(&f, &["--artifact", other.to_str().unwrap()]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "artifact_not_in_manifest");
 }
 
@@ -254,7 +254,7 @@ fn path_traversal_in_manifest_file_name_is_rejected() {
     for name in ["../evil.zip", "sub/evil.zip", "..\\evil.zip", "C:evil.zip"] {
         let f = fixture(channel_doc("2.0.0", name), &k);
         let out = verify(&f, &[]);
-        assert_eq!(code(&out), 1, "{name}");
+        assert_eq!(code(&out), 2, "{name}");
         assert_eq!(json_of(&out)["error"]["code"], "path_traversal", "{name}");
     }
 }
@@ -265,11 +265,11 @@ fn path_traversal_in_cli_paths_is_rejected() {
     let f = fixture(channel_doc("2.0.0", "fw-2.0.0.zip"), &k);
     let sneaky = f.dir.path().join("..").join(f.dir.path().file_name().unwrap()).join("manifest.json");
     let out = run(&["update", "--verify-manifest", sneaky.to_str().unwrap(), "--pubkey", &f.pubkey, "--json"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "path_traversal");
     let art = f.dir.path().join("..").join("fw-2.0.0.zip");
     let out = verify(&f, &["--artifact", art.to_str().unwrap()]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "path_traversal");
 }
 
@@ -278,7 +278,7 @@ fn downgrade_is_refused_but_equal_is_up_to_date() {
     let k = key(7);
     let f = fixture(channel_doc("1.2.0", "fw-1.2.0.zip"), &k);
     let out = verify(&f, &["--installed", "1.3.0"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "downgrade");
     let out = verify(&f, &["--installed", "1.2.0"]);
     assert_eq!(code(&out), 0);
@@ -304,7 +304,7 @@ fn native_bundle_manifest_verifies_and_rejects_non_increasing_version() {
     assert_eq!(json_of(&out)["manifest_kind"], "native");
     let bad = fixture(native("1.0.0"), &k);
     let out = verify(&bad, &[]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "downgrade");
 }
 
@@ -322,7 +322,7 @@ fn native_manifest_unknown_field_rejected() {
     let mut d = native_doc("1.0.0", "1.1.0");
     d["extra"] = json!("x");
     let out = verify(&fixture(d, &key(9)), &[]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "manifest_invalid");
 }
 
@@ -331,7 +331,7 @@ fn native_manifest_same_sha_rejected() {
     let mut d = native_doc("1.0.0", "1.1.0");
     d["from_sha256"] = json!(sha(ARTIFACT));
     let out = verify(&fixture(d, &key(9)), &[]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "manifest_invalid");
 }
 
@@ -339,7 +339,7 @@ fn native_manifest_same_sha_rejected() {
 fn native_manifest_installed_mismatch_refused() {
     let f = fixture(native_doc("1.0.0", "1.1.0"), &key(9));
     let out = verify(&f, &["--installed", "1.0.5"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "not_applicable");
     let out = verify(&f, &["--installed", "1.0.0"]);
     assert_eq!(code(&out), 0, "{}", stdout(&out));
@@ -375,7 +375,7 @@ fn invalid_arguments_exit_two() {
     assert_eq!(code(&out), 2, "--pubkey is required");
     let pk = pub_hex(&key(1));
     let out = run(&["update", "--verify-manifest", "definitely-missing-manifest.json", "--pubkey", &pk, "--json"]);
-    assert_eq!(code(&out), 1, "missing file is a refusal, never a network fetch");
+    assert_eq!(code(&out), 2, "missing file is a refusal, never a network fetch");
     assert_eq!(json_of(&out)["error"]["code"], "file_missing");
 }
 
@@ -385,10 +385,10 @@ fn oversize_and_invalid_manifest_fail_closed() {
     let huge = dir.file("huge.json", &vec![b' '; (1 << 20) + 1]);
     let pk = pub_hex(&key(1));
     let out = run(&["update", "--verify-manifest", huge.to_str().unwrap(), "--pubkey", &pk, "--json"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     let junk = dir.file("junk.json", b"[1,2,3]");
     let out = run(&["update", "--verify-manifest", junk.to_str().unwrap(), "--pubkey", &pk, "--json"]);
-    assert_eq!(code(&out), 1);
+    assert_eq!(code(&out), 2);
     assert_eq!(json_of(&out)["error"]["code"], "manifest_invalid");
 }
 

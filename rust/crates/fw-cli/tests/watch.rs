@@ -147,7 +147,7 @@ fn once_json_is_single_ndjson_line_matching_status_and_pace() {
     let status = run_fw(&["status", "--json", "--skill-dir", s, "--now", NOW_ISO]);
     let pace = run_fw(&["pace", "--json", "--skill-dir", s, "--now", NOW_ISO]);
     assert_eq!(doc["status"], serde_json::from_slice::<Value>(&status.stdout).unwrap());
-    assert_eq!(doc["pace"], serde_json::from_slice::<Value>(&pace.stdout).unwrap());
+    assert_eq!(doc["pace"], serde_json::from_slice::<Value>(&pace.stdout).unwrap()["data"]);
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn missing_snapshot_reports_unknown_never_zero() {
     let j = run_fw(&["watch", "--once", "--json", "--skill-dir", g, "--now", NOW_ISO]);
     assert_eq!(j.status.code(), Some(0));
     let doc: Value = serde_json::from_str(stdout(&j).trim_end()).unwrap();
-    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["data"]["ok"], false);
     assert_eq!(doc["stale"], true);
     assert!(doc["status"]["weekly_pct"].is_null());
     assert!(doc["status"]["session_pct"].is_null());
@@ -236,7 +236,7 @@ fn invalid_interval_is_rejected_with_exit_two() {
     let out = run_fw(&["watch", "--once", "--json", "--interval", "0"]);
     assert_eq!(out.status.code(), Some(2));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["data"]["ok"], false);
     assert_eq!(doc["error"]["code"], "invalid_arguments");
 
     let missing_val = run_fw(&["watch", "--interval"]);
