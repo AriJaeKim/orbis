@@ -163,7 +163,7 @@ mod tests {
         let auto = snapshot(Config::default(), Probe::Closed);
         assert_eq!(auto["model_name"], "qwen4-35b-a3b-colibri");
         assert_eq!(auto["runtime"], "Colibri");
-        assert_eq!(auto["model_label"], "Qwen4 35B A3B Â· Colibri");
+        assert_eq!(auto["model_label"], "Qwen4 35B A3B · Colibri");
         assert_eq!(auto["status"], "stopped");
         assert_eq!(auto["can_start"], false);
         assert_eq!(auto["message"], UNAVAILABLE);
