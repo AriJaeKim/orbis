@@ -1,6 +1,22 @@
 //! Provider CLI command specification and validation.
 
 use super::*;
+use crate::context_policy::TurnBudget;
+
+impl StdCliPromptRunner {
+    pub(super) fn turn_budget(&self) -> TurnBudget {
+        TurnBudget::load(self.media_state.as_deref())
+    }
+}
+
+pub(super) fn stage_env(cmd: &mut Command, budget: TurnBudget, program: &str) {
+    if budget.compact_mcp(program) {
+        cmd.env("FW_COMPACT_MCP", "1");
+    }
+    if budget.defer_tools(program) {
+        cmd.env("ENABLE_TOOL_SEARCH", "auto:0");
+    }
+}
 
 // The dispatch classifier has three tiers. Explicit CLI choices also support xhigh and max.
 fn append_prompt_effort(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
@@ -240,11 +256,12 @@ pub(crate) fn build_cli_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>), PromptError> {
-    build_cli_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+    build_cli_command_spec_for_runner(&StdCliPromptRunner::new(), TurnBudget::load(None), request, stream_json)
 }
 
 pub(super) fn build_cli_command_spec_for_runner(
     runner: &StdCliPromptRunner,
+    budget: TurnBudget,
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>), PromptError> {
@@ -275,6 +292,7 @@ pub(super) fn build_cli_command_spec_for_runner(
         }
         "codex" => {
             let mut args = codex_exec_args(request.agy_mode.access);
+            budget.stage_codex(&mut args);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -321,11 +339,12 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>, String), PromptError> {
-    build_cli_stdin_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+    build_cli_stdin_command_spec_for_runner(&StdCliPromptRunner::new(), TurnBudget::load(None), request, stream_json)
 }
 
 pub(super) fn build_cli_stdin_command_spec_for_runner(
     runner: &StdCliPromptRunner,
+    budget: TurnBudget,
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>, String), PromptError> {
@@ -356,6 +375,7 @@ pub(super) fn build_cli_stdin_command_spec_for_runner(
         }
         "codex" => {
             let mut args = codex_exec_args(request.agy_mode.access);
+            budget.stage_codex(&mut args);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -480,4 +500,37 @@ fn cli_command_spec_rejects_lost_handoff_for_argv_and_stdin() {
     request.prompt = matching_prefix_prompt();
     assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
     assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
+}
+
+#[test]
+fn cli_command_spec_uses_saved_profile_on_argv_and_stdin() {
+    use crate::context_policy::{BudgetProfile, ContextPolicy};
+    let dir = crate::storage::tests::TempDir::new("launch-profile");
+    let store = crate::threads::ThreadStore::open(dir.path()).unwrap();
+    let runner = StdCliPromptRunner::new().with_media_state(dir.path().to_owned());
+    let request = ResolvedPromptRequest {
+        prompt: "private task".into(), provider: "codex".into(), model: None,
+        effort: None, project: None, attachments: vec![], history: vec![],
+        prompt_id: None, permission_mode: None, agy_mode: Default::default(),
+    };
+    for compact_cli in [None, Some(false), Some(true)] {
+        store.set_context_policy(ContextPolicy {
+            budget_profile: Some(BudgetProfile::Compact), compact_cli, ..Default::default()
+        }).unwrap();
+        let (_, direct) = build_cli_command_spec_for_runner(&runner, runner.turn_budget(), &request, true).unwrap();
+        let (_, stdin, prompt) = build_cli_stdin_command_spec_for_runner(&runner, runner.turn_budget(), &request, true).unwrap();
+        let mut cmd = Command::new("claude");
+        stage_env(&mut cmd, runner.turn_budget(), "claude");
+        if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+            let search = cmd.get_envs().find(|(key, _)| *key == "ENABLE_TOOL_SEARCH");
+            assert_eq!(search.is_some(), compact_cli != Some(false));
+        }
+        assert_eq!(prompt, request.prompt);
+        assert_eq!(direct.last().unwrap(), &prompt);
+        assert_eq!(stdin.last().unwrap(), "-");
+        for args in [direct, stdin] {
+            assert_eq!(args.starts_with(&["-c".into(), "features.compact_filesystem_context=true".into()]), compact_cli != Some(false));
+            assert!(args.iter().any(|s| s == "--json"));
+        }
+    }
 }

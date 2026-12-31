@@ -1,4 +1,7 @@
 use super::RunnerError;
+use crate::context_policy::TurnBudget;
+
+mod staged;
 use crate::dispatch_mode_limit::{
     DispatchModes, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
 };
@@ -281,6 +284,14 @@ pub(super) fn build_command_plan_with_effort(
     request: &RunRequest,
     effort: Option<crate::dispatch_eval::EffortLevel>,
 ) -> Result<CommandPlan, RunnerError> {
+    build_with_budget(request, effort, TurnBudget::load(None))
+}
+
+fn build_with_budget(
+    request: &RunRequest,
+    effort: Option<crate::dispatch_eval::EffortLevel>,
+    budget: TurnBudget,
+) -> Result<CommandPlan, RunnerError> {
     validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
     validate_id(&request.parent_thread_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
     validate_model(&request.model).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
@@ -351,6 +362,7 @@ pub(super) fn build_command_plan_with_effort(
             } else {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
+            budget.stage_codex(&mut args);
             args.push("-".into());
             ("codex".to_owned(), args, Some(dispatch.prompt))
         }
@@ -392,6 +404,12 @@ pub(super) fn build_command_plan_with_effort(
     };
 
     let mut env = BTreeMap::new();
+    if budget.compact_mcp(&program) {
+        env.insert("FW_COMPACT_MCP".into(), "1".into());
+    }
+    if budget.defer_tools(&program) {
+        env.insert("ENABLE_TOOL_SEARCH".into(), "auto:0".into());
+    }
     env.insert("FW_RUN_ID".into(), request.run_id.clone());
     env.insert(
         "FW_PARENT_THREAD_ID".into(),

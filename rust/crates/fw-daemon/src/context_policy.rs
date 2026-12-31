@@ -69,6 +69,9 @@ pub const MAX_COMPACTION_MODEL_OVERRIDES: usize = 32;
 const PERCENT_SCALE: u128 = 100;
 
 mod actions;
+mod budget;
+pub use budget::BudgetProfile;
+pub(crate) use budget::TurnBudget;
 mod compaction;
 mod migration;
 mod policy;

@@ -244,6 +244,18 @@ pub(super) fn emit_stream_line_to_trace(
         if ev.kind == "done" && ev.detail.trim().is_empty() {
             continue;
         }
+        // A provider may attach exact source sizes to its terminal usage.
+        // The general stream parser keeps only token and cost counters.
+        if ev.kind == "done" && raw.contains("_bytes\"")
+            && let Ok(frame) = serde_json::from_str::<Value>(&raw)
+            && let Some(source) = frame.get("usage").or_else(|| frame.pointer("/result/usage"))
+        {
+            for key in ["tools_bytes", "skills_bytes", "hooks_bytes", "rag_bytes"] {
+                if let Some(n) = source.get(key).and_then(Value::as_u64) {
+                    ev.execution.get_or_insert_with(|| json!({}))["usage"][key] = json!(n);
+                }
+            }
+        }
         if ev.elapsed_ms == 0 {
             ev.elapsed_ms = elapsed_ms;
         }

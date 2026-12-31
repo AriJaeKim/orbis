@@ -130,10 +130,10 @@ pub(super) mod cli_prompt_runner_tests {
         let publish = |s: &Value| runner.effort_meters.publish(s, Some(now as f64));
         let launch = runner.launch_request(&req).unwrap();
         for args in [
-            build_cli_command_spec_for_runner(&runner, &launch, true)
+            build_cli_command_spec_for_runner(&runner, runner.turn_budget(), &launch, true)
                 .unwrap()
                 .1,
-            build_cli_stdin_command_spec_for_runner(&runner, &launch, false)
+            build_cli_stdin_command_spec_for_runner(&runner, runner.turn_budget(), &launch, false)
                 .unwrap()
                 .1,
         ] {
