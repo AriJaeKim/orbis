@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
-import { dashboardPage } from "./support/web_page.cjs";
+import { dashboardPage, scriptBlocks } from "./support/web_page.cjs";
 
 const require = createRequire(import.meta.url);
 const { createCoalescer, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
@@ -285,8 +285,8 @@ test("hidden panels load at startup when the daemon does not serve boot_requests
 
 test("Cores load at startup for the composer; the editor template waits until it is opened", async () => {
   const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
-  const start = html.lastIndexOf("(", html.indexOf('const selectors = () => [...document.querySelectorAll("[data-user-core]")]'));
-  const script = html.slice(html.lastIndexOf("<script", start), html.indexOf("</script>", start)).replace(/^<script[^>]*>/, "");
+  const [, script] = scriptBlocks(html).find(([, body]) =>
+    body.includes('const selectors = () => [...document.querySelectorAll("[data-user-core]")]'));
   const markup = between('<details class="core-connect-card" id="userCores">', "<!-- Safety & Hooks (Under the Hood) -->");
   const dom = new JSDOM(markup + '<select data-user-core="chat"></select>', { url: BASE, runScripts: "outside-only" });
   const { window } = dom;

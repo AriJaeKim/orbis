@@ -486,8 +486,8 @@
             ts.replaceChildren(...nodes);
           }
         } else {
-          const safeMsg = typeof esc === "function" ? esc(errMsg) : errMsg;
-          ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert">' + safeMsg + '</div>';
+          ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert"></div>';
+          (ts.firstElementChild || ts).textContent = errMsg;
         }
       }
       return restore ? restore(tid, ctrl) : false;

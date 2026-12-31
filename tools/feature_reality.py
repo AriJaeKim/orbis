@@ -237,7 +237,7 @@ def web_tabs(tabs, script, page):
 
 
 def web_scripts(page):
-    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    scripts = feature_reality_callers.PageScripts(page).sources
     for path in atlas.web_assets(page) + atlas.lazy_assets(page) + atlas.dynamic_assets(page):
         source = atlas.web_asset(path).replace('import("/assets/', 'import("./assets/')
         # Resolve the generated module relative to the script that imports it.
