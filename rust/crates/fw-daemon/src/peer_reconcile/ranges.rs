@@ -29,10 +29,10 @@ impl Range {
         for (half, digest) in self
             .halves()
             .into_iter()
-            .zip(data[1..].chunks_exact(ROOT))
+            .zip(data[1..].as_chunks::<ROOT>().0)
             .rev()
         {
-            if half.root(set) != digest {
+            if half.root(set) != *digest {
                 pending.push(half);
             }
         }
