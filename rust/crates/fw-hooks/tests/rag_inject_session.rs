@@ -663,8 +663,104 @@ fn unavailable_store_suppresses_context_but_keeps_minimal_stop() {
     fs::create_dir(tmp.path.join("daemon/prompt-inject-dedup.json")).unwrap();
     let event = json!({"session_id":"no-store","prompt":"one"});
     assert!(usage(&tmp, &event).is_empty());
+    status(&tmp, "WARN", "USAGE SESSION WARN stop at 99%");
+    let warning = usage(&tmp, &event);
+    assert!(warning.len() < 200 && context(&warning).starts_with("WARN"));
     status(&tmp, "ESTOP", &format!("ESTOP {}", "x".repeat(400)));
     let out = usage(&tmp, &event);
     assert!(out.len() < 200 && context(&out).starts_with("ESTOP / HOLD"));
     assert!(!tmp.path.join("daemon/hook_seen.json").exists());
+}
+
+fn live_session(name: &str) -> TempDir {
+    let tmp = TempDir::new(name);
+    status(&tmp, "OK", "PACE OK");
+    tmp.write("daemon/events.jsonl", "");
+    usage(&tmp, &json!({"session_id":"live","prompt":"init"}));
+    assert_eq!(usage_cursor(&tmp)["off"], 0);
+    tmp
+}
+
+fn drain_live(tag: &str, event: &str) {
+    let tmp = live_session(tag);
+    let lines: Vec<_> = (0..7)
+        .map(|i| format!("{tag} {i} {}", "?\"".repeat(85)))
+        .collect();
+    let records: Vec<_> = lines
+        .iter()
+        .map(|line| format!("{}\r\n", json!({"line":line})))
+        .collect();
+    tmp.write("daemon/events.jsonl", &records.concat());
+    let mut count = 0;
+    for i in 0..=lines.len() {
+        let out = usage(
+            &tmp,
+            &json!({"session_id":"live","prompt":i.to_string(),"hook_event_name":event}),
+        );
+        if count == lines.len() {
+            assert!(out.is_empty());
+            return;
+        }
+        assert!(out.len() <= fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES);
+        let batch = context(&out);
+        let n = batch.lines().count();
+        assert!(n > 0 && n < lines.len());
+        assert_eq!(batch, lines[count..count + n].join("\n"));
+        count += n;
+        assert_eq!(usage_cursor(&tmp)["off"], records[..count].concat().len());
+    }
+    panic!("live backlog did not drain");
+}
+
+#[test]
+fn live_warnings_drain_without_a_stop() {
+    drain_live("WARN", "UserPromptSubmit");
+}
+
+#[test]
+fn live_stops_drain_in_complete_batches() {
+    drain_live("STOP", "UserPromptSubmit");
+}
+
+#[test]
+fn post_tool_use_bounds_live_batches() {
+    drain_live("HOLD", "PostToolUse");
+}
+
+#[test]
+fn oversized_live_record_is_acknowledged_once() {
+    for (tag, expected) in [("WARN stop at 99%", "WARN"), ("STOP", "ESTOP / HOLD")] {
+        let tmp = live_session("large-live");
+        let log = format!(
+            "{}\n",
+            json!({"line":format!("{tag} {}", "x".repeat(8192))})
+        );
+        tmp.write("daemon/events.jsonl", &log);
+        let out = usage(&tmp, &json!({"session_id":"live","prompt":"one"}));
+        assert!(out.len() < 200 && context(&out).starts_with(expected));
+        assert_eq!(usage_cursor(&tmp)["off"], log.len());
+        assert!(usage(&tmp, &json!({"session_id":"live","prompt":"two"})).is_empty());
+    }
+}
+
+#[test]
+fn live_cursor_skips_inactive_and_superseded_records() {
+    let tmp = live_session("live-filter");
+    let now = chrono::Utc::now().timestamp();
+    let log = [
+        json!({"line":"STOP expired","expires_at":now-1}),
+        json!({"line":"ESTOP resolved","resolved":true}),
+        json!({"line":"HOLD stale","ts":now-3600}),
+        json!({"line":"USAGE SESSION STOP superseded","ts":now-5}),
+        json!({"line":"WARN current"}),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect::<String>();
+    tmp.write("daemon/events.jsonl", &log);
+    assert_eq!(
+        context(&usage(&tmp, &json!({"session_id":"live","prompt":"one"}))),
+        "WARN current"
+    );
+    assert_eq!(usage_cursor(&tmp)["off"], log.len());
 }

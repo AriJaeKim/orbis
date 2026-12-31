@@ -23,6 +23,22 @@ pub(super) fn hard(line: &str) -> bool {
         || upper.contains("HARD_CAP")
 }
 
+pub(super) fn warning(line: &str) -> bool {
+    let line = line.strip_prefix("stale: ").unwrap_or(line);
+    let line = line.strip_prefix("usage daemon error: ").unwrap_or(line);
+    line.split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|s| !s.is_empty() && !matches!(*s, "USAGE" | "SESSION" | "WEEKLY" | "PACE"))
+        .is_some_and(|s| s.eq_ignore_ascii_case("warn") || s.eq_ignore_ascii_case("warning"))
+}
+
+pub(super) fn emergency(hard_stop: bool) -> &'static str {
+    if hard_stop {
+        "ESTOP / HOLD: check daemon/status.json and daemon/events.jsonl."
+    } else {
+        "WARN: check daemon/status.json and daemon/events.jsonl."
+    }
+}
+
 fn percent_after(line: &str, label: &str) -> Option<f64> {
     let field = line.split_once(label)?.1.split('|').next()?;
     let before = field.split_once('%')?.0;
@@ -125,32 +141,47 @@ pub(super) struct Output<'a> {
 }
 
 impl Output<'_> {
+    pub(super) fn event_name(&self) -> &str {
+        self.event["hook_event_name"]
+            .as_str()
+            .unwrap_or("UserPromptSubmit")
+    }
+
+    pub(super) fn budget(&self, skill: &Path) -> Option<Budget> {
+        match self.event_name() {
+            "SessionStart" => Budget::open(skill, self.event, Source::Start),
+            "UserPromptSubmit" => Budget::open(skill, self.event, Source::Usage),
+            _ => None,
+        }
+    }
+
+    pub(super) fn limit(&self, budget: Option<&Budget>) -> usize {
+        match budget {
+            Some(b) => b.limit(),
+            None if self.event_name() == "PostToolUse" => inject::TURN_ONE_HOOK_BUDGET_BYTES,
+            None => 0,
+        }
+    }
+
     /// Return whether nominal pacing fit. None leaves safety and cursor state
     /// pending. Ordinary suffixes are best effort once the writer flushes.
     pub fn deliver(
         &mut self,
         skill: &Path,
         cfg: &InjectConfig,
+        budget: Option<Budget>,
         alerts: &[String],
         nominal: Option<&str>,
         other: &str,
     ) -> Option<bool> {
-        let event = self.event["hook_event_name"]
-            .as_str()
-            .unwrap_or("UserPromptSubmit");
-        let budget = match event {
-            "SessionStart" => Budget::open(skill, self.event, Source::Start),
-            "UserPromptSubmit" => Budget::open(skill, self.event, Source::Usage),
-            _ => None,
-        };
+        let limit = self.limit(budget.as_ref());
         let mut protected = alerts.join("\n");
-        let encode = |text: &str| encode(self.wire, event, cfg.compact, text);
-        let emergency =
-            || encode("ESTOP / HOLD: check daemon/status.json and daemon/events.jsonl.");
-        let limit = match &budget {
-            Some(b) => b.limit(),
-            None if event == "PostToolUse" => usize::MAX,
-            None => 0,
+        let event = self.event_name().to_owned();
+        let encode = |text: &str| encode(self.wire, &event, cfg.compact, text);
+        let emergency = || {
+            encode(emergency(
+                alerts.iter().any(|line| hard(line) && !warning(line)),
+            ))
         };
         let mut pace_sent = false;
         if let Some(pace) = nominal {
@@ -166,8 +197,7 @@ impl Output<'_> {
         }
         let oversized = encode(&protected).len() > limit;
         let line = if oversized {
-            // A single malformed record can exceed even the entire protocol.
-            // Keep the stop effective and leave the cursor unacknowledged.
+            // Retry status details if the current turn only fits a directive.
             emergency()
         } else if !other.is_empty() && limit > 0 {
             let spilled = crate::output_spill::spill_if_oversized(
@@ -204,7 +234,7 @@ impl Output<'_> {
             None => None,
         };
         if written.is_none() && !alerts.is_empty() {
-            // No budget transaction was possible. Never emit uncharged context.
+            // No budget transaction was possible. Only emit the severity-matched notice.
             let _ = self
                 .writer
                 .write_all(emergency().as_bytes())

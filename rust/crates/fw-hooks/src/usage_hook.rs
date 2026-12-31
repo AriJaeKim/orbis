@@ -220,32 +220,30 @@ fn read_chunk(path: &Path, mut off: u64) -> (Vec<u8>, u64, bool) {
 }
 
 pub fn threshold_lines(raw: &[Vec<u8>]) -> Vec<String> {
-    let mut out = Vec::new();
-    for line_bytes in raw {
-        let Ok(Value::Object(doc)) = parse_strict(line_bytes, strict_limits()) else {
-            continue;
-        };
-        let Some(line) = doc.get("line").and_then(Value::as_str) else {
-            continue;
-        };
-        let kind = doc.get("kind");
-        let is_pace_or_meter = matches!(kind.and_then(Value::as_str), Some("pace" | "meter"));
-        let kind_is_none = kind.is_none() || kind == Some(&Value::Null);
-        if (is_pace_or_meter || (kind_is_none && line.starts_with("USAGE PACE ")))
-            && !critical(line)
-        {
-            continue;
-        }
-        if let Some(tag) = kind
-            .and_then(Value::as_str)
-            .filter(|k| critical(k) && !critical(line))
-        {
-            out.push(format!("{tag}: {line}"));
-        } else {
-            out.push(line.to_owned());
-        }
+    raw.iter()
+        .filter_map(|bytes| {
+            let doc = parse_strict(bytes, strict_limits()).ok()?;
+            threshold_line(&doc)
+        })
+        .collect()
+}
+
+fn threshold_line(doc: &Value) -> Option<String> {
+    let line = doc.get("line")?.as_str()?;
+    let kind = doc.get("kind").and_then(Value::as_str);
+    if (matches!(kind, Some("pace" | "meter"))
+        || (kind.is_none() && line.starts_with("USAGE PACE ")))
+        && !critical(line)
+    {
+        return None;
     }
-    out
+    if let Some(tag) = kind.filter(|k| {
+        critical(k) && (!critical(line) || (delivery::warning(k) && !delivery::warning(line)))
+    }) {
+        Some(format!("{tag}: {line}"))
+    } else {
+        Some(line.to_owned())
+    }
 }
 
 fn status_age(st: &Map<String, Value>, now: f64) -> (Option<f64>, Option<String>) {
@@ -406,7 +404,7 @@ where
     let limit = span.map(|s| STALE_S.max(s)).unwrap_or(STALE_S);
     let stale = age.map(|a| a > limit).unwrap_or(true);
 
-    let cur = file_id(&ev);
+    let mut cur = file_id(&ev);
     let mut me = existing_me.unwrap_or_default();
     // Even a failed or partial SessionStart must invalidate pre-compaction RAG
     // history. Keep a copy with no other cursor changes for that case.
@@ -438,60 +436,6 @@ where
                 && saved_off.is_some_and(|o| o < *end)
                 && *end <= file_size(&ev)
         });
-    if first_look || recovery_end.is_some() {
-        let start = if first_look {
-            0
-        } else {
-            saved_off.unwrap_or(0)
-        };
-        let chunk = read_chunk(&ev, start);
-        let end = recovery_end.filter(|_| !first_look).unwrap_or(chunk.1);
-        off = recovery::collect(chunk, end, now, &st, &mut alerts);
-        if off < end {
-            me.insert("recovery_end".into(), json!(end));
-        }
-    } else {
-        let o = saved_off.unwrap_or(0);
-        let mut raw: Vec<Vec<u8>> = Vec::new();
-        let mut skipped = false;
-        let saved_id = me.get("id").and_then(Value::as_str);
-        if saved_id == Some(cur.as_str()) && o <= file_size(&ev) {
-            let (r, next_off, sk) = read_from(&ev, o);
-            raw = r;
-            off = next_off;
-            skipped = sk;
-        } else {
-            if let Some(pid) = saved_id.filter(|s| !s.is_empty()) {
-                if file_id(&ev1) == pid && o <= file_size(&ev1) {
-                    let (r, _, sk) = read_from(&ev1, o);
-                    raw = r;
-                    skipped = sk;
-                }
-            }
-            let (more, next_off, sk) = read_from(&ev, 0);
-            raw.extend(more);
-            off = next_off;
-            skipped = skipped || sk;
-        }
-        let (urgent, lines): (Vec<_>, Vec<_>) = threshold_lines(&raw)
-            .into_iter()
-            .partition(|line| critical(line));
-        alerts.extend(urgent);
-        let extra = lines.len().saturating_sub(MAX_LINES);
-        if extra > 0 || (skipped && !lines.is_empty()) {
-            let label = if extra > 0 {
-                format!("{extra} more")
-            } else {
-                "older".to_owned()
-            };
-            out.push(format!(
-                "({label} usage events not shown; see {})",
-                ev.display()
-            ));
-        }
-        let start = lines.len().saturating_sub(MAX_LINES);
-        out.extend_from_slice(&lines[start..]);
-    }
     let old_alert = me.get("alert").cloned();
     let refresh = first_look || force_refresh;
     let pending_pace = me.remove("pending_pace") == Some(Value::Bool(true));
@@ -555,6 +499,75 @@ where
         }
     }
 
+    let budget = match &mode {
+        Mode::Deliver(o) => o.budget(skill),
+        _ => None,
+    };
+    let fits = |text: &str| match &mode {
+        Mode::Deliver(o) => {
+            delivery::encode(o.wire, o.event_name(), cfg.compact, text).len()
+                <= o.limit(budget.as_ref())
+        }
+        _ => text.len() <= inject::TURN_ONE_HOOK_BUDGET_BYTES,
+    };
+    let mut lines = Vec::new();
+    let mut batch = recovery::Batch {
+        now,
+        status: &st,
+        alerts: &mut alerts,
+        lines: &mut lines,
+        fits: &fits,
+    };
+    if first_look || recovery_end.is_some() {
+        let start = if first_look {
+            0
+        } else {
+            saved_off.unwrap_or(0)
+        };
+        let chunk = read_chunk(&ev, start);
+        let end = recovery_end.filter(|_| !first_look).unwrap_or(chunk.1);
+        off = batch.collect(chunk, Some(end));
+        if off < end {
+            me.insert("recovery_end".into(), json!(end));
+        }
+    } else {
+        let o = saved_off.unwrap_or(0);
+        let saved_id = me.get("id").and_then(Value::as_str).unwrap_or_default();
+        let same = saved_id == cur && o <= file_size(&ev);
+        let mut skipped = false;
+        let mut rotated = None;
+        if !same && !saved_id.is_empty() && file_id(&ev1) == saved_id && o <= file_size(&ev1) {
+            let chunk = read_chunk(&ev1, o);
+            let end = chunk.1;
+            skipped = chunk.2;
+            let next = batch.collect(chunk, None);
+            if next < end {
+                rotated = Some(next);
+            }
+        }
+        if let Some(next) = rotated {
+            cur = saved_id.to_owned();
+            off = next;
+        } else {
+            let chunk = read_chunk(&ev, if same { o } else { 0 });
+            skipped |= chunk.2;
+            off = batch.collect(chunk, None);
+        }
+        let extra = lines.len().saturating_sub(MAX_LINES);
+        if extra > 0 || (skipped && !lines.is_empty()) {
+            let label = if extra > 0 {
+                format!("{extra} more")
+            } else {
+                "older".to_owned()
+            };
+            out.push(format!(
+                "({label} usage events not shown; see {})",
+                ev.display()
+            ));
+        }
+        let start = lines.len().saturating_sub(MAX_LINES);
+        out.extend_from_slice(&lines[start..]);
+    }
     if reserve {
         alerts.extend(nominal);
         return alerts.join("\n");
@@ -609,7 +622,7 @@ where
     let other = emitted.join("\n");
     let delivering = matches!(mode, Mode::Deliver(_));
     let delivered = match mode {
-        Mode::Deliver(mut o) => o.deliver(skill, cfg, &alerts, nominal.as_deref(), &other),
+        Mode::Deliver(mut o) => o.deliver(skill, cfg, budget, &alerts, nominal.as_deref(), &other),
         _ => None,
     };
     if let Some(pace) = nominal {

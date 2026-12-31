@@ -1,15 +1,15 @@
-//! First-look recovery only. Live records appended after the snapshot keep
-//! their normal delivery semantics, even if recovery takes multiple turns.
+//! Read complete records, preserving the boundary between history and live appends.
 use super::*;
 use crate::core_compat::pacing::saved_view_time;
 use crate::turn_budget::USAGE_RESERVE;
 
-fn recent_stop(raw: &[u8], now: f64, status: &Map<String, Value>) -> Option<String> {
+fn active_line(raw: &[u8], now: f64, status: &Map<String, Value>, history: bool) -> Option<String> {
     let doc = parse_strict(raw, strict_limits()).ok()?;
     let stamp = ["ts", "at", "timestamp", "created_at", "time"]
         .iter()
-        .find_map(|key| doc.get(key).and_then(saved_view_time))?;
-    if !(0.0..=STALE_S).contains(&(now - stamp))
+        .find_map(|key| doc.get(key).and_then(saved_view_time));
+    // Legacy live appends may lack a timestamp. History must prove freshness.
+    if stamp.map_or(history, |t| !(0.0..=STALE_S).contains(&(now - t)))
         || doc["active"] == false
         || doc["resolved"] == true
         || ["resets_at", "resets_at_epoch", "reset_at", "expires_at"]
@@ -20,69 +20,79 @@ fn recent_stop(raw: &[u8], now: f64, status: &Map<String, Value>) -> Option<Stri
         return None;
     }
     let line = doc["line"].as_str()?;
-    let kind = doc["kind"].as_str().unwrap_or_default();
-    // A warning may describe a future stop threshold without issuing a stop.
-    let warning = |s: &str| s.eq_ignore_ascii_case("warn") || s.eq_ignore_ascii_case("warning");
-    if warning(kind)
-        || line
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .find(|s| !s.is_empty() && !matches!(*s, "USAGE" | "SESSION" | "WEEKLY"))
-            .is_some_and(warning)
-        || (!delivery::hard(line) && !delivery::hard(kind))
-    {
-        return None;
-    }
     // A newer nominal reading supersedes a threshold crossing in that window.
     if (line.starts_with("USAGE SESSION ") || line.starts_with("USAGE WEEKLY "))
         && status
             .get("updated_at")
             .and_then(saved_view_time)
-            .is_some_and(|t| t > stamp)
+            .is_some_and(|t| stamp.is_some_and(|stamp| t > stamp))
         && delivery::pace(status, false).is_some_and(|(_, escalated)| !escalated)
     {
         return None;
     }
-    Some(if delivery::hard(line) {
-        line.to_owned()
-    } else {
-        format!("{kind}: {line}")
-    })
+    let line = threshold_line(&doc)?;
+    (!history || (delivery::hard(&line) && !delivery::warning(&line))).then_some(line)
 }
 
-pub(super) fn collect(
-    (bytes, read_end, _): (Vec<u8>, u64, bool),
-    snapshot_end: u64,
-    now: f64,
-    status: &Map<String, Value>,
-    alerts: &mut Vec<String>,
-) -> u64 {
-    let mut next = read_end - bytes.len() as u64;
-    for raw in bytes.split_inclusive(|b| *b == b'\n') {
-        if next + raw.len() as u64 > snapshot_end {
-            break;
-        }
-        if let Some(line) = recent_stop(raw, now, status) {
-            if alerts.last() != Some(&line) {
-                if !alerts.is_empty() {
-                    let text = format!("{}\n{line}", alerts.join("\n"));
-                    if delivery::encode(
-                        crate::event::Wire::Standard,
-                        "UserPromptSubmit",
-                        false,
-                        &text,
-                    )
-                    .len()
-                        > USAGE_RESERVE
-                    {
-                        break;
-                    }
-                }
-                alerts.push(line);
+pub(super) struct Batch<'a> {
+    pub now: f64,
+    pub status: &'a Map<String, Value>,
+    pub alerts: &'a mut Vec<String>,
+    pub lines: &'a mut Vec<String>,
+    pub fits: &'a dyn Fn(&str) -> bool,
+}
+
+impl Batch<'_> {
+    pub(super) fn collect(
+        &mut self,
+        (bytes, read_end, _): (Vec<u8>, u64, bool),
+        snapshot_end: Option<u64>,
+    ) -> u64 {
+        let mut next = read_end - bytes.len() as u64;
+        for raw in bytes.split_inclusive(|b| *b == b'\n') {
+            let end = next + raw.len() as u64;
+            if snapshot_end.is_some_and(|limit| end > limit) {
+                break;
             }
+            if let Some(line) = active_line(raw, self.now, self.status, snapshot_end.is_some()) {
+                if !critical(&line) {
+                    self.lines.push(line);
+                } else if self.alerts.last() != Some(&line) {
+                    if self.alerts.is_empty() {
+                        // Only acknowledge a standalone oversized record after
+                        // its replacement has passed the normal write/flush path.
+                        if !(self.fits)(&line) {
+                            self.alerts.push(
+                                delivery::emergency(
+                                    delivery::hard(&line) && !delivery::warning(&line),
+                                )
+                                .to_owned(),
+                            );
+                            return end;
+                        }
+                    } else {
+                        let text = format!("{}\n{line}", self.alerts.join("\n"));
+                        if !(self.fits)(&text)
+                            || (snapshot_end.is_some()
+                                && delivery::encode(
+                                    crate::event::Wire::Standard,
+                                    "UserPromptSubmit",
+                                    false,
+                                    &text,
+                                )
+                                .len()
+                                    > USAGE_RESERVE)
+                        {
+                            break;
+                        }
+                    }
+                    self.alerts.push(line);
+                }
+            }
+            next = end;
         }
-        next += raw.len() as u64;
+        next
     }
-    next
 }
 
 #[cfg(test)]
@@ -106,7 +116,14 @@ mod tests {
             .unwrap()
             .write_all(b"{\"line\":\"ESTOP new\"}\n")
             .unwrap();
-        let off = collect(chunk, end, now_unix(), &Map::new(), &mut Vec::new());
+        let off = Batch {
+            now: now_unix(),
+            status: &Map::new(),
+            alerts: &mut Vec::new(),
+            lines: &mut Vec::new(),
+            fits: &|_| true,
+        }
+        .collect(chunk, Some(end));
         assert_eq!(off, first.len() as u64);
         let (lines, next, _) = read_from(&path, off);
         assert_eq!(threshold_lines(&lines), ["ESTOP new"]);
