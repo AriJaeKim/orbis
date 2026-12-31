@@ -36,8 +36,13 @@ pub(super) fn thread_system(
     input: &PromptBody,
     budget: usize,
 ) -> Result<ThreadSystemContext, Response> {
-    let mut system = input.system.clone().unwrap_or_default();
+    // Match the report's daemon-only budget. The caller still counts toward
+    // the complete transport window, including its separator before grounding.
+    let caller = input.system.as_deref().unwrap_or_default();
+    let mut system = String::new();
     crate::prompt_budget_report::ground(&mut system, &thread.id, thread.project_id.as_deref());
+    let grounding_bytes = system.len();
+    let separator = if !caller.is_empty() && !system.is_empty() { "\n\n" } else { "" };
     let mut core = crate::frozen_context::Core::load(
         service.frozen_context.as_ref(),
         thread.project_id.as_deref(),
@@ -51,9 +56,6 @@ pub(super) fn thread_system(
         &input.target,
         Some(&input.model),
     ) {
-        if prefix.len() + system.len() + input.prompt.len() > budget {
-            return Err(error(400, "protected_context_too_large"));
-        }
         system.insert_str(0, &prefix);
     }
     let mut volatile_tail = String::new();
@@ -65,22 +67,17 @@ pub(super) fn thread_system(
             store, project, &system, &prefs, &obs_tail,
         )
         .map_err(|code| error(413, code))?;
-        if system.len()
-            + split.stable_header.len()
-            + split.volatile_tail.len()
-            + input.prompt.len()
-            > budget
-        {
-            return Err(error(400, "protected_context_too_large"));
-        }
         split.insert_after_frozen(&mut system, frozen_bytes);
         volatile_tail = split.volatile_tail;
     } else if !obs_tail.is_empty() {
-        if system.len() + obs_tail.len() + input.prompt.len() > budget {
-            return Err(error(400, "protected_context_too_large"));
-        }
         volatile_tail = obs_tail;
     }
+    if system.len() + caller.len() + separator.len() + volatile_tail.len() + input.prompt.len() > budget {
+        return Err(error(400, "protected_context_too_large"));
+    }
+    let at = system.len() - grounding_bytes;
+    system.insert_str(at, separator);
+    system.insert_str(at, caller);
     Ok(ThreadSystemContext {
         system: (!system.is_empty()).then_some(system),
         volatile_tail,

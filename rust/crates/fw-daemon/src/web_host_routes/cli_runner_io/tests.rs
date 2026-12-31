@@ -148,3 +148,24 @@ fn plain_loop_crosses_a_split_utf8_character_and_still_drains() {
     assert_eq!(out, input.as_bytes());
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
 }
+
+#[test]
+fn prompt_budget_report_preserves_only_numeric_source_sizes_in_cli_usage() {
+    let store = PromptTraceStore::new();
+    let id = "pr_budget";
+    let frame = json!({"type":"result","result":"ok","usage":{
+        "input_tokens":80, "cache_read_input_tokens":20, "cache_creation_input_tokens":10,
+        "tools_bytes":72, "skills_bytes":11, "rag_bytes":0, "hooks_bytes":-1,
+        "other_bytes":900, "raw":"private",
+    }});
+    emit_stream_line_to_trace(
+        frame.to_string().as_bytes(),
+        id, &store, Instant::now(), &AtomicBool::new(false),
+    );
+    let trace = store.snapshot(id, None);
+    let usage = &trace.events.last().unwrap().execution.as_ref().unwrap()["usage"];
+    assert_eq!(*usage, json!({
+        "input_tokens":80, "cache_read_input_tokens":20, "cache_creation_input_tokens":10,
+        "tools_bytes":72, "skills_bytes":11, "rag_bytes":0,
+    }));
+}

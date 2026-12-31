@@ -5,9 +5,13 @@
 
 use std::sync::Arc;
 
+use crate::context_policy::TurnBudget;
 use fw_core::prompt_compiler::canonical::{ContentClass, estimate_tokens};
-use fw_core::prompt_compiler::{BandKind, CompilerProfile, PromptCompiler, PromptCompilerInput};
+
 use serde_json::{Value, json};
+
+mod usage;
+pub(crate) use usage::record_cli;
 
 use crate::context_packet::{Audience, Packet, SplitPacket};
 use crate::frozen_context::{Core, Store};
@@ -86,7 +90,7 @@ impl Section {
 
 /// Stable (frozen core), context (grounding and packet header) and volatile
 /// (preferences) parts, in that order.
-fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
+fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord, limits: TurnBudget) -> [Section; 3] {
     use Section::{Measured, NotApplicable, Unknown};
     let project = thread.project_id.as_deref();
     let mut system = String::new();
@@ -116,64 +120,63 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
         return [stable, Unknown, Unknown];
     };
     let obs_tail = core.observation_tail().unwrap_or("");
-    let Ok(split) = packet_split(store, project, &system, &prefs, obs_tail) else {
+    let packet = Packet::with_budget(
+        Audience::Orchestrator,
+        project,
+        Some(&store.source),
+        None,
+        limits,
+    );
+    let Ok(split) = packet.build_split(
+        &system,
+        0,
+        &[("routine", &prefs), ("observation_digest", obs_tail)],
+    ) else {
         return [stable, Unknown, Unknown];
     };
     let header = split.stable_header.as_str();
     let grounding_text = &system[core.text().len()..];
-    // Compile through the canonical 5-band PromptCompiler so token budgets match the compiler.
-    let compiled =
-        PromptCompiler::for_profile(CompilerProfile::Orchestrator).compile(&PromptCompilerInput {
-            provider: thread.provider.clone(),
-            model: thread.model.clone(),
-            frozen_project_id: project.map(str::to_owned),
-            frozen_rules: core.text().to_owned(),
-            volatile_notes: vec![split.volatile_tail.clone()],
-            ..PromptCompilerInput::default()
-        });
-    let stable = if core.text().is_empty() {
-        NotApplicable
-    } else {
-        Measured {
-            bytes: core.text().len(),
-            chars: core.text().chars().count(),
-            est_tokens: compiled.band(BandKind::FrozenContext).tokens,
-        }
-    };
+    // Measure rendered bytes, without adding a second compiler's framing.
     let context = Measured {
         bytes: grounding + header.len(),
         chars: grounding_text.chars().count() + header.chars().count(),
-        est_tokens: estimate_tokens(grounding_text, ContentClass::Mixed)
+        est_tokens: estimate_tokens(&system, ContentClass::Mixed)
+            .saturating_sub(estimate_tokens(core.text(), ContentClass::Mixed))
             .saturating_add(estimate_tokens(header, ContentClass::JsonSchema)),
     };
-    let volatile = Measured {
-        bytes: split.volatile_tail.len(),
-        chars: split.volatile_tail.chars().count(),
-        est_tokens: compiled.band(BandKind::VolatileTurn).tokens,
-    };
-    [stable, context, volatile]
+    [stable, context, Section::of(&split.volatile_tail)]
 }
 
-fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
-    // A total is the sum of what is known. Any unknown part makes it unknown.
+fn totals(parts: &[Section]) -> Option<(usize, usize, u64)> {
     let mut total = None;
-    let mut unknown = false;
     for part in parts {
-        match part {
-            Section::Measured { bytes, chars, .. } => {
-                let (b, c) = total.unwrap_or((0, 0));
-                total = Some((b + bytes, c + chars));
+        match *part {
+            Section::Measured {
+                bytes,
+                chars,
+                est_tokens,
+            } => {
+                let (b, c, t) = total.unwrap_or_default();
+                total = Some((b + bytes, c + chars, t + u64::from(est_tokens)));
             }
-            Section::Unknown => unknown = true,
+            Section::Unknown => return None,
             Section::NotApplicable => {}
         }
     }
-    let total = total.filter(|_| !unknown);
+    total
+}
+
+fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
+    let total = totals(&parts);
+    let prefix = totals(&parts[..2]);
     let [stable, context, volatile] = parts.map(Section::json);
     json!({
         "schema_version": fw_http_proto::SCHEMA_VERSION,
         "thread_id": thread_id,
         "sections": {"stable": stable, "context": context, "volatile": volatile},
+        "stable_prefix_bytes": prefix.map(|t| t.0),
+        "volatile_turn_bytes": volatile["bytes"],
+        "total_estimated_tokens": total.map(|t| t.2),
         "total_bytes": total.map(|t| t.0),
         "total_chars": total.map(|t| t.1),
         "excludes": ["caller_system", "history", "prompt"],
@@ -182,10 +185,17 @@ fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
 
 /// The report for one thread, or an all-`not_applicable` report without one.
 pub(crate) fn budget(store: Option<&Arc<Store>>, thread: Option<&ThreadRecord>) -> Value {
-    match thread {
-        Some(thread) => report(Some(&thread.id), sections(store, thread)),
+    let dir = store.map(|store| store.source.0.as_path());
+    let limits = TurnBudget::load(dir);
+    let mut body = match thread {
+        Some(thread) => report(Some(&thread.id), sections(store, thread, limits)),
         None => report(None, [Section::NotApplicable; 3]),
-    }
+    };
+    body["budget"] = json!(limits);
+    // Provider contributions belong to a completed turn, not the reconstructed
+    // packet above. Never add them twice or substitute predictions for usage.
+    body["last_turn"] = usage::report(dir, thread);
+    body
 }
 
 #[cfg(test)]

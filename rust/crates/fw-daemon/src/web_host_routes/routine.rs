@@ -169,11 +169,11 @@ pub(crate) fn assemble(
         .map_err(|e| error(413, e))?;
     core.include_packet(store, project, &split.stable_header);
     insert_before_rag_tail(&mut request.prompt, &split.volatile_tail);
-    let remaining = Audience::Orchestrator
-        .bytes()
+    let remaining = packet.limit()
         .saturating_sub(spent)
         .saturating_sub(core.len())
-        .saturating_sub(split.volatile_tail.len());
+        .saturating_sub(split.volatile_tail.len())
+        .min(split.history_capacity);
     select_history(&mut request.history, remaining);
     Ok(())
 }
@@ -228,6 +228,31 @@ fn select_history(history: &mut Vec<ChatMessage>, budget: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_web_packet_charges_supplements_and_keeps_only_fitting_history() {
+        use crate::context_policy::{BudgetProfile, ContextPolicy};
+        let root = crate::storage::tests::TempDir::new("web-budget");
+        let threads = crate::threads::ThreadStore::open(root.path()).unwrap();
+        threads.set_context_policy(ContextPolicy {
+            budget_profile: Some(BudgetProfile::Compact), ..Default::default()
+        }).unwrap();
+        let store = crate::frozen_context::Store::new(crate::project_rules::Source(
+            root.path().to_path_buf(), Default::default(),
+        ));
+        let mut request = ResolvedPromptRequest {
+            provider: "claude".into(), model: None, prompt: "task".into(), project: None,
+            attachments: vec![], prompt_id: None, effort: None, permission_mode: None,
+            agy_mode: Default::default(),
+            history: vec![ChatMessage::user("x".repeat(9000)), ChatMessage::assistant("latest")],
+        };
+        let mut core = crate::frozen_context::Core::load(Some(&store), None).unwrap();
+        assemble(&store, &mut core, &mut request, "task", None).unwrap();
+        assert_eq!(request.history, [ChatMessage::assistant("latest")]);
+        request.prompt.push_str(&"\u{754c}".repeat(1600));
+        let mut core = crate::frozen_context::Core::load(Some(&store), None).unwrap();
+        assert_eq!(assemble(&store, &mut core, &mut request, "task", None).unwrap_err().status, 413);
+    }
 
     #[test]
     fn newest_fitting_turn_survives_low_water_eviction() {

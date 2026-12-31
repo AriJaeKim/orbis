@@ -114,7 +114,30 @@ impl CliPromptRunner for StdCliPromptRunner {
         trace_store: Option<&PromptTraceStore>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        let trace = trace_store.or(self.trace_store.as_deref());
+        let output = self.execute_cli(request, trace, handoff)?;
+        if let (Some(dir), Some(store), Some(id), Some((thread, _))) = (
+            self.media_state.as_deref(), trace, request.prompt_id.as_deref(), live::thread_of(request),
+        ) {
+            let execution = store.execution(id, &request.provider);
+            let rag = store.snapshot(id, Some(usize::MAX)).rag.map(|r| r.injected_bytes);
+            crate::prompt_budget_report::record_cli(
+                dir, &thread, &request.provider, execution.get("usage").unwrap_or(&Value::Null), rag,
+            );
+        }
+        Ok(output)
+    }
+}
+
+impl StdCliPromptRunner {
+    fn execute_cli(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace_store: Option<&PromptTraceStore>,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<PromptExecutionOutput, PromptError> {
         let launch = self.launch_request(request)?;
+        let budget = self.turn_budget();
         let request = &launch;
         let path_var = self
             .path_override
@@ -154,7 +177,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 resolved_model_override = cli_request.model.clone();
             }
             let (provider_program, mut args, prompt) =
-                build_cli_stdin_command_spec_for_runner(self, &cli_request, stream_json)?;
+                build_cli_stdin_command_spec_for_runner(self, budget, &cli_request, stream_json)?;
             program = provider_program;
             // Keep the prompt on stdin, including for native executables. It must
             // never be parsed as an override of the endpoint or auth mode.
@@ -209,7 +232,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 (cmd, None)
             } else {
                 let (provider_program, direct_args) =
-                    build_cli_command_spec_for_runner(self, request, stream_json)?;
+                    build_cli_command_spec_for_runner(self, budget, request, stream_json)?;
                 program = provider_program;
                 let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                     return Err(PromptError::Unavailable("cli_not_found".into()));
@@ -229,7 +252,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     #[cfg(windows)]
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
-                            build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
+                            build_cli_stdin_command_spec_for_runner(self, budget, request, stream_json)?;
                         let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                         cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
@@ -237,11 +260,12 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             }
         } else {
-            let (provider_program, mut direct_args) = build_cli_command_spec_for_runner(self, request, stream_json)?;
+            let (provider_program, mut direct_args) = build_cli_command_spec_for_runner(self, budget, request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
             if live.is_some() {
                 direct_args = vec!["app-server".to_owned()];
+                budget.stage_codex(&mut direct_args);
             }
             let codex_mcp_args = if program == "codex" && auth.is_none() {
                 codex_working_dir = self
@@ -277,7 +301,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
-                        build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
+                        build_cli_stdin_command_spec_for_runner(self, budget, request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
                     } else if !codex_mcp_args.is_empty() {
@@ -305,6 +329,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         }
 
         let effective_mode = effective_cli_permission_mode(program, request);
+        cli_command_spec::stage_env(&mut cmd, budget, program);
         cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
         let tool_profile = crate::runner::mcp_tool_profile(effective_mode);
         if tool_profile != fw_contract::tool_profile::IMPLEMENTATION {

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
 pub mod prompt_cache;
+pub mod turn_one;
 
 /// Placement contract for injected meters: always appended at turn tail so
 /// prompt-prefix KV caches remain intact.

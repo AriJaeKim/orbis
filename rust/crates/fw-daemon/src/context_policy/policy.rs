@@ -10,6 +10,12 @@ const MAX_USAGE_PCT: u128 = 100;
 pub struct ContextPolicy {
     #[serde(default = "legacy_schema", deserialize_with = "read_schema")]
     pub schema_version: u8,
+    /// Omission retains the original audience ceilings and launch behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_profile: Option<BudgetProfile>,
+    /// Explicit launch override, independent of the selected packet budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_cli: Option<bool>,
     pub auto_compact_enabled: bool,
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
@@ -189,6 +195,8 @@ impl Default for ContextPolicy {
     fn default() -> Self {
         Self {
             schema_version: POLICY_SCHEMA,
+            budget_profile: None,
+            compact_cli: None,
             auto_compact_enabled: true,
             auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             auto_clear_enabled: true,
@@ -290,6 +298,9 @@ impl ContextPolicy {
         &self,
         check_path: fn(&str) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
+        if let Some(profile) = self.budget_profile {
+            profile.validate()?;
+        }
         if !(MIN_AUTO_COMPACT_THRESHOLD_PCT..=MAX_AUTO_COMPACT_THRESHOLD_PCT)
             .contains(&self.auto_compact_threshold_pct)
             || self.context_window_k_tokens.is_some_and(|size| {
