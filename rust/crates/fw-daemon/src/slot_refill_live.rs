@@ -629,7 +629,7 @@ pub(crate) fn tick(
                                     (&fresh, if slow { cap.min(1) } else { cap }, slow)
                                 } else {
                                     ram = sample_ram();
-                                    cpu = if telemetry.is_some() { cached_cpu() } else { (runtime.sample_cpu)() };
+                                    cpu = if telemetry.is_some() { cached_cpu() } else { cpu };
                                     let live_cap = crate::engine_limits_gate::refill_capacity(
                                         &t, &policy, snapshot.burn_mode_providers.contains(&candidate.provider), ram, cpu,
                                     );

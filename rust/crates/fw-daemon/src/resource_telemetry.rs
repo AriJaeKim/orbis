@@ -157,6 +157,13 @@ impl ResourceTelemetry {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_cpu_sample_for_test(&self) {
+        if let Some(sample) = self.host_load.write().unwrap().as_mut() {
+            sample.cpu_sampled_at = std::time::Instant::now().checked_sub(MAX_HOST_SAMPLE_AGE);
+        }
+    }
+
     pub(crate) fn host_load(&self) -> (Option<f64>, Option<f64>) {
         self.host_load_at(std::time::Instant::now())
     }

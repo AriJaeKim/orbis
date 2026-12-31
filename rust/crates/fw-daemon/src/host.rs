@@ -202,17 +202,27 @@ fn sample_cpu_reading_at(
         state.prev = Some(cur);
         return None;
     };
-    if cur.total > prev.total
-        && let Some(pct) = cpu_used_percent_from_deltas(prev, cur)
-    {
-        state.prev = Some(cur);
-        state.last_pct = Some((pct, now));
-        return Some((pct, now));
-    }
-    if cur.total < prev.total {
+    let regressed = cur.total < prev.total
+        || cur.idle < prev.idle
+        || (cur.idle - prev.idle) > (cur.total - prev.total);
+    if regressed {
         state.prev = Some(cur);
         state.last_pct = None;
         return None;
+    }
+    if cur.total > prev.total {
+        return match cpu_used_percent_from_deltas(prev, cur) {
+            Some(pct) => {
+                state.prev = Some(cur);
+                state.last_pct = Some((pct, now));
+                Some((pct, now))
+            }
+            None => {
+                state.prev = Some(cur);
+                state.last_pct = None;
+                None
+            }
+        };
     }
     if let Some((pct, sampled_at)) = state.last_pct
         && now.saturating_duration_since(sampled_at) < CPU_SAMPLE_MAX_AGE
@@ -660,6 +670,21 @@ mod tests {
             sample_cpu_reading_at(&mut state, CpuTimes { idle: 35, total: 100 }, t4),
             Some((50.0, t4))
         );
+        // Idle regression while total increases must invalidate cached CPU and rebaseline.
+        let t5 = t4 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 20, total: 150 }, t5), None);
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 20, total: 150 }, t6), None);
+        let t7 = t6 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            sample_cpu_reading_at(&mut state, CpuTimes { idle: 45, total: 200 }, t7),
+            Some((50.0, t7))
+        );
+        // idle_delta > total_delta must also invalidate cached CPU and rebaseline.
+        let t8 = t7 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 100, total: 210 }, t8), None);
+        let t9 = t8 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 100, total: 210 }, t9), None);
     }
 
     #[test]
