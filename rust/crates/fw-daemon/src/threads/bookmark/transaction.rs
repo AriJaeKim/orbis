@@ -44,8 +44,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
         inspect: impl FnOnce(&str, &str) -> Option<T>,
     ) -> Result<Option<(BookmarkTransaction, T)>, StoreError> {
-        let _lock = self.thread_lock()?;
-        self.recover_v3_upgrade_locked()?;
+        let _lock = self.lock_and_recover()?;
         let (bookmark, previous) = self.build_t3_snapshot(key, summary, now)?;
         let Some(packet) = inspect(
             &bookmark.summary,
@@ -65,7 +64,7 @@ impl ThreadStore {
     ) -> Result<(ThreadBookmark, bool), StoreError> {
         let mut input = BookmarkInput::summary(BookmarkSource::Manual, summary);
         input.generation = Some(
-            self.thread_profile(key)?
+            self.thread_profile_locked(key)?
                 .runtime
                 .generation
                 .checked_add(1)
@@ -91,7 +90,7 @@ impl ThreadStore {
         key: &ThreadKey,
         tx: BookmarkTransaction,
     ) -> Result<(), StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         self.verify_t3_snapshot(key, &tx.verified.bookmark.content_sha256)?;
         tx.rollback()
     }
@@ -105,7 +104,7 @@ impl ThreadStore {
         source: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<PendingT3Context>, StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let mut previous = None;
         self.edit_profile_locked(key, now, |p| {
             previous = p.pending_t3_context.take();
@@ -132,7 +131,7 @@ impl ThreadStore {
         previous: Option<PendingT3Context>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         self.edit_profile_locked(key, now, |p| {
             p.pending_t3_context = previous;
             Ok(())
@@ -149,7 +148,7 @@ impl ThreadStore {
         source: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let digest = tx
             .as_ref()
             .map(|t| t.verified.bookmark.content_sha256.clone());
@@ -219,9 +218,8 @@ impl ThreadStore {
         started: Option<(&str, DateTime<Utc>)>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _lock = self.thread_lock()?;
-        self.recover_v3_upgrade_locked()?;
-        if self.thread_profile(key)?.pending_t3_context.as_ref() != Some(pending) {
+        let _lock = self.lock_and_recover()?;
+        if self.thread_profile_locked(key)?.pending_t3_context.as_ref() != Some(pending) {
             return Ok(());
         }
         if let (Some(_), Some(summary)) = (started, &pending.deferred_summary) {
@@ -280,7 +278,7 @@ impl ThreadStore {
         run: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         self.confirm_t3_clear_locked(key, restore, prior, (run, now), now)?
             .then_some(())
             .ok_or(StoreError::HistoryChanged)
@@ -315,7 +313,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let key = ThreadKey::parse(&thread.id)?;
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let current = self.load_thread(&thread.id, &self.thread_path(&thread.id)?)?;
         if current.created_at != thread.created_at
             || current.archived
@@ -400,7 +398,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
         writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
     ) -> Result<BookmarkTransaction, StoreError> {
-        let profile = self.thread_profile(key)?;
+        let profile = self.thread_profile_locked(key)?;
         profile
             .revision
             .checked_add(1)

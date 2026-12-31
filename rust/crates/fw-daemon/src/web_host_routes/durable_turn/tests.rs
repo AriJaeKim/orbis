@@ -527,4 +527,50 @@ mod attempt_tests {
             -1
         );
     }
+
+    #[test]
+    fn existing_connection_rejects_writes_after_external_user_version_upgrade() {
+        let (root, journal) = journal("turn-live-upgrade");
+        let lineage = Lineage::for_dir(&root).unwrap();
+        let mut run = journal.start("p1", Some("t"), &request(), None).unwrap();
+
+        let future_version = TURNS_USER_VERSION + 1;
+        let other = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+        other
+            .execute_batch(&format!("PRAGMA user_version={future_version};"))
+            .unwrap();
+        drop(other);
+
+        // Already-open connections must fail closed on every subsequent write.
+        let refused = journal.start("p2", Some("t"), &request(), None).err().unwrap();
+        assert_eq!(refused.response.status, 503);
+        assert_eq!(run.launch().unwrap_err().status, 503);
+        run.update("completed", None);
+        assert!(!run.finished);
+        assert!(journal
+            .register_dependency("t", "p1", fw_contract::turn_settlement::DependencyKind::RuntimeRequest, "req_1")
+            .is_err());
+        assert!(lineage
+            .record_event("t", "run_1", None, LineageEvent::Scheduled)
+            .is_err());
+        run.finished = true;
+
+        let check = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+        assert_eq!(
+            check.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            future_version
+        );
+        assert_eq!(
+            check.query_row("SELECT count(*) FROM turns WHERE prompt_id='p2'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        let p1_status: String = check
+            .query_row("SELECT status FROM turns WHERE prompt_id='p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1_status, "accepted");
+        assert_eq!(
+            check.query_row("SELECT count(*) FROM turn_dependencies", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+    }
 }

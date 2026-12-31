@@ -55,7 +55,7 @@ impl ThreadStore {
             Self::ensure_removable(id)?;
         }
         let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         let (mut thread, _) = self.read_thread_record(id, &path)?;
         let previous_prefs = self.preference_bytes(id)?;
         let mut preferences = Self::parse_preferences(previous_prefs.as_deref())?;

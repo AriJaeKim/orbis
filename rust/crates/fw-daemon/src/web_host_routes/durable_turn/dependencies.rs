@@ -374,7 +374,7 @@ impl Journal {
             return Err(DependencyError::InvalidId);
         }
         let mut db = self.dependency_db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         if kind == DependencyKind::ChildDelegate {
             check_acyclic(&db, parent_thread_id, dep_id)?;
         }
@@ -404,7 +404,7 @@ impl Journal {
             return Err(DependencyError::InvalidId);
         }
         let mut db = self.dependency_db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         let now = Utc::now().to_rfc3339();
         db.execute(
             "INSERT INTO dependency_deliveries(dep_kind, dep_id, delivered_at) VALUES(?,?,?)
@@ -426,8 +426,9 @@ impl Journal {
         if ![pred, next].into_iter().all(valid_id) {
             return Err(DependencyError::InvalidId);
         }
-        let db = self.dependency_db()?;
-        Ok(db.execute(
+        let mut db = self.dependency_db()?;
+        let tx = super::begin_write_tx(&mut db)?;
+        let added = tx.execute(
             "INSERT INTO turn_dependencies(parent_thread_id, parent_prompt_id, dep_kind, dep_id,
                 status, created_at, updated_at)
              SELECT parent_thread_id, parent_prompt_id, dep_kind, ?2,
@@ -438,7 +439,9 @@ impl Journal {
              WHERE dep_kind='child_delegate' AND dep_id=?1 AND status IN ('pending','delivered')
              ON CONFLICT(parent_prompt_id, dep_kind, dep_id) DO NOTHING",
             params![pred, next, Utc::now().to_rfc3339()],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(added)
     }
 
     /// The parent used a delivered result. Concurrent callers race on one
@@ -453,7 +456,7 @@ impl Journal {
             return Err(DependencyError::InvalidId);
         }
         let mut db = self.dependency_db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         let changed = db.execute(
             "UPDATE turn_dependencies SET status='consumed', updated_at=?
              WHERE parent_prompt_id=? AND dep_kind=? AND dep_id=? AND status='delivered'",
@@ -488,7 +491,7 @@ impl Journal {
         }
         let closed = {
             let mut db = self.dependency_db()?;
-            let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let db = super::begin_write_tx(&mut db)?;
             let closed = cancel_for_parent(&db, parent_prompt_id)?;
             db.commit()?;
             closed
@@ -502,7 +505,7 @@ impl Journal {
     pub(crate) fn reconcile_dependencies(&self) -> Result<usize, DependencyError> {
         let runs = self.child_runs("1=1", &[])?;
         let mut db = self.dependency_db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         let changed = reconcile(&db, "1=1", &[], Utc::now(), &runs)?;
         db.commit()?;
         Ok(changed)

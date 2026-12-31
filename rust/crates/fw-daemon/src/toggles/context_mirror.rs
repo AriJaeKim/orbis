@@ -5,7 +5,7 @@ use super::{ToggleError, ToggleState};
 use crate::{
     context_policy::ContextPolicy,
     runner::SessionService,
-    threads::{StoreError, ThreadStore},
+    threads::{MigratedProfileSnapshot, StoreError, ThreadStore},
 };
 use std::sync::{Mutex, Weak};
 
@@ -22,6 +22,7 @@ pub(super) struct ContextUndo {
     before: Option<Vec<u8>>,
     after: Option<Vec<u8>>,
     flags: (bool, bool),
+    migrated_profiles: Vec<MigratedProfileSnapshot>,
 }
 
 pub(crate) struct ContextWrite<'a> {
@@ -49,22 +50,23 @@ impl<'a> ContextWrite<'a> {
         let unsaved_choice = before.is_none()
             && ((chosen.0 && policy.managed_auto_clear.is_none())
                 || (chosen.1 && policy.managed_auto_restore.is_none()));
-        let after = if !unsaved_choice && flags == (state.auto_clear, state.auto_restore) {
-            before.clone()
+        let (after, migrated_profiles) = if !unsaved_choice && flags == (state.auto_clear, state.auto_restore) {
+            (before.clone(), Vec::new())
         } else {
             policy.auto_clear_enabled = state.auto_clear;
             policy.auto_restore_enabled = state.auto_restore;
             let (home, explicit) = service.policy_write_home();
-            let (_, bytes) = store
+            let (_, bytes, migrated) = store
                 .commit_context_policy_checked(policy, home.as_deref(), explicit)
                 .map_err(map_error)?;
-            Some(bytes)
+            (Some(bytes), migrated)
         };
         let undo = ContextUndo {
             threads: std::sync::Arc::downgrade(&service.thread_store()),
             before,
             after,
             flags,
+            migrated_profiles,
         };
         Ok(Self { store, undo })
     }
@@ -92,6 +94,11 @@ impl ContextUndo {
     // A direct policy edit in the middle breaks that chain.
     pub(super) fn chain(&mut self, earlier: Self) {
         if earlier.after == self.before && self.threads.ptr_eq(&earlier.threads) {
+            if self.migrated_profiles.is_empty() {
+                self.migrated_profiles = earlier.migrated_profiles;
+            } else if !earlier.migrated_profiles.is_empty() {
+                return;
+            }
             self.before = earlier.before;
             self.flags = earlier.flags;
         }
@@ -99,7 +106,11 @@ impl ContextUndo {
 
     fn restore(&self, store: &ThreadStore) -> Result<(), ToggleError> {
         store
-            .restore_context_policy(self.after.as_deref(), self.before.as_deref())
+            .restore_context_policy_with_profiles(
+                self.after.as_deref(),
+                self.before.as_deref(),
+                &self.migrated_profiles,
+            )
             .map_err(map_error)
     }
 
@@ -108,7 +119,8 @@ impl ContextUndo {
         store: &ThreadStore,
         next: &mut ToggleState,
     ) -> Result<bool, ToggleError> {
-        let unchanged = store.context_policy_bytes().is_ok_and(|bytes| bytes == self.after);
+        let unchanged =
+            store.context_policy_matches_snapshot(self.after.as_deref(), &self.migrated_profiles);
         (next.auto_clear, next.auto_restore) = if unchanged {
             self.flags
         } else {
@@ -129,6 +141,9 @@ impl ContextUndo {
         self.restore(store)?;
         let mut undo = self.clone();
         std::mem::swap(&mut undo.before, &mut undo.after);
+        for snap in &mut undo.migrated_profiles {
+            std::mem::swap(&mut snap.before_bytes, &mut snap.after_bytes);
+        }
         Ok(ContextWrite { store, undo })
     }
 }

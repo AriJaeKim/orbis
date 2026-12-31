@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod context;
-#[cfg(test)] pub(crate) use context::{V3_UPGRADE_FAIL_AT, V3UpgradeFailAt};
+pub(super) use context::PreparedProfileMigration;
+pub(crate) use context::MigratedProfileSnapshot;
+#[cfg(test)] pub(crate) use context::{V3_MAX_PROFILES_OVERRIDE, V3_UPGRADE_FAIL_AT, V3UpgradeFailAt};
 
 use super::{
     model::{
@@ -154,34 +156,8 @@ impl ThreadStore {
     const MAX_CONTEXT_POLICY_BYTES: usize = 16_384;
 
     pub fn context_policy(&self) -> Result<ContextPolicy, StoreError> {
-        self.saved_context_policy().map(|(policy, _)| policy)
-    }
-
-    /// The effective global policy, and whether the saved one predates v3 or does not exist.
-    /// Thread overrides saved before v3 are only upgraded while that is the case.
-    pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
-        let local = self.local_context_policy()?;
-        let missing = local.is_none();
-        let (mut policy, legacy) = local.unwrap_or_else(|| (ContextPolicy::default(), true));
-        self.manage_context_flags(&mut policy, missing, false)?;
-        Ok((policy, legacy))
-    }
-
-    fn local_context_policy(&self) -> Result<Option<(ContextPolicy, bool)>, StoreError> {
         self.recover_v3_upgrade_if_pending()?;
-        let Some(bytes) = self.context_policy_bytes()? else {
-            return Ok(None);
-        };
-        let stored = context::parse_stored_context_policy(&bytes)?;
-        let legacy = stored.context_policy.is_legacy_schema();
-        let policy = if legacy {
-            let (migrated, _) = stored.context_policy.migrate_legacy();
-            migrated
-        } else {
-            stored.context_policy
-        };
-        policy.validate_persisted().map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok(Some((policy, legacy)))
+        self.context_policy_locked()
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
@@ -196,30 +172,33 @@ impl ThreadStore {
         explicit_home: bool,
     ) -> Result<ContextPolicy, StoreError> {
         self.commit_context_policy_checked(policy, host_home, explicit_home)
-            .map(|(saved, _)| saved)
+            .map(|(saved, _, _)| saved)
     }
 
-    /// Return both the effective policy and the exact local bytes for rollback.
+    /// Return the effective policy, exact local bytes, and any profiles migrated
+    /// during the same legacy->v3 upgrade so toggle compensation can roll back atomically.
     pub(crate) fn commit_context_policy_checked(
         &self,
         mut policy: ContextPolicy,
         host_home: Option<&Path>,
         explicit_home: bool,
-    ) -> Result<(ContextPolicy, Vec<u8>), StoreError> {
+    ) -> Result<(ContextPolicy, Vec<u8>, Vec<MigratedProfileSnapshot>), StoreError> {
         self.manage_context_flags(&mut policy, false, true)?;
         crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
-        let _guard = self.thread_lock()?;
-        self.recover_v3_upgrade_locked()?;
-        let (local, legacy) = self.local_context_policy()?.unwrap_or_else(|| (ContextPolicy::default(), true));
+        let _guard = self.lock_and_recover()?;
+        let before_bytes = self.context_policy_bytes()?;
+        let (local, legacy) = Self::parse_local_context_policy_bytes(before_bytes.as_deref())?
+            .unwrap_or_else(|| (ContextPolicy::default(), true));
         let bytes = Self::encoded_context_policy(&policy, &local)?;
-        if legacy {
-            self.commit_v3_upgrade_locked(&policy, &bytes)?;
+        let migrated = if legacy {
+            self.commit_v3_upgrade_locked(&policy, before_bytes.as_deref(), &bytes)?
         } else {
             atomic(&self.context_policy_path, &bytes, None)?;
-        }
-        Ok((policy, bytes))
+            Vec::new()
+        };
+        Ok((policy, bytes, migrated))
     }
 
     pub fn threads_dir(&self) -> &Path {
@@ -399,7 +378,7 @@ impl ThreadStore {
         input: NewThread,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         self.create_thread_locked(input, None, Vec::new(), now)
     }
 
@@ -421,7 +400,7 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         self.create_thread_locked(
             NewThread {
                 id: None,
@@ -625,7 +604,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
         validate_project_id(project_id)?;
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         self.ensure_project_thread_locked(project_id, title, now)
     }
 
@@ -672,7 +651,7 @@ impl ThreadStore {
             validate_message_metadata(meta)?;
         }
         let msg_id = generate_id("msg")?;
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         let thread = self.ensure_project_thread_locked(project_id, None, now)?;
         self.append_message_locked(
             &thread.id,
@@ -723,7 +702,7 @@ impl ThreadStore {
     ) -> Result<(), StoreError> {
         Self::ensure_removable(id)?;
         let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
+        let _guard = self.lock_and_recover()?;
         let deleting = self.deleting_thread_path(id);
         if !crate::storage::regular_exists_no_follow(&deleting)? {
             let present = crate::storage::regular_exists_no_follow(&path)?;

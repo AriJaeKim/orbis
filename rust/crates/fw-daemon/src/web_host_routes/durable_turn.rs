@@ -70,6 +70,15 @@ fn reject_unsupported_user_version(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Start an `IMMEDIATE` write transaction and re-verify `PRAGMA user_version`
+/// inside it so an already-open connection cannot write after another daemon
+/// upgrades the journal schema.
+pub(super) fn begin_write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    reject_unsupported_user_version(&tx)?;
+    Ok(tx)
+}
+
 /// Open the shared database and apply additive migrations. The sidecar lock is
 /// taken before the write transaction and released before this returns, so no
 /// SQLite write transaction ever waits on a sidecar lock.
@@ -95,9 +104,7 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
     connection.execute_batch(
         "PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
     )?;
-    let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // Re-check under the write transaction so a concurrent upgrade cannot slip in.
-    reject_unsupported_user_version(&db)?;
+    let db = begin_write_tx(&mut connection)?;
     // Additive migrations only. Older peers must never lower a newer version.
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
@@ -180,8 +187,7 @@ pub(crate) struct Journal(
 impl Journal {
     pub(crate) fn open(dir: &std::path::Path) -> rusqlite::Result<Self> {
         let mut connection = connect(dir)?;
-        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        reject_unsupported_user_version(&db)?;
+        let db = begin_write_tx(&mut connection)?;
         // DEV and the primary can share a state directory. Another process
         // starting is not evidence that its peer stopped executing a turn.
         let owners = db
@@ -251,9 +257,7 @@ impl Journal {
             .and_then(|owner| Ok(serde_json::to_string(&owner)?))
             .map_err(|_| unavailable())?;
         // The row and its event commit together or not at all.
-        let db = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| unavailable())?;
+        let db = begin_write_tx(&mut db).map_err(|_| unavailable())?;
         let n = db.execute(
             "INSERT INTO turns(prompt_id, thread_id, provider, model, status, started_at, updated_at, accepted_at, owner, payload_sha256)
              VALUES(?1,?2,?3,?4,'accepted',?5,?5,?5,?6,?7) ON CONFLICT(prompt_id) DO NOTHING",
@@ -389,9 +393,7 @@ impl Running {
     pub(super) fn launch(&mut self) -> Result<(), Response> {
         let unavailable = |_| error(503, "journal_unavailable");
         let mut db = self.journal.0.lock().map_err(|_| error(503, "journal_unavailable"))?;
-        let db = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(unavailable)?;
+        let db = begin_write_tx(&mut db).map_err(unavailable)?;
         let changed = db
             .execute(
                 "UPDATE turns SET status='running', launched_at=?1, updated_at=?1, rag_ms=?4
@@ -424,7 +426,7 @@ impl Running {
         status: &str,
         code: Option<&str>,
     ) -> rusqlite::Result<bool> {
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = begin_write_tx(db)?;
         let changed = db.execute(
             "UPDATE turns SET status=?, error=?, reply_id=?, tool_calls=?, rag_ms=?, updated_at=?
              WHERE prompt_id=? AND owner=?

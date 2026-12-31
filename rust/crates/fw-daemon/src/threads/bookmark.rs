@@ -196,7 +196,7 @@ impl ThreadStore {
         let key = ThreadKey::parse(id)?;
         storage::remove_if_present(&self.bookmark_md_path(&key))?;
         storage::remove_if_present(&self.bookmark_json_path(&key))?;
-        let profile = self.thread_profile(&key)?;
+        let profile = self.thread_profile_locked(&key)?;
         let mut runtime = profile.runtime.clone();
         runtime.generation = 0;
         runtime.prior_compactions = 0;
@@ -229,8 +229,7 @@ impl ThreadStore {
         input: BookmarkInput,
         now: DateTime<Utc>,
     ) -> Result<VerifiedBookmark, StoreError> {
-        let _lock = self.thread_lock()?;
-        self.recover_v3_upgrade_locked()?;
+        let _lock = self.lock_and_recover()?;
         self.save_manual_locked(key, input, now, default_bookmark_writer)
     }
 
@@ -272,7 +271,7 @@ impl ThreadStore {
         if let Some(mid) = &input.message_id {
             validate_id(mid)?;
         }
-        let profile = self.thread_profile(key)?;
+        let profile = self.thread_profile_locked(key)?;
         let previous = self.load_bookmark_locked(key)?;
         let prev_revision = previous.as_ref().map_or(0, |v| v.bookmark.revision);
         let prev_generation = previous.as_ref().map_or(0, |v| v.bookmark.generation);
@@ -325,7 +324,7 @@ impl ThreadStore {
         &self, key: &ThreadKey, bookmark: ThreadBookmark, previous: bool, optional_mirror: bool,
         mut writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
     ) -> Result<BookmarkTransaction, StoreError> {
-        let resolved = effective_policy(&self.context_policy()?, Some(&self.thread_profile(key)?));
+        let resolved = effective_policy(&self.context_policy_locked()?, Some(&self.thread_profile_locked(key)?));
         let json_bytes = serde_json::to_vec_pretty(&bookmark).map_err(io::Error::other)?;
         if json_bytes.len() > MAX_JSON_BYTES {
             return Err(StoreError::InvalidInput(
@@ -377,20 +376,19 @@ impl ThreadStore {
         &self,
         key: &ThreadKey,
     ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
-        let _lock = self.thread_lock()?;
-        self.recover_v3_upgrade_locked()?;
+        let _lock = self.lock_and_recover()?;
         self.load_bookmark_with_profile_locked(key)
     }
 
     pub(super) fn load_bookmark_with_profile_locked(
         &self, key: &ThreadKey,
     ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
-        Ok((self.thread_profile(key)?, self.load_bookmark_locked(key)?))
+        Ok((self.thread_profile_locked(key)?, self.load_bookmark_locked(key)?))
     }
 
     /// Load and verify the persisted dual bookmark for `key`, or `Ok(None)` if absent.
     pub fn load_bookmark(&self, key: &ThreadKey) -> Result<Option<VerifiedBookmark>, StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         self.load_bookmark_locked(key)
     }
 
@@ -435,8 +433,8 @@ impl ThreadStore {
             }
         }
         let markdown_sha256 = render::sha256_hex(markdown_content.as_bytes());
-        let profile = self.thread_profile(key)?;
-        let custom = effective_policy(&self.context_policy()?, Some(&profile))
+        let profile = self.thread_profile_locked(key)?;
+        let custom = effective_policy(&self.context_policy_locked()?, Some(&profile))
             .effective_policy
             .custom_bookmark_md_path
             .and_then(|raw| self.prepare_custom_mirror(&raw, &bookmark).ok())
@@ -461,7 +459,7 @@ impl ThreadStore {
         expected_sha256: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<BookmarkRestoreBundle, StoreError> {
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let verified = self
             .load_bookmark_locked(key)?
             .ok_or_else(|| StoreError::NotFound(key.as_str().to_owned()))?;
