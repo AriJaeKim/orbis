@@ -84,6 +84,11 @@ pub(super) fn connect(dir: &Path) -> rusqlite::Result<Connection> {
         db.execute_batch(V1_SCHEMA)?;
         db.pragma_update(None, "user_version", USER_VERSION)?;
     }
+    // Also install on existing v1 stores. The implicit rowid is seq.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS delivery_settled ON delivery_obligations(settled_ms)
+         WHERE settled_ms IS NOT NULL",
+    )?;
     db.commit()?;
     Ok(connection)
 }
@@ -105,9 +110,9 @@ pub(super) fn prune(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
         [now_ms.saturating_sub(SETTLED_RETENTION_MS)],
     )?;
     let excess = db.execute(
-        "DELETE FROM delivery_obligations WHERE seq IN (
-            SELECT seq FROM delivery_obligations WHERE settled_ms IS NOT NULL
-            ORDER BY settled_ms DESC, seq DESC LIMIT -1 OFFSET ?1)
+        "DELETE FROM delivery_obligations WHERE settled_ms IS NOT NULL AND (settled_ms,seq) <= (
+            SELECT settled_ms,seq FROM delivery_obligations WHERE settled_ms IS NOT NULL
+            ORDER BY settled_ms DESC, seq DESC LIMIT 1 OFFSET ?1)
          AND NOT (state IN ('delivered','dead_letter','cancelled') AND created_ms > ?2)",
         params![MAX_SETTLED_ROWS, now_ms.saturating_sub(OBLIGATION_MAX_AGE_MS)],
     )?;
@@ -125,4 +130,31 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome 
         }
         Ok(db)
     })
+}
+
+#[test]
+fn settled_boundary_counts_ties_and_preserves_unsettled_rows() {
+    let dir = crate::storage::tests::TempDir::new("ledger-boundary");
+    let db = connect(dir.path()).unwrap();
+    let now = SETTLED_RETENTION_MS;
+    for (start, end, removed) in [
+        (1, MAX_SETTLED_ROWS - 1, 0),
+        (MAX_SETTLED_ROWS, MAX_SETTLED_ROWS, 0),
+        (MAX_SETTLED_ROWS + 1, MAX_SETTLED_ROWS + 3, 2),
+    ] {
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i < ?2)
+             INSERT INTO delivery_obligations(obligation_id,transport,message_id,target,
+                generation,state,created_ms,updated_ms,settled_ms)
+             SELECT 'o'||i,'t3','m'||i,'one',0,
+                CASE WHEN i=?3 THEN 'pending' ELSE 'delivered' END,0,0,
+                CASE WHEN i!=?3 THEN ?4 END FROM n",
+            params![start, end, MAX_SETTLED_ROWS + 3, now],
+        ).unwrap();
+        assert_eq!(prune(&db, now).unwrap(), removed);
+        let kept = db.prepare("SELECT seq FROM delivery_obligations ORDER BY seq").unwrap()
+            .query_map([], |r| r.get::<_, i64>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(kept, (removed as i64 + 1..=end).collect::<Vec<_>>());
+    }
 }

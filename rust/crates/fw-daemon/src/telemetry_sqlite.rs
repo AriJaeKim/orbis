@@ -11,6 +11,7 @@ use std::{
 use crate::sqlite_pool::{self, Durability};
 use rusqlite::{Connection, OpenFlags, Result, TransactionBehavior, params};
 
+const MAX_SPANS: i64 = 100_000;
 const CAPACITY: usize = 256;
 /// Heartbeats that may wait for the writer thread before new ones are dropped.
 const QUEUED_HEARTBEATS: usize = 128;
@@ -234,11 +235,11 @@ impl Store {
         tx.execute("DELETE FROM rollups WHERE bucket_ms < ?", [cutoff])?;
         {
             let mut prune = tx.prepare(
-                "DELETE FROM spans WHERE rowid IN
-                (SELECT rowid FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT -1 OFFSET 100000)
+                "DELETE FROM spans WHERE (start_ms,rowid) <=
+                (SELECT start_ms,rowid FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT 1 OFFSET ?1)
                 RETURNING start_ms/10000*10000",
             )?;
-            for bucket in prune.query_map([], |r| r.get::<_, i64>(0))? {
+            for bucket in prune.query_map([MAX_SPANS], |r| r.get::<_, i64>(0))? {
                 buckets.insert(bucket?);
             }
         }
@@ -296,6 +297,31 @@ mod tests {
     fn count(s: &Store, table: &str) -> i64 {
         s.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn cap_keeps_newest_ties_and_refreshes_pruned_buckets() {
+        let mut s = store();
+        s.db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO spans SELECT 42,i,NULL,'poll',7,2,9999,1,0,3 FROM n",
+            [MAX_SPANS - 2],
+        ).unwrap();
+        for id in MAX_SPANS - 1..=MAX_SPANS + 2 {
+            let mut event = span(id);
+            event.start_ms = 10000;
+            s.record(event).unwrap();
+            s.flush().unwrap();
+            let bounds = s.db.query_row("SELECT count(*),min(id),max(id) FROM spans", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }).unwrap();
+            let kept = id.min(MAX_SPANS);
+            assert_eq!(bounds, (kept, id - kept + 1, id));
+            if id > MAX_SPANS {
+                let n: i64 = s.db.query_row("SELECT count FROM rollups WHERE bucket_ms=0", [], |r| r.get(0)).unwrap();
+                assert_eq!(n, MAX_SPANS - 2 - (id - MAX_SPANS));
+            }
+        }
     }
 
     #[test]
