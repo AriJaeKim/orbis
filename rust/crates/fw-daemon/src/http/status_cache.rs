@@ -37,6 +37,7 @@ pub(super) fn add_live_fields(
 pub(super) struct Published {
     status: Vec<u8>,
     current: ArcSwap<Variant>,
+    rebuild: Mutex<()>,
 }
 
 struct Variant {
@@ -122,11 +123,17 @@ impl Published {
     pub(super) fn new(status: &Value, value: Value) -> Self {
         let status = serde_json::to_vec(&sanitize(status)).unwrap();
         let current = ArcSwap::from_pointee(Envelope::new(value).encode(&status));
-        Self { status, current }
+        Self { status, current, rebuild: Mutex::new(()) }
     }
 
     fn select(&self, fields: Value) -> Arc<Variant> {
         let envelope = Envelope::new(fields);
+        let current = self.current.load_full();
+        if current.envelope == envelope {
+            return current;
+        }
+        // Coalesce simultaneous misses so readers also share the compression slots.
+        let _rebuild = self.rebuild.lock().unwrap();
         let current = self.current.load_full();
         if current.envelope == envelope {
             return current;
@@ -136,7 +143,7 @@ impl Published {
         next
     }
 
-    pub(super) fn response(&self, head: &Head, fields: Value) -> (Response, Arc<[u8]>) {
+    pub(super) fn response(&self, head: &Head, fields: Value) -> WireResponse {
         use compression::Coding;
         let variant = self.select(fields);
         let raw = &variant.identity;
@@ -151,8 +158,7 @@ impl Published {
                     .map(|wire| (wire, Some(coding.name())))
             });
         let (wire, coding) = encoded.unwrap_or((raw, None));
-        let response = tagged_headers(head, wire.body.len(), coding, &wire.tag, "no-cache");
-        (response, wire.body.clone())
+        tagged_shared(head, &wire.body, coding, &wire.tag, "no-cache")
     }
 }
 
@@ -186,10 +192,12 @@ mod tests {
                 );
                 let head = parse_head(raw.as_bytes()).unwrap();
                 let uncached = tagged_json(&head, serde_json::to_vec(&expected).unwrap(), policy);
-                let (headers, bytes) = cache.response(&head, live.clone());
+                let WireResponse::Shared { headers, body } = cache.response(&head, live.clone()) else {
+                    panic!("expected a shared 200");
+                };
                 assert_eq!(headers.headers, uncached.headers);
-                assert_eq!(&*bytes, uncached.body);
-                assert!(Arc::ptr_eq(&bytes, &cache.response(&head, live.clone()).1));
+                assert_eq!(&*body, uncached.body);
+                assert_eq!(body.as_ptr(), cache.response(&head, live.clone()).body().as_ptr());
             }
         }
     }

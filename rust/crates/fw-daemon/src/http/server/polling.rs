@@ -9,7 +9,7 @@ impl LoopbackServer {
         fw_dir: Option<&std::path::Path>,
         now: DateTime<Utc>,
     ) -> bool {
-        if self.web_host.prompt_executor.is_none() || sessions.check_estop().is_err() {
+        if self.web_host.prompt_executor.is_none() {
             return false;
         }
         let inbox = sessions.wake_inbox();
@@ -18,6 +18,11 @@ impl LoopbackServer {
         else {
             return false;
         };
+        // The drainer checks its monotonic interval before scanning the inbox.
+        // Only a due candidate needs the thread-store lock and on-disk ESTOP check.
+        if sessions.check_estop().is_err() {
+            return false;
+        }
         let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
             return false;
         };
@@ -129,15 +134,19 @@ impl LoopbackServer {
         }
     }
 
-    pub(super) fn signal_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+    pub(super) fn signal_shutdown(&self) -> bool {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         self.events.notify_all();
         self.secrets_prompt.notify_all();
+        true
     }
 }
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
+        // Dispatch holds an Arc while accepting. No acceptors remain at final drop.
         self.signal_shutdown();
     }
 }

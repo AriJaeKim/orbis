@@ -8,6 +8,7 @@ use std::fs;
 
 mod body_deadline;
 mod estop_reserve;
+mod readiness;
 
 const WAIT: Duration = Duration::from_secs(15);
 

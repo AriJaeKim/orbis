@@ -17,7 +17,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -204,11 +204,22 @@ impl Listener {
         })
     }
 
+    #[cfg(test)]
     pub fn handshake(
         &self,
-        mut socket: TcpStream,
+        socket: TcpStream,
         mode: Mode,
         timeout: Duration,
+    ) -> io::Result<HttpStream> {
+        self.handshake_with_shutdown(socket, mode, timeout, &Arc::default())
+    }
+
+    pub(crate) fn handshake_with_shutdown(
+        &self,
+        socket: TcpStream,
+        mode: Mode,
+        timeout: Duration,
+        shutdown: &Arc<AtomicBool>,
     ) -> io::Result<HttpStream> {
         let config = match mode {
             Mode::HybridPreferred => &self.preferred,
@@ -217,32 +228,32 @@ impl Listener {
         };
         let mut conn = ServerConnection::new(config.clone()).map_err(io::Error::other)?;
         let until = Instant::now() + timeout;
+        let mut socket = DeadlineSocket::new(socket);
+        socket.limit = Some(ReadLimit { until, idle: timeout });
+        socket.attach_shutdown(shutdown);
         while conn.is_handshaking() {
-            socket.set_read_timeout(Some(until.saturating_duration_since(Instant::now())))?;
             let n = conn.read_tls(&mut socket)?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             let result = conn.process_new_packets();
             while conn.wants_write() {
-                socket.set_write_timeout(Some(until.saturating_duration_since(Instant::now())))?;
-                conn.write_tls(&mut socket)?;
+                #[cfg(not(windows))]
+                socket.socket.set_write_timeout(Some(until.saturating_duration_since(Instant::now())))?;
+                if conn.write_tls(&mut socket)? == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
             }
             result.map_err(io::Error::other)?;
         }
         let group = negotiated_group(&conn);
-        let tls_socket = socket.try_clone()?;
-        tls_socket.set_read_timeout(None)?;
-        tls_socket.set_write_timeout(Some(timeout))?;
-        let tls = BufReader::new(StreamOwned::new(
-            conn,
-            DeadlineSocket {
-                socket: tls_socket,
-                limit: None,
-            },
-        ));
+        socket.limit = None;
+        socket.socket.set_read_timeout(None)?;
+        socket.socket.set_write_timeout(Some(timeout))?;
+        let transport = DeadlineSocket::new(socket.socket.try_clone()?);
+        let tls = BufReader::new(StreamOwned::new(conn, socket));
         Ok(HttpStream {
-            socket,
+            transport,
             tls: Some(Arc::new(Mutex::new(tls))),
             group,
             response_headers: Vec::new(),
@@ -274,19 +285,89 @@ impl ReadLimit {
 struct DeadlineSocket {
     socket: TcpStream,
     limit: Option<ReadLimit>,
+    #[cfg(windows)]
+    shutdown: Option<Arc<AtomicBool>>,
+}
+
+impl DeadlineSocket {
+    fn new(socket: TcpStream) -> Self {
+        Self {
+            socket,
+            limit: None,
+            #[cfg(windows)]
+            shutdown: None,
+        }
+    }
+
+    fn attach_shutdown(&mut self, _shutdown: &Arc<AtomicBool>) {
+        #[cfg(windows)]
+        {
+            self.shutdown = Some(_shutdown.clone());
+        }
+    }
+
+    fn receive(&self, mut read: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        let Some(limit) = self.limit else {
+            return read(&self.socket);
+        };
+        #[cfg(windows)]
+        if let Some(stop) = &self.shutdown {
+            // Only a successful socket read (including a partial TLS record) starts
+            // another idle allowance. Retries share this deadline.
+            let deadline = Instant::now()
+                .checked_add(limit.idle)
+                .map_or(limit.until, |idle| idle.min(limit.until));
+            return self.interruptible(stop, deadline, read);
+        }
+        limit.arm(&self.socket)?;
+        read(&self.socket)
+    }
+
+    // Winsock cannot safely resume a blocking recv after SO_RCVTIMEO. Keep
+    // WouldBlock local to this operation and restore blocking mode for replies.
+    #[cfg(windows)]
+    fn interruptible(
+        &self,
+        stop: &AtomicBool,
+        deadline: Instant,
+        mut operation: impl FnMut(&TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        const POLL: Duration = Duration::from_millis(2);
+        self.socket.set_nonblocking(true)?;
+        let result = loop {
+            if stop.load(Ordering::Acquire) {
+                break Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
+            match operation(&self.socket) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL.min(remaining));
+                }
+                result => break result,
+            }
+        };
+        self.socket.set_nonblocking(false)?;
+        result
+    }
 }
 
 impl Read for DeadlineSocket {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        if let Some(limit) = self.limit {
-            limit.arm(&self.socket)?;
-        }
-        self.socket.read(b)
+        self.receive(|mut socket| socket.read(b))
     }
 }
 
 impl Write for DeadlineSocket {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        if let (Some(stop), Some(limit)) = (&self.shutdown, self.limit) {
+            // Negotiation can stall on either half of the socket.
+            return self.interruptible(stop, limit.until, |mut socket| socket.write(b));
+        }
         self.socket.write(b)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -298,7 +379,7 @@ type Session = BufReader<StreamOwned<ServerConnection, DeadlineSocket>>;
 // Worker handoffs duplicate the socket handle. All handles must share the
 // same record sequence and decrypted buffer, including on spawn failure.
 pub struct HttpStream {
-    socket: TcpStream,
+    transport: DeadlineSocket,
     tls: Option<Arc<Mutex<Session>>>,
     pub(crate) group: &'static str,
     /// Headers the request path adds to every response written on this connection.
@@ -307,7 +388,7 @@ pub struct HttpStream {
 impl From<TcpStream> for HttpStream {
     fn from(socket: TcpStream) -> Self {
         Self {
-            socket,
+            transport: DeadlineSocket::new(socket),
             tls: None,
             group: "unknown",
             response_headers: Vec::new(),
@@ -317,7 +398,7 @@ impl From<TcpStream> for HttpStream {
 impl HttpStream {
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
-            socket: self.socket.try_clone()?,
+            transport: DeadlineSocket::new(self.transport.socket.try_clone()?),
             tls: self.tls.clone(),
             group: self.group,
             response_headers: self.response_headers.clone(),
@@ -325,7 +406,7 @@ impl HttpStream {
     }
     pub(crate) fn peek(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &self.tls {
-            None => self.socket.peek(out),
+            None => self.transport.receive(|socket| socket.peek(out)),
             Some(tls) => tls.lock().unwrap().fill_buf()?.read(out),
         }
     }
@@ -337,32 +418,45 @@ impl HttpStream {
             guard.get_mut().conn.send_close_notify();
             guard.get_mut().flush()?;
         }
-        self.socket.shutdown(how)
+        self.transport.socket.shutdown(how)
     }
     fn with_active_socket<T>(&self, f: impl FnOnce(&TcpStream) -> T) -> T {
         match &self.tls {
             Some(tls) => f(&tls.lock().unwrap().get_ref().sock.socket),
-            None => f(&self.socket),
+            None => f(&self.transport.socket),
         }
     }
+    pub(crate) fn plain_with_shutdown(socket: TcpStream, shutdown: &Arc<AtomicBool>) -> Self {
+        let mut stream = Self::from(socket);
+        stream.transport.attach_shutdown(shutdown);
+        stream
+    }
+
     /// End the reads that follow at `until`, or sooner after `idle` without a byte. Plain TCP
     /// callers must call this before every read; TLS applies it to each socket read itself.
-    pub(crate) fn set_read_deadline(&self, until: Instant, idle: Duration) -> io::Result<()> {
+    pub(crate) fn set_read_deadline(&mut self, until: Instant, idle: Duration) -> io::Result<()> {
         let limit = ReadLimit { until, idle };
         if let Some(tls) = &self.tls {
             let mut guard = tls.lock().unwrap();
-            guard.get_mut().sock.limit = Some(limit);
-            return limit.arm(&guard.get_ref().sock.socket);
+            let sock = &mut guard.get_mut().sock;
+            sock.limit = Some(limit);
+            #[cfg(windows)]
+            if sock.shutdown.is_some() {
+                return Ok(());
+            }
+            return limit.arm(&sock.socket);
         }
-        limit.arm(&self.socket)
+        self.transport.limit = Some(limit);
+        Ok(())
     }
-    pub(crate) fn clear_read_deadline(&self) {
+    pub(crate) fn clear_read_deadline(&mut self) {
         if let Some(tls) = &self.tls {
             let mut guard = tls.lock().unwrap();
             guard.get_mut().sock.limit = None;
             let _ = guard.get_ref().sock.socket.set_read_timeout(None);
         } else {
-            let _ = self.socket.set_read_timeout(None);
+            self.transport.limit = None;
+            let _ = self.transport.socket.set_read_timeout(None);
         }
     }
     pub(crate) fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
@@ -379,7 +473,7 @@ impl Read for HttpStream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match &self.tls {
             Some(tls) => tls.lock().unwrap().read(b),
-            None => self.socket.read(b),
+            None => self.transport.read(b),
         }
     }
 }
@@ -387,13 +481,13 @@ impl Write for HttpStream {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match &self.tls {
             Some(tls) => tls.lock().unwrap().get_mut().write(b),
-            None => self.socket.write(b),
+            None => self.transport.write(b),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &self.tls {
             Some(tls) => tls.lock().unwrap().get_mut().flush(),
-            None => self.socket.flush(),
+            None => self.transport.flush(),
         }
     }
 }
@@ -550,14 +644,17 @@ mod tests {
             assert!(!guard.get_ref().sock.socket.nodelay().unwrap());
         }
 
-        // 2. set_read_deadline arms SO_RCVTIMEO on DeadlineSocket, and clear_read_deadline clears both limit and SO_RCVTIMEO.
+        // 2. Only blocking reads arm SO_RCVTIMEO. Clearing resets both limits.
         server
             .set_read_deadline(Instant::now() + Duration::from_millis(500), Duration::from_millis(120))
             .unwrap();
         {
             let guard = server.tls.as_ref().unwrap().lock().unwrap();
             assert!(guard.get_ref().sock.limit.is_some());
-            assert!(guard.get_ref().sock.socket.read_timeout().unwrap().is_some());
+            assert_eq!(
+                guard.get_ref().sock.socket.read_timeout().unwrap().is_some(),
+                !cfg!(windows)
+            );
         }
         server.clear_read_deadline();
         {

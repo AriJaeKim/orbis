@@ -3,6 +3,7 @@
 use crate::{ALLOW, ETAG_HEX_LEN, Head, Response, SCHEMA_VERSION, WWW_AUTHENTICATE, none_match};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub fn base_headers(cache: &'static str) -> Vec<(&'static str, String)> {
     vec![
@@ -144,10 +145,59 @@ pub fn tagged_bytes(
     cache: &'static str,
 ) -> Response {
     let mut response = tagged_headers(head, body.len(), coding, tag, cache);
-    if response.status == 200 {
+    if response.status == 200 && head.method != "HEAD" {
         response.body = body.to_vec();
     }
     response
+}
+
+/// Socket writers can send cached bytes separately without changing the owned
+/// response contract used by JSON transforms and in-memory route callers.
+#[derive(Debug)]
+pub enum WireResponse {
+    Owned(Response),
+    Shared { headers: Response, body: Arc<[u8]> },
+}
+
+impl From<Response> for WireResponse {
+    fn from(response: Response) -> Self {
+        Self::Owned(response)
+    }
+}
+
+impl WireResponse {
+    pub fn body(&self) -> &[u8] {
+        match self {
+            Self::Owned(response) => &response.body,
+            Self::Shared { body, .. } => body,
+        }
+    }
+
+    /// Materialize bytes only for in-memory callers that require an owned response.
+    pub fn into_owned(self) -> Response {
+        match self {
+            Self::Owned(response) => response,
+            Self::Shared { mut headers, body } => {
+                headers.body = body.to_vec();
+                headers
+            }
+        }
+    }
+}
+
+pub fn tagged_shared(
+    head: &Head<'_>,
+    body: &Arc<[u8]>,
+    coding: Option<&'static str>,
+    tag: &str,
+    cache: &'static str,
+) -> WireResponse {
+    let headers = tagged_headers(head, body.len(), coding, tag, cache);
+    if headers.status == 200 && head.method != "HEAD" {
+        WireResponse::Shared { headers, body: Arc::clone(body) }
+    } else {
+        WireResponse::Owned(headers)
+    }
 }
 
 /// Headers for a separately owned wire body. Send the body only for a 200.
@@ -222,5 +272,32 @@ fn projected_replay_has_one_exact_wire_length() {
             decoded.extend_from_slice(body);
         }
         assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), projected);
+    }
+}
+
+#[test]
+fn only_get_200_retains_the_wire_allocation() {
+    let body: Arc<[u8]> = vec![42; 131_072].into();
+    let tag = etag(&body);
+    for (method, condition, status) in [
+        ("GET", "", 200),
+        ("HEAD", "", 200),
+        ("GET", "If-None-Match: *\r\n", 304),
+        ("HEAD", "If-None-Match: *\r\n", 304),
+    ] {
+        let request = format!("{method} /v1/live HTTP/1.1\r\nHost: localhost\r\n{condition}\r\n");
+        let head = crate::parse_head(request.as_bytes()).unwrap();
+        let reply = tagged_shared(&head, &body, None, &tag, "no-store");
+        if method == "GET" && status == 200 {
+            assert_eq!(reply.body().as_ptr(), body.as_ptr());
+            assert_eq!(Arc::strong_count(&body), 2);
+        } else {
+            assert!(reply.body().is_empty());
+            assert_eq!(Arc::strong_count(&body), 1);
+        }
+        let owned = reply.into_owned();
+        assert_eq!(owned.status, status);
+        assert_eq!(owned.header("Content-Length"), (status == 200).then_some("131072"));
+        assert_eq!(Arc::strong_count(&body), 1);
     }
 }

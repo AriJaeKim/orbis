@@ -12,14 +12,17 @@ use std::{
 
 const DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS: usize = 64;
 const PENDING_REQUESTS: usize = 64;
-const ACCEPT_MIN_WAIT: Duration = Duration::from_millis(1);
-const ACCEPT_MAX_WAIT: Duration = Duration::from_millis(20);
+mod readiness;
+pub(super) use readiness::Capacity;
 const OVERFLOW_READERS: usize = 4;
 
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestConfig {
+    accept_attempts: AtomicUsize,
+    accepted: Option<mpsc::Sender<Instant>>,
     fail_next_spawn: AtomicBool,
+    fail_next_wake: AtomicBool,
     header_timeout: Option<Duration>,
     before_estop_reserve: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -89,6 +92,7 @@ pub(crate) struct Dispatch {
     server: Arc<LoopbackServer>,
     view: Arc<ArcSwap<View>>,
     _on_config_change: Arc<ConfigListener>,
+    capacity: Arc<Capacity>,
     acceptor: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -122,9 +126,8 @@ impl Dispatch {
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
-        self.server.signal_shutdown();
+        self.capacity.shutdown(&self.server);
         if let Some(handle) = self.acceptor.take() {
-            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -203,6 +206,8 @@ impl LoopbackServer {
         if let Some(Ok(hub)) = self.toggles.as_ref().map(ConfigHub::for_store) {
             hub.subscribe(&on_config_change);
         }
+        let capacity = Arc::new(Capacity::default());
+        let available = capacity.clone();
         let acceptor = thread::Builder::new()
             .name("fw-http-accept".into())
             .spawn(move || {
@@ -250,70 +255,15 @@ impl LoopbackServer {
                             .name("fw-http-handler".into())
                             .spawn_scoped(scope, || worker(&|| rx.lock().unwrap().recv()))?;
                     }
-                    server.accept_loop(tx)
+                    server.accept_loop(tx, &available)
                 })
             })?;
         Ok(Dispatch {
             server: self.clone(),
             view,
             _on_config_change: on_config_change,
+            capacity,
             acceptor: Some(acceptor),
-        })
-    }
-
-    fn accept_loop(&self, tx: Handlers) -> io::Result<()> {
-        // A stalled TLS negotiation must not spend the plaintext probe reserve.
-        let reserves = [(); 2].map(|_| Arc::new(AtomicUsize::new(0)));
-        // Keep only weak references so closing a response is never delayed.
-        // Interrupt outstanding socket I/O before joining on every exit path.
-        let mut sockets = Vec::<Weak<TcpStream>>::new();
-        thread::scope(|scope| {
-            let result = (|| {
-                let mut idle_wait = ACCEPT_MIN_WAIT;
-                while !self.shutdown.load(Ordering::Acquire) {
-                    let mut accepted = false;
-                    for (tls, overflow) in self.listeners().zip(&reserves) {
-                        if self.active_connections.load(Ordering::Acquire) >= self.ordinary_limit()
-                            && overflow.load(Ordering::Acquire) >= OVERFLOW_READERS
-                        {
-                            continue;
-                        }
-                        let Some(socket) = self.accept(tls)? else {
-                            continue;
-                        };
-                        accepted = true;
-                        let reserve = if socket.slot.is_none() {
-                            try_acquire_slot(overflow, OVERFLOW_READERS)
-                        } else {
-                            None
-                        };
-                        let Ok(handle) = socket.stream.try_clone() else {
-                            continue;
-                        };
-                        let interrupt = Arc::new(handle);
-                        sockets.retain(|s| s.strong_count() != 0);
-                        sockets.push(Arc::downgrade(&interrupt));
-                        // A failed spawn drops the socket and its permits. Keep accepting.
-                        if let Err(err) =
-                            self.spawn_reader(scope, &tx, socket, tls, interrupt, reserve)
-                        {
-                            let _ = writeln!(io::stderr(), "HTTP header thread unavailable: {err}");
-                        }
-                    }
-                    if accepted {
-                        idle_wait = ACCEPT_MIN_WAIT;
-                    } else {
-                        // Both listeners are nonblocking. Dispatch::drop unparks us on shutdown.
-                        thread::park_timeout(idle_wait);
-                        idle_wait = (idle_wait * 2).min(ACCEPT_MAX_WAIT);
-                    }
-                }
-                Ok(())
-            })();
-            for socket in sockets.iter().filter_map(Weak::upgrade) {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            result
         })
     }
 
@@ -401,12 +351,18 @@ impl LoopbackServer {
     ) -> Option<(Request, bool)> {
         let Socket { stream, peer, slot } = socket;
         stream.set_nonblocking(false).ok()?;
+        #[cfg(not(windows))]
         stream.set_read_timeout(Some(IO_DEADLINE)).ok()?;
         stream.set_write_timeout(Some(IO_DEADLINE)).ok()?;
         let mut stream = if let Some(tls) = tls {
-            tls.handshake(stream, self.tls_policy()?, IO_DEADLINE).ok()?
+            #[cfg(test)]
+            let handshake_timeout = self.dispatch_test.header_timeout.unwrap_or(IO_DEADLINE);
+            #[cfg(not(test))]
+            let handshake_timeout = IO_DEADLINE;
+            tls.handshake_with_shutdown(stream, self.tls_policy()?, handshake_timeout, &self.shutdown)
+                .ok()?
         } else {
-            stream.into()
+            crate::tls::HttpStream::plain_with_shutdown(stream, &self.shutdown)
         };
         let timeout = if slot.is_some() {
             IO_DEADLINE
@@ -416,7 +372,7 @@ impl LoopbackServer {
         #[cfg(test)]
         let timeout = self.dispatch_test.header_timeout.unwrap_or(timeout);
         let Ok(raw) = read_request_head(&mut stream, Instant::now() + timeout) else {
-            if slot.is_none() {
+            if slot.is_none() && !self.shutdown.load(Ordering::Acquire) {
                 reject_connection_limit(&mut stream);
             } else {
                 let _ = stream.shutdown(Shutdown::Both);
