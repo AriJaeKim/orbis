@@ -168,9 +168,11 @@ fn run_bounded_inference<T: Send + 'static>(
         .spawn({
             let busy = std::sync::Arc::clone(&busy);
             move || {
-                let _guard = BusyGuard(busy);
+                let guard = BusyGuard(busy);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .unwrap_or(Err("prediction_unavailable"));
+                // A caller may start another inference as soon as it receives the result.
+                drop(guard);
                 let _ = tx.send(result);
             }
         });
@@ -215,9 +217,10 @@ fn bounded_inference_times_out_rejects_overlap_and_recovers() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        run_bounded_inference(busy, Duration::from_millis(200), || Ok("ok")),
+        run_bounded_inference(Arc::clone(&busy), Duration::from_millis(200), || Ok("ok")),
         Ok("ok")
     );
+    assert!(!busy.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[cfg(feature = "onnx-decision")]
