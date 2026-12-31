@@ -467,7 +467,10 @@ impl Parked {
             let ready = self.stream.peek(&mut byte);
             self.stream.set_nonblocking(false).ok()?;
             match ready {
-                Ok(0) => return None,
+                Ok(0) => {
+                    let _ = self.stream.shutdown(Shutdown::Both);
+                    return None;
+                }
                 Ok(_) => return Some(self.stream),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return None,

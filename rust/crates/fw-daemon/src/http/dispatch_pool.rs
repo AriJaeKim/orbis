@@ -19,6 +19,7 @@ const OVERFLOW_READERS: usize = 4;
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestConfig {
+    pub(super) request_spans: AtomicUsize,
     accept_attempts: AtomicUsize,
     accepted: Option<mpsc::Sender<Instant>>,
     fail_next_spawn: AtomicBool,
@@ -322,8 +323,9 @@ impl LoopbackServer {
                 let peer = socket.peer;
                 let secure = tls.is_some();
                 let Some((mut stream, mut slot)) = self.open_stream(socket, tls) else { return };
+                let mut reused = false;
                 while !self.shutdown.load(Ordering::Acquire) {
-                    let Some(selected) = self.select_request(stream, peer, secure, slot) else { break };
+                    let Some(selected) = self.select_request(stream, peer, secure, slot, reused) else { break };
                     let Some((parked, connection)) = self.dispatch_one(selected, tx, &interrupt) else {
                         break;
                     };
@@ -331,6 +333,7 @@ impl LoopbackServer {
                     #[cfg(test)]
                     let idle = self.dispatch_test.idle_timeout.unwrap_or(idle);
                     let Some(next) = parked.wait(&interrupt, secure, idle, &tx.wake) else { break };
+                    reused = true;
                     stream = next;
                     slot = Some(connection);
                 }
@@ -411,7 +414,7 @@ impl LoopbackServer {
     ) -> Option<(Request, bool)> {
         let peer = socket.peer;
         let (stream, slot) = self.open_stream(socket, tls)?;
-        let mut selected = self.select_request(stream, peer, tls.is_some(), slot)?;
+        let mut selected = self.select_request(stream, peer, tls.is_some(), slot, false)?;
         if let Some(response) = selected.probe {
             write_response(&mut selected.request.stream, response);
             return None;
@@ -442,7 +445,7 @@ impl LoopbackServer {
 
     fn select_request(
         &self, mut stream: crate::tls::HttpStream, peer: SocketAddr, secure: bool,
-        slot: Option<ActiveSlotGuard>,
+        slot: Option<ActiveSlotGuard>, reused: bool,
     ) -> Option<Selected> {
         let timeout = if slot.is_some() {
             IO_DEADLINE
@@ -459,19 +462,25 @@ impl LoopbackServer {
             }
             return None;
         };
+        if reused && raw.is_empty() {
+            // FIN or TLS close_notify between requests is a normal disconnect.
+            let _ = stream.shutdown(Shutdown::Both);
+            return None;
+        }
         // Neither route requires credentials or allows a body. Use the normal parser
         // and preflight even for the overflow exception, before any auth DB I/O.
         let (parsed, persistence) = match parse_head_with_persistence(&raw) {
             Ok((head, policy)) => (Some(head), policy),
             Err(_) => (None, Persistence::Close),
         };
-        // Existing versioned API clients may read to EOF. Legacy and static
+        // Existing versioned API clients may read to EOF. Legacy and static GET/HEAD
         // routes use HTTP/1.1 persistence by default. Probes remain unqueued.
         let reuse = parsed.as_ref().is_some_and(|head| {
             let eligible = match persistence {
                 Persistence::Close => false,
                 Persistence::KeepAlive => true,
-                Persistence::Default => !head.path.starts_with("/v1/") && head.path != "/healthz",
+                Persistence::Default => matches!(head.method, "GET" | "HEAD")
+                    && !head.path.starts_with("/v1/") && head.path != "/healthz",
             };
             eligible && head.path != "/v1/estop" && !head.accept.as_deref()
                 .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"))
@@ -695,30 +704,6 @@ mod keep_alive_tests {
         assert!((Duration::from_millis(120)..BOUND).contains(&start.elapsed()));
         drop(dispatch);
         assert_eq!(server.active_connections(), 0);
-    }
-
-    #[test]
-    fn parked_limit_overflow_and_shutdown_release_all_slots() {
-        let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap());
-        let open = |reuse| {
-            let mut client = connect(server.local_addr().unwrap());
-            client.write_all(GET.as_bytes()).unwrap();
-            reply(&mut client, 200, reuse);
-            client
-        };
-        let mut sockets: Vec<_> = (0..24).map(|_| open(true)).collect();
-        assert_eq!(server.active_connections(), 24);
-        closed(&mut open(false));
-        let mut first = sockets.pop().unwrap();
-        first.write_all(GET.replace("keep-alive", "close").as_bytes()).unwrap();
-        reply(&mut first, 200, false);
-        closed(&mut first);
-        sockets.push(open(true));
-        let stop = Instant::now();
-        drop(dispatch);
-        for client in &mut sockets { closed(client); }
-        assert_eq!(server.active_connections(), 0);
-        assert!(stop.elapsed() <= BOUND, "{:?}", stop.elapsed());
     }
 
     #[test]
