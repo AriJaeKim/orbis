@@ -143,7 +143,9 @@ fn w18_peer_attribution_between_ticks_blocks_old_sample_baseline_and_replay() {
     let (dir, svc, runner, mut rt) = setup_env(4, json!([]));
     enable_burn(&dir);
     queue_item(&dir, "orbis", 1);
-    let at = Utc::now() - Duration::seconds(2);
+    // Capture before tracking the peer. Backdating by the full clock tolerance
+    // would make setup time look like a clock step on the next tick.
+    let at = Utc::now();
     let mut status = json!({"provider_pacing_modes":{"codex":"auto"},
         "meters":{"codex":burning_meter(at)}});
     // An already settled claim disappears during refresh, before planning.
