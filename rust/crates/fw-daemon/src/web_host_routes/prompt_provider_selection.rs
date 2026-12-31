@@ -336,7 +336,7 @@ pub(super) fn select_provider(
 
     let (configured_route, configured_rule) = if let Some(policy) = auto_route_policy.as_mut()
         && requested_model.is_none()
-        && !has_image
+        && !policy.requirements.requires_raw_media
     {
         match configured_task_route_with_rule(
             config,
@@ -389,8 +389,9 @@ pub(super) fn select_provider(
                 .and_then(infer_provider_from_model)
                 .filter(|provider| !policy.excludes_ml_target(provider,requested_model.as_deref()));
 
+            let eligible_inferred = inferred_opt.filter(|_| !policy.requirements.requires_raw_media);
             if policy.is_high_risk {
-                let cloud_inferred = inferred_opt.filter(|p| {
+                let cloud_inferred = eligible_inferred.filter(|p| {
                     policy.allows_endpoint(p)
                         && !endpoint_is_held(snap.status, snap.providers, toggle_state, p)
                 });
@@ -415,7 +416,7 @@ pub(super) fn select_provider(
                     }
                 }
             } else {
-                let inferred_allowed = inferred_opt.filter(|inferred| {
+                let inferred_allowed = eligible_inferred.filter(|inferred| {
                     policy.allows_endpoint(inferred)
                         && !endpoint_is_held(snap.status, snap.providers, toggle_state, inferred)
                         && ((!is_local_provider(inferred) && *inferred != "colab")
@@ -427,6 +428,7 @@ pub(super) fn select_provider(
                 if let Some(inferred) = inferred_allowed {
                     (inferred.to_owned(), requested_model.clone())
                 } else if local_auto_fallback
+                    && !policy.requirements.requires_raw_media
                     && (!policy.claude_ml_context_isolation || !policy.ml_isolation())
                     && (policy.allows_tier(AutoRouteTier::Local)
                         || policy.allows_tier(AutoRouteTier::Colab))

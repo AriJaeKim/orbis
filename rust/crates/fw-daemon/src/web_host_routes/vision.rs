@@ -70,9 +70,23 @@ fn has_mime_prefix(attachment: &Value, prefixes: &[&str]) -> bool {
         })
 }
 
+const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "ico", "avif", "heic",
+    "heif",
+];
+const AV_EXTS: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "mp4", "webm", "mov", "mkv", "avi",
+];
+
 fn is_transcript_representation(attachment: &Value) -> bool {
     const MEDIA_URLS: &[&str] = &["data:image/", "data:audio/", "data:video/"];
-    if has_raw_media_data_url(attachment, MEDIA_URLS) {
+    if has_raw_media_data_url(attachment, MEDIA_URLS)
+        || ["saved_path", "upload_id"].into_iter().any(|key| {
+            attachment[key].as_str().is_some_and(|path| {
+                has_extension(path, IMAGE_EXTS) || has_extension(path, AV_EXTS)
+            })
+        })
+    {
         return false;
     }
     let explicit_kind = ["type", "kind"].into_iter().any(|key| {
@@ -103,13 +117,6 @@ pub(crate) fn classify_attachments(attachments: &[Value]) -> AttachmentRequireme
 }
 
 fn classify_attachment(attachment: &Value) -> AttachmentRequirements {
-    const IMAGE_EXTS: &[&str] = &[
-        "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "ico", "avif", "heic",
-        "heif",
-    ];
-    const AV_EXTS: &[&str] = &[
-        "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "mp4", "webm", "mov", "mkv", "avi",
-    ];
     if is_transcript_representation(attachment) {
         return AttachmentRequirements {
             has_image: false,
@@ -207,6 +214,17 @@ pub(crate) fn select_vision_candidate_from_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_do_not_hide_stored_media() {
+        for key in ["saved_path", "upload_id"] {
+            for path in ["frame.png", "clip.WAV", "clip.mp4"] {
+                let req = classify_attachments(&[json!({(key):path, "transcript":"caption"})]);
+                assert!(req.has_raw_media && !req.has_transcript_only);
+                assert_eq!(req.has_image, path == "frame.png");
+            }
+        }
+    }
 
     #[test]
     fn separates_raw_media_requirements_from_text_transcripts() {

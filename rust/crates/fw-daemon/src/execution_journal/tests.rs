@@ -552,6 +552,27 @@ fn a_t3_reply_claim_outlives_the_ttl_until_t3_closes_the_request() {
 }
 
 #[test]
+fn missing_local_delegate_expires_only_after_confirmation_and_ttl() {
+    let dir = temp_root("missing-local-delegate");
+    crate::threads::ThreadStore::open(&dir).unwrap();
+    let claim = || Ticket::begin_submitted(&dir, "delegate/parent", "key", &"task", "child", None).unwrap();
+    let Admission::New(ticket) = claim() else { panic!("expected new claim") };
+    mutate(&dir, |rows, now| {
+        let expired = now - TTL_MS - 1;
+        rows[0].prepared_ms = expired;
+        rows[0].submitted_ms = Some(expired);
+        Ok(((), true))
+    }).unwrap();
+    assert!(matches!(claim(), Admission::Replay(r) if r.phase == Phase::Submitted));
+    ticket.confirm(201).unwrap();
+    mutate(&dir, |rows, now| {
+        rows[0].finished_ms = Some(now - TTL_MS - 1);
+        Ok(((), true))
+    }).unwrap();
+    assert!(matches!(claim(), Admission::New(_)));
+}
+
+#[test]
 fn local_delegate_stays_bound_across_five_minute_replay_boundary_until_terminal() {
     use crate::threads::{DelegateState, MAIN_CONSOLE_THREAD_ID, NewDelegate, ThreadStore};
     let dir = temp_root("local-delegate-replay-boundary");

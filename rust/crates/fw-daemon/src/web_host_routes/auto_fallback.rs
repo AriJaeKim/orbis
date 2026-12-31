@@ -332,6 +332,7 @@ pub(crate) fn dispatch_auto(
                 }
                 let should_try_loopback_now = !cloud_capacity && !cloud_first && !tried_loopback
                     && !ctx.has_image
+                    && !ctx.policy.requirements.requires_raw_media
                     && ctx.local_auto_fallback
                     && !ctx.policy.is_high_risk
                     && ctx.task_rule.is_none()
@@ -427,6 +428,7 @@ pub(crate) fn dispatch_auto(
                         if picked.is_none() && ctx.task_rule.is_none() && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
+                            && !ctx.policy.requirements.requires_raw_media
                             && ctx.local_auto_fallback
                             && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref())
                             && !ctx.policy.is_high_risk

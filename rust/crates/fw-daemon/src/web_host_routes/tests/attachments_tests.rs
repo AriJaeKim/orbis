@@ -729,3 +729,33 @@ fn post_v1_prompt_routes_to_prompt_executor_and_requires_auth() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prompt_provider_selection_routes_raw_media_past_local_models() {
+    for (model, mime) in [
+        (None, "audio/wav"),
+        (Some("bonsai-2.5-27b"), "video/mp4"),
+        (Some("qwen4"), "audio/wav"),
+    ] {
+        let exec = Arc::new(SequencedFallbackExecutor {
+            outcomes: Mutex::new(BTreeMap::from([("codex".into(), Ok("done".into()))])),
+            calls: Mutex::new(vec![]),
+            supports_local: true,
+            vision_providers: vec![],
+        });
+        let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+        let body = json!({"prompt":"Summarize changes","provider":"auto","model":model,
+            "attachments":[{"mime_type":mime,"text":"caption"}]});
+        let status = quota_status_with_meters(10., 10., 20., 20., 80., 80., json!({}));
+        let providers = json!({"claude":{"enabled":false},"codex":{"enabled":true},
+            "antigravity":{"enabled":false},"bonsai":{"enabled":true},"qwen4":{"enabled":true}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+        let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(response.status, 200, "{model:?}: {calls:?} {:?}", parse_json_body(&response));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "codex");
+        assert_ne!(calls[0].1.as_deref(), model);
+    }
+}

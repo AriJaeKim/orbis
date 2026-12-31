@@ -321,6 +321,9 @@ fn local_delegate_active(dir: &Path, root: &str) -> bool {
     let path = delegates_dir.join(format!("{root}.json"));
     let bytes = match storage::read(&path, crate::threads::MAX_DELEGATE_FILE_BYTES) {
         Ok(bytes) => bytes,
+        // Placement confirms only after create_delegate_locked persists the run.
+        // Unfinished and unknown claims are retained before this lookup, so a
+        // missing file here is an absent record after confirmation and TTL.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
         Err(_) => return true,
     };
