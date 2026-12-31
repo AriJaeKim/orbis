@@ -142,7 +142,7 @@ fn with_view<T>(
             None => View::load(&path, &scope, &origin).map_err(|_| unavailable())?,
         };
         let ledger = Ledger::open(root).map_err(|_| unavailable())?;
-        let rows = project(
+        let mut rows = project(
             &sharing,
             peer,
             (id, &binding.repo_tag),
@@ -151,6 +151,7 @@ fn with_view<T>(
             None,
         )
         .map_err(replica_error)?;
+        rows.add_toggles(&store.load().map_err(|_| unavailable())?).map_err(replica_error)?;
         dirty = view
             .refresh(rows, Utc::now().timestamp_millis().max(0) as u64)
             .map_err(replica_error)?;

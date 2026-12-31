@@ -1,6 +1,14 @@
 use super::*;
-#[cfg(test)]
-pub(super) use fw_http_proto::parse_head;
+/// Normalize before both socket and in-process preflight. Peer verification
+/// still signs the actual request target from the raw request line.
+pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
+    let mut head = fw_http_proto::parse_head(raw)?;
+    if (head.method, head.path, head.query) == ("POST", "/v1/peers/reconcile", None) {
+        head.path = "/v1/peers";
+        head.query = Some("scope=reconcile");
+    }
+    Ok(head)
+}
 /// Authenticate a request head against the configured [`BearerToken`].
 ///
 /// When `Authorization` is present, only Bearer auth is checked (never falling back to
