@@ -1,5 +1,15 @@
 (function () {
-  const dlg = document.getElementById("fwThreadInspectorDialog");
+  function inspectorFor(node) {
+    const pane = node?.dataset?.rdrawerPane;
+    if (!pane) return node;
+    return {
+      get open() { return !node.hidden && node.closest("#inboxBackdrop")?.classList.contains("is-open"); },
+      showModal() { window.__fwOpenRightDrawer?.(pane); },
+      close() { if (this.open) window.__fwCloseRightDrawer?.(); },
+      addEventListener(...args) { node.addEventListener(...args); },
+    };
+  }
+  const dlg = inspectorFor(document.getElementById("fwThreadInspectorDialog"));
   const body = document.getElementById("fwTiBody");
   const meta = document.getElementById("fwTiMeta");
   const filterBar = document.getElementById("fwTiFilterBar");

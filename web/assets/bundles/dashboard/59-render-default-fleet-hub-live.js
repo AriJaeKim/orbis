@@ -255,12 +255,12 @@
   function openGlossaryModal() {
     closeFwTip();
     const bd = $("glossaryBackdrop");
-    if (bd) openExclusiveDrawer(bd, closeGlossaryModal);
+    if (bd) window.__fwOpenRightDrawer?.("guide");
   }
 
   function closeGlossaryModal() {
     const bd = $("glossaryBackdrop");
-    if (bd) bd.classList.remove("is-open");
+    if (bd && !bd.hidden) window.__fwCloseRightDrawer?.();
   }
 
   function initPass13Ux() {

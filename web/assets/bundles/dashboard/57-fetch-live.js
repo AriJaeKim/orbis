@@ -235,7 +235,7 @@
     liveInFlight = request;
     const reqEpoch = window.__fwLivePollEpoch;
     const fetchStartedAt = Date.now();
-    const btn = force && $("liveRefreshBtn");
+    const btn = force && $("fwStatusRefresh");
     if (btn) btn.classList.add("is-loading");
     try {
       if (force) fwPanelReadsInvalidate(window.fwLivePath);

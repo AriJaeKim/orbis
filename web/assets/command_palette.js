@@ -65,6 +65,7 @@
       { id: "monitor", label: "System → Usage, Devices, Queues", aliases: ["usage"], kbd: "g m", run: goTo("monitor") },
       { id: "orbit", label: "Open Orbit Map", aliases: ["orbis", "constellation"], kbd: "g o", run: goTo("constellation") },
       { id: "inbox", label: "Open Inbox", run: openInbox },
+      { id: "max-token", label: "Toggle Maximize Token Mode", run: () => document.getElementById("ovMaxTokenToggle")?.click() },
       { id: "inspect", label: "Inspect JSON", run: () => window.fwOpenJsonInspector?.() },
       { id: "density", label: "Toggle Density", aliases: composer ? [] : ["compact", "comfortable"], run: toggleDensity },
       { id: "guide", label: "Open Guide", run: () => (document.getElementById("openGlossaryBtn")

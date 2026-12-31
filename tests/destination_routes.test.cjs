@@ -26,15 +26,15 @@ function shell(saved) {
   w.prefsHydrating = false;
   return { w, $, dom };
 }
-test("both navigation bars start on Home, with Settings available from the header", t => {
+test("both navigation bars start on Now, with Settings available in System", t => {
   const { w, $, dom } = shell(null);
   t.after(() => dom.window.close());
   for (const bar of [".desktop-nav", ".bottom-nav"]) {
     assert.deepEqual([...w.document.querySelectorAll(bar + " [data-tab]")].map(b => b.textContent.trim()),
-      ["Home", "Chats", "Work", "Fleet", "Usage"]);
+      ["Now", "Chat", "Work", "System"]);
   }
   assert.equal(w.state.tab, "home");
-  assert.ok($("openSettingsBtn"));
+  assert.ok($("openSettingsBtn").closest("#tab-fleet"));
   assert.equal($("homeJobs").textContent, "Prompts Unknown · Gates Unknown");
   w.dispatchEvent(new w.CustomEvent("fw:live-connected", { detail: {
     gate_queue: { running: [{}] }, active_prompts: [], providers: { codex: { ok: true, weekly_pct: 0 } },
@@ -63,7 +63,7 @@ test("restore uses the original Web keys, including overview, quotas and timelin
   w.prefsHydrating = true;
   for (const [key, tab, active] of [
     ["overview", "overview", "chats"], ["quotas", "quotas", "work"], ["timeline", "quotas", "work"],
-    ["constellation", "constellation", "fleet"], ["monitor", "monitor", "usage"], ["fleet", "fleet", "fleet"],
+    ["constellation", "constellation", "fleet"], ["monitor", "monitor", "fleet"], ["fleet", "fleet", "fleet"],
     ["__proto__", "home", "home"],
   ]) {
     saved.tab = key;
@@ -111,4 +111,25 @@ test("Work uses the existing project detail editor and all-projects action", t =
   assert.equal(w.selected, null);
   for (const id of ["fwProjDetGoalInput", "fwProjectMemory", "fwProjDetailSectionPills", "fwProjPrompterTarget",
     "parallelLanesList", "fwApprovalInbox"]) assert.ok($(id).closest("#tab-quotas"), id);
+});
+
+test("Now and System shortcuts reach the canonical Work, Safety, Usage, Orbit and Engine controls", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  const click = selector => w.document.querySelector(selector).click();
+  click("#tab-home [data-system-route=work]");
+  assert.equal(w.state.tab, "quotas");
+  for (const [route, tab] of [["usage", "monitor"], ["constellation", "constellation"], ["safety", "fleet"]]) {
+    w.switchTab("system");
+    click("#tab-fleet [data-system-route=" + route + "]");
+    assert.equal(w.state.tab, tab);
+    assert.ok(w.document.querySelector(".desktop-nav [data-tab=fleet]").classList.contains("is-active"));
+  }
+  assert.equal($("fwSafetyTeamGateDetails").open, true);
+  const events = [];
+  w.fwOpenSettings = page => events.push(page);
+  w.fwSettingsSections = { reveal: card => events.push(card.id) };
+  click("#tab-fleet [data-system-settings=engine]");
+  click("#tab-fleet [data-system-settings=about]");
+  assert.deepEqual(events, ["engine", "fwEngineRagEngineGroup", "about"]);
 });

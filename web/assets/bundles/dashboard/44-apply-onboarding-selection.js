@@ -391,7 +391,7 @@
       }
     });
 
-    // 5-Tab navigation (desktop + mobile)
+    // Primary navigation (desktop + mobile)
     document.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
     });

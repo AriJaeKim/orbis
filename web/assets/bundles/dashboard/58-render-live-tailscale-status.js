@@ -235,8 +235,8 @@
      BOOT (PERSONAL LIVE: 100% /v1/live + 5s POLL + PINCH-ZOOM)
      ────────────────────────────────────────────────────────── */
   function wireLiveExtras() {
-    if ($("liveRefreshBtn")) {
-      $("liveRefreshBtn").addEventListener("click", () => {
+    if ($("fwStatusRefresh")) {
+      $("fwStatusRefresh").addEventListener("click", () => {
         fetchLive(true);
         fetchLiveTailscaleStatus();
         fetchLiveRegressionSummary();

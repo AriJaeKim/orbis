@@ -654,18 +654,17 @@ const rustRagIds = [...ragRs.slice(ragRs.indexOf("pub const fn as_id"), ragRs.in
 
 test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", () => {
   assert.deepEqual([...rustRagIds].sort(), ["binary_compact_1bit", "external_http", "fts5_keyword_only", "hybrid", "hybrid_bge_small", "off", "tree_index"]);
-  const grid = [...html.matchAll(/data-rag-engine="([^"]+)"/g)].map((m) => m[1]);
+  assert.doesNotMatch(html, /id="fwWaveBRagEngineCard"|data-rag-engine="/);
   const select = [...between('id="fwEngineRagEngineSelect"', "</select>").matchAll(/<option value="([^"]+)"/g)].map((m) => m[1]);
   const labels = [...between("const RAG_ENGINE_LABELS = {", "};").matchAll(/^\s*(\w+):/gm)].map((m) => m[1]);
-  for (const ids of [grid, select, labels]) assert.deepEqual([...ids].sort(), [...rustRagIds].sort());
+  for (const ids of [select, labels]) assert.deepEqual([...ids].sort(), [...rustRagIds].sort());
   assert.doesNotMatch(html, /hybrid_fts5_bge|binary_1bit_compact|custom_http|custom_url/);
 });
 
 test("RAG controls default to SQLite and enable all implemented engines", () => {
   assert.match(html, /<option value="fts5_keyword_only" selected>FTS5 Keyword-Only \(Default\)/);
   for (const id of ["hybrid_bge_small", "binary_compact_1bit", "external_http"]) {
-    assert.ok(html.includes('data-rag-engine="' + id + '"'), id + " missing from grid");
-    assert.ok(!html.includes('data-rag-engine="' + id + '" disabled>'), id + " must be enabled in grid");
+    assert.equal(html.split('<option value="' + id + '">').length, 2, id + " must have one enabled option");
     assert.ok(html.includes('<option value="' + id + '">'), id + " must be enabled in select");
   }
 });

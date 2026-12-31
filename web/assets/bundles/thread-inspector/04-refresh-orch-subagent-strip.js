@@ -215,7 +215,7 @@
   }, ORCH_SUBAGENT_POLL_MS, 120000);
 
   // Long-press (press & hold) on any provider usage card -> show what that provider is currently used on
-  const puDlg = document.getElementById("fwProvUsageDialog");
+  const puDlg = inspectorFor(document.getElementById("fwProvUsageDialog"));
   const puTitle = document.getElementById("fwPuTitle");
   const puLed = document.getElementById("fwPuLed");
   const puBody = document.getElementById("fwPuBody");

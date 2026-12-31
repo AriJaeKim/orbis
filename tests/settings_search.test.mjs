@@ -21,11 +21,12 @@ test("Hook Timers & Custom Scripts live in Engine, not Providers", () => {
   assert.ok(!(panel > providers && panel < orbit), "#automationPanel is not inside the Providers page");
 });
 
-test("duplicated Customize sections are folded by default and keep their IDs", () => {
+test("Customize controls live in the single Settings sheet with folded sections", () => {
+  assert.doesNotMatch(html, /id="customizeFwBackdrop"/);
   for (const [foldId, innerId] of [
-    ["customizeProvidersFold", "customizeProvidersGroup"],
-    ["customizeCoreFold", "customizeCoreGroup"],
-    ["customizeQuickJumpFold", "customizeQuickJumpFold"],
+    ["settingsOverviewProvidersFold", "settingsOverviewProvidersList"],
+    ["settingsCoreFold", "settingsCoreGroup"],
+    ["settingsQuickJumpFold", "settingsQuickJumpGroup"],
   ]) {
     const tag = html.match(new RegExp(`<details\\b[^>]*\\bid="${foldId}"[^>]*>`));
     assert.ok(tag, `${foldId} is a <details>`);

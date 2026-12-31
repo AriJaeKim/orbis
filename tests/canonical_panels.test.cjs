@@ -148,3 +148,64 @@ test("panel observers share one scoped observer and a hidden operator has no run
   assert.equal(loads, 2);
   assert.equal(intervals.size, 1);
 });
+
+test("the shipped page mounts each consolidated panel once and keeps the header and stylesheet budgets", t => {
+  const { win } = panel(t, readFileSync("web/index.html", "utf8"));
+  const doc = win.document;
+  const ids = [...doc.querySelectorAll("[id]")].map(el => el.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(doc.querySelectorAll(".panel").length <= 42);
+  assert.ok(doc.querySelectorAll('link[rel="stylesheet"]').length <= 18);
+  assert.equal(doc.querySelectorAll(".app-header button").length, 7);
+  assert.deepEqual([...doc.querySelectorAll("#settingsPageTabs [data-settings-page]")].map(el => el.textContent.trim()),
+    ["General", "Appearance", "Providers & Routing", "System & Safety"]);
+  const mounts = {
+    "tab-home": ["nowCoreQueueCount", "nowMaxTokenState"],
+    "tab-quotas": ["workCoreQueueList", "workOpenPrsList", "runGateBtn", "swimlaneEtaSummaryChip"],
+    "tab-monitor": ["systemProvidersSlot", "systemMaxTokenSlot", "overviewProvidersSection", "overviewMaxTokenSection"],
+    "tab-fleet": ["safetyTeamGateBody", "openSettingsBtn"],
+    settingsPageEngine: ["systemRagContents", "fwEngineRagApplyBtn", "settingsCoreBundledStatus", "settingsCoreCustomStatus"],
+    fwRightPaneJson: ["fwJiTabs", "fwJiPre", "fwJiRefreshBtn", "fwJiCopyBtn", "fwJiCloseBtn"],
+  };
+  for (const [host, controls] of Object.entries(mounts)) {
+    for (const control of controls) assert.ok(doc.querySelector("#" + host + " #" + control), control);
+  }
+  for (const old of ["customizeFwBackdrop", "overviewGateQueuePanel", "liveCoreEtaPanel", "simpleFleetQueuePanel",
+    "fleetHooksWaterfallPanel", "timelineTeamGatePanel", "fwWaveBRagEngineCard", "fleetRagPanel",
+    "overviewProvidersSlotSimple", "overviewProvidersSlotPro", "overviewMaxTokenSlotSimple", "overviewMaxTokenSlotPro",
+    "fwFleetJsonInspectorBar", "fwEngineJsonInspectorBar", "coreBundledStatus", "coreCustomStatus",
+    "fwDeskSettingsBtn", "headerGuideWrap", "liveRefreshBtn", "fwNavOrbToggle", "fwNavPillClose", "settingsDirectory"]) {
+    assert.equal(doc.getElementById(old), null, old);
+  }
+  assert.equal(doc.querySelector(".bottom-orb-action"), null);
+});
+
+test("inspectors share one drawer, signal closure on tab change and return to Inbox on dismissal", t => {
+  const { win, run, $ } = panel(t, readFileSync("web/index.html", "utf8"));
+  const sidebar = asset("bundles/composer-extras/01-sidebar.js");
+  const drawer = asset("bundles/composer-extras/02-set-inbox-open.js");
+  const adapter = asset("bundles/thread-inspector/01-body.js");
+  const inbox = asset("bundles/dashboard/10-render-maximize-usage.js");
+  Object.assign(win, { mountForOverlay() {}, restoreFromOverlay() {}, _ibOrig: null, syncRightDrawerOpeners() {} });
+  run(sidebar.slice(sidebar.indexOf("  const inboxBd ="), sidebar.indexOf('  if (!document.getElementById("fwRightDrawerEdgeHandle")')) +
+    drawer.slice(0, drawer.indexOf("  const orchRightDrawerBtn =")) +
+    adapter.slice(adapter.indexOf("  function inspectorFor"), adapter.indexOf("  const dlg =")) +
+    "let inboxLauncher;\n" + inbox.slice(inbox.indexOf("  function closeInbox()"), inbox.indexOf("\n  }", inbox.indexOf("  function closeInbox()")) + 4));
+  $("openInboxBtn").onclick = () => $("inboxBackdrop").classList.add("is-open");
+  $("closeInboxBtn").onclick = win.closeInbox;
+  const threads = win.inspectorFor($("fwThreadInspectorDialog"));
+  let closed = 0;
+  threads.addEventListener("close", () => closed++);
+  threads.showModal();
+  assert.equal(threads.open, true);
+  for (const name of ["git", "json", "guide", "orbit-guide", "provider"]) {
+    win.__fwOpenRightDrawer(name);
+    assert.deepEqual([...win.document.querySelectorAll("#fwRightDrawer .fw-rdrawer-pane:not([hidden])")]
+      .map(el => el.dataset.rdrawerPane), [name]);
+  }
+  assert.equal(closed, 1);
+  assert.equal(threads.open, false);
+  win.inspectorFor($("fwProvUsageDialog")).close();
+  assert.ok($("fwRightPaneInbox").classList.contains("is-active"));
+  assert.ok(!$("inboxBackdrop").classList.contains("is-open"));
+});

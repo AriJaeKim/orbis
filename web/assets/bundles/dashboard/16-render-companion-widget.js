@@ -208,15 +208,15 @@
       return;
     }
     const routes = {
-      home: "home", overview: "overview", chats: "overview",
+      now: "home", home: "home", chat: "overview", overview: "overview", chats: "overview",
       project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas",
       orbit: "constellation", constellation: "constellation",
-      fleet: "fleet", safety: "fleet",
+      system: "fleet", fleet: "fleet", safety: "fleet",
       monitor: "monitor", usage: "monitor", limits: "monitor",
       devices: "monitor", queues: "monitor", pipeline: "monitor"
     };
     const targetTab = Object.hasOwn(routes, tabName) ? routes[tabName] : "home";
-    const navTabKey = { overview: "chats", quotas: "work", constellation: "fleet", monitor: "usage" }[targetTab] || targetTab;
+    const navTabKey = { overview: "chats", quotas: "work", constellation: "fleet", monitor: "fleet" }[targetTab] || targetTab;
     const jumpSafety = tabName === "safety";
     if (jumpSafety) switchFleetSub("safety");
     if (targetTab === "monitor") {
@@ -238,7 +238,9 @@
     if (targetTab === "home") renderHome(liveData);
     if (jumpSafety) {
       window.requestAnimationFrame(() => {
-        const el = [$("fleetSafetySimpleSection"), $("fleetSafetyProSection")].find((n) => n && n.offsetParent !== null);
+        const pools = $("fwSafetyTeamGateDetails");
+        if (pools) pools.open = true;
+        const el = [pools, $("fleetSafetySimpleSection"), $("fleetSafetyProSection")].find((n) => n && n.offsetParent !== null);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
@@ -304,6 +306,24 @@
   }
 
   function wireDestinations() {
+    $("chatNew")?.addEventListener("click", () => window.fwStartNewChat());
+    document.querySelectorAll("[data-system-route]").forEach(button => {
+      button.addEventListener("click", () => {
+        switchTab(button.dataset.systemRoute);
+        const target = button.getAttribute("aria-controls");
+        if (target) $(target)?.scrollIntoView?.({ block: "center" });
+      });
+    });
+    document.querySelectorAll("[data-system-settings]").forEach(button => {
+      button.addEventListener("click", () => {
+        window.fwOpenSettings(button.dataset.systemSettings);
+        if (button.dataset.systemSettings === "engine") {
+          const card = $("fwEngineRagEngineGroup");
+          window.fwSettingsSections?.reveal(card);
+          window.requestAnimationFrame(() => card?.scrollIntoView?.({ block: "start" }));
+        }
+      });
+    });
     const picker = $("workProjectScope");
     if (!picker) return;
     picker.addEventListener("change", () => {
