@@ -95,8 +95,6 @@
 }
 #fwLoopEditDialog::backdrop {
   background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 #fwLoopEditDialog[open] {
   display: flex;
@@ -300,9 +298,9 @@
   border-top: 1px solid var(--gem-line, rgba(255, 255, 255, 0.06));
 }
 .fw-danger-btn {
-  color: var(--danger, #f28b82) !important;
-  border-color: var(--danger-line, rgba(224, 82, 82, 0.42)) !important;
-  background: var(--danger-soft, rgba(224, 82, 82, 0.12)) !important;
+  color: var(--danger, #f28b82);
+  border-color: var(--danger-line, rgba(224, 82, 82, 0.42));
+  background: var(--danger-soft, rgba(224, 82, 82, 0.12));
 }
 .fw-danger-btn:hover {
   filter: brightness(1.12);

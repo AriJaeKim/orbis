@@ -98,7 +98,7 @@
     display: none !important;
   }
   .panel[data-min-id].is-minimized > .panel-head {
-    margin-bottom: 0 !important;
+    margin-bottom: 0;
   }
   .panel[data-min-id].is-minimized .section-sub,
   .panel[data-min-id].is-minimized .swimlane-legend {
@@ -462,8 +462,6 @@
     inset: 0;
     z-index: 120;
     background: rgba(4, 7, 13, 0.72);
-    backdrop-filter: blur(5px);
-    -webkit-backdrop-filter: blur(5px);
     display: none;
     align-items: center;
     justify-content: center;

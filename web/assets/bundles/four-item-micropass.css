@@ -3,58 +3,58 @@
 /* 1. Desktop Chats topbar clearance (>= 1024px): keep .fw-chats-shell cleanly below .app-header */
 @media (min-width: 1024px) {
   body.fw-on-chats-tab {
-    overflow: hidden !important;
-    height: 100dvh !important;
-    max-height: 100dvh !important;
+    overflow: hidden;
+    height: 100dvh;
+    max-height: 100dvh;
   }
   body.fw-on-chats-tab .app-main,
   .app-main:where(.fw-ov-active):not(#_._) {
-    padding: 12px 20px 12px !important;
-    margin-top: 0 !important;
-    height: calc(100dvh - var(--fw-desktop-header-h, 58px)) !important;
-    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px)) !important;
-    overflow-y: auto !important;
-    box-sizing: border-box !important;
+    padding: 12px 20px 12px;
+    margin-top: 0;
+    height: calc(100dvh - var(--fw-desktop-header-h, 58px));
+    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px));
+    overflow-y: auto;
+    box-sizing: border-box;
   }
   #tab-overview .fw-chats-shell,
   #tab-overview .fw-chats-main,
   #tab-overview .fw-chats-sidebar {
-    height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px) !important;
-    min-height: 0 !important;
-    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px) !important;
+    height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px);
+    min-height: 0;
+    max-height: calc(100dvh - var(--fw-desktop-header-h, 58px) - 24px);
   }
 }
 
 /* 2. Chats header Devices button (#orchDevicesBtn) — unified pill styling on desktop + mobile */
 html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn {
   display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 6px !important;
-  height: 34px !important;
-  min-height: 34px !important;
-  padding: 0 11px !important;
-  border-radius: var(--u-r-pill, 999px) !important;
-  border: 1px solid var(--u-line-strong) !important;
-  background: var(--u-card) !important;
-  color: var(--u-ink) !important;
-  font-family: var(--u-font-ui) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  line-height: 1 !important;
-  white-space: nowrap !important;
-  cursor: pointer !important;
-  flex: 0 0 auto !important;
-  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: var(--u-r-pill, 999px);
+  border: 1px solid var(--u-line-strong);
+  background: var(--u-card);
+  color: var(--u-ink);
+  font-family: var(--u-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:hover {
-  background: var(--u-thumb) !important;
-  border-color: var(--u-accent) !important;
-  color: var(--u-ink) !important;
+  background: var(--u-thumb);
+  border-color: var(--u-accent);
+  color: var(--u-ink);
 }
 html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:focus-visible {
-  outline: 2px solid var(--u-accent) !important;
-  outline-offset: 2px !important;
+  outline: 2px solid var(--u-accent);
+  outline-offset: 2px;
 }
 html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn svg {
   flex-shrink: 0;
@@ -65,42 +65,42 @@ html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn:hover svg {
 }
 @media (max-width: 1023px) {
   html body #orchPage.is-docked-main #orchDevicesBtn.orch-devices-btn {
-    height: 36px !important;
-    min-height: 36px !important;
-    padding: 0 10px !important;
-    font-size: 12px !important;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 }
 
 /* 3. Welcome greeting follows active theme tokens (Dark, Light & Theme Studio) */
 html body #orchStream .fw-gemini-hello,
 html body .fw-gemini-hello {
-  background: linear-gradient(95deg, var(--accent, var(--gem-accent)) 0%, var(--violet, var(--accent-2, var(--ink))) 52%, var(--orbit-accent, var(--ink)) 100%) !important;
-  -webkit-background-clip: text !important;
-  background-clip: text !important;
-  color: transparent !important;
+  background: linear-gradient(95deg, var(--accent, var(--gem-accent)) 0%, var(--violet, var(--accent-2, var(--ink))) 52%, var(--orbit-accent, var(--ink)) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 /* 4. Suggest toggle in Tools popover + empty-state visibility */
 html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  min-height: 38px !important;
-  padding: 8px 14px !important;
-  border-radius: var(--u-r-pill, 999px) !important;
-  border: 1px solid var(--u-line-strong) !important;
-  background: var(--u-recess) !important;
-  color: var(--u-ink-2) !important;
-  font-size: 12.5px !important;
-  font-weight: 600 !important;
-  cursor: pointer !important;
-  transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 38px;
+  padding: 8px 14px;
+  border-radius: var(--u-r-pill, 999px);
+  border: 1px solid var(--u-line-strong);
+  background: var(--u-recess);
+  color: var(--u-ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest.is-active,
 html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest.is-on,
 html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
-  background: var(--u-accent-soft) !important;
-  border-color: var(--u-accent) !important;
-  color: var(--u-ink) !important;
+  background: var(--u-accent-soft);
+  border-color: var(--u-accent);
+  color: var(--u-ink);
 }

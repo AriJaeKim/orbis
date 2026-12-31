@@ -13,7 +13,7 @@ it.each(["ultra_clear", "transparent"])("applies %s glass to both dialogs withou
   for (const rule of [cards, sheets]) {
     expect(rule).toContain(surface);
     expect(rule).toContain("border-color: var(--u-line)");
-    expect(rule).toMatch(/backdrop-filter: (var\(--u-surface-blur\) !important);\s*-webkit-backdrop-filter: \1;/);
+    expect(rule).not.toContain("backdrop-filter");
   }
   for (const selector of [".fw-mode-picker-opt", ".settings-page-tabs", ".settings-page-tab,", ".setting-group", "textarea", "input:is("]) {
     expect(cards.split("{")[0]).toContain(selector);
@@ -23,11 +23,8 @@ it.each(["ultra_clear", "transparent"])("applies %s glass to both dialogs withou
   expect(cards).not.toContain("select");
   expect(sheets).toMatch(/:is\(\.fw-mode-picker-sheet, #settingsSheet\)\s*\{\s*background: var\(--u-surface\)/);
   expect(sheets).toContain("border-color: var(--accent)");
-  const blur = sheets.split("{")[1];
-  for (const selector of [".fw-mode-picker-backdrop", "#settingsBackdrop", ".fw-mode-picker-sheet", "#settingsSheet select"]) {
-    expect(blur).toContain(selector);
-  }
-  expect(sheets.split("{")[2]).not.toMatch(/background|color:/);
+  expect(dialogs).toContain(":is(.fw-mode-picker-backdrop, #settingsBackdrop)");
+  expect(dialogs).not.toContain("#settingsSheet select");
   expect(menus).toMatch(/select\s*\{[^}]*background-color: var\(--menu-field\) !important/);
   expect(menus).toMatch(/select :is\(option, optgroup\)\s*\{[^}]*background: var\(--menu-paper\) !important/);
 });

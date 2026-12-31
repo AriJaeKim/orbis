@@ -190,7 +190,7 @@
   }
 
   .maxu-fill.is-unknown {
-    width: 100% !important;
+    width: 100%;
     background: repeating-linear-gradient(
       -45deg,
       rgba(152, 160, 173, 0.14),

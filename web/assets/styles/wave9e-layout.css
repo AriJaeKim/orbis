@@ -24,7 +24,7 @@
 @media (min-width: 1024px) {
   /* Sidebar mounted inside the open page overlay acts as a drawer. */
   #orchPageOverlay > #fwChatsSidebar {
-    position: fixed !important;
+    position: fixed;
     left: 0;
     top: 0;
     bottom: 0;
@@ -53,8 +53,8 @@
 
   /* A collapsed card drops its custom height so the grid can close the gap. */
   html[data-mode] body .fw-size-grid > [data-size-card][data-fw-custom-h="1"][data-fw-collapsed] {
-    align-self: start !important;
-    min-height: 0 !important;
+    align-self: start;
+    min-height: 0;
   }
 }
 

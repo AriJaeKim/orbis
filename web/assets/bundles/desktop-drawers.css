@@ -3,23 +3,23 @@
 @media (min-width: 1024px) {
   html body.fw-drawer-resizing,
   html body.fw-drawer-resizing * {
-    user-select: none !important;
-    cursor: col-resize !important;
+    user-select: none;
+    cursor: col-resize;
   }
   html body #tab-overview .fw-chats-shell:not(.is-sidebar-collapsed) {
-    grid-template-columns: var(--fw-left-drawer-w, 276px) minmax(0, 1fr) !important;
+    grid-template-columns: var(--fw-left-drawer-w, 276px) minmax(0, 1fr);
   }
   html body #tab-overview .fw-chats-shell.is-drawer-resizing {
-    transition: none !important;
+    transition: none;
   }
   html body #fwChatsSidebar {
-    position: relative !important;
+    position: relative;
   }
   html body #fwRightDrawer,
   html body .inbox-drawer {
-    position: relative !important;
-    width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
-    max-width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
+    position: relative;
+    width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px));
+    max-width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px));
   }
   html body .fw-drawer-resizer {
     display: block;

@@ -1,0 +1,58 @@
+/* Obsidian defaults match desktop antiSlopTokens.css. The live theme owns
+   --bg*, --ink*, --line and --accent, including custom and HUD palettes. */
+:root {
+  --fw-canvas: #080A0E;
+  --fw-surface-1: #12151A;
+  --fw-surface-2: #181B21;
+  --fw-surface-hover: #1E2228;
+  --fw-border-color: rgba(255, 255, 255, 0.08);
+  --fw-border-hairline: 1px solid var(--line, var(--fw-border-color));
+  --fw-text-primary: #EDF0F6;
+  --fw-text-secondary: #C9D0D9;
+  --fw-text-muted: #B3BAC2;
+  --fw-accent: #7DC9FC;
+  --fw-focus-ring: var(--accent, var(--fw-accent));
+  --fw-warn: var(--amber, #F7BE58);
+  --fw-bad: var(--danger, #F9A19E);
+  --fw-decision: var(--fw-warn);
+
+  --fw-density: comfortable;
+  --fw-space-1: 4px;
+  --fw-space-2: 8px;
+  --fw-space-3: 12px;
+  --fw-space-4: 16px;
+  --fw-space-6: 24px;
+  --fw-row-pad-y: var(--fw-space-2);
+  --fw-row-pad-x: var(--fw-space-3);
+}
+
+/* The persisted text view uses compact thread rows. An explicit root
+   preference takes priority without changing the density of other views. */
+:root[data-density="compact"],
+:root[data-fw-density="compact"],
+:root:not([data-density], [data-fw-density]) body.fw-thread-density-text .fw-chats-thread-list {
+  --fw-density: compact;
+  --fw-space-2: 4px;
+  --fw-space-3: 8px;
+  --fw-space-4: 12px;
+  --fw-space-6: 16px;
+  --fw-row-pad-y: var(--fw-space-2);
+  --fw-row-pad-x: var(--fw-space-3);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  /* Resolve on body so the palette's inline translucent overlay cannot win. */
+  body {
+    --u-canvas: var(--bg, var(--fw-canvas));
+    --u-surface: var(--bg-shell, var(--fw-surface-1));
+    --u-card: var(--bg-card, var(--fw-surface-1));
+    --u-recess: var(--bg-well, var(--fw-canvas));
+    --u-thumb: var(--bg-raised, var(--fw-surface-2));
+    --u-overlay: var(--u-surface);
+    --menu-fill: var(--menu-paper, var(--u-thumb));
+    --menu-field: var(--menu-fill);
+    --fw-surface-shell: var(--bg-shell, var(--fw-surface-1));
+    --fw-surface-card: var(--bg-card, var(--fw-surface-1));
+    --fw-surface-raised: var(--bg-raised, var(--fw-surface-2));
+  }
+}

@@ -24,8 +24,7 @@ it.each(["ultra_clear", "transparent"])("keeps Chats and Visualizer glass on %s"
     const style = findRule(target);
     expect(style, target).toContain("background: var(--u-card) !important");
     expect(style).toContain("border: 1px solid var(--u-line) !important");
-    expect(style).toMatch(/\sbackdrop-filter: var\(--u-surface-blur\) !important/);
-    expect(style).toContain("-webkit-backdrop-filter: var(--u-surface-blur) !important");
+    expect(style).not.toContain("backdrop-filter");
   }
   for (const target of [".fw-chats-shell", "#orchPageOverlay", "#orchPage", "#orchStream",
     ".orb-app", ".orb-workspace", ".orb-console", ".orb-stage-canvas-wrap canvas"]) {

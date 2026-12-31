@@ -12,7 +12,7 @@
       rgba(152, 160, 173, 0.28) 5px,
       rgba(152, 160, 173, 0.08) 5px,
       rgba(152, 160, 173, 0.08) 10px
-    ) !important;
+    );
     border: 1px dashed var(--line-strong);
   }
   .meter-fill.danger {

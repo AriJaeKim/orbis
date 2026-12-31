@@ -54,17 +54,13 @@
 :root[data-fw-surface="transparent"] .fw-gem-activity-card,
 :root[data-fw-surface="transparent"] .orch-pipeline-card,
 :root[data-fw-surface="transparent"] .fw-reply-activity {
-  background: rgba(255, 255, 255, 0.05) !important;
-  backdrop-filter: blur(18px) saturate(135%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(135%) !important;
+  background: rgba(255, 255, 255, 0.05);
 }
 :root[data-fw-surface="ultra_clear"] .fw-gem-activity-card,
 :root[data-fw-surface="ultra_clear"] .orch-pipeline-card,
 :root[data-fw-surface="ultra_clear"] .fw-reply-activity,
 :root[data-fw-surface="ultra_clear"] .orch-side-chat-pill {
-  background: rgba(255, 255, 255, 0.03) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  background: rgba(255, 255, 255, 0.03);
 }
 
 /* ============================================================================
@@ -207,8 +203,8 @@
 
 /* Mid-turn Steer button + inline status row */
 .orch-send-circle.is-steer {
-  background: linear-gradient(135deg, #4285f4, #8ab4f8) !important;
-  color: #ffffff !important;
+  background: linear-gradient(135deg, #4285f4, #8ab4f8);
+  color: #ffffff;
 }
 .orch-stop-inline {
   height: 32px;
@@ -326,7 +322,5 @@
   flex: none;
 }
 :root[data-fw-surface="transparent"] .orch-side-chat-pill {
-  background: rgba(255, 255, 255, 0.05) !important;
-  backdrop-filter: blur(16px) saturate(135%) !important;
-  -webkit-backdrop-filter: blur(16px) saturate(135%) !important;
+  background: rgba(255, 255, 255, 0.05);
 }

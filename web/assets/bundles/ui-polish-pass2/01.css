@@ -28,11 +28,9 @@
 :root[data-fw-surface="ultra_clear"][data-theme="dark"] #tab-constellation .orb-panel,
 :root[data-fw-surface="ultra_clear"][data-theme="dark"] #tab-constellation .orbit-prompter,
 :root[data-fw-surface="ultra_clear"][data-theme="dark"] #tab-constellation .fw5-tile {
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 58%, transparent) !important;
-  border-color: var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.2) !important;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 58%, transparent);
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.09));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.2);
 }
 
 :root[data-fw-surface="ultra_clear"][data-theme="light"] .panel,
@@ -46,11 +44,9 @@
 :root[data-fw-surface="ultra_clear"][data-theme="light"] #tab-constellation .orb-panel,
 :root[data-fw-surface="ultra_clear"][data-theme="light"] #tab-constellation .orbit-prompter,
 :root[data-fw-surface="ultra_clear"][data-theme="light"] #tab-constellation .fw5-tile {
-  background: color-mix(in srgb, var(--gem-surface, #f0f4f9) 72%, transparent) !important;
-  border-color: var(--gem-line, rgba(31, 31, 31, 0.1)) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 6px 20px rgba(31, 31, 31, 0.06) !important;
+  background: color-mix(in srgb, var(--gem-surface, #f0f4f9) 72%, transparent);
+  border-color: var(--gem-line, rgba(31, 31, 31, 0.1));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 6px 20px rgba(31, 31, 31, 0.06);
 }
 
 :root[data-fw-surface="transparent"] .panel,
@@ -62,9 +58,7 @@
 :root[data-fw-surface="transparent"] #tab-constellation .orb-kpi-grid,
 :root[data-fw-surface="transparent"] #tab-constellation .orb-panel,
 :root[data-fw-surface="transparent"] #tab-constellation .orbit-prompter {
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 74%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(130%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(130%) !important;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 74%, transparent);
 }
 
 /* ── 2. ORBIS (#tab-constellation) — UNIFIED CHATS / GEMINI / GLASS LANGUAGE ── */
@@ -91,27 +85,27 @@
 }
 
 #tab-constellation .orb-app {
-  gap: 16px !important;
+  gap: 16px;
   max-width: 1440px;
   margin-inline: auto;
 }
 
 /* Dissolve redundant outer double-box frames around workspace & console */
 #tab-constellation .orb-workspace {
-  background: transparent !important;
-  border: 0 !important;
-  box-shadow: none !important;
-  border-radius: 0 !important;
-  gap: 16px !important;
-  padding: 0 !important;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+  gap: 16px;
+  padding: 0;
 }
 #tab-constellation .orb-console {
-  background: transparent !important;
-  border: 0 !important;
-  box-shadow: none !important;
-  border-radius: 0 !important;
-  gap: 14px !important;
-  padding: 0 !important;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+  gap: 14px;
+  padding: 0;
 }
 
 /* Unified sleek top header pill card (replaces harsh military chrome bezel) */
@@ -121,38 +115,38 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 16px !important;
-  padding: 12px 18px !important;
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
+  gap: 12px 16px;
+  padding: 12px 18px;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: var(--gem-surface, #1e1f20);
 }
 #tab-constellation .orb-bezel-top {
   gap: 12px;
   flex: 1 1 auto;
 }
 #tab-constellation .orb-brand-mark {
-  width: 34px !important;
-  height: 34px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.32)) !important;
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.32));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
+  color: var(--gem-accent, #8ab4f8);
 }
 #tab-constellation .orb-brand-name {
-  font-family: var(--font-sans) !important;
-  font-size: 16px !important;
-  font-weight: 600 !important;
-  letter-spacing: -0.015em !important;
-  text-transform: none !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  text-transform: none;
+  color: var(--gem-ink, #e8eaed);
 }
 #tab-constellation .orb-brand-sub {
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-3, #8e918f) !important;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-3, #8e918f);
 }
 
 /* Unified pill buttons & segmented mode switcher */
@@ -163,18 +157,18 @@
 #tab-constellation .orb-scenario-pill,
 #tab-constellation .orb-neighbor-chip,
 #tab-constellation .fw5-dup-btn {
-  height: 32px !important;
-  padding: 0 13px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1)) !important;
-  background: var(--gem-surface-2, #282a2c) !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease !important;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: var(--gem-surface-2, #282a2c);
+  color: var(--gem-ink-2, #c4c7c5);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 #tab-constellation .orb-hw-btn:hover,
 #tab-constellation .orb-bar-btn:hover,
@@ -183,78 +177,78 @@
 #tab-constellation .orb-scenario-pill:hover,
 #tab-constellation .orb-neighbor-chip:hover,
 #tab-constellation .fw5-dup-btn:hover {
-  background: var(--gem-surface-hover, #303236) !important;
-  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.16)) !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  background: var(--gem-surface-hover, #303236);
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.16));
+  color: var(--gem-ink, #e8eaed);
 }
 #tab-constellation .orb-hw-btn.is-active,
 #tab-constellation .orb-bar-btn.is-active,
 #tab-constellation .orb-density-pill.is-calm,
 #tab-constellation .orb-scenario-pill.is-active {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  color: var(--gem-accent, #8ab4f8);
 }
 
 #tab-constellation .orb-bezel-controls {
   flex: 0 1 auto;
 }
 #tab-constellation .orb-mode-bar {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   gap: 3px;
   padding: 3px;
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  background: color-mix(in srgb, var(--gem-bg, #131314) 72%, transparent) !important;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  background: color-mix(in srgb, var(--gem-bg, #131314) 72%, transparent);
 }
 #tab-constellation .orb-mode-btn {
-  height: 28px !important;
-  padding: 0 12px !important;
-  border: 1px solid transparent !important;
-  border-radius: 999px !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
-  background: transparent !important;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-2, #c4c7c5);
+  background: transparent;
 }
 #tab-constellation .orb-mode-btn:hover {
-  color: var(--gem-ink, #e8eaed) !important;
-  background: var(--gem-surface-2, #282a2c) !important;
+  color: var(--gem-ink, #e8eaed);
+  background: var(--gem-surface-2, #282a2c);
 }
 #tab-constellation .orb-mode-btn.is-active {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.16)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  font-weight: 600 !important;
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.16));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  color: var(--gem-accent, #8ab4f8);
+  font-weight: 600;
 }
 #tab-constellation .orb-mode-pip {
-  display: none !important;
+  display: none;
 }
 
 /* Orbis tip chip softened into quiet pill */
 #tab-constellation .orb-guide-tip-chip {
   max-width: 1440px;
   margin: 0 auto 12px;
-  border-radius: 999px !important;
-  padding: 7px 14px !important;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.3)) !important;
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.1)) !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  border-radius: 999px;
+  padding: 7px 14px;
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.3));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.1));
+  color: var(--gem-ink, #e8eaed);
 }
 #tab-constellation .orb-guide-tip-dismiss {
-  border-radius: 999px !important;
+  border-radius: 999px;
 }
 
 /* Orbis main 3D/2D Stage Shell — soft 24px glass card + calm floating pill bar */
 #tab-constellation .orb-stage-shell {
-  border-radius: 24px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
-  box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24)) !important;
+  border-radius: 24px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  background: var(--gem-surface, #1e1f20);
+  box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24));
   overflow: hidden;
 }
 
@@ -264,36 +258,34 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 10px 14px !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 68%, transparent) !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  backdrop-filter: blur(18px) saturate(135%);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 68%, transparent);
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 #tab-constellation .orb-stage-header-title {
-  font-family: var(--font-sans) !important;
-  font-size: 13.5px !important;
-  font-weight: 600 !important;
-  letter-spacing: -0.01em !important;
-  text-transform: none !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--gem-ink, #e8eaed);
 }
 #tab-constellation .orb-stage-header-actions {
-  gap: 6px !important;
+  gap: 6px;
 }
 #tab-constellation .orb-bar-select,
 #tab-constellation .fw5-viz-select {
-  height: 32px !important;
-  padding: 0 26px 0 12px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1)) !important;
-  background-color: var(--gem-surface-2, #282a2c) !important;
-  color: var(--gem-ink, #e8eaed) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
+  height: 32px;
+  padding: 0 26px 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background-color: var(--gem-surface-2, #282a2c);
+  color: var(--gem-ink, #e8eaed);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
 }
 /* Hide redundant decorative REAL LIVE badge (top floating glass pill already reports live state) */
 #tab-constellation #orb-real-live-badge {
@@ -302,55 +294,53 @@
 
 /* Breathing orbital canvas — clean backdrop, zero military corner reticles */
 #tab-constellation .orb-stage-canvas-wrap {
-  height: 490px !important;
-  background-color: var(--gem-bg, #131314) !important;
-  background-image: var(--orb-stage-glow) !important;
+  height: 490px;
+  background-color: var(--gem-bg, #131314);
+  background-image: var(--orb-stage-glow);
 }
 @media (max-width: 767px) {
   #tab-constellation .orb-stage-canvas-wrap {
-    height: 380px !important;
+    height: 380px;
   }
 }
 #tab-constellation .orb-reticle {
-  display: none !important;
+  display: none;
 }
 #tab-constellation .orb-stage-grid-bg {
-  opacity: 0.14 !important;
+  opacity: 0.14;
 }
 
 /* Floating Glass Pill Bars inside the Orbital Canvas (Top & Bottom HUD) */
 #tab-constellation .orb-stage-hud-top {
-  top: 14px !important;
-  left: 14px !important;
-  right: 14px !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 8px !important;
+  top: 14px;
+  left: 14px;
+  right: 14px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 #tab-constellation .orb-calm-summary-pill,
 #tab-constellation .orb-hud-alert,
 #tab-constellation .orb-hud-tag {
-  border-radius: 999px !important;
-  padding: 6px 14px !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 74%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(145%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(145%) !important;
-  color: var(--gem-ink, #e8eaed) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22) !important;
+  border-radius: 999px;
+  padding: 6px 14px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 74%, transparent);
+  color: var(--gem-ink, #e8eaed);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
 #tab-constellation .orb-stage-shell.is-calm-density .orb-hud-alert {
   display: none !important;
 }
 #tab-constellation .orb-hud-stack {
-  flex-direction: row !important;
+  flex-direction: row;
   flex-wrap: wrap;
-  gap: 6px !important;
+  gap: 6px;
 }
 #tab-constellation .orb-hud-tag strong {
   font-variant-numeric: tabular-nums;
@@ -358,203 +348,197 @@
 
 /* Single floating glass camera pill bar at bottom */
 #tab-constellation .orb-stage-hud-bottom {
-  bottom: 14px !important;
-  left: 14px !important;
-  right: 14px !important;
-  align-items: center !important;
-  justify-content: space-between !important;
+  bottom: 14px;
+  left: 14px;
+  right: 14px;
+  align-items: center;
+  justify-content: space-between;
 }
 #tab-constellation .orb-stage-hint {
-  border-radius: 999px !important;
-  padding: 5px 12px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1)) !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 68%, transparent) !important;
-  backdrop-filter: blur(16px) !important;
-  -webkit-backdrop-filter: blur(16px) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 11px !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-3, #8e918f) !important;
+  border-radius: 999px;
+  padding: 5px 12px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 68%, transparent);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-3, #8e918f);
 }
 @media (max-width: 767px) {
   #tab-constellation .orb-stage-hint {
-    display: none !important;
+    display: none;
   }
   #tab-constellation .orb-stage-hud-bottom {
-    justify-content: center !important;
+    justify-content: center;
   }
 }
 #tab-constellation .orb-cam-controls {
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 76%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(145%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(145%) !important;
-  padding: 3px !important;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 76%, transparent);
+  padding: 3px;
   gap: 2px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
 }
 #tab-constellation .orb-cam-btn {
-  height: 28px !important;
-  min-width: 30px !important;
-  padding: 0 10px !important;
-  border: 0 !important;
-  border-radius: 999px !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink, #e8eaed) !important;
-  background: transparent !important;
+  height: 28px;
+  min-width: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink, #e8eaed);
+  background: transparent;
 }
 #tab-constellation .orb-cam-btn:hover {
-  background: var(--gem-surface-hover, #303236) !important;
+  background: var(--gem-surface-hover, #303236);
 }
 
 /* Soft pill canvas node labels */
 #tab-constellation .orb-node-label {
-  border-radius: 999px !important;
-  padding: 3px 9px !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 84%, transparent) !important;
-  color: var(--gem-ink, #e8eaed) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 10.5px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  -webkit-backdrop-filter: blur(10px) !important;
-  backdrop-filter: blur(10px) !important;
+  border-radius: 999px;
+  padding: 3px 9px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 84%, transparent);
+  color: var(--gem-ink, #e8eaed);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
 }
 #tab-constellation .orb-node-label.is-selected {
-  border-color: var(--gem-accent, #8ab4f8) !important;
-  box-shadow: 0 0 0 2px var(--gem-accent-soft, rgba(138, 180, 248, 0.24)) !important;
+  border-color: var(--gem-accent, #8ab4f8);
+  box-shadow: 0 0 0 2px var(--gem-accent-soft, rgba(138, 180, 248, 0.24));
 }
 
 /* Legend footer & Live Feed drawer unified to calm glass */
 #tab-constellation .orb-stage-footer,
 #tab-constellation .orb-feed-drawer {
-  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 45%, transparent) !important;
-  border-color: var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  padding: 12px 16px !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 45%, transparent);
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.08));
+  padding: 12px 16px;
+  color: var(--gem-ink-2, #c4c7c5);
 }
 
 /* Orbis Console: KPI strip + Selected Node Inspector + Directory */
 #tab-constellation .orb-kpi-grid {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: var(--gem-surface, #1e1f20);
   overflow: hidden;
 }
 #tab-constellation .orb-kpi-cell {
-  padding: 12px 14px !important;
-  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
-  gap: 4px !important;
+  padding: 12px 14px;
+  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  gap: 4px;
 }
 #tab-constellation .orb-kpi-label {
-  font-family: var(--font-sans) !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-3, #8e918f) !important;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-3, #8e918f);
 }
 #tab-constellation .orb-kpi-val {
-  font-family: var(--font-mono) !important;
-  font-variant-numeric: tabular-nums !important;
-  font-size: 14px !important;
-  font-weight: 600 !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--gem-ink, #e8eaed);
 }
 
 #tab-constellation .orb-panel {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: var(--gem-surface, #1e1f20);
 }
 #tab-constellation .orb-panel-head {
-  padding: 14px 16px !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
 }
 #tab-constellation .orb-panel-kicker {
-  font-family: var(--font-sans) !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0.02em !important;
-  text-transform: none !important;
-  color: var(--gem-ink-3, #8e918f) !important;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--gem-ink-3, #8e918f);
 }
 #tab-constellation .orb-panel-title {
-  font-family: var(--font-sans) !important;
-  font-size: 15px !important;
-  font-weight: 600 !important;
-  letter-spacing: -0.015em !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  font-family: var(--font-sans);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--gem-ink, #e8eaed);
 }
 #tab-constellation .orb-panel-body {
-  padding: 14px 16px !important;
-  gap: 12px !important;
+  padding: 14px 16px;
+  gap: 12px;
 }
 #tab-constellation .orb-insp-desc {
-  font-size: 13px !important;
-  line-height: 1.5 !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--gem-ink-2, #c4c7c5);
 }
 #tab-constellation .orb-insp-grid {
-  border-radius: 16px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
-  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 45%, transparent) !important;
+  border-radius: 16px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 45%, transparent);
   overflow: hidden;
 }
 #tab-constellation .orb-insp-stat {
-  padding: 10px 12px !important;
-  border-color: var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  padding: 10px 12px;
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.07));
 }
 #tab-constellation .orb-insp-stat-label,
 #tab-constellation .orb-insp-neighbors-label {
-  font-family: var(--font-sans) !important;
-  font-size: 11px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-3, #8e918f) !important;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-3, #8e918f);
 }
 #tab-constellation .orb-insp-stat-val {
-  font-family: var(--font-mono) !important;
-  font-variant-numeric: tabular-nums !important;
-  font-size: 12.5px !important;
-  color: var(--gem-ink, #e8eaed) !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+  color: var(--gem-ink, #e8eaed);
 }
 
 /* Smooth pill power toggle in Orbis Inspector (replaces boxy retro switch) */
 #tab-constellation .orb-power-toggle {
-  height: 30px !important;
-  padding: 0 11px !important;
-  border-radius: 999px !important;
-  background: var(--gem-surface-2, #282a2c) !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  font-family: var(--font-sans) !important;
-  font-size: 11.5px !important;
-  font-weight: 600 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--gem-surface-2, #282a2c);
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
 }
 #tab-constellation .orb-power-switch-track {
-  width: 26px !important;
-  height: 14px !important;
-  border-radius: 999px !important;
-  border: 1px solid currentColor !important;
+  width: 26px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
 }
 #tab-constellation .orb-power-switch-knob {
-  top: 2px !important;
-  left: 2px !important;
-  width: 8px !important;
-  height: 8px !important;
-  border-radius: 999px !important;
+  top: 2px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
 }
 #tab-constellation .orb-power-toggle.is-on .orb-power-switch-knob {
-  transform: translateX(12px) !important;
+  transform: translateX(12px);
 }
 

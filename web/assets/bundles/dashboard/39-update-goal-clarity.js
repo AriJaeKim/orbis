@@ -384,7 +384,7 @@
 
     async function deliver(deliveryMode) {
       const pending = controls?.fallbackToken?.();
-      const token = pending?.id === chat.id && pending.origin === origin ? pending : null;
+      const token = pending && pending.id === chat.id && pending.origin === origin ? pending : null;
       const revision = orbitInput?.fwRevision;
       const orbitValue = orbitInput?.value;
       // A user can retype the same text before the receipt arrives.

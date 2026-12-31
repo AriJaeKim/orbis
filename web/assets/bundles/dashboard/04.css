@@ -215,8 +215,6 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
   }
 
   .orb-node-label .orb-nl-dot {
@@ -257,11 +255,11 @@
   }
 
   .orb-node-label.is-muted-offline {
-    opacity: 0.28 !important;
+    opacity: 0.28;
     filter: saturate(0.15);
     color: var(--orb-text-dim);
     border-color: var(--orb-line);
-    box-shadow: none !important;
+    box-shadow: none;
   }
 
   .orb-stage-hud-top {
@@ -301,8 +299,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
   }
 
   .orb-hud-tag strong { color: var(--orb-text); font-weight: 600; }
@@ -318,8 +314,6 @@
     background: var(--orb-bg-panel-glass);
     color: var(--orb-text);
     white-space: nowrap;
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
   }
 
   .orb-hud-alert.is-warn { border-color: var(--orb-warn); color: var(--orb-warn); }
@@ -350,8 +344,6 @@
     border: 1px solid var(--orb-line);
     padding: 3px 6px;
     white-space: nowrap;
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
   }
 
   .orb-cam-controls {
@@ -360,8 +352,6 @@
     border: 1px solid var(--orb-line-strong);
     background: var(--orb-bg-panel-glass);
     pointer-events: auto;
-    -webkit-backdrop-filter: blur(6px);
-    backdrop-filter: blur(6px);
   }
 
   .orb-cam-btn {

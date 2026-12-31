@@ -24,20 +24,20 @@
 .fw-json-bar-pill,
 .fw-json-mini-btn,
 .fw-view-json-pill {
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace) !important;
-  font-size: 11px !important;
-  padding: 4px 10px !important;
-  min-height: 28px !important;
-  line-height: 1.2 !important;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  padding: 4px 10px;
+  min-height: 28px;
+  line-height: 1.2;
   white-space: nowrap;
 }
 .fw-json-mini-btn {
-  padding: 3px 9px !important;
-  min-height: 24px !important;
-  font-size: 10.5px !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.12)) !important;
+  padding: 3px 9px;
+  min-height: 24px;
+  font-size: 10.5px;
+  color: var(--gem-accent, #8ab4f8);
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.12));
 }
 .fw-json-mini-btn:hover {
   filter: brightness(1.12);
@@ -58,8 +58,6 @@
 }
 #fwJsonInspectorDialog::backdrop {
   background: rgba(0, 0, 0, 0.58);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 #fwJsonInspectorDialog[open] {
   display: flex;

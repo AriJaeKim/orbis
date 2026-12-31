@@ -138,8 +138,6 @@
   html[data-bg-style]:not([data-bg-style="solid"]) .kpi-box-head,
   html[data-bg-style]:not([data-bg-style="solid"]) .kpi-cell {
     background: color-mix(in srgb, var(--bg-card) 88%, transparent);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
   }
 
   /* Consolidated Settings Page Tabs (scrollable on mobile, even on desktop) */

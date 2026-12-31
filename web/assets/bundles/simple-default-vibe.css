@@ -19,7 +19,7 @@
 :root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary),
 :root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary) { display: none !important; }
 :root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"],
-:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0 !important; padding: 4px 8px !important; }
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0; padding: 4px 8px; }
 
 /* Composer: no model/provider picker in Default or Vibe (phone rules force it visible, so out-rank them). */
 html:root[data-mode="default"] body #orchTargetBtn.orch-pill-target,

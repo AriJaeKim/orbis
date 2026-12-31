@@ -1,29 +1,29 @@
   /* ═══ UX WAVE 4 ═══ */
   /* 1. Miro flowchart: viewport = mount, stage = grid (transform via CSS vars so W2/renderer inline resets can't fight it) */
   #orbFlowchartMount.fw4-miro {
-    overflow: hidden !important; padding: 0 !important; cursor: grab; touch-action: none; user-select: none;
+    overflow: hidden; padding: 0; cursor: grab; touch-action: none; user-select: none;
     background-color: #0d1424;
     background-image: radial-gradient(circle, rgb(148 163 184 / 30%) 1px, transparent 1.2px);
     background-size: var(--w4gs, 24px) var(--w4gs, 24px);
     background-position: var(--w4gx, 0px) var(--w4gy, 0px);
   }
   #orbFlowchartMount.fw4-miro.is-grabbing { cursor: grabbing; }
-  #orbFlowchartMount.fw4-miro > .orbis-flow { position: relative; height: 100%; min-height: 100%; overflow: hidden; background: transparent !important; }
+  #orbFlowchartMount.fw4-miro > .orbis-flow { position: relative; height: 100%; min-height: 100%; overflow: hidden; background: transparent; }
   #orbFlowchartMount.fw4-miro .orbis-flow > :not(.orbis-flow__grid):not(.orbis-flow__drawer) {
     position: relative; z-index: 3; pointer-events: auto;
     margin: 10px 12px 0; max-width: calc(100% - 24px);
   }
   #orbFlowchartMount.fw4-miro .orbis-flow__grid {
-    position: absolute !important; left: 0 !important; top: 0 !important; margin: 0 !important;
-    width: var(--w4w, 1500px) !important; max-width: none !important; height: auto !important;
-    transform-origin: 0 0 !important; will-change: transform;
-    transform: translate3d(var(--w4x, 24px), var(--w4y, 24px), 0) scale(var(--w4s, 1)) !important;
+    position: absolute; left: 0; top: 0; margin: 0;
+    width: var(--w4w, 1500px); max-width: none; height: auto;
+    transform-origin: 0 0; will-change: transform;
+    transform: translate3d(var(--w4x, 24px), var(--w4y, 24px), 0) scale(var(--w4s, 1));
   }
   .fw4-miro-hint { display: none; position: absolute; left: 14px; bottom: 16px; z-index: 7; font-size: 11px; color: #a3b3cc; background: rgb(8 12 20 / 72%);
     border: 1px solid rgb(148 163 184 / 18%); border-radius: 8px; padding: 4px 8px; pointer-events: none; }
   #orb-stage-wrap.is-flowchart > .fw4-miro-hint { display: block; }
-  #orb-stage-wrap.is-flowchart > :not(#orbFlowchartMount):not(.fwx-flow-zoom):not(.fw4-miro-hint) { display: none !important; }
-  @media (max-width: 560px) { .fw4-miro-hint { display: none !important; } }
+  #orb-stage-wrap.is-flowchart > :not(#orbFlowchartMount):not(.fwx-flow-zoom):not(.fw4-miro-hint) { display: none; }
+  @media (max-width: 560px) { .fw4-miro-hint { display: none; } }
 
   /* 2. Visualizer lock in header */
   .orb-stage-header-actions > .fw4-viz-lock { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -33,7 +33,7 @@
   /* 3. Settings: wide multi-column desktop layout; tier row removed */
   .fw4-tier-hidden { display: none !important; }
   @media (min-width: 1100px) {
-    #settingsSheet, #settingsBackdrop .settings-sheet { max-width: min(1280px, 96vw) !important; width: min(1280px, 96vw) !important; }
+    #settingsSheet, #settingsBackdrop .settings-sheet { max-width: min(1280px, 96vw); width: min(1280px, 96vw); }
     #settingsSheet .settings-page.is-active { display: grid !important; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 14px 18px; align-items: start; }
     #settingsSheet .settings-page.is-active > .fwx-apply-bar,
     #settingsSheet .settings-page.is-active > #settingsModeCompareCard,
@@ -148,9 +148,8 @@
     background: color-mix(in srgb, var(--bg-card, #14161A) 92%, transparent);
     color: var(--ink, #EDEFF2);
     box-shadow: 0 24px 64px rgba(0,0,0,.55), var(--inset-top, none);
-    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
   }
-  .fws-dialog::backdrop { background: rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+  .fws-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
   .fws-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; overflow-y: auto; max-height: calc(100dvh - 34px); box-sizing: border-box; }
   .fws-dlg-head, .fws-dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }

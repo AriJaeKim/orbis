@@ -1,13 +1,40 @@
-
-  #tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
-/* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
+/* Preserve visibility of expanded work in the compact layout. */
+#tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
 .fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
-.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-@media (pointer: coarse), (max-width: 768px) {
-  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-  #settingsSheet, .bottom-nav, .app-header, .composer-target-menu, .fw-attach-popover, #orchToolsMenu, #composerToolsMenu,
-  #fwModelSheet { -webkit-backdrop-filter: blur(6px) !important; backdrop-filter: blur(6px) !important; }
+
+/* Include styles injected at runtime by the drawer, inspector and RAG views. */
+.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row,
+.fw-p3-delegate-card, .fw5-tile, .fw-drawer-edge-pill, .fw-vp-pulse-hud,
+.frv-stage, .frc, #fwCrudSheetDialog, #fwAuthLoginOverlay {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
+
+@media (min-width: 769px) and (pointer: fine) {
+  :root[data-design-theme="glass"] body > dialog:modal:not(#orchPageOverlay) {
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+  }
+}
+
+@media (pointer: coarse), (max-width: 768px) {
+  *, *::before, *::after, ::backdrop {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  *, *::before, *::after, ::backdrop {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  body :is(.app-header, .bottom-nav, .settings-sheet, .fw-chats-sidebar,
+    .fw-attach-popover, .orch-t3-drawer, .composer, dialog[open]:not(#orchPageOverlay)) {
+    background: var(--u-surface);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: .01ms !important;

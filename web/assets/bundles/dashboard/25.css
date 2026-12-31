@@ -44,10 +44,8 @@
   :root[data-fw-surface="transparent"][data-design-theme="glass"] #orchPage :is(
     .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
   ) {
-    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 34%, transparent) !important;
-    border-color: var(--line-strong, rgba(255, 255, 255, 0.14)) !important;
-    backdrop-filter: blur(18px) saturate(130%) !important;
-    -webkit-backdrop-filter: blur(18px) saturate(130%) !important;
+    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 34%, transparent);
+    border-color: var(--line-strong, rgba(255, 255, 255, 0.14));
   }
   :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] :is(
     .panel, .card, .list-row, .switch-row, .setting-group, .fw-ti-node, .fws-dialog,
@@ -56,10 +54,8 @@
   :root[data-fw-surface="ultra_clear"][data-design-theme="glass"] #orchPage :is(
     .orch-compose-card, .orch-page-head, .orch-msg, .orch-floating-pill, .fw-working-bubble
   ) {
-    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent) !important;
-    border-color: var(--line, rgba(255, 255, 255, 0.10)) !important;
-    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+    background: color-mix(in srgb, var(--bg-card, var(--gem-surface, #1e1f20)) 18%, transparent);
+    border-color: var(--line, rgba(255, 255, 255, 0.10));
   }
   .orch-t3-quick-bar {
     padding: 0 2px;
@@ -365,9 +361,9 @@
   display: none !important;
 }
 #tab-overview .fw-chats-shell {
-  border: none !important;
-  border-radius: 0 !important;
-  background: transparent !important;
+  border: none;
+  border-radius: 0;
+  background: transparent;
   min-height: calc(100dvh - 108px);
   max-height: calc(100dvh - 108px);
 }
@@ -389,7 +385,7 @@
 }
 #tab-overview .fw-chats-thread-item {
   border-radius: 12px;
-  padding: 9px 12px;
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
 }
 #tab-overview .fw-chats-thread-item.is-active {
   background: color-mix(in srgb, var(--accent, #8ab4f8) 16%, var(--bg-raised, #26282b));
@@ -420,9 +416,9 @@
   position: relative;
 }
 #orchPage.is-docked-main .orch-top {
-  background: transparent !important;
-  border-bottom: none !important;
-  padding: 10px 18px 6px !important;
+  background: transparent;
+  border-bottom: none;
+  padding: 10px 18px 6px;
   min-height: 46px;
 }
 #orchPage.is-docked-main #orchBack,

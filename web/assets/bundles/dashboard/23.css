@@ -37,8 +37,6 @@
 
 .orbis-flow__drawer::backdrop {
   background: rgb(4 8 16 / 70%);
-  -webkit-backdrop-filter: blur(2px);
-  backdrop-filter: blur(2px);
 }
 
 .orbis-flow__drawer-header {
@@ -467,16 +465,16 @@
   }
   #promptComposer #composerTargetMenu.is-open,
   #promptComposer #composerDelegateMenu.is-open {
-    position: fixed !important;
-    left: 50% !important;
-    right: auto !important;
-    top: auto !important;
-    bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 68px)) !important;
+    position: fixed;
+    left: 50%;
+    right: auto;
+    top: auto;
+    bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 68px));
     transform: translateX(-50%);
-    width: min(320px, calc(100vw - 24px)) !important;
+    width: min(320px, calc(100vw - 24px));
     max-height: 70dvh;
     overflow-y: auto;
-    z-index: 95 !important;
+    z-index: 95;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
   }
 
@@ -533,26 +531,26 @@
   .orch-stream {
     padding: 16px 16px 14px;
     gap: 16px;
-    font-family: var(--font-sans) !important;
+    font-family: var(--font-sans);
   }
   .orch-entry {
-    border: 0 !important;
-    background: transparent !important;
-    padding: 2px 0 !important;
-    box-shadow: none !important;
-    max-width: 100% !important;
-    font: 400 14px/1.55 var(--font-sans) !important;
+    border: 0;
+    background: transparent;
+    padding: 2px 0;
+    box-shadow: none;
+    max-width: 100%;
+    font: 400 14px/1.55 var(--font-sans);
     color: var(--ink);
   }
   .orch-entry pre,
   .orch-entry .orch-body,
   .orch-entry p {
-    font: 400 14px/1.55 var(--font-sans) !important;
+    font: 400 14px/1.55 var(--font-sans);
     white-space: pre-wrap;
     margin: 0;
   }
   .orch-entry code {
-    font-family: var(--font-mono) !important;
+    font-family: var(--font-mono);
     font-size: 12.5px;
     background: var(--bg-raised);
     padding: 1px 5px;

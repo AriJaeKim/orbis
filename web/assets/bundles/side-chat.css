@@ -4,7 +4,6 @@
   box-sizing:border-box; padding:14px; border-radius:16px; font-size:14px;
   color:var(--menu-text); background:var(--menu-fill); box-shadow:var(--menu-shadow);
   border:1px solid var(--line-strong);
-  -webkit-backdrop-filter:var(--menu-blur); backdrop-filter:var(--menu-blur);
 }
 #sideChat:not([hidden]) { display:flex; flex-direction:column; gap:8px }
 #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:336px }
@@ -23,6 +22,6 @@
 @media (max-width: 800px) {
   #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
   #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
-  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
+  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 }
   #sideChat textarea { font-size:16px }
 }

@@ -1,13 +1,13 @@
 /* 1. Orbis Logo (clean rounded-square frame so zero orbits clip) */
 .app-header .brand-mark.fw-orbis-brand-mark {
-  width: 28px !important;
-  height: 28px !important;
-  border-radius: 8px !important;
-  background: #030303 !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.16)) !important;
-  padding: 0 !important;
-  overflow: hidden !important;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45) !important;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: #030303;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.16));
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 .fw-brand-logo-img {
   width: 100%;
@@ -48,7 +48,7 @@
 .fw-vc-sub { display: block; font-size: 10px; color: var(--ink-2, #9aa0a6); }
 @media (max-width: 720px) {
   .fw-vc-wrap { overflow: visible; max-height: none; }
-  .fw-vc-table, .fw-vc-table tbody { display: block; width: 100% !important; }
+  .fw-vc-table, .fw-vc-table tbody { display: block; width: 100%; }
   .fw-vc-table thead { display: none; }
   .fw-vc-table tr.fw-vc-row {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px;

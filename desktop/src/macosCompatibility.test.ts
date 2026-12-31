@@ -58,7 +58,7 @@ it("includes a native macOS icon in the desktop bundle", () => {
   expect(read("src-tauri/" + icon).slice(0, 4)).toBe("icns");
 });
 
-it("uses the same paired glass recipe for Ultra Clear cards and overlays", () => {
+it("uses the same blur-free fill and border for Ultra Clear cards and overlays", () => {
   const themeParityCss = read("../web/assets/styles/theme-surface-parity-20261211-a.css")
     + "\n" + read("../web/assets/styles/theme-surface-parity-20261211-b.css");
   const layer = themeParityCss.split("@layer ultra-clear {")[1];
@@ -74,5 +74,5 @@ it("uses the same paired glass recipe for Ultra Clear cards and overlays", () =>
   ]));
   expect(declarations).toContain("background: var(--u-card) !important;");
   expect(declarations).toContain("border: 1px solid var(--u-line) !important;");
-  expect(declarations).toMatch(/backdrop-filter: (var\(--u-surface-blur\) !important);\s*-webkit-backdrop-filter: \1;/);
+  expect(declarations).not.toContain("backdrop-filter");
 });

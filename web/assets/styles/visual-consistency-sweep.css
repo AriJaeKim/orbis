@@ -32,7 +32,7 @@ html,
 body,
 .app-main,
 .tab-panel {
-  overflow-x: clip !important;
+  overflow-x: clip;
   max-width: 100%;
   box-sizing: border-box;
 }
@@ -57,50 +57,48 @@ body,
 /* 3. Chats Sidebar: solid/high-opacity background (zero text bleed-through) + z-index stack */
 #tab-overview .fw-chats-sidebar,
 .fw-chats-sidebar {
-  background: var(--bg-shell, var(--gem-surface, #1a1b1d)) !important;
-  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+  background: var(--bg-shell, var(--gem-surface, #1a1b1d));
+  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 :root[data-theme="light"] #tab-overview .fw-chats-sidebar,
 :root[data-theme="light"] .fw-chats-sidebar {
-  background: var(--bg-shell, var(--gem-bg, #ffffff)) !important;
-  border-right: 1px solid var(--gem-line, rgba(31, 31, 31, 0.1)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--bg-shell, var(--gem-bg, #ffffff));
+  border-right: 1px solid var(--gem-line, rgba(31, 31, 31, 0.1));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] #tab-overview .fw-chats-search-input {
-  background: var(--gem-surface, #f0f4f9) !important;
-  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--gem-surface, #f0f4f9);
+  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] #tab-overview .fw-chats-thread-item.is-active {
-  background: var(--gem-accent-soft, rgba(26, 115, 232, 0.12)) !important;
-  color: var(--gem-accent, #1a73e8) !important;
+  background: var(--gem-accent-soft, rgba(26, 115, 232, 0.12));
+  color: var(--gem-accent, #1a73e8);
 }
 :root[data-theme="light"] #orchPage.is-docked-main .orch-entry {
-  background: var(--gem-surface, #f0f4f9) !important;
-  border-color: var(--gem-line, rgba(31, 31, 31, 0.09)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--gem-surface, #f0f4f9);
+  border-color: var(--gem-line, rgba(31, 31, 31, 0.09));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] .fw-gemini-chip {
-  background: var(--gem-surface, #f0f4f9) !important;
-  border-color: var(--gem-line, rgba(31, 31, 31, 0.1)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--gem-surface, #f0f4f9);
+  border-color: var(--gem-line, rgba(31, 31, 31, 0.1));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] #orchPage.is-docked-main .orch-compose-card {
-  background: var(--gem-surface, #f0f4f9) !important;
-  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12)) !important;
-  box-shadow: 0 6px 22px rgba(31, 31, 31, 0.08) !important;
+  background: var(--gem-surface, #f0f4f9);
+  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12));
+  box-shadow: 0 6px 22px rgba(31, 31, 31, 0.08);
 }
 
 /* Consistent header/drawer/modal z-index layering */
 .bottom-nav { z-index: 30; }
 .app-header { z-index: 40; }
-.fw-chats-backdrop { z-index: 890 !important; background: rgba(0, 0, 0, 0.72) !important; }
+.fw-chats-backdrop { z-index: 890; background: rgba(0, 0, 0, 0.72) !important; }
 dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !important; }
-.fw-chats-sidebar { z-index: 900 !important; }
-.inbox-backdrop { z-index: 920 !important; }
-.sheet-backdrop { z-index: 950 !important; }
+.fw-chats-sidebar { z-index: 900; }
+.inbox-backdrop { z-index: 920; }
+.sheet-backdrop { z-index: 950; }
 
 /* 4. Replace legacy dark-blue (#0b1020/#0f1624/#111827/#080c14/slate-900) surfaces with unified Gemini tokens */
 .fwx-chart-card,
@@ -112,10 +110,10 @@ dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !importan
 .fw-clarify-card,
 .fw-routing-rule-card,
 .fw-ov-trace-box {
-  background: var(--gem-surface, #1e1f20) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  border-radius: 16px !important;
-  color: var(--ink) !important;
+  background: var(--gem-surface, #1e1f20);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  border-radius: 16px;
+  color: var(--ink);
 }
 .fw5-pz-ctl,
 .fwx-flow-zoom,
@@ -128,13 +126,13 @@ dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !importan
 .frc-select,
 .fw-vp-rag-input,
 .fw-clarify-input {
-  background: var(--gem-surface-2, #282a2c) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  color: var(--ink) !important;
+  background: var(--gem-surface-2, #282a2c);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  color: var(--ink);
 }
 .orch-t3-row:hover {
-  background: var(--gem-surface-hover, #303236) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.36)) !important;
+  background: var(--gem-surface-hover, #303236);
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.36));
 }
 .orch-t3-drawer,
 .orbis-flow__drawer,
@@ -148,39 +146,39 @@ dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !importan
 #fwJsonInspectorDialog,
 #fwCustomConfigDialog,
 #fwModelSheet .fw-ms-panel {
-  background: var(--gem-surface, #1e1f20) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  color: var(--ink) !important;
+  background: var(--gem-surface, #1e1f20);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  color: var(--ink);
 }
 .orch-t3-head,
 .fw-ti-head,
 .fw-ji-head,
 .fw-ms-head {
-  background: var(--gem-surface-2, #282a2c) !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  background: var(--gem-surface-2, #282a2c);
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 .orch-t3-preview,
 .fw-ti-node,
 .fw-ti-filters,
 .frc-file:nth-child(odd) {
-  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 76%, transparent) !important;
-  border-color: var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 76%, transparent);
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 .orch-t3-title,
 .orch-t3-at-btn,
 .orch-t3-toggle.is-active {
-  color: var(--gem-accent, #8ab4f8) !important;
+  color: var(--gem-accent, #8ab4f8);
 }
 .orch-t3-at-btn,
 .orch-t3-toggle.is-active {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.36)) !important;
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.36));
 }
 dialog[open] {
-  background: var(--gem-surface, #1e1f20) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  border-radius: 20px !important;
-  color: var(--ink) !important;
+  background: var(--gem-surface, #1e1f20);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  border-radius: 20px;
+  color: var(--ink);
 }
 :root[data-theme="light"] dialog[open],
 :root[data-theme="light"] .orch-t3-drawer,
@@ -195,9 +193,9 @@ dialog[open] {
 :root[data-theme="light"] #fwCustomConfigDialog,
 :root[data-theme="light"] #fwModelSheet .fw-ms-panel,
 :root[data-theme="light"] .fw-attach-popover {
-  background: var(--gem-bg, #ffffff) !important;
-  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--gem-bg, #ffffff);
+  border-color: var(--gem-line-strong, rgba(31, 31, 31, 0.12));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] .fwx-chart-card,
 :root[data-theme="light"] .fwx-rag-stat,
@@ -208,33 +206,33 @@ dialog[open] {
 :root[data-theme="light"] .fw-clarify-card,
 :root[data-theme="light"] .fw-routing-rule-card,
 :root[data-theme="light"] .fw-ov-trace-box {
-  background: var(--gem-surface, #f0f4f9) !important;
-  border-color: var(--gem-line, rgba(31, 31, 31, 0.1)) !important;
-  color: var(--gem-ink, #1f1f1f) !important;
+  background: var(--gem-surface, #f0f4f9);
+  border-color: var(--gem-line, rgba(31, 31, 31, 0.1));
+  color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] .fwx-rag-explain,
 :root[data-theme="light"] .fwx-graph-legend,
 :root[data-theme="light"] .fwx-pulse-legend,
 :root[data-theme="light"] .fw-vp-rag-pill {
-  color: var(--gem-ink-2, #444746) !important;
+  color: var(--gem-ink-2, #444746);
 }
 
 /* 5. Scroll-to-bottom pill (#orchNew): ONLY when scrolled up, strictly inside stream, never overlapping composer */
 #orchPage .orch-new,
 .orch-new {
-  position: absolute !important;
-  right: 16px !important;
-  bottom: 14px !important;
-  z-index: 18 !important;
-  border-radius: 999px !important;
-  padding: 7px 14px !important;
-  min-height: 36px !important;
-  font-size: 12.5px !important;
-  font-weight: 600 !important;
-  background: var(--gem-surface-2, #282a2c) !important;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.36)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  box-shadow: var(--gem-shadow, 0 6px 24px rgba(0, 0, 0, 0.28)) !important;
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 18;
+  border-radius: 999px;
+  padding: 7px 14px;
+  min-height: 36px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: var(--gem-surface-2, #282a2c);
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.36));
+  color: var(--gem-accent, #8ab4f8);
+  box-shadow: var(--gem-shadow, 0 6px 24px rgba(0, 0, 0, 0.28));
 }
 #orchPage .orch-new[hidden],
 .orch-new[hidden] {
@@ -264,7 +262,7 @@ dialog[open] {
   .settings-nav-btn,
   #orchDockedNewBtn,
   #orchOpenInspectorBtn {
-    min-height: 42px !important;
+    min-height: 42px;
   }
   .fw-chats-sb-filters[hidden],
 .fw-chats-sb-search[hidden],
@@ -286,15 +284,15 @@ dialog[open] {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 0 13px !important;
-    font-size: 12.5px !important;
+    padding: 0 13px;
+    font-size: 12.5px;
   }
   #orchPage .orch-new,
   .orch-new {
-    right: 12px !important;
-    bottom: 12px !important;
-    min-height: 42px !important;
-    padding: 0 16px !important;
+    right: 12px;
+    bottom: 12px;
+    min-height: 42px;
+    padding: 0 16px;
   }
 }
 
@@ -332,31 +330,31 @@ dialog[open] {
   gap: .5rem;
 }
 #fwShBody .sh-actions { margin-inline-start: auto; align-items: center; }
-#fwShBody .mini-btn.sh-danger { border: 1px solid currentColor !important; color: var(--status-danger) !important; }
+#fwShBody .mini-btn.sh-danger { border: 1px solid currentColor; color: var(--status-danger); }
 #fwShBody .sh-actions button { min-height: 2rem; }
-#fleetWorktreesList .tag { white-space: normal !important; user-select: text; }
+#fleetWorktreesList .tag { white-space: normal; user-select: text; }
 #tokenEconomicsBody .tok-subsec { overflow-x: auto; }
 #tokenEconomicsBody .tok-table :is(td,th):first-child { overflow-wrap: anywhere; }
 #tokenEconomicsBody :is(.tok-table th,.tok-section-title) { opacity: 1; }
 html body #toast { z-index: 11000; white-space: normal; overflow-wrap: anywhere; max-height: 45dvh; overflow-y: auto; }
-html body #fwSidebarMainTabs { flex-wrap: wrap !important; height: auto !important; overflow: visible !important; }
-html body #fwSidebarMainTabs .fw-chats-sb-tab { min-width: 0; flex-wrap: wrap; height: auto !important; }
+html body #fwSidebarMainTabs { flex-wrap: wrap; height: auto; overflow: visible; }
+html body #fwSidebarMainTabs .fw-chats-sb-tab { min-width: 0; flex-wrap: wrap; height: auto; }
 #fwChatsSidebar { container: chats / inline-size; }
 @container chats (max-width: 310px) {
   #fwSidebarMainTabs .worker-suffix { display: none; }
-  html body #fwSidebarMainTabs .fw-chats-sb-tab { padding-inline: .25rem !important; }
+  html body #fwSidebarMainTabs .fw-chats-sb-tab { padding-inline: .25rem; }
 }
 
 /* The composer and disclosure share the available chat column. */
 html body #tab-overview .fw-chats-main.has-docked-orch > #orchPage.is-docked-main {
-  flex: 1 1 0% !important;
-  height: auto !important;
-  min-height: 0 !important;
+  flex: 1 1 0%;
+  height: auto;
+  min-height: 0;
 }
 html body #tab-overview .fw-chats-main > #newAdvancedOverview {
   order: 1;
   flex: 0 0 auto;
-  margin: 0 !important;
+  margin: 0;
   max-height: 35dvh;
   overflow-y: auto;
   width: 100%;
@@ -377,25 +375,20 @@ html body #tab-overview .fw-chats-main > #newAdvancedOverview {
   --status-info: #104878;
   --status-danger: #8c1726;
 }
-html body .orch-t3-pill.is-ok, html body #demoBrandBadge.is-live {
-  color: var(--status-good);
-  background: rgba(16,185,129,.14);
-}
 html body .orch-t3-pill.is-warn, html body #demoBrandBadge.is-warn {
   color: var(--status-warning);
   background: rgba(245,158,11,.14);
 }
 html body #demoBrandBadge.is-err { color: var(--status-danger); background: rgba(230,65,80,.12); }
-html body .orch-t3-pill.is-acc { color: var(--status-info); }
 html body #demoBrandBadge::before { background: currentColor; }
 html body #orchPage.is-docked-main .orch-subtitle, html body .orch-t3-meta {
-  opacity: 1 !important;
-  color: var(--ink-2) !important;
+  opacity: 1;
+  color: var(--ink-2);
 }
 html body :is(input,textarea,select,button,summary,[tabindex],[role="button"]):focus-visible,
 html body #chatsRagSearchInput:focus-visible, html body #fwCmdInput:focus-visible {
-  outline: 2px solid var(--ink, CanvasText) !important;
-  outline-offset: 2px !important;
+  outline: 2px solid var(--ink, CanvasText);
+  outline-offset: 2px;
 }
 
 dialog:is(#fwCmdPalette,#fwModePickerBackdrop) {

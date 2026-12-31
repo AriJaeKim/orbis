@@ -54,5 +54,5 @@ it("protects floating menus before the important Ultra Clear card layer", () => 
     ".mode-switcher-menu", ".composer-target-menu", ".fw-ms-panel", ".fw-mode-picker-sheet"]) {
     expect(rule).toContain(selector);
   }
-  expect(menus).toMatch(/backdrop-filter: (var\(--menu-blur\) !important);\s*-webkit-backdrop-filter: \1;/);
+  expect(menus).not.toContain("backdrop-filter");
 });

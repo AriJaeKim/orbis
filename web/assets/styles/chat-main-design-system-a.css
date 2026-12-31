@@ -10,166 +10,166 @@
 /* ── 1. LOWER PROMPTER IN MAIN CHAT (Mobile + Desktop) ── */
 #tab-overview .fw-chats-shell,
 #tab-overview .fw-chats-main {
-  height: calc(100dvh - 60px) !important;
-  min-height: calc(100dvh - 60px) !important;
-  max-height: calc(100dvh - 60px) !important;
+  height: calc(100dvh - 60px);
+  min-height: calc(100dvh - 60px);
+  max-height: calc(100dvh - 60px);
 }
 #orchPage.is-docked-main {
-  height: 100% !important;
-  min-height: 0 !important;
+  height: 100%;
+  min-height: 0;
 }
 #orchPage.is-docked-main .orch-floating-bar {
-  padding: 0 18px 4px !important;
+  padding: 0 18px 4px;
 }
 #orchPage.is-docked-main .orch-compose {
-  padding: 2px 16px 8px !important;
+  padding: 2px 16px 8px;
 }
 @media (max-width: 1023px) {
   body.fw-on-chats-tab {
-    overflow: hidden !important;
-    height: 100dvh !important;
+    overflow: hidden;
+    height: 100dvh;
   }
   body.fw-on-chats-tab .app-main,
   .app-main:where(.fw-ov-active):not(#_._) {
-    padding-top: calc(env(safe-area-inset-top, 0px) + 14px) !important;
-    padding-bottom: 0 !important;
-    margin-top: 0 !important;
+    padding-top: calc(env(safe-area-inset-top, 0px) + 14px);
+    padding-bottom: 0;
+    margin-top: 0;
   }
   #tab-overview .fw-chats-shell,
   #tab-overview .fw-chats-main {
-    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
-    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
-    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
-    overflow: hidden !important;
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
+    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
+    overflow: hidden;
   }
   /* Stack Fleet Infrastructure header cleanly on mobile (no 1-word column squeeze) */
   .fleet-head-row {
-    flex-direction: column !important;
-    align-items: stretch !important;
-    gap: 12px !important;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
   }
   .fleet-head-copy {
-    width: 100% !important;
-    min-width: 0 !important;
+    width: 100%;
+    min-width: 0;
   }
   .fleet-head-copy .display-head {
-    font-size: 24px !important;
-    line-height: 1.2 !important;
+    font-size: 24px;
+    line-height: 1.2;
   }
   /* Gemini-matched mobile header (pinned cleanly, never clipped) */
   #orchPage.is-docked-main .orch-top {
-    position: sticky !important;
-    top: 0 !important;
-    z-index: 12 !important;
-    background: var(--bg, #131314) !important;
-    flex-shrink: 0 !important;
-    min-height: 58px !important;
-    padding: 10px 14px 8px !important;
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    background: var(--bg, #131314);
+    flex-shrink: 0;
+    min-height: 58px;
+    padding: 10px 14px 8px;
   }
   #orchPage.is-docked-main #orchPageTitle {
-    font-size: 18px !important;
-    font-weight: 600 !important;
+    font-size: 18px;
+    font-weight: 600;
   }
   #orchPage.is-docked-main .orch-subtitle {
-    font-size: 13px !important;
+    font-size: 13px;
   }
   #orchPage.is-docked-main #orchDockedThreadsBtn,
   #orchPage.is-docked-main #orchDockedSettingsBtn {
-    width: 42px !important;
-    height: 42px !important;
-    min-width: 42px !important;
-    min-height: 42px !important;
-    font-size: 18px !important;
+    width: 42px;
+    height: 42px;
+    min-width: 42px;
+    min-height: 42px;
+    font-size: 18px;
   }
   #orchPage.is-docked-main #orchDockedNewBtn {
-    min-height: 40px !important;
-    padding: 0 16px !important;
-    font-size: 14px !important;
+    min-height: 40px;
+    padding: 0 16px;
+    font-size: 14px;
   }
   /* Comfortable mobile chat typography */
   #orchPage.is-docked-main .orch-stream {
-    padding: 14px 16px 10px !important;
-    font-size: 16px !important;
-    line-height: 1.55 !important;
+    padding: 14px 16px 10px;
+    font-size: 16px;
+    line-height: 1.55;
   }
   #orchPage.is-docked-main .orch-msg-body,
   #orchPage.is-docked-main .fw-md {
-    font-size: 16px !important;
-    line-height: 1.55 !important;
+    font-size: 16px;
+    line-height: 1.55;
   }
   #orchPage.is-docked-main .orch-floating-bar {
-    padding: 0 2px 4px !important;
-    gap: 5px !important;
-    justify-content: center !important;
-    flex-wrap: nowrap !important;
-    overflow: hidden !important;
-    touch-action: none !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    box-sizing: border-box !important;
+    padding: 0 2px 4px;
+    gap: 5px;
+    justify-content: center;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    touch-action: none;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   #orchPage.is-docked-main .orch-floating-pill {
-    flex: 0 1 auto !important;
-    min-width: 0 !important;
-    max-width: calc(50% - 3px) !important;
-    min-height: 24px !important;
-    height: 24px !important;
-    padding: 2px 8px !important;
-    gap: 4px !important;
-    font-size: 10.5px !important;
-    line-height: 1 !important;
-    overflow: hidden !important;
-    white-space: nowrap !important;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: calc(50% - 3px);
+    min-height: 24px;
+    height: 24px;
+    padding: 2px 8px;
+    gap: 4px;
+    font-size: 10.5px;
+    line-height: 1;
+    overflow: hidden;
+    white-space: nowrap;
   }
   #orchPage.is-docked-main .orch-floating-pill > span {
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    white-space: nowrap !important;
-    min-width: 0 !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
   #orchPage.is-docked-main .orch-side-chip,
   .fw-side-chat-pill {
-    min-height: 26px !important;
-    padding: 3px 10px !important;
-    font-size: 11px !important;
+    min-height: 26px;
+    padding: 3px 10px;
+    font-size: 11px;
   }
   /* Prompter flush down at Gemini's bottom position with plush pill scale */
   #orchPage.is-docked-main .orch-compose {
-    flex-shrink: 0 !important;
-    padding: 4px 12px max(12px, env(safe-area-inset-bottom, 12px)) !important;
-    gap: 8px !important;
+    flex-shrink: 0;
+    padding: 4px 12px max(12px, env(safe-area-inset-bottom, 12px));
+    gap: 8px;
   }
   #orchPage.is-docked-main .orch-compose-card {
-    min-height: 62px !important;
-    padding: 12px 12px 10px 16px !important;
-    border-radius: 32px !important;
-    gap: 8px !important;
+    min-height: 62px;
+    padding: 12px 12px 10px 16px;
+    border-radius: 32px;
+    gap: 8px;
   }
   #orchPage.is-docked-main .orch-compose-card #orchDraft {
-    min-height: 56px !important;
-    max-height: 160px !important;
-    padding: 6px 6px !important;
-    font-size: 16px !important;
-    line-height: 1.45 !important;
-    overflow-y: auto !important;
+    min-height: 56px;
+    max-height: 160px;
+    padding: 6px 6px;
+    font-size: 16px;
+    line-height: 1.45;
+    overflow-y: auto;
   }
   #orchPage.is-docked-main .orch-pill-icon,
   #orchPage.is-docked-main .orch-tools-pill {
-    min-width: 42px !important;
-    min-height: 42px !important;
-    font-size: 18px !important;
+    min-width: 42px;
+    min-height: 42px;
+    font-size: 18px;
   }
   #orchPage.is-docked-main .orch-send-circle {
     width: 44px !important;
     height: 44px !important;
     min-width: 44px !important;
     min-height: 44px !important;
-    font-size: 18px !important;
+    font-size: 18px;
   }
   #orchPage.is-docked-main #orchTargetBtn {
-    min-height: 38px !important;
-    padding: 0 12px !important;
-    font-size: 14px !important;
+    min-height: 38px;
+    padding: 0 12px;
+    font-size: 14px;
   }
   /* Larger, thumb-friendly default mobile element scale across tabs */
   .panel-title,
@@ -177,25 +177,25 @@
   .fw-loop-name,
   .section-head h2,
   .section-head h3 {
-    font-size: 16px !important;
+    font-size: 16px;
   }
   .fw-loop-desc,
   .section-sub,
   .setting-desc {
-    font-size: 14px !important;
+    font-size: 14px;
   }
   .mini-btn,
   .keycap-btn,
   .fw-loop-edit-btn,
   .fw-loop-add-btn,
   button.btn-primary {
-    min-height: 38px !important;
-    padding: 7px 14px !important;
-    font-size: 13.5px !important;
+    min-height: 38px;
+    padding: 7px 14px;
+    font-size: 13.5px;
   }
   .tag {
-    font-size: 12.5px !important;
-    padding: 4px 10px !important;
+    font-size: 12.5px;
+    padding: 4px 10px;
   }
 }
 
@@ -233,16 +233,16 @@
 /* Silence old purple/magenta background haze so every tab shares Main Chat's calm canvas */
 body,
 :root[data-design-theme="glass"] body {
-  background: var(--gem-bg, #131314) !important;
-  background-image: none !important;
-  color: var(--ink, #e8eaed) !important;
+  background: var(--gem-bg, #131314);
+  background-image: none;
+  color: var(--ink, #e8eaed);
 }
 body::before,
 body::after,
 .ambient-bg,
 .glass-ambient {
   opacity: 0 !important;
-  background: none !important;
+  background: none;
 }
 
 /* ── 3. UNIFIED CHAT SURFACE CARDS, CONTAINERS & NESTED ITEMS ── */
@@ -258,12 +258,10 @@ body::after,
 .machine-swipe-card,
 .fw-loops-panel,
 .fw-panel {
-  background: var(--gem-surface, #1e1f20) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  border-radius: 24px !important;
-  box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24)) !important;
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
+  background: var(--gem-surface, #1e1f20);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  border-radius: 24px;
+  box-shadow: var(--gem-shadow, 0 10px 28px rgba(0, 0, 0, 0.24));
 }
 
 .fw-loop-card,
@@ -275,21 +273,21 @@ body::after,
 .fw-sched-card,
 .fw-store-row,
 .fw-service-row {
-  background: var(--gem-surface-2, #282a2c) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  border-radius: 18px !important;
-  box-shadow: none !important;
-  transition: border-color 140ms ease, background 140ms ease !important;
+  background: var(--gem-surface-2, #282a2c);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  border-radius: 18px;
+  box-shadow: none;
+  transition: border-color 140ms ease, background 140ms ease;
 }
 .fw-loop-card:hover,
 .fw-loop-mini-row:hover,
 .switch-row:hover,
 .inbox-item:hover {
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.32)) !important;
-  background: var(--gem-surface-hover, #303236) !important;
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.32));
+  background: var(--gem-surface-hover, #303236);
 }
 .fw-loop-card.is-enabled {
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.24)) !important;
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.24));
 }
 
 /* ── 4. UNIFIED TYPOGRAPHY (Calm sans hierarchy like Main Chat) ── */
@@ -299,24 +297,24 @@ body::after,
 .fw-loop-name,
 .section-head h2,
 .section-head h3 {
-  font-family: inherit !important;
-  text-transform: none !important;
-  letter-spacing: -0.015em !important;
-  font-weight: 600 !important;
-  color: var(--ink, #e8eaed) !important;
+  font-family: inherit;
+  text-transform: none;
+  letter-spacing: -0.015em;
+  font-weight: 600;
+  color: var(--ink, #e8eaed);
 }
 .fw-loop-desc,
 .section-sub,
 .setting-desc {
-  color: var(--ink-2, #c4c7c5) !important;
-  line-height: 1.5 !important;
+  color: var(--ink-2, #c4c7c5);
+  line-height: 1.5;
 }
 
 /* ── 5. UNIFIED PILLS, TAGS, BUTTONS & TOGGLES (Theme-aware) ── */
 .tag {
-  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06)) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.10)) !important;
-  color: var(--gem-ink-2, var(--ink-2, #c4c7c5)) !important;
-  border-radius: 999px !important;
-  font-weight: 500 !important;
+  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.10));
+  color: var(--gem-ink-2, var(--ink-2, #c4c7c5));
+  border-radius: 999px;
+  font-weight: 500;
 }

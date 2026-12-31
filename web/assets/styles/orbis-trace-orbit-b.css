@@ -231,8 +231,6 @@
   border-radius: var(--oto-radius-md);
   border: 1px solid color-mix(in srgb, var(--oto-accent) 32%, var(--oto-border));
   background: color-mix(in srgb, var(--oto-surface) 88%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   box-shadow: 0 16px 40px color-mix(in srgb, var(--oto-bg) 78%, transparent);
   overflow-y: auto;
 }

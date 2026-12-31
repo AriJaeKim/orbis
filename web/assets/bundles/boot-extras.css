@@ -31,14 +31,12 @@
   border-radius: 14px;
   padding: 0;
   background: color-mix(in srgb, var(--surface, #141d2a) 92%, transparent);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
   color: var(--ink, #f5f7fb);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.24);
   transform-origin: var(--fw-blurb-origin-x, 0%) var(--fw-blurb-origin-y, 0%);
   overflow: auto;
 }
-#fwReplyDialog { margin: auto; inset: 0 !important; width: min(24rem, calc(100vw - 2rem)); }
+#fwReplyDialog { margin: auto; inset: 0; width: min(24rem, calc(100vw - 2rem)); }
 #fwReplyDialog .fw-thread-actions-sheet { display: grid; gap: .75rem; padding: 1rem; overflow-wrap: anywhere; }
 #orchReplySettings[hidden] { display: none !important; }
 #orchReplySettings { flex: none; min-width: 2.5rem; min-height: 2.5rem; }
@@ -96,7 +94,7 @@
 }
 @media (max-width: 600px) {
   .fw-thread-actions-dialog {
-    inset: auto 12px max(12px, env(safe-area-inset-bottom)) 12px !important;
+    inset: auto 12px max(12px, env(safe-area-inset-bottom)) 12px;
     width: auto;
     transform-origin: 50% 100%;
   }

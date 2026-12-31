@@ -21,10 +21,9 @@ test("mobile composer options use the menu layer above transparent themes", () =
   assert.ok(raw.includes('id="orchToolsMenu"'));
   const overview = fs.readFileSync(path.join(__dirname, "../web/assets/project_overview.js"), "utf8");
   assert.ok(overview.includes('ovToolsMenu.id = "composerToolsMenu"'));
-  assert.match(css, /var\(--sheet-paper\) 99%, transparent/);
-  assert.match(css, /--sheet-blur: blur\(32px\)/);
-  assert.match(css, /-webkit-backdrop-filter: var\(--sheet-blur\) !important/);
-  assert.match(css, /\sbackdrop-filter: var\(--sheet-blur\) !important/);
+  assert.match(css, /background: var\(--sheet-paper\) !important/);
+  assert.match(css, /opacity: 1 !important/);
+  assert.doesNotMatch(css, /backdrop-filter|--sheet-blur/);
 });
 
 test("Main Console settings fit above the composer as the header and viewport move", () => {

@@ -26,9 +26,7 @@
   :root[data-fw-thinking] .fw-gem-dot.is-working {animation:none!important}
 }
 :root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
-  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
-  -webkit-backdrop-filter:blur(var(--studio-blur))!important;
-  backdrop-filter:blur(var(--studio-blur))!important;
+  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent);
 }
 :root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
 :root[data-fw-surface="liquid"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,var(--accent))}

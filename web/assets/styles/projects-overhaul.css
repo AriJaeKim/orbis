@@ -65,9 +65,7 @@
     color-mix(in srgb, var(--bg-card) 66%, transparent) 100%
   );
   border-color: var(--line-strong);
-  backdrop-filter: var(--fw-glass-blur, blur(18px) saturate(145%));
-  -webkit-backdrop-filter: var(--fw-glass-blur, blur(18px) saturate(145%));
-  box-shadow: var(--fw-glass-shadow, 0 10px 28px rgba(0, 0, 0, 0.22)), var(--fw-glass-edge, inset 0 1px 0 rgba(255, 255, 255, 0.12));
+  box-shadow: none;
 }
 .fw-proj-card:hover,
 .fw-ov-pin-card:hover {
@@ -308,8 +306,6 @@
   color: var(--ink-2);
   background: color-mix(in srgb, var(--bg-card, #0f1626) 76%, transparent);
   border: 1px solid var(--orb-line-strong, var(--line));
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   pointer-events: none;
 }
 .fw-proj-orbis-hint {
@@ -335,8 +331,6 @@
   background: color-mix(in srgb, var(--bg-card, #0f1626) 90%, transparent);
   border: 1px solid var(--orb-line-strong, var(--line));
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   pointer-events: none;
   opacity: 0;
   transform: translate(-50%, -115%);

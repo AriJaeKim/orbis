@@ -43,7 +43,7 @@ body.fw-thread-density-text .fw-chats-thread-list { gap: 1px; padding: 2px 6px 1
 body.fw-thread-density-text #tab-overview .fw-chats-thread-item,
 body.fw-thread-density-text .fw-chats-thread-item {
   gap: 1px;
-  padding: 5px 8px;
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
   border-radius: 6px;
   border-color: transparent;
 }

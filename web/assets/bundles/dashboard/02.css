@@ -398,10 +398,12 @@
     flex-shrink: 0;
     background: var(--ink-3);
   }
-  .led.ok { background: var(--ok); }
-  .led.amber { background: var(--amber); }
+  /* Preserve live work and exception indicators, hide ornamental dots. */
+  .led:not(.is-spinning, .is-running, .danger, .error, .amber, .warn,
+      #gateQueueLed.accent, #liveSwimlaneEtaLed.accent) { display: none; }
+  .led.amber, .led.warn { background: var(--fw-warn); }
   .led.accent { background: var(--accent); }
-  .led.danger { background: var(--danger); }
+  .led.danger, .led.error { background: var(--fw-bad); }
 
   .tag {
     display: inline-flex;
@@ -418,9 +420,7 @@
     white-space: nowrap;
     flex-shrink: 0;
   }
-  .tag.ok { color: var(--ok); background: var(--ok-soft); border-color: var(--ok-line); }
   .tag.amber { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-line); }
-  .tag.accent { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
   .tag.danger { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-line); }
 
   .trust-pill {
@@ -433,9 +433,9 @@
     font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.02em;
-    color: var(--ok);
-    background: var(--ok-soft);
-    border: 1px solid var(--ok-line);
+    color: var(--ink-2);
+    background: var(--bg-raised);
+    border: var(--fw-border-hairline);
     white-space: nowrap;
     width: fit-content;
     max-width: 100%;

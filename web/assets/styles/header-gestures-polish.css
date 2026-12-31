@@ -3,41 +3,41 @@
 /* (1) Desktop top-nav true horizontal centering (>= 1024px) */
 @media (min-width: 1024px) {
   html body .app-header .header-inner {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) !important;
-    align-items: center !important;
-    gap: 12px !important;
-    width: 100% !important;
-    max-width: var(--fw-wide-shell, 1440px) !important;
-    margin-inline: auto !important;
-    height: auto !important;
-    min-height: 56px !important;
-    box-sizing: border-box !important;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    max-width: var(--fw-wide-shell, 1440px);
+    margin-inline: auto;
+    height: auto;
+    min-height: 56px;
+    box-sizing: border-box;
   }
   html body .app-header .brand {
-    grid-column: 1 !important;
-    justify-self: start !important;
-    min-width: 0 !important;
+    grid-column: 1;
+    justify-self: start;
+    min-width: 0;
   }
   html body .app-header .brand > * {
     flex-shrink: 0;
     white-space: nowrap;
   }
   html body .app-header .desktop-nav {
-    grid-column: 2 !important;
-    justify-self: center !important;
-    display: inline-flex !important;
-    flex-shrink: 0 !important;
+    grid-column: 2;
+    justify-self: center;
+    display: inline-flex;
+    flex-shrink: 0;
   }
   html body .app-header .header-controls {
-    grid-column: 3 !important;
-    justify-self: end !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: flex-end !important;
-    gap: 6px !important;
-    min-width: 0 !important;
-    flex-wrap: nowrap !important;
+    grid-column: 3;
+    justify-self: end;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: nowrap;
   }
 
   /* (2) Desktop top-right Settings button (#fwDeskSettingsBtn): unified pill styling */
@@ -46,34 +46,34 @@
   }
   html body #fwDeskSettingsBtn.fw-desk-settings-btn {
     display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    gap: 6px !important;
-    height: 34px !important;
-    min-height: 34px !important;
-    padding: 0 12px !important;
-    border-radius: var(--u-r-pill, 999px) !important;
-    border: 1px solid var(--u-line-strong) !important;
-    background: var(--u-card) !important;
-    color: var(--u-ink) !important;
-    font-family: var(--u-font-ui) !important;
-    font-size: 12.5px !important;
-    font-weight: 500 !important;
-    line-height: 1 !important;
-    white-space: nowrap !important;
-    flex: 0 0 auto !important;
-    cursor: pointer !important;
-    box-shadow: none !important;
-    transition: background 130ms ease, border-color 130ms ease, color 130ms ease !important;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 12px;
+    border-radius: var(--u-r-pill, 999px);
+    border: 1px solid var(--u-line-strong);
+    background: var(--u-card);
+    color: var(--u-ink);
+    font-family: var(--u-font-ui);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    flex: 0 0 auto;
+    cursor: pointer;
+    box-shadow: none;
+    transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
   }
   html body #fwDeskSettingsBtn.fw-desk-settings-btn:hover {
-    background: var(--u-thumb) !important;
-    border-color: var(--u-accent) !important;
-    color: var(--u-ink) !important;
+    background: var(--u-thumb);
+    border-color: var(--u-accent);
+    color: var(--u-ink);
   }
   html body #fwDeskSettingsBtn.fw-desk-settings-btn:focus-visible {
-    outline: 2px solid var(--u-accent) !important;
-    outline-offset: 2px !important;
+    outline: 2px solid var(--u-accent);
+    outline-offset: 2px;
   }
   html body #fwDeskSettingsBtn.fw-desk-settings-btn svg {
     flex-shrink: 0;
@@ -101,23 +101,21 @@
   }
 }
 #fwNavMorphGhost.fw-nav-morph-ghost {
-  position: fixed !important;
-  z-index: 2147483645 !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  box-sizing: border-box !important;
+  position: fixed;
+  z-index: 2147483645;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
   pointer-events: none !important;
-  border-radius: 999px !important;
-  border: 1px solid color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 48%, var(--u-line-strong, rgba(255, 255, 255, 0.22))) !important;
-  background: color-mix(in srgb, var(--u-surface, var(--gem-surface-2, #161822)) 92%, transparent) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 26%, transparent) !important;
-  color: var(--u-accent, var(--gem-accent, #8ab4f8)) !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  overflow: hidden !important;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 48%, var(--u-line-strong, rgba(255, 255, 255, 0.22)));
+  background: color-mix(in srgb, var(--u-surface, var(--gem-surface-2, #161822)) 92%, transparent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px color-mix(in srgb, var(--u-accent, var(--gem-accent, #8ab4f8)) 26%, transparent);
+  color: var(--u-accent, var(--gem-accent, #8ab4f8));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
   will-change: opacity;
   transition:
     border-radius 380ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -168,7 +166,7 @@ html body .desktop-nav.is-flip-hidden {
 }
 @media (max-width: 1023px) {
   html body .bottom-nav:not(.is-pill-open).is-bubble-entering {
-    overflow: visible !important;
+    overflow: visible;
   }
   html body .bottom-nav:not(.is-pill-open).is-bubble-entering::after {
     content: "";
@@ -187,7 +185,7 @@ html body #fwChatsBackdrop.is-dragging,
 html body .inbox-backdrop.is-dragging,
 html body .inbox-backdrop.is-dragging #fwRightDrawer,
 html body .inbox-backdrop.is-dragging .inbox-drawer {
-  transition: none !important;
+  transition: none;
 }
 html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
   opacity: 0 !important;
@@ -209,7 +207,7 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
 #fwModelSheet .fw-ms-panel {
   border-radius: var(--u-r-sheet, 22px) var(--u-r-sheet, 22px) 0 0;
   transform: translateY(100%);
-  transition: transform 320ms cubic-bezier(0.22, 1.14, 0.36, 1) !important;
+  transition: transform 320ms cubic-bezier(0.22, 1.14, 0.36, 1);
   will-change: transform;
 }
 @media (min-width: 640px) {
@@ -223,7 +221,7 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
 }
 #fwModelSheet.is-closing .fw-ms-panel {
   transform: translateY(100%);
-  transition: transform 220ms cubic-bezier(0.4, 0, 0.2, 1) !important;
+  transition: transform 220ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 @media (min-width: 640px) {
   #fwModelSheet.is-closing .fw-ms-panel {
@@ -232,7 +230,7 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
 }
 #fwModelSheet.is-dragging,
 #fwModelSheet.is-dragging .fw-ms-panel {
-  transition: none !important;
+  transition: none;
 }
 .fw-ms-handle {
   width: 38px;
@@ -276,7 +274,7 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
     justify-content: flex-start !important;
     justify-content: safe center !important;
     overflow-x: auto !important;
-    overflow-y: hidden !important;
+    overflow-y: hidden;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
     touch-action: pan-x !important;
@@ -292,19 +290,19 @@ html body #fwChatsBackdrop.is-closing:not(.is-dragging) {
 /* Use two rows when centering navigation would put it over either control group. */
 @media (min-width: 1024px) {
   html body .app-header .header-inner.fw-stack-nav {
-    grid-template-columns: minmax(0,1fr) auto !important;
-    row-gap: .375rem !important;
+    grid-template-columns: minmax(0,1fr) auto;
+    row-gap: .375rem;
   }
   html body .app-header .header-inner.fw-stack-nav .brand {
     grid-row: 1;
     flex-wrap: wrap;
   }
   html body .app-header .header-inner.fw-stack-nav .header-controls {
-    grid-column: 2 !important;
+    grid-column: 2;
     grid-row: 1;
   }
   html body .app-header .header-inner.fw-stack-nav .desktop-nav {
-    grid-column: 1 / -1 !important;
+    grid-column: 1 / -1;
     grid-row: 2;
   }
 }
