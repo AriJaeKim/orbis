@@ -8,9 +8,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
+import { resolveRoute, sectionOf } from "./routeRegistry";
 import { OFFLINE } from "./api";
 import { App, Overview, VIEWS, type LoadState } from "./App";
-import { ErrorBanner, OfflineBanner } from "./Banners";
+import { ErrorBanner, OfflineBanner, StatusSlot } from "./Banners";
 import { DEMO_PROVIDERS_PACING, DEMO_SNAPSHOT } from "./demo";
 import { UNAVAILABLE, UNKNOWN } from "./format";
 import { NavTabs, nextTabIndex } from "./NavTabs";
@@ -71,6 +72,27 @@ describe("nextTabIndex", () => {
 describe("App landmarks and tablist", () => {
   const html = renderToStaticMarkup(<App />);
 
+  it("resolves every saved destination, section and alias to its original content", () => {
+    const routes = {
+      home: ["home", "overview", "approvals", "now"],
+      chats: ["chats", "chat"],
+      work: ["work", "schedules", "flowchart"],
+      system: ["system", "settings", "panels", "fleet", "updates", "usage", "providers", "graph", "orbit", "diagnostics"],
+    };
+    const aliases: Record<string, string> = {
+      home: "overview", now: "overview", settings: "panels", system: "panels", fleet: "updates", usage: "providers", orbit: "graph",
+    };
+    for (const [tab, names] of Object.entries(routes)) {
+      for (const name of names) {
+        const route = resolveRoute(name);
+        expect(route).toBeDefined();
+        if (route && tab !== "chats") expect(sectionOf(route)).toBe(aliases[name] ?? name);
+        const html = renderToStaticMarkup(<App initialView={route} />);
+        expect(html).toContain(`id="tab-${tab}" aria-selected="true"`);
+      }
+    }
+  });
+
   it("uses nav and main landmarks", () => {
     expect(html).toMatch(/<nav class="nav" aria-label="Orbis">/);
     expect(html).toMatch(/<main class="content" id="panel-home" role="tabpanel" aria-labelledby="tab-home" tabindex="0">/);
@@ -78,7 +100,8 @@ describe("App landmarks and tablist", () => {
 
   it("renders the views as a labelled tablist with one tab per view", () => {
     expect(html).toMatch(/role="tablist" aria-label="Sections"/);
-    expect(html.match(/role="tab"/g)).toHaveLength(COUNT);
+    expect(VIEWS.map(v => v.label)).toEqual(["Now", "Chat", "Work", "System"]);
+    expect(html.match(/role="tab"/g)).toHaveLength(4);
   });
 
   it("selects only the active tab and keeps only it in the Tab order (roving tabindex)", () => {
@@ -89,14 +112,24 @@ describe("App landmarks and tablist", () => {
   });
 
   it("moves selection when another tab is active", () => {
-    const nav = renderToStaticMarkup(<NavTabs tabs={VIEWS} active="fleet" onSelect={() => undefined} label="Sections" />);
-    expect(nav).toContain('id="tab-fleet" aria-selected="true"');
+    const nav = renderToStaticMarkup(<NavTabs tabs={VIEWS} active="system" onSelect={() => undefined} label="Sections" />);
+    expect(nav).toContain('id="tab-system" aria-selected="true"');
     expect(nav).toContain('id="tab-home" aria-selected="false"');
     expect(nav.match(/tabindex="0"/g)).toHaveLength(1);
   });
 });
 
 describe("status banners", () => {
+  it("announces only ESTOP assertively when other alerts are waiting", () => {
+    const slot = renderToStaticMarkup(<StatusSlot estop="Emergency stop" onOpenSettings={vi.fn()}
+      loads={[["snapshot", { data: null, offline: "Offline", error: "Timed out" }]]} />);
+    expect(slot.match(/role="alert"/g)).toHaveLength(1);
+    expect(slot).toContain('aria-live="assertive"');
+    expect(slot).toContain('aria-expanded="false">+2 alerts');
+    expect(slot).not.toMatch(/Offline|Timed out/);
+    expect(renderToStaticMarkup(<StatusSlot loads={[]} />)).toBe("");
+  });
+
   it("announce politely", () => {
     expect(renderToStaticMarkup(<OfflineBanner reason="Offline." />)).toContain('role="status" aria-live="polite"');
     expect(renderToStaticMarkup(<ErrorBanner error="Boom." hasLiveData={false} subject="x" />))

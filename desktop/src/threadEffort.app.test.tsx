@@ -58,9 +58,9 @@ async function sendAfterPicking(saved: string | undefined, level: string) {
       default: return null;
     }
   });
-  render(<App />);
+  render(<App initialView="chats" />);
   fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-  fireEvent.click(await screen.findByText("Effort thread"));
+  fireEvent.click(await screen.findByText("Effort thread", { selector: ".threads-row-title" }));
   const select = await screen.findByLabelText("Thread effort") as HTMLSelectElement;
   await waitFor(() => expect([...select.options].map(option => option.value)).toContain("ultra"));
   await waitFor(() => expect(select.value).toBe(saved ?? ""));

@@ -47,7 +47,7 @@ function wasDismissed(key: string): boolean {
 
 const loadDoctor = async () => (await apiJson("GET", V1_ROUTES.getDoctor)) as Doctor;
 
-export function MemoryPressureBanner({ load = loadDoctor }: { load?: () => Promise<Doctor> }) {
+export function useMemoryPressure(load = loadDoctor) {
   const [pressure, setPressure] = useState<Pressure | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
 
@@ -74,14 +74,11 @@ export function MemoryPressureBanner({ load = loadDoctor }: { load?: () => Promi
   }, [load]);
 
   if (!pressure || dismissed === pressure.key || wasDismissed(pressure.key)) return null;
-  return (
-    <div role="status" className={`banner ${pressure.level === "critical" ? "error" : "warn"}`}
-      style={{ position: "fixed", left: "50%", bottom: 16, transform: "translateX(-50%)", zIndex: 60, margin: 0 }}>
-      {`${pressureMessage(pressure)} `}
-      <button type="button" onClick={() => {
-        try { sessionStorage.setItem(DISMISS_KEY + pressure.key, "1"); } catch { /* dismissed for this view only */ }
-        setDismissed(pressure.key);
-      }}>Dismiss</button>
-    </div>
-  );
+  return {
+    ...pressure,
+    dismiss: () => {
+      try { sessionStorage.setItem(DISMISS_KEY + pressure.key, "1"); } catch { /* dismissed for this view only */ }
+      setDismissed(pressure.key);
+    },
+  };
 }

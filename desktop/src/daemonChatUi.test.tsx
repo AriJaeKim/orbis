@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -201,9 +201,9 @@ describe("prompterShell daemon helpers", () => {
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText(thread.title));
+    fireEvent.click(await screen.findByText(thread.title, { selector: ".threads-row-title" }));
     expect(await screen.findByText("Loaded history 48", {}, { timeout: 4000 })).toBeTruthy();
     await waitFor(() => expect(resolvePoll).toBeTypeOf("function"));
     resolvePoll({ frames: [{ id: "evt-gap-ui", event: "message", data: JSON.stringify({ type: "thread_message_delta", thread_id: thread.id, message_id: "m-48", delta: "", done: true }) }], last_event_id: "evt-gap-ui", eof: false });
@@ -561,7 +561,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     });
     render(<App />);
     await waitFor(() => expect(pages).toEqual([host.id]));
-    fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
     expect(await screen.findByText("Latest text")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     expect(await screen.findByText("Earlier text")).toBeTruthy();
@@ -596,7 +596,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         default: return null;
       }
     });
-    render(<App />);
+    render(<App initialView="chats" />);
     await waitFor(() => expect(rejectA).toBeTypeOf("function"));
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
     if (action === "delete") {
@@ -608,7 +608,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         dialog.close = function () { this.open = false; };
       }
       try {
-        fireEvent.contextMenu(await screen.findByText(a.title), { button: 2 });
+        fireEvent.contextMenu(await screen.findByText(a.title, { selector: ".threads-row-title" }), { button: 2 });
         fireEvent.click(await screen.findByText("Delete"));
         fireEvent.click(await screen.findByText("Delete permanently"));
         await waitFor(() => expect(screen.queryByText(a.title)).toBeNull());
@@ -620,7 +620,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
       await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_get_thread_page", { id: b.id, cursor: null }));
     }
-    fireEvent.click(await screen.findByText(b.title));
+    fireEvent.click(await screen.findByText(b.title, { selector: ".threads-row-title" }));
     expect(await screen.findByText("Second history")).toBeTruthy();
     await act(async () => {
       if (action === "delete") resolveA({ thread: a, older_cursor: null, has_more: false });
@@ -717,17 +717,17 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    const view = render(<App />);
+    const view = render(<App initialView="chats" />);
 
     // Open Threads drawer
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("1"));
     fireEvent.click(threadsBtn);
 
-    expect(await screen.findByText("Existing Thread")).toBeTruthy();
+    expect(await screen.findByText("Existing Thread", { selector: ".threads-row-title" })).toBeTruthy();
 
     // Select Existing Thread -> opens Prompter and shows SSE delta + initial message
-    fireEvent.click(screen.getByText("Existing Thread"));
+    fireEvent.click(screen.getByText("Existing Thread", { selector: ".threads-row-title" }));
     await waitFor(() => {
       expect(screen.getByText("Initial question")).toBeTruthy();
       expect(screen.getByText("Live SSE chunk")).toBeTruthy();
@@ -787,11 +787,11 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("1"));
     fireEvent.click(threadsBtn);
-    fireEvent.click(await screen.findByText("Paged Thread"));
+    fireEvent.click(await screen.findByText("Paged Thread", { selector: ".threads-row-title" }));
     expect(await screen.findByText("Latest message")).toBeTruthy();
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBeGreaterThanOrEqual(2));
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
@@ -828,9 +828,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText("Race Thread"));
+    fireEvent.click(await screen.findByText("Race Thread", { selector: ".threads-row-title" }));
     expect(await screen.findByText("Latest after completion")).toBeTruthy();
     await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_stream_events", expect.anything()));
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
@@ -882,9 +882,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText("Symmetric Race Thread"));
+    fireEvent.click(await screen.findByText("Symmetric Race Thread", { selector: ".threads-row-title" }));
     expect(await screen.findByText("Window oldest")).toBeTruthy();
     await waitFor(() => expect(resolvePoll).toBeTypeOf("function"));
 
@@ -944,9 +944,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         default: return null;
       }
     });
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText("Expired Cursor Thread"));
+    fireEvent.click(await screen.findByText("Expired Cursor Thread", { selector: ".threads-row-title" }));
     expect(await screen.findByText("Refreshed latest")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
@@ -979,9 +979,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         default: return null;
       }
     });
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText("Error Race Thread"));
+    fireEvent.click(await screen.findByText("Error Race Thread", { selector: ".threads-row-title" }));
     expect(await screen.findByText("Current page")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(rejectOlder).toBeTypeOf("function"));
@@ -1028,7 +1028,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("1"));
@@ -1045,7 +1045,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     fireEvent.click(screen.getByRole("button", { name: "Delegate" }));
 
     await waitFor(() => {
-      expect(screen.getByText("Scanning logs")).toBeTruthy();
+      expect(screen.getByText("Scanning logs", { selector: ".threads-row-title" })).toBeTruthy();
     });
 
     // Cancel delegate
@@ -1055,7 +1055,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         id: "del-42",
         reason: null,
       });
-      expect(screen.getByText("Cancelled")).toBeTruthy();
+      expect(within(screen.getByLabelText("Threads workspace")).getByText("Cancelled")).toBeTruthy();
     });
   });
 
@@ -1092,9 +1092,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-    fireEvent.click(await screen.findByText(origin.title));
+    fireEvent.click(await screen.findByText(origin.title, { selector: ".threads-row-title" }));
     const input = await screen.findByRole("textbox", { name: "Prompt" });
     const submit = (value: string) => {
       fireEvent.change(input, { target: { value } });
@@ -1109,10 +1109,10 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(await screen.findByText(queued)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Back$/ }));
     expect(screen.queryByRole("textbox", { name: "Prompt" })).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(await screen.findByText(queued)).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Prompt" })).toBeTruthy();
-    fireEvent.click(screen.getByText(other.title));
+    fireEvent.click(screen.getByText(other.title, { selector: ".threads-row-title" }));
     expect(await screen.findByText("Other history")).toBeTruthy();
     expect(screen.queryByText(queued)).toBeNull();
     const otherInput = screen.getByRole("textbox", { name: "Prompt" });
@@ -1128,7 +1128,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     ]));
     expect(screen.getByRole("textbox", { name: "Prompt" })).toHaveProperty("value", "Other draft");
     expect(screen.queryByText(/Origin reply/)).toBeNull();
-    fireEvent.click(screen.getByText(origin.title));
+    fireEvent.click(screen.getByText(origin.title, { selector: ".threads-row-title" }));
     expect(await screen.findByText("Origin reply 2")).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Prompt" })).toHaveProperty("value", "");
     expect(screen.queryByText(queued)).toBeNull();
@@ -1167,12 +1167,12 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("1"));
     fireEvent.click(threadsBtn);
-    fireEvent.click(await screen.findByText("Error Thread"));
+    fireEvent.click(await screen.findByText("Error Thread", { selector: ".threads-row-title" }));
 
     const textarea = await screen.findByLabelText("Prompt");
     fireEvent.change(textarea, { target: { value: "Fail me" } });
@@ -1258,7 +1258,7 @@ describe("App delegate draft binding to parent thread", () => {
       },
     }));
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("2"));
@@ -1272,7 +1272,7 @@ describe("App delegate draft binding to parent thread", () => {
     expect(delegateInput.value).toBe("Secret Alpha draft");
 
     // Switch to Thread Beta -> draft resets to Beta's empty draft & title updates
-    fireEvent.click(screen.getByText("Thread Beta"));
+    fireEvent.click(screen.getByText("Thread Beta", { selector: ".threads-row-title" }));
     await waitFor(() => {
       expect(document.querySelector(".threads-delegate-parent-title")?.textContent).toContain("Thread Beta");
     });
@@ -1292,7 +1292,7 @@ describe("App delegate draft binding to parent thread", () => {
     expect((screen.getByLabelText("Delegate prompt") as HTMLInputElement).value).toBe("");
 
     // Switch back to Thread Alpha -> A's draft remains intact
-    fireEvent.click(screen.getByText("Thread Alpha"));
+    fireEvent.click(screen.getByText("Thread Alpha", { selector: ".threads-row-title" }));
     await waitFor(() => {
       expect(document.querySelector(".threads-delegate-parent-title")?.textContent).toContain("Thread Alpha");
     });
@@ -1304,7 +1304,7 @@ describe("App delegate draft binding to parent thread", () => {
       throw new Error("Delegate spawn rejected");
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("2"));
@@ -1328,7 +1328,7 @@ describe("App delegate draft binding to parent thread", () => {
 
     setupTwoParentDaemon(async () => await firstLaunchPromise);
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("2"));
@@ -1360,7 +1360,7 @@ describe("App delegate draft binding to parent thread", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("Alpha delegate running")).toBeTruthy();
+      expect(screen.getByText("Alpha delegate running", { selector: ".threads-row-title" })).toBeTruthy();
     });
     expect((screen.getByLabelText("Delegate prompt") as HTMLInputElement).value).toBe("Newer replacement draft");
   });
@@ -1475,7 +1475,7 @@ describe("App delegate roster recovery", () => {
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     // 1. Cold start: both persisted delegates appear under their recorded parents, with zero duplicates.
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });

@@ -5,7 +5,7 @@
 import { lazyPanel } from "./lazyPanels";
 import { Suspense, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { LoadState } from "./App";
-import { ErrorBanner, OfflineBanner } from "./Banners";
+import { LoadNotice } from "./Banners";
 import type { DataSource } from "./daemonApi";
 import {
   HEADER_H, KIND_LABEL, NODE_H, NODE_W, PAD, STATUS_LABEL, buildFleetGraph, edgePath, findNode, layoutGraph,
@@ -94,10 +94,6 @@ export interface FleetGraphViewProps {
 
 /// Stateless view: everything it shows comes from props, so it renders the same for the same input.
 export function FleetGraphView({ snap, graph, selected, onSelect, nodeRef }: FleetGraphViewProps) {
-  const data = snap?.data ?? null;
-  const offline = snap?.offline ?? null;
-  const error = snap?.error ?? null;
-  const hasLiveData = data !== null && offline === null;
   const current = findNode(graph, selected);
   return (
     <section className="graph-panel">
@@ -108,8 +104,7 @@ export function FleetGraphView({ snap, graph, selected, onSelect, nodeRef }: Fle
         </div>
       </header>
       {!snap && <p className="muted">Loading…</p>}
-      <OfflineBanner reason={offline} />
-      <ErrorBanner error={error} hasLiveData={hasLiveData} subject="topology" />
+      <LoadNotice subject="topology" reading={snap} />
       {snap && graph.nodes.length === 0 && (
         <div className="empty" role="status" aria-live="polite">
           <strong>Topology unavailable.</strong> The graph appears once Fleet Watch can read a snapshot.

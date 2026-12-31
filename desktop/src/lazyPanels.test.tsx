@@ -36,8 +36,8 @@ describe("lazy desktop panels", () => {
     expect(timelineLoaded).not.toHaveBeenCalled();
 
     const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
-    fireEvent.mouseEnter(within(mobileNav).getByRole("button", { name: "Fleet" }));
-    fireEvent.focus(screen.getByRole("tab", { name: "Usage" }));
+    fireEvent.mouseEnter(within(mobileNav).getByRole("button", { name: "System" }));
+    fireEvent.focus(screen.getByRole("tab", { name: "System" }));
 
     await vi.waitFor(() => {
       expect(graphLoaded).toHaveBeenCalledTimes(1);

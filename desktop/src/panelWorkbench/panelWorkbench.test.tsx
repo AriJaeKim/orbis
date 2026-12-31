@@ -72,10 +72,10 @@ describe("registry coverage of audit Gap #5", () => {
 });
 
 describe("reachability from the Desktop shell", () => {
-  it("opens Settings and navigates to every registered panel", async () => {
+  it("opens System and navigates to every registered panel", async () => {
     render(<App />);
     expect(screen.queryByTestId("panel-workbench")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("tab", { name: "System" }));
     const nav = await screen.findByRole("navigation", { name: "Panel directory" });
 
     for (const panel of WORKBENCH_PANELS) {
@@ -196,10 +196,10 @@ describe("review fixes: stale live source, local-only routing, mobile nav column
   it("defines one single-row mobile bottom-nav column per shell view", () => {
     const { container } = render(<App />);
     const tabs = container.querySelectorAll(".bottom-nav button.bottom-tab").length;
-    expect(tabs).toBe(6);
+    expect(tabs).toBe(4);
     const css = fs.readFileSync("src/styles.css", "utf8") as string;
     const declarations = css.split("\n").filter((line) => /\.bottom-nav\s*\{[^}]*grid-template-columns/.test(line));
-    expect(declarations.length).toBeGreaterThanOrEqual(2);
+    expect(declarations.length).toBeGreaterThanOrEqual(1);
     for (const line of declarations) expect(line).toMatch(new RegExp(`repeat\\(${tabs},`));
   });
 

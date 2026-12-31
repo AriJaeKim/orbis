@@ -2,7 +2,7 @@
 // cap readouts. Keys appear by environment-variable name only; their values never enter this window.
 
 import type { LoadState } from "./App";
-import { ErrorBanner, OfflineBanner } from "./Banners";
+import { LoadNotice } from "./Banners";
 import { ProviderConfigEditor } from "./ProviderConfigEditor";
 import {
   PACING_HINT, PACING_LABEL, PACING_MODES, PROTOCOL_LABEL, REGISTRY_AUTH_LABEL,
@@ -25,8 +25,6 @@ export interface ProvidersPacingProps {
 export function ProvidersPacing(props: ProvidersPacingProps) {
   const { loaded, meters, busy = false, pendingId = null, actionError = null, onSetMode, onRefresh } = props;
   const data = loaded?.data ?? null;
-  const offline = loaded?.offline ?? null;
-  const hasLiveData = data !== null && offline === null;
   const registry = data?.registry ?? null;
   const rows = registry?.ok ? (data?.pacing ?? []) : [];
   return (
@@ -43,8 +41,7 @@ export function ProvidersPacing(props: ProvidersPacingProps) {
         )}
       </header>
       {!loaded && <p className="muted">Loading…</p>}
-      <OfflineBanner reason={offline} />
-      <ErrorBanner error={loaded?.error ?? null} hasLiveData={hasLiveData} subject="provider registry" />
+      <LoadNotice subject="provider registry" reading={loaded} />
       {actionError && <div className="banner error" role="alert" aria-live="polite">{actionError}</div>}
       {registry && !registry.ok && (
         <div className="banner error" role="alert" aria-live="polite">

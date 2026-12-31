@@ -6,11 +6,11 @@ import {
   type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
 } from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
-import { ErrorBanner, OfflineBanner } from "./Banners";
+import { LoadNotice, ShellReportsLoads, ShellStatus, StatusSlot } from "./Banners";
 import {
   CACHED_SNAPSHOT_REASON, computeSnapshotAgeLabel, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
 } from "./cachedSnapshot";
-import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
+import { CollapsibleCard, GUIDE_CARD_ID } from "./CollapsibleCard";
 import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import { HomeCockpit, loadHomeCockpitSignals, type HomeCardActionTarget, type HomeCockpitSignals } from "./components/home";
@@ -75,7 +75,6 @@ import {
 import { createDeltaBatcher, SkipWhileHidden } from "./chatViewport";
 import { DaemonEventStreamClosed } from "./daemonEvents";
 import { startDaemonEventChannelStream } from "./daemonEventChannel";
-import { LocalEstopBanner } from "./components/settings-shell/LocalEstop";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
 import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
@@ -119,7 +118,7 @@ import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
 import {
-  DESTINATIONS, LEGACY_VIEWS, ROUTE_KEYWORDS, HomeActivity, ProjectScope, ScopedProject, SectionLinks, WorkInbox, destinationOf,
+  DESTINATIONS, SECTIONS, ROUTE_KEYWORDS, HomeActivity, ProjectScope, ScopedProject, SectionLinks, WorkInbox, WorkPanel, destinationOf,
   rememberRoute, resolveRoute, restoreRoute, sectionOf, type Route, type Section,
 } from "./routeRegistry";
 export type View = Route;
@@ -263,6 +262,7 @@ export function App(
     shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null),
   );
   const [minimized, setMinimized] = useState<Record<string, boolean>>(() => loadMinimizedMap());
+  const [guideRequested, setGuideRequested] = useState(false);
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => loadGuideDismissed());
   const [themeState, setThemeState] = useState<ThemeStudioState>(() => loadThemeStudioState());
   const initialCachedRef = useRef(isLiveTauri() ? loadCachedSnapshot(getBrowserStorage()) : null);
@@ -344,7 +344,8 @@ export function App(
     else if (id === "work") preloadNewProject();
     else {
       preloadView(sectionOf(id));
-      if (id === "fleet") preloadView("graph");
+      if (id === "fleet" || id === "system") preloadView("graph");
+      if (id === "system") preloadView("providers");
     }
   };
   const onNewProjectIntent = useCallback(() => {
@@ -381,6 +382,7 @@ export function App(
   }, []);
 
   const handleRestoreGuide = useCallback(() => {
+    setGuideRequested(true);
     setGuideDismissed(false);
     saveGuideDismissed(false);
   }, []);
@@ -1077,7 +1079,7 @@ export function App(
     if (target === "peers") { setFleetSectionNav((prev) => ({ section: "fleet", seq: prev.seq + 1 })); selectView("updates"); return; }
     if (target === "usage") { selectView("providers"); return; }
     if (target === "backlog") { setPanelNav((prev) => ({ panelId: "queue-bookmarks", seq: prev.seq + 1 })); selectView("panels"); return; }
-    if (target === "approvals") { setPanelNav((prev) => ({ panelId: "approval-inbox", seq: prev.seq + 1 })); selectView("panels"); return; }
+    if (target === "approvals") { selectView("approvals"); return; }
     if (target === "schedules") { selectView("schedules"); return; }
     if (target === "settings") { selectView("panels"); return; }
     if (target === "doctor") { selectView("diagnostics"); return; }
@@ -1106,8 +1108,9 @@ export function App(
     return () => window.removeEventListener(DEEP_LINK_EVENT, onLink);
   }, []);
 
+  const showGuide = !guideDismissed && (guideRequested || Boolean(snap?.data?.advice?.trim()));
   const commandPaletteActions: CommandPaletteAction[] = [
-    ...[...DESTINATIONS, ...LEGACY_VIEWS].map(({ id, label }) => ({
+    ...[...DESTINATIONS, ...SECTIONS].map(({ id, label }) => ({
       id: "view-" + id, category: "View" as const, label: "Switch to " + label,
       keywords: [id, ...(ROUTE_KEYWORDS[id] ?? [])],
       onSelect: () => selectView(id),
@@ -1189,9 +1192,12 @@ export function App(
     {
       id: "action-threads",
       category: "Tools",
-      label: threadsOpen ? "Hide Threads Drawer" : "Show Threads Drawer",
+      label: prompter.open && threadsOpen ? "Hide Threads Drawer" : "Show Threads Drawer",
       keywords: ["threads", "conversations", "drawer"],
-      onSelect: () => setThreadsOpen((o) => !o),
+      onSelect: () => {
+        if (!prompter.open) selectView("chats");
+        setThreadsOpen(!prompter.open || !threadsOpen);
+      },
     },
     {
       id: "action-subagents",
@@ -1210,78 +1216,82 @@ export function App(
   ];
 
   return (
+    <ShellReportsLoads.Provider value>
     <div className="shell" data-mode={mode} style={themeCssVars}>
       <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
-        <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
-          <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
-          <NavTabs tabs={VIEWS} active={destination} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
-          <div className="nav-actions">
-            <button
-              type="button"
-              className="fw-cmdk-trigger"
-              onClick={() => setCmdkOpen(true)}
-              aria-label="Open command palette"
-              title="Command palette (Ctrl+K / ⌘K)"
-            >
-              <span>Commands</span>
-              <span className="fw-mono-meta">⌘K</span>
-            </button>
-            <ThreadsToggleButton
-              open={threadsOpen}
-              threads={threadSummaries}
-              onToggle={() => setThreadsOpen((o) => !o)}
-              onIntent={preloadThreads}
-            />
-            <button
-              type="button"
-              className="btn subagents-toggle-btn"
-              aria-expanded={subagentsOpen}
-              aria-label={subagentsOpen ? "Hide subagent inspector" : "Show subagent inspector"}
-              data-subagents-toggle="true"
-              onMouseEnter={preloadSubagents}
-              onFocus={preloadSubagents}
-              onClick={() => { if (subagentsOpen) closeAgents(); else setSubagentsOpen(true); }}
-            >
-              <span>Subagents</span>
-              {delegateList.length > 0 && (
-                <span className="chip subagents-count-badge" data-badge="subagents-total">
-                  {delegateList.length}
-                </span>
-              )}
-              {workingSubagentsCount > 0 && (
-                <span className="badge subagents-working-badge" data-badge="subagents-working">
-                  {workingSubagentsCount} live
-                </span>
-              )}
-            </button>
-            <ModeSwitcher
-              mode={mode}
-              onSelectMode={handleSelectMode}
-              onOpenOnboarding={() => setOnboardingOpen(true)}
-              onOnboardingIntent={() => { if (!modalOpener.current) preloadOnboarding(); }}
-              triggerRef={modeSwitcherBtnRef}
-            />
-          </div>
-        </nav>
-        <LocalEstopBanner connected={connStatus?.live === true} onOpenSettings={() => selectView("panels")} />
-        {summaryError && (threadsOpen || prompter.open) && (
-          <div role="status">
-            {summaryError} <button type="button" disabled={!live} onClick={() => void retrySummaries.current?.()}>Retry thread list</button>
-          </div>
-        )}
-        {threadsOpen && !prompter.open && (
-          <div className="content threads-host" role="region" aria-label="Threads drawer">
-            <PanelErrorBoundary name="Threads">
-              <Suspense fallback={null}>
-                <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
-              </Suspense>
-            </PanelErrorBoundary>
-          </div>
-        )}
+        <div className="shell-header">
+          <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
+            <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
+            <NavTabs tabs={VIEWS} active={destination} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
+            <div className="nav-actions">
+              <button
+                type="button"
+                className="fw-cmdk-trigger"
+                onClick={() => setCmdkOpen(true)}
+                aria-label="Open command palette"
+                title="Command palette (Ctrl+K / ⌘K)"
+              >
+                <span>Commands</span>
+                <span className="fw-mono-meta">⌘K</span>
+              </button>
+              <ModeSwitcher
+                mode={mode}
+                onSelectMode={handleSelectMode}
+                onOpenOnboarding={() => setOnboardingOpen(true)}
+                onOnboardingIntent={() => { if (!modalOpener.current) preloadOnboarding(); }}
+                triggerRef={modeSwitcherBtnRef}
+              />
+            </div>
+          </nav>
+          <ShellStatus connected={connStatus?.live === true} onOpenSettings={() => selectView("panels")}
+            loads={view === "providers" && !prompter.open
+              ? [["snapshot", snap], ["provider configuration", providers], ["provider registry", pacing]]
+              : [["snapshot", snap]]}
+            guide={view === "overview" && !prompter.open && showGuide ? {
+              snap: snap?.data ?? null, mode, dismissed: guideDismissed, minimized: Boolean(minimized[GUIDE_CARD_ID]),
+              onToggleMinimize: handleToggleMinimize, onDismiss: handleDismissGuide, onRestore: handleRestoreGuide,
+            } : undefined}
+          />
+        </div>
         {(prompter.open || visited.current.prompter) && (
           <div className="content prompter-host" role="tabpanel" id={panelId("chats")} aria-labelledby={tabId("chats")}
             hidden={!prompter.open} style={prompter.open ? undefined : { display: "none" }}>
-            <div style={{ display: "flex", gap: "12px", height: "100%", minHeight: 0 }}>
+            {prompter.open && <div className="head-actions chat-actions" role="group" aria-label="Chat tools">
+              <ThreadsToggleButton
+                open={threadsOpen}
+                threads={threadSummaries}
+                onToggle={() => setThreadsOpen((o) => !o)}
+                onIntent={preloadThreads}
+              />
+              <button
+                type="button"
+                className="btn subagents-toggle-btn"
+                aria-expanded={subagentsOpen}
+                aria-label={subagentsOpen ? "Hide subagent inspector" : "Show subagent inspector"}
+                data-subagents-toggle="true"
+                onMouseEnter={preloadSubagents}
+                onFocus={preloadSubagents}
+                onClick={() => { if (subagentsOpen) closeAgents(); else setSubagentsOpen(true); }}
+              >
+                <span>Subagents</span>
+                {delegateList.length > 0 && (
+                  <span className="chip subagents-count-badge" data-badge="subagents-total">
+                    {delegateList.length}
+                  </span>
+                )}
+                {workingSubagentsCount > 0 && (
+                  <span className="badge subagents-working-badge" data-badge="subagents-working">
+                    {workingSubagentsCount} live
+                  </span>
+                )}
+              </button>
+            </div>}
+            {prompter.open && summaryError && (
+              <div role="status">
+                {summaryError} <button type="button" disabled={!live} onClick={() => void retrySummaries.current?.()}>Retry thread list</button>
+              </div>
+            )}
+            <div style={{ display: "flex", gap: "12px", flex: 1, minHeight: 0 }}>
               {prompter.open && threadsOpen && (
                 <PanelErrorBoundary name="Threads">
                   <Suspense fallback={null}>
@@ -1335,6 +1345,11 @@ export function App(
             <DaemonRecoveryCard onStarted={() => void refresh()} />
           )}
           <SectionLinks section={view} select={selectView} />
+          {view === "approvals" && (
+            <PanelErrorBoundary name="Approvals">
+              <Suspense fallback={<p role="status">Loading approvals…</p>}><WorkPanel id="approval-inbox" /></Suspense>
+            </PanelErrorBoundary>
+          )}
           {view === "overview" && (
             <PanelErrorBoundary name="Home"><Overview
               activity={<HomeActivity live={live && !prompter.open && !streamPaused} now={now}
@@ -1350,9 +1365,7 @@ export function App(
               mode={mode}
               minimized={minimized}
               onToggleMinimize={handleToggleMinimize}
-              guideDismissed={guideDismissed}
-              onDismissGuide={handleDismissGuide}
-              onRestoreGuide={handleRestoreGuide}
+              onRestoreGuide={showGuide ? undefined : handleRestoreGuide}
               tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               projectNotice={projectNotice}
@@ -1604,6 +1617,7 @@ export function App(
         </PanelErrorBoundary>
       )}
     </div>
+    </ShellReportsLoads.Provider>
   );
 }
 
@@ -1620,8 +1634,6 @@ export function Overview(props: {
   mode?: ExperienceMode;
   minimized?: Record<string, boolean>;
   onToggleMinimize?: (id: string) => void;
-  guideDismissed?: boolean;
-  onDismissGuide?: () => void;
   onRestoreGuide?: () => void;
   /// Live token-economics payload; absent or null renders the card's fail-closed Unknown state.
   tokenEconomics?: TokenEconomicsPayload;
@@ -1651,9 +1663,7 @@ export function Overview(props: {
     mode = "pro",
     minimized = {},
     onToggleMinimize = () => undefined,
-    guideDismissed = false,
-    onDismissGuide = () => undefined,
-    onRestoreGuide = () => undefined,
+    onRestoreGuide,
     tokenEconomics = null,
     cachedSnapshotAtMs = null,
     onNewProject,
@@ -1670,7 +1680,6 @@ export function Overview(props: {
     onHomeNavigate,
   } = props;
   const s = snap?.data ?? null;
-  const hasLiveData = s !== null && snap?.offline === null;
   const ageLabel = computeSnapshotAgeLabel(s, cachedSnapshotAtMs, now);
   const liveWithoutAge = s && source?.kind === "live" && ageLabel === null;
   // Step 13: once the connection runtime says the data is not live, the subtitle must never claim "Live daemon data".
@@ -1695,10 +1704,11 @@ export function Overview(props: {
     <section className="stack">
       <header className="head">
         <div>
-          <h1>Home</h1>
+          <h1>Now</h1>
           <p className="muted">{subtitle}</p>
         </div>
         <div className="head-actions">
+          {onRestoreGuide && <button type="button" className="btn" onClick={onRestoreGuide}>Show GUIDE</button>}
           <ConnectionBadge status={connection} />
           <SourceBadge source={source} connection={connection} />
           {s && <span className={`badge health-${s.health}`}>{HEALTH_LABEL[s.health]}</span>}
@@ -1728,8 +1738,7 @@ export function Overview(props: {
         cachedAtMs={cachedSnapshotAtMs}
         nowMs={now}
       />
-      <OfflineBanner reason={snap?.offline ?? null} />
-      <ErrorBanner error={snap?.error ?? null} hasLiveData={hasLiveData} subject="snapshot" />
+      <LoadNotice subject="snapshot" reading={snap} />
       {projectNotice && (
         <div className="banner" role="status" data-testid="created-project-notice">
           <span>{projectNotice}</span>
@@ -1758,15 +1767,7 @@ export function Overview(props: {
       />
       {props.activity}
       <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
-      <StableGuideBanner
-        snap={s}
-        mode={mode}
-        dismissed={guideDismissed}
-        minimized={Boolean(minimized[GUIDE_CARD_ID])}
-        onToggleMinimize={onToggleMinimize}
-        onDismiss={onDismissGuide}
-        onRestore={onRestoreGuide}
-      />
+
       {!s && snap?.error && <UnavailableState subject="Usage" />}
       {s && (
         <>
@@ -2068,8 +2069,6 @@ export function Providers({
 }) {
   const data = loaded?.data ?? null;
   const offline = loaded?.offline ?? null;
-  const error = loaded?.error ?? null;
-  const hasLiveData = data !== null && offline === null;
   return (
     <section>
       <header className="head">
@@ -2084,8 +2083,7 @@ export function Providers({
         )}
       </header>
       {!loaded && <p className="muted">Loading…</p>}
-      <OfflineBanner reason={offline} />
-      <ErrorBanner error={error} hasLiveData={hasLiveData} subject="provider configuration" />
+      <LoadNotice subject="provider configuration" reading={loaded} />
       {data && !offline && !data.config_found && <div className="banner">No config.json yet; defaults are shown.</div>}
       {data && (
         <div className="table">
@@ -2121,7 +2119,6 @@ export function LicenseCard({
   onRefresh?: () => void;
 }) {
   const data = license?.data ?? null;
-  const hasLiveData = data !== null && license?.offline === null;
   return (
     <article className="card">
       <div className="card-head">
@@ -2134,8 +2131,7 @@ export function LicenseCard({
         </div>
       </div>
       {!license && <p className="muted">Loading…</p>}
-      <OfflineBanner reason={license?.offline ?? null} />
-      <ErrorBanner error={license?.error ?? null} hasLiveData={hasLiveData} subject="license status" />
+      <StatusSlot loads={[["license status", license]]} />
       {data && (
         <dl className="facts">
           <dt>Enforcement</dt><dd>{data.enforced ? "On" : "Off"}</dd>
@@ -2172,4 +2168,3 @@ export function ProjectThreads({ projects, mode, onOpen, showGoal }: {
 const StableFleetGraph = memo(FleetGraphPanel);
 const StableMeterCard = memo(MeterCard);
 const StableProviders = memo(Providers);
-const StableGuideBanner = memo(GuideBanner);

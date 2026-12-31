@@ -121,8 +121,9 @@ const ONE_THREAD = {
 };
 
 async function openThread() {
+  fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
   fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
-  fireEvent.click(await screen.findByText(THREAD.title));
+  fireEvent.click(await screen.findByText(THREAD.title, { selector: ".threads-row-title" }));
   await screen.findByLabelText("Prompt");
 }
 
@@ -284,7 +285,7 @@ describe("desktop shell wiring", () => {
     serveDaemon({ take_deep_link: async () => "diagnostics" });
     render(<App />);
     await settle();
-    expect(screen.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "System" }).getAttribute("aria-selected")).toBe("true");
   });
 });
 

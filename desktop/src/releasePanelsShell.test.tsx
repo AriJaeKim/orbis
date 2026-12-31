@@ -65,7 +65,7 @@ describe("release panels: imports and shell wiring", () => {
   });
 
   it("keeps Flowchart in Work and the prompter in Chats", () => {
-    expect(VIEWS.map(v => v.id)).toEqual(["home", "chats", "work", "fleet", "usage", "settings"]);
+    expect(VIEWS.map(v => v.id)).toEqual(["home", "chats", "work", "system"]);
     const html = renderView("flowchart");
     expect(html).toContain(`id="${tabId("work")}" aria-selected="true"`);
     expect(html).toContain('aria-current="page">Flowchart</button>');
