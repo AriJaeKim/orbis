@@ -1,5 +1,6 @@
 //! Unit and loopback integration tests for `fw-mcp`'s native `rag_search` tool.
 
+use crate::tool_payload;
 use fw_mcp::protocol::{McpServer, ServerConfig, ERR_INVALID_PARAMS};
 use fw_mcp::tools::rag_search::{
     descriptor, enforce_byte_budget, execute_search, load_local_api, parse_args,
@@ -413,7 +414,7 @@ fn rag_search_queries_loopback_daemon_redacts_and_reports_provenance() {
     handle.join().expect("mock daemon join");
 
     assert_eq!(resp["result"]["isError"], false);
-    let sc = &resp["result"]["structuredContent"];
+    let sc = &tool_payload(&resp["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["engine"], "hybrid_fts5_bge_small");
     assert!(sc["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
@@ -504,7 +505,7 @@ fn rag_search_enforces_max_rag_mcp_bytes_bound() {
         .expect("response");
     handle.join().expect("join");
 
-    let sc = &resp["result"]["structuredContent"];
+    let sc = &tool_payload(&resp["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["truncated"], true);
     let encoded_len = serde_json::to_vec(sc).unwrap().len();
@@ -536,7 +537,7 @@ fn rag_search_never_reports_unknown_as_zero_and_handles_offline_daemon() {
         }))
         .expect("response");
     assert_eq!(missing["result"]["isError"], true);
-    let sc = &missing["result"]["structuredContent"];
+    let sc = &tool_payload(&missing["result"]);
     assert_eq!(sc["available"], false);
     assert_eq!(sc["reason"], "daemon_unconfigured");
     assert_eq!(sc["engine"], Value::Null);
@@ -571,7 +572,7 @@ fn rag_search_never_reports_unknown_as_zero_and_handles_offline_daemon() {
         }))
         .expect("response");
     assert_eq!(offline["result"]["isError"], true);
-    let osc = &offline["result"]["structuredContent"];
+    let osc = &tool_payload(&offline["result"]);
     assert_eq!(osc["available"], false);
     assert_eq!(osc["reason"], "daemon_unreachable");
     assert_eq!(osc["engine"], Value::Null);
@@ -637,7 +638,7 @@ fn rag_search_caps_10kb_engine_and_enforces_last_resort_byte_budget() {
     handle.join().expect("join");
 
     assert_eq!(resp["result"]["isError"], false);
-    let sc = &resp["result"]["structuredContent"];
+    let sc = &tool_payload(&resp["result"]);
     let encoded_len = serde_json::to_vec(sc).unwrap().len();
     assert!(
         encoded_len <= MAX_RAG_MCP_BYTES,
@@ -734,7 +735,7 @@ fn rag_search_redacts_source_kind_and_created_at_and_masks_endpoint_debug() {
         .expect("response");
     handle.join().expect("join");
 
-    let serialized = serde_json::to_string(&resp["result"]["structuredContent"]).unwrap();
+    let serialized = serde_json::to_string(&tool_payload(&resp["result"])).unwrap();
     assert!(!serialized.contains(leaked_secret), "source_kind leaked secret");
     assert!(!serialized.contains(leaked_path), "created_at leaked path");
 }

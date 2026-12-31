@@ -1,7 +1,6 @@
 //! Token-efficiency layer for `tools/call` answers.
 //!
-//! Every feature here has its own switch in [`CompactOptions`] (and a CLI flag in `main.rs`), and the
-//! off path keeps the v1 answer unchanged:
+//! [`CompactOptions`] controls the response shape and size.
 //!
 //! - **Compact wire JSON**: frames and `content[].text` are serialized with zero insignificant
 //!   whitespace (the Python servers put `", "` / `": "` between every outer frame token).
@@ -10,7 +9,7 @@
 //!   servers under `FW_COMPACT_MCP=1`. An explicit argument always wins.
 //! - **Delivery-receipt stripping**: `<!-- collab-delivery: … -->` and `<!-- collab-delivery-entry: … -->`
 //!   footer lines never reach an agent (Python `Entry.visible_text` semantics).
-//! - **Empty-metadata omission**: in an explicitly compact answer, optional metadata keys that are
+//! - **Empty-metadata omission**: in a compact answer, optional metadata keys that are
 //!   `null` or empty are dropped (absent means unknown/none in the v1 contract for these keys).
 //! - **Byte cap**: an oversized answer is cut on a UTF-8 boundary and ends with [`TRUNCATION_MARKER`]
 //!   instead of failing the whole call or flooding an agent's context window.
@@ -20,6 +19,8 @@ use std::borrow::Cow;
 
 /// Environment variable shared with the Python MCP servers (`usage_mcp.py`, `collab_mcp.py`).
 pub const COMPACT_ENV: &str = "FW_COMPACT_MCP";
+/// Compatibility switch for clients that consume `structuredContent` without an output schema.
+pub const DUAL_OUTPUT_ENV: &str = "FW_MCP_DUAL_OUTPUT";
 /// Values of [`COMPACT_ENV`] that turn compact defaults on (compared trimmed and ASCII-lowercased).
 pub use fw_core::env_bool::TRUE_VALUES as COMPACT_TRUTHY;
 
@@ -43,7 +44,9 @@ pub const MIN_MAX_TOOL_TEXT_BYTES: usize = 256;
 /// Optional top-level metadata keys a compact answer may omit when `null` or empty, per tool.
 /// Only keys whose absence already means "unknown / none" to v1 readers are listed; everything
 /// that carries state (`available`, `reason`, counts, flags) is always kept.
-pub const OMITTABLE_COMPACT_KEYS: [(&str, &[&str]); 2] = [
+pub const OMITTABLE_COMPACT_KEYS: [(&str, &[&str]); 4] = [
+    ("usage_status", &["snapshot_at", "bad_sources"]),
+    ("team_gate", &["observed_at", "failover", "errors"]),
     (
         "queue_status",
         &["stale_unknown", "source_mtime", "source_age_s"],
@@ -65,10 +68,11 @@ pub const OMITTABLE_COMPACT_KEYS: [(&str, &[&str]); 2] = [
 pub struct CompactOptions {
     /// Default compact formats when the caller did not choose (`FW_COMPACT_MCP` / `--compact-default`).
     pub compact_default: bool,
+    /// Also send structuredContent for tools without an outputSchema.
+    pub dual_output: bool,
     /// Drop delivery receipt/binding footer lines from string values.
     pub strip_delivery_receipts: bool,
-    /// Drop `null` / empty optional metadata keys from explicitly compact answers (opt-in; default
-    /// `false` for v1/Python parity).
+    /// Drop null or empty optional metadata from compact answers.
     pub omit_empty_metadata: bool,
     /// Byte cap on one answer's serialized payload text.
     pub max_tool_text_bytes: usize,
@@ -77,15 +81,16 @@ pub struct CompactOptions {
 impl Default for CompactOptions {
     fn default() -> Self {
         Self {
-            compact_default: false,
+            compact_default: true,
+            dual_output: false,
             strip_delivery_receipts: true,
-            omit_empty_metadata: false,
+            omit_empty_metadata: true,
             max_tool_text_bytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
         }
     }
 }
 
-/// Whether a raw [`COMPACT_ENV`] value turns compact defaults on (Python `_compact_mcp_default`).
+/// Whether an environment switch explicitly opts in.
 pub fn env_flag_on(raw: Option<&str>) -> bool {
     raw.and_then(fw_core::env_bool::parse) == Some(true)
 }
@@ -95,9 +100,9 @@ pub fn env_flag_on(raw: Option<&str>) -> bool {
 pub fn apply_compact_defaults(tool: &str, args: &mut Map<String, Value>) {
     match tool {
         "usage_status" => {
-            let brief = args.get("brief") == Some(&Value::Bool(true));
-            if !brief && !args.contains_key("compact") {
-                args.insert("compact".to_owned(), Value::Bool(true));
+            // Projection uses the full keys unless the caller explicitly selects compact.
+            if !args.contains_key("fields") && args.get("brief") != Some(&Value::Bool(true)) {
+                args.entry("compact").or_insert(Value::Bool(true));
             }
         }
         "team_gate" => {
@@ -182,7 +187,10 @@ pub fn is_compact_call(tool: &str, args: &Map<String, Value>) -> bool {
         "queue_status" | "usage_history" => {
             args.get("format").and_then(Value::as_str) == Some("compact")
         }
-        "usage_status" | "team_gate" => args.get("compact") == Some(&Value::Bool(true)),
+        "usage_status" | "team_gate" => {
+            args.get("compact") == Some(&Value::Bool(true))
+                && args.get("verbose") != Some(&Value::Bool(true))
+        }
         _ => false,
     }
 }

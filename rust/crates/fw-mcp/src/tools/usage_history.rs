@@ -69,7 +69,7 @@ pub fn descriptor() -> Value {
                 "format": {
                     "type": "string",
                     "enum": ["full", "compact"],
-                    "default": "full"
+                    "default": "compact"
                 }
             }
         }

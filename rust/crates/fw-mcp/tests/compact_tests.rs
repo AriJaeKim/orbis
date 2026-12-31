@@ -2,6 +2,7 @@
 //! byte caps, compact-default parity with `FW_COMPACT_MCP=1`, empty-metadata omission, and a measured
 //! before/after byte comparison against the Python servers' default wire format.
 
+use crate::tool_payload;
 use fw_mcp::compact::{
     apply_compact_defaults, bound_tool_answer, env_flag_on, omit_empty_metadata,
     strip_delivery_receipts, strip_delivery_receipts_in_value, truncate_utf8, CompactOptions,
@@ -177,7 +178,7 @@ fn whitespace_outside_strings(frame: &[u8]) -> usize {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn compact_wire_has_zero_insignificant_whitespace_and_keeps_v1_shape() {
+fn compact_wire_has_zero_insignificant_whitespace_and_one_text_payload() {
     let tmp = TempDir::new("wire");
     let queue = write_queue(&tmp);
     write_history(&tmp);
@@ -210,21 +211,14 @@ fn compact_wire_has_zero_insignificant_whitespace_and_keeps_v1_shape() {
             .as_object()
             .filter(|r| r.contains_key("content"))
         {
-            // v1 tools/call shape: content[0] text, structuredContent, isError.
             let keys: Vec<&str> = result.keys().map(String::as_str).collect();
-            assert_eq!(keys, ["content", "structuredContent", "isError"]);
+            assert_eq!(keys, ["content", "isError"]);
             assert_eq!(result["content"][0]["type"], "text");
             let text = result["content"][0]["text"].as_str().unwrap();
             assert_eq!(whitespace_outside_strings(text.as_bytes()), 0);
-            // The text is exactly the compact encoding of structuredContent (compared as text:
-            // serde_json's default float parse is not bit-exact on round trip).
-            assert!(serde_json::from_str::<Value>(text).unwrap().is_object());
-            assert_eq!(
-                text,
-                serde_json::to_string(&result["structuredContent"]).unwrap()
-            );
+            let payload = tool_payload(&response["result"]);
             assert!(result["isError"].is_boolean());
-            assert!(result["structuredContent"]["available"].is_boolean());
+            assert!(payload["available"].is_boolean());
         }
     }
 }
@@ -315,8 +309,8 @@ fn receipt_strip_switch_is_wired_through_tools_call() {
     );
     let title_of = |opts: CompactOptions| {
         let mut srv = server(&tmp, Some(queue.clone()), opts);
-        let (resp, _) = rust_frame(&mut srv, call_frame("queue_status", json!({})));
-        resp["result"]["structuredContent"]["items"][0]["title"].clone()
+        let (resp, _) = rust_frame(&mut srv, call_frame("queue_status", json!({"format": "full"})));
+        tool_payload(&resp["result"])["items"][0]["title"].clone()
     };
     assert_eq!(title_of(CompactOptions::default()), "");
     let off = CompactOptions {
@@ -380,6 +374,7 @@ fn oversized_tool_answer_is_cut_with_marker_instead_of_failing() {
     let tmp = TempDir::new("cap");
     let queue = write_queue(&tmp);
     let opts = CompactOptions {
+        dual_output: true,
         max_tool_text_bytes: MIN_MAX_TOOL_TEXT_BYTES,
         ..CompactOptions::default()
     };
@@ -411,7 +406,7 @@ fn oversized_tool_answer_is_cut_with_marker_instead_of_failing() {
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(!text.ends_with(TRUNCATION_MARKER));
     assert_eq!(
-        resp["result"]["structuredContent"]["matched"],
+        tool_payload(&resp["result"])["matched"],
         QUEUE_ITEMS as u64
     );
 }
@@ -470,13 +465,13 @@ fn compact_defaults_fill_only_unset_arguments() {
 fn compact_default_switch_and_metadata_omission_through_tools_call() {
     let tmp = TempDir::new("defaults");
     let queue = write_queue(&tmp);
-    let structured = |opts: CompactOptions, args: Value| {
+    let call = |opts: CompactOptions, args: Value| {
         let mut srv = server(&tmp, Some(queue.clone()), opts);
-        rust_frame(&mut srv, call_frame("queue_status", args)).0["result"]["structuredContent"]
-            .clone()
+        tool_payload(&rust_frame(&mut srv, call_frame("queue_status", args)).0["result"])
     };
-    // Off (shipped default without FW_COMPACT_MCP): full rows, every v1 key present.
-    let full = structured(CompactOptions::default(), json!({}));
+    let defaults = CompactOptions::default();
+    assert!(defaults.compact_default && defaults.omit_empty_metadata);
+    let full = call(defaults.clone(), json!({"format": "full"}));
     assert!(full["items"].is_array());
     for key in ["stale_unknown", "source_mtime", "source_age_s"] {
         assert!(
@@ -486,24 +481,17 @@ fn compact_default_switch_and_metadata_omission_through_tools_call() {
     }
     assert!(full["stale_unknown"].is_null());
 
-    // Default compact call keeps null optional metadata for v1/Python parity.
-    let parity_compact = structured(CompactOptions::default(), json!({"format": "compact"}));
-    assert!(parity_compact["items"]["columns"].is_array());
-    assert!(
-        parity_compact
-            .as_object()
-            .unwrap()
-            .contains_key("stale_unknown"),
-        "default compact keeps null metadata for Python parity"
-    );
-
-    // Opt-in compact + empty-metadata omission: null optional metadata omitted, state keys kept.
-    let on = CompactOptions {
-        compact_default: true,
-        omit_empty_metadata: true,
-        ..CompactOptions::default()
+    let legacy = CompactOptions {
+        compact_default: false,
+        omit_empty_metadata: false,
+        ..defaults.clone()
     };
-    let compact = structured(on.clone(), json!({}));
+    assert_eq!(call(legacy.clone(), json!({})), full);
+    let parity_compact = call(legacy, json!({"format": "compact"}));
+    assert!(parity_compact["items"]["columns"].is_array());
+    assert_eq!(parity_compact.get("stale_unknown"), Some(&Value::Null));
+
+    let compact = call(defaults.clone(), json!({}));
     assert!(compact["items"]["columns"].is_array());
     assert!(!compact.as_object().unwrap().contains_key("stale_unknown"));
     for key in [
@@ -521,16 +509,99 @@ fn compact_default_switch_and_metadata_omission_through_tools_call() {
         );
     }
     // Explicit fields projection is respected even when omit_empty_metadata is on.
-    let projected = structured(
-        on.clone(),
+    let projected = call(
+        defaults,
         json!({"format": "compact", "fields": "available,stale_unknown"}),
     );
     assert!(
         projected.as_object().unwrap().contains_key("stale_unknown"),
         "explicit fields request must not be stripped"
     );
-    // Explicit format wins over the default.
-    assert!(structured(on, json!({"format": "full"}))["items"].is_array());
+}
+
+#[test]
+fn explicit_full_and_verbose_preserve_usage_and_gate_details() {
+    let tmp = TempDir::new("full");
+    let mut srv = server(&tmp, None, CompactOptions::default());
+    let mut call = |name, args| tool_payload(&rust_frame(&mut srv, call_frame(name, args)).0["result"]);
+    let summary = call("usage_status", json!({}));
+    assert!(summary["lines"].is_array());
+    assert!(summary.get("windows").is_none());
+    let full = call("usage_status", json!({"compact": false}));
+    assert!(full["windows"].is_array());
+    assert_eq!(full, call("usage_status", json!({"verbose": true})));
+    assert_eq!(full["windows"], call("usage_status", json!({"fields": "windows"}))["windows"]);
+
+    let gate = call("team_gate", json!({}));
+    assert!(gate["counts"]["total"].is_number());
+    let full = call("team_gate", json!({"compact": false}));
+    assert!(full.get("counts").is_none());
+    assert_eq!(full["pools"].as_array().unwrap().len() as u64, gate["counts"]["total"]);
+}
+
+#[test]
+fn text_only_wire_halves_large_tool_results_without_changing_the_text() {
+    let tmp = TempDir::new("single");
+    let queue = write_queue(&tmp);
+    write_history(&tmp);
+    let mut single = server(&tmp, Some(queue.clone()), CompactOptions::default());
+    let mut dual = server(&tmp, Some(queue), CompactOptions {
+        dual_output: true,
+        ..CompactOptions::default()
+    });
+    for name in ["queue_status", "usage_history"] {
+        let request = call_frame(name, json!({}));
+        let (response, after) = rust_frame(&mut single, request.clone());
+        let (mut legacy, before) = rust_frame(&mut dual, request);
+        let payload = legacy["result"].as_object_mut().unwrap().remove("structuredContent").unwrap();
+        assert_eq!(response, legacy);
+        assert_eq!(response["result"]["content"][0]["text"], payload.to_string());
+        let saved = pct(before.len(), after.len());
+        println!("{name}: {} -> {} bytes ({saved:+.1}%)", before.len(), after.len());
+        assert!(after.len() * 100 <= before.len() * 55, "{name}: {saved}%");
+    }
+}
+
+#[test]
+fn cli_can_restore_dual_output_and_full_rows() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new("cli");
+    let queue = write_queue(&tmp);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fw-mcp"))
+        .args(["--eager-tools", "--skill-dir"])
+        .arg(&tmp.path)
+        .arg("--queue-file")
+        .arg(queue)
+        .env("FW_COMPACT_MCP", "0")
+        .env("FW_MCP_DUAL_OUTPUT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = call_frame("queue_status", json!({}));
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let frame: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = &frame["result"];
+    let payload = &result["structuredContent"];
+    assert!(payload["items"].is_array());
+    assert_eq!(payload.get("stale_unknown"), Some(&Value::Null));
+    assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), *payload);
+}
+
+#[test]
+fn lesson_status_keeps_empty_state_and_log_metadata() {
+    let tmp = TempDir::new("lesson");
+    tmp.write("config.json", r#"{"workflow_rules":{"coach":{"mode":"on","mcp_tools_enabled":true}}}"#);
+    let mut srv = server(&tmp, None, CompactOptions::default());
+    let (response, _) = rust_frame(&mut srv, call_frame("lesson_status", json!({})));
+    let status = tool_payload(&response["result"]);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["lessons"], 0);
+    assert_eq!(status["log_head"].get("last_id"), Some(&Value::Null));
 }
 
 #[test]
@@ -546,6 +617,12 @@ fn omission_only_touches_listed_empty_keys() {
         json!({"available": true, "reason": "recorded", "partial": false, "count": 0,
                "warnings": [{"code": "w"}], "source_mtime": 1.5, "observations": []})
     );
+    let mut usage = json!({"snapshot_at": null, "bad_sources": {}, "providers": {}, "lines": []});
+    assert_eq!(omit_empty_metadata("usage_status", &mut usage), 2);
+    assert_eq!(usage, json!({"providers": {}, "lines": []}));
+    let mut gate = json!({"errors": [], "failover": null, "pools": [], "admitted": false});
+    assert_eq!(omit_empty_metadata("team_gate", &mut gate), 2);
+    assert_eq!(gate, json!({"pools": [], "admitted": false}));
     let mut other = json!({"next_cursor": null});
     assert_eq!(omit_empty_metadata("pace_status", &mut other), 0);
 }
@@ -562,15 +639,11 @@ fn measured_byte_reduction_versus_python_default_wire() {
     let history_args =
         json!({"start": "2026-11-12T00:00:00Z", "end": "2026-11-19T00:00:00Z", "limit": 50});
     let parity = CompactOptions {
+        compact_default: false,
+        dual_output: true,
         omit_empty_metadata: false,
         ..CompactOptions::default()
     };
-    let tuned = CompactOptions {
-        compact_default: true,
-        omit_empty_metadata: true,
-        ..CompactOptions::default()
-    };
-
     let mut totals = [0usize; 4];
     for (tool, args) in [
         ("queue_status", json!({})),
@@ -586,8 +659,8 @@ fn measured_byte_reduction_versus_python_default_wire() {
         };
         let (py_resp, _) = rust_frame(&mut py, call_frame(tool, full_args.clone()));
         let a = python_frame(&py_resp).len();
-        // (b) Rust default: the same full answer on the compact wire.
-        let mut rs = server(&tmp, Some(queue.clone()), CompactOptions::default());
+        // (b) Legacy dual output, using compact JSON separators.
+        let mut rs = server(&tmp, Some(queue.clone()), parity.clone());
         let (rs_resp, rs_frame) = rust_frame(&mut rs, call_frame(tool, full_args));
         let b = rs_frame.len();
         assert_eq!(rs_resp, py_resp, "{tool}: full answers are v1-identical");
@@ -602,7 +675,7 @@ fn measured_byte_reduction_versus_python_default_wire() {
         );
         let c = python_frame(&rust_frame(&mut py_c, call_frame(tool, args.clone())).0).len();
         // (d) Rust compact default: compact answer, empty metadata omitted, compact wire.
-        let mut rs_c = server(&tmp, Some(queue.clone()), tuned.clone());
+        let mut rs_c = server(&tmp, Some(queue.clone()), CompactOptions::default());
         let d = rust_frame(&mut rs_c, call_frame(tool, args)).1.len();
 
         println!(

@@ -431,6 +431,7 @@ fn concurrent_propose_uses_oslock_without_lost_events_or_id_collisions() {
         let root_c = root.clone();
         handles.push(std::thread::spawn(move || {
             let mut cfg = ServerConfig::new(root_c);
+            cfg.compact.dual_output = true;
             cfg.pinned_agent = Some("N".to_owned());
             cfg.fixed_now = Some(1_760_000_000.0);
             let mut srv = McpServer::new(cfg);
