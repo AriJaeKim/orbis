@@ -4,29 +4,34 @@
 //! concurrent readers uses [`DbPool`].
 #![forbid(unsafe_code)]
 
-use crate::{ports::memory_profile, storage};
-pub(crate) use fw_core::coach_sqlite::enable_wal;
+use crate::{
+    db_maintenance::store_migration::verify_schema_version, ports::memory_profile, storage,
+};
 use rusqlite::{Connection, Error, OpenFlags, Result, TransactionBehavior};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-/// No store waits less than this for a lock.
+/// Minimum for general pool users. Analytics has its own fail-open deadline.
 pub(crate) const MIN_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
-/// Mapped pages stop a checkpoint from shrinking a file on Windows.
-#[cfg(windows)]
-const WINDOWS_MMAP_BYTES: i64 = 0;
+const MAX_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `PRAGMA optimize` mask: bounded `ANALYZE` (0x02) that considers every table (0x10000).
 const OPTIMIZE_ON_OPEN: i64 = 0x10002;
-/// Readers kept open between calls. More may run at once.
-const MAX_IDLE_READERS: usize = 4;
+// Two pools (blackboard and compact index) each keep one writer and four readers.
+// Allow a reader and writer each for docs, schedules, telemetry and vectors,
+// plus analytics. SQLite negative cache_size is a target in KiB, not an RSS cap.
+const READERS: usize = 4;
+const CACHE_KIB: i64 = 1024;
+const READER_KIB: i64 = 512;
+const _: () =
+    assert!(2 * (CACHE_KIB + READERS as i64 * READER_KIB) + 5 * 2 * CACHE_KIB <= 16 * 1024);
 
 /// What a power loss may cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Durability {
-    /// Every commit reaches the disk. For data that exists nowhere else.
+    /// Require full sync until WAL has been confirmed.
     Full,
     /// Recent commits may be lost. For data that can be rebuilt or done without.
     /// Safe from corruption only in WAL mode.
@@ -35,17 +40,52 @@ pub(crate) enum Durability {
 
 /// Apply the shared settings. Changes no byte of the database.
 pub(crate) fn configure(conn: &Connection, busy: Duration, durability: Durability) -> Result<()> {
-    conn.busy_timeout(busy.max(MIN_BUSY_TIMEOUT))?;
+    // Schedule state owns a v1 schema. The other shared stores are unversioned.
+    let name = conn.path().and_then(|p| Path::new(p).file_name());
+    let supported = i64::from(name.is_some_and(|n| n == "schedule-state.sqlite3"));
+    configure_connection(conn, busy.max(MIN_BUSY_TIMEOUT), durability, supported)
+}
+
+/// Analytics has a shorter fail-open deadline than the general-purpose pool.
+pub(crate) fn configure_connection(
+    conn: &Connection,
+    busy: Duration,
+    durability: Durability,
+    supported: i64,
+) -> Result<()> {
+    conn.busy_timeout(busy.min(MAX_BUSY_TIMEOUT))?;
+    verify_schema_version(conn, supported)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
-    // Sets `temp_store` too: MEMORY, or FILE on low-memory devices.
-    memory_profile::active_profile().apply_to_connection(conn)?;
-    #[cfg(windows)]
-    conn.pragma_update(None, "mmap_size", WINDOWS_MMAP_BYTES)?;
+    // Preserve smaller device budgets and the profile's Windows mmap_size=0.
+    let mut profile = memory_profile::active_profile();
+    profile.cache_size_kib = profile.cache_size_kib.max(-CACHE_KIB);
+    profile.apply_to_connection(conn)?;
     let synchronous = match durability {
         Durability::Full => "FULL",
         Durability::Relaxed => "NORMAL",
     };
     conn.pragma_update(None, "synchronous", synchronous)
+}
+
+pub(crate) fn enable_wal(conn: &Connection, busy: Duration) -> Result<bool> {
+    let enabled = fw_core::coach_sqlite::enable_wal(conn, busy.min(MAX_BUSY_TIMEOUT))?;
+    conn.pragma_update(None, "synchronous", if enabled { "NORMAL" } else { "FULL" })?;
+    // In-memory schedules cannot use WAL. Legacy vector shards retry a
+    // pinned rollback journal on the next write and keep FULL until then.
+    if !enabled && let Some(path) = conn.path().filter(|p| !p.is_empty()) {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.contains(".vectors") && name.ends_with(".sqlite3") {
+            return Ok(false);
+        }
+        return Err(Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("could not enable WAL".into()),
+        ));
+    }
+    Ok(enabled)
 }
 
 /// One database file, opened on first use. Writers in this process take turns;
@@ -56,7 +96,7 @@ pub(crate) struct DbPool {
     schema: &'static str,
     busy: Duration,
     durability: Durability,
-    idle_readers: Mutex<Vec<Connection>>,
+    readers: [Mutex<Option<Connection>>; READERS],
     writer: Mutex<Option<Connection>>,
 }
 
@@ -83,10 +123,10 @@ impl DbPool {
         Self {
             path,
             schema,
-            busy: busy.max(MIN_BUSY_TIMEOUT),
+            busy: busy.clamp(MIN_BUSY_TIMEOUT, MAX_BUSY_TIMEOUT),
             durability,
             writer: Mutex::new(None),
-            idle_readers: Mutex::new(Vec::new()),
+            readers: std::array::from_fn(|_| Mutex::new(None)),
         }
     }
 
@@ -110,10 +150,9 @@ impl DbPool {
         storage::ensure_dir_no_reparse(dir).map_err(|_| self.unsafe_path())?;
         let mut conn =
             self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
-        if !enable_wal(&conn, self.busy)? {
-            conn.pragma_update(None, "synchronous", "FULL")?;
-        }
+        enable_wal(&conn, self.busy)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_schema_version(&tx, 0)?;
         tx.execute_batch(self.schema)?;
         tx.commit()?;
         // Better query plans are optional, so a busy database is not an error.
@@ -146,6 +185,7 @@ impl DbPool {
             None => self.open_writer()?,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_schema_version(&tx, 0)?;
         let value = f(&tx)?;
         tx.commit()?;
         *slot = Some(conn);
@@ -155,16 +195,23 @@ impl DbPool {
     /// Run `f` against one snapshot. `None` when the database does not exist.
     /// Keep `f` short: an open snapshot stops the WAL from being reset.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
-        let idle = lock(&self.idle_readers).pop();
+        // Overflow reads never wait on another reader or retain a page cache.
+        let mut slot = self.readers.iter().find_map(|s| s.try_lock().ok());
+        let idle = slot.as_mut().and_then(|s| s.take());
         let Some(mut conn) = idle.map_or_else(|| self.open_reader(), |conn| Ok(Some(conn)))? else {
             return Ok(None);
         };
+        conn.pragma_update(
+            None,
+            "cache_size",
+            if slot.is_some() { -READER_KIB } else { 0 },
+        )?;
         let tx = conn.transaction()?;
+        verify_schema_version(&tx, 0)?;
         let value = f(&tx)?;
         tx.finish()?;
-        let mut idle = lock(&self.idle_readers);
-        if idle.len() < MAX_IDLE_READERS {
-            idle.push(conn);
+        if let Some(mut slot) = slot {
+            *slot = Some(conn);
         }
         Ok(Some(value))
     }
@@ -197,6 +244,83 @@ mod tests {
     }
 
     #[test]
+    fn six_store_wal_budget_includes_readers_and_analytics() {
+        let dir = TempDir::new("orbis-sqlite-cache");
+        let mut total = 0;
+        let mut open = Vec::new();
+        for name in [
+            "blackboard.sqlite3",
+            "binary_compact.sqlite3",
+            "docs.sqlite3",
+            "schedule-state.sqlite3",
+            "telemetry.sqlite",
+            "symbols.vectors.sqlite3",
+        ] {
+            let path = dir.path().join(name);
+            let db = Connection::open(&path).unwrap();
+            configure(&db, Duration::MAX, Durability::Full).unwrap();
+            assert!(enable_wal(&db, Duration::MAX).unwrap());
+            assert_eq!(number(&db, "busy_timeout"), 5000);
+            assert_eq!(number(&db, "synchronous"), 1);
+            assert_eq!(
+                db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "wal"
+            );
+            #[cfg(windows)]
+            assert_eq!(number(&db, "mmap_size"), 0);
+            let kib = -number(&db, "cache_size");
+            assert!(kib > 0);
+            total += kib;
+            if matches!(name, "blackboard.sqlite3" | "binary_compact.sqlite3") {
+                let pool = DbPool::new(path, SCHEMA, MIN_BUSY_TIMEOUT, Durability::Relaxed);
+                fn readers(pool: &DbPool, n: usize) -> i64 {
+                    pool.read(|c| {
+                        let kib = -number(c, "cache_size");
+                        if n == 0 {
+                            assert_eq!(kib, 0);
+                            return Ok(0);
+                        }
+                        assert!(kib > 0);
+                        Ok(kib + readers(pool, n - 1))
+                    })
+                    .unwrap()
+                    .unwrap()
+                }
+                total += readers(&pool, READERS);
+            } else {
+                let reader =
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                configure(&reader, MIN_BUSY_TIMEOUT, Durability::Relaxed).unwrap();
+                total -= number(&reader, "cache_size");
+                open.push(reader);
+            }
+            open.push(db);
+        }
+        let store = crate::analytics_sqlite::AnalyticsStore::for_state_dir(dir.path());
+        let writer = store.open_rw().unwrap();
+        total -= number(&writer, "cache_size");
+        total -= store
+            .with_ro(|c| Ok(number(c, "cache_size")))
+            .unwrap()
+            .unwrap();
+        assert!(total <= 16 * 1024, "{total} KiB");
+    }
+
+    #[test]
+    fn pooled_connections_recheck_after_external_upgrade() {
+        let dir = TempDir::new("orbis-pool-version");
+        let pool = pool(&dir);
+        pool.write(|_| Ok(())).unwrap();
+        pool.read(|_| Ok(())).unwrap();
+        let other = Connection::open(pool.path()).unwrap();
+        other.pragma_update(None, "user_version", 1).unwrap();
+        assert!(pool.write::<()>(|_| panic!("unexpected write")).is_err());
+        assert!(pool.read::<()>(|_| panic!("unexpected read")).is_err());
+        assert_eq!(number(&other, "user_version"), 1);
+    }
+
+    #[test]
     fn writer_and_reader_connections_carry_the_required_settings() {
         let dir = TempDir::new("fw-pool-pragmas");
         let pool = pool(&dir);
@@ -213,7 +337,7 @@ mod tests {
             #[cfg(windows)]
             {
                 let mapped = conn.pragma_query(None, "mmap_size", |r| {
-                    assert_eq!(r.get::<_, i64>(0)?, WINDOWS_MMAP_BYTES);
+                    assert_eq!(r.get::<_, i64>(0)?, 0);
                     Ok(())
                 });
                 mapped?;
@@ -244,6 +368,7 @@ mod tests {
     fn short_busy_timeouts_are_raised_to_the_minimum() {
         let conn = Connection::open_in_memory().unwrap();
         configure(&conn, Duration::ZERO, Durability::Full).unwrap();
+        assert!(!enable_wal(&conn, Duration::ZERO).unwrap());
         assert_eq!(number(&conn, "busy_timeout"), 500);
         assert_eq!(number(&conn, "synchronous"), 2);
         let pool = DbPool::new(PathBuf::new(), SCHEMA, Duration::ZERO, Durability::Full);

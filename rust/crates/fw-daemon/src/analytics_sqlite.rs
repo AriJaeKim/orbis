@@ -7,6 +7,7 @@ pub use crate::ports::scorecard::{
     ScorecardQuery,
 };
 use crate::storage::{ensure_dir_no_reparse, regular_exists_no_follow, verify_dir_no_reparse};
+use crate::{db_maintenance::store_migration::verify_schema_version, sqlite_pool};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate};
 use fw_core::{
     quantile_sketch::{QuantileSketch, SketchScale},
@@ -36,13 +37,14 @@ const EMITTER_CHANNEL_CAPACITY: usize = 512;
 const MAX_DIM_LABEL_BYTES: usize = 128;
 pub(crate) const HOST_SAMPLE_INTERVAL_SECS: i64 = 5;
 
-const PRAGMAS_RW: &str = "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-1024; PRAGMA mmap_size=0;
-PRAGMA wal_autocheckpoint=256; PRAGMA foreign_keys=OFF;";
+const SCHEMA_VERSION: i64 = 2;
+const BUSY: Duration = Duration::from_millis(WRITER_BUSY_TIMEOUT_MS);
+const PRAGMAS_RW: &str = "PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=256; PRAGMA foreign_keys=OFF;";
+const PRAGMAS_RO: &str = "PRAGMA mmap_size=0; PRAGMA query_only=ON;";
 
-const PRAGMAS_RO: &str = "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-1024; PRAGMA mmap_size=0;";
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    sqlite_pool::configure_connection(conn, BUSY, sqlite_pool::Durability::Relaxed, SCHEMA_VERSION)
+}
 
 mod schema;
 use schema::SCHEMA;
@@ -336,10 +338,15 @@ impl AnalyticsStore {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut conn = Connection::open_with_flags(&self.db_path, flags)?;
-        conn.busy_timeout(Duration::from_millis(WRITER_BUSY_TIMEOUT_MS))?;
+        configure(&conn)?;
+        sqlite_pool::enable_wal(&conn, BUSY)?;
         conn.execute_batch(PRAGMAS_RW)?;
-        conn.execute_batch(SCHEMA)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_schema_version(&tx, SCHEMA_VERSION).map_err(rusqlite::Error::from)?;
+        tx.execute_batch(SCHEMA)?;
+        tx.commit()?;
         schema::upgrade(&mut conn)?;
+        verify_schema_version(&conn, SCHEMA_VERSION).map_err(rusqlite::Error::from)?;
         Ok(conn)
     }
 
@@ -359,14 +366,18 @@ impl AnalyticsStore {
                 &self.db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            conn.busy_timeout(Duration::from_millis(WRITER_BUSY_TIMEOUT_MS))?;
+            configure(&conn)?;
             conn.execute_batch(PRAGMAS_RO)?;
             *slot = Some(conn);
         }
         let conn = slot.as_mut().expect("ro connection initialized");
         let deadline = Instant::now() + Duration::from_millis(READER_DEADLINE_MS);
         let _ = conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
-        let res = f(conn);
+        let res = (|| {
+            let tx = conn.transaction()?;
+            verify_schema_version(&tx, SCHEMA_VERSION).map_err(rusqlite::Error::from)?;
+            f(&tx)
+        })();
         let _ = conn.progress_handler(0, None::<fn() -> bool>);
         if res.is_err() {
             *slot = None;
@@ -378,8 +389,48 @@ impl AnalyticsStore {
 /// Bounded SQLite WAL/reclaim maintenance for `analytics.sqlite3`.
 pub fn maintain_store(state_dir: &Path) -> crate::ports::maintenance::StoreOutcome {
     crate::ports::maintenance::maintain_with_opener(state_dir, ANALYTICS_DB_REL, |path, flags| {
-        Connection::open_with_flags(path, flags)
+        let conn = Connection::open_with_flags(path, flags)?;
+        configure(&conn)?;
+        Ok(conn)
     })
 }
 
 include!("analytics_sqlite/store.rs");
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::storage::tests::TempDir;
+
+    #[test]
+    fn shared_policy_preserves_short_deadline_and_fences_cached_readers() {
+        let dir = TempDir::new("orbis-analytics-connection");
+        let store = AnalyticsStore::for_state_dir(dir.path());
+        let writer = store.open_rw().unwrap();
+        let check = |c: &Connection| -> Result<(), AnalyticsError> {
+            for (name, expected) in [("synchronous", 1), ("busy_timeout", 50),
+                ("mmap_size", 0), ("trusted_schema", 0), ("cache_size", -1024)] {
+                assert_eq!(c.pragma_query_value(None, name, |r| r.get::<_, i64>(0))?, expected);
+            }
+            Ok(())
+        };
+        check(&writer).unwrap();
+        store.with_ro(check).unwrap().unwrap();
+        writer.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        assert!(store.with_ro(check).is_err());
+        assert!(store.open_rw().is_err());
+        assert!(matches!(maintain_store(dir.path()), crate::ports::maintenance::StoreOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn future_analytics_is_rejected_before_wal_and_ddl() {
+        let dir = TempDir::new("orbis-analytics-future");
+        let store = AnalyticsStore::for_state_dir(dir.path());
+        let db = Connection::open(store.db_path()).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=8").unwrap();
+        assert!(store.open_rw().is_err());
+        assert!(!db.table_exists(None, "dim_dict").unwrap());
+        assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).unwrap(), "delete");
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 8);
+    }
+}

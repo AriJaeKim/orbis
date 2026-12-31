@@ -9,6 +9,10 @@
 //! the pass reports [`Checkpoint::Busy`].
 #![forbid(unsafe_code)]
 
+pub mod backup;
+#[path = "store_migration.rs"]
+pub mod store_migration;
+
 pub use crate::ports::maintenance::*;
 use fw_core::coach_sqlite;
 #[cfg(test)]
