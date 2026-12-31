@@ -18,7 +18,7 @@ GOOD_MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
     package="com.orbis.mobile"
     android:versionCode="17"
     android:versionName="{VERSION}">
-    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission-sdk-23 android:name="android.permission.USE_BIOMETRIC" />
@@ -69,10 +69,25 @@ class AndroidRelease(unittest.TestCase):
             subprocess.CompletedProcess([], 0, GOOD.replace(VERSION, "99.0.0")),
             subprocess.CompletedProcess([], 0, manifest),
         ]
-        with patch("sys.argv", ["verify", str(self.source), "--expected-version", "99.0.0",
+        with patch("sys.argv", ["verify", str(self.source), "--expected-version", "99.0.0", "--expected-code", "16",
                                 "--output-dir", str(self.output)]):
             apk.main()
         self.assertTrue((self.output / apk.NAME).is_file())
+
+    @patch.object(apk.shutil, "which", return_value="sdk/bin/apkanalyzer.bat")
+    @patch.object(apk.subprocess, "run")
+    def test_windows_analyzer_uses_sdk_classpath(self, run, _which):
+        path = Path("signed & staged.apk")
+        apk.manifest_report(path)
+        self.assertEqual(run.call_args.args[0], [
+            "java", "-classpath", str(Path("sdk/lib/apkanalyzer-classpath.jar")),
+            "com.android.tools.apk.analyzer.ApkAnalyzerCli", "manifest", "print", str(path)])
+
+    @patch.object(apk, "verify")
+    def test_cli_requires_expo_code_by_default(self, verify):
+        with patch("sys.argv", ["verify", str(self.source)]):
+            apk.main()
+        self.assertEqual(verify.call_args.kwargs["expected_code"], apk.resolve_expo_release_inputs()[1])
 
     def test_stock_react_native(self):
         lib = "lib/arm64-v8a/libreactnative.so"
@@ -144,7 +159,7 @@ class AndroidRelease(unittest.TestCase):
         info = apk.check_manifest_xml(GOOD_MANIFEST, expected_version=VERSION, expected_code=17)
         self.assertEqual(info["package"], "com.orbis.mobile")
         self.assertEqual(info["versionCode"], 17)
-        self.assertEqual(info["targetSdkVersion"], 35)
+        self.assertEqual(info["targetSdkVersion"], 36)
         https_xml = GOOD_MANIFEST.replace('usesCleartextTraffic="true"', 'usesCleartextTraffic="false"')
         apk.check_manifest_xml(https_xml, expected_version=VERSION, expected_code=17, profile="https-only")
 
@@ -152,7 +167,7 @@ class AndroidRelease(unittest.TestCase):
             ("code 16 for 17", GOOD_MANIFEST.replace('versionCode="17"', 'versionCode="16"')),
             ("wrong package fleetwatch", GOOD_MANIFEST.replace("com.orbis.mobile", "com.fleetwatch.app")),
             ("wrong versionName", GOOD_MANIFEST.replace(VERSION, "0.0.1")),
-            ("lower targetSdk", GOOD_MANIFEST.replace('targetSdkVersion="35"', 'targetSdkVersion="34"')),
+            ("lower targetSdk", GOOD_MANIFEST.replace('targetSdkVersion="36"', 'targetSdkVersion="34"')),
             ("flipped allowBackup", GOOD_MANIFEST.replace('allowBackup="false"', 'allowBackup="true"')),
             ("flipped cleartext", GOOD_MANIFEST.replace('usesCleartextTraffic="true"', 'usesCleartextTraffic="false"')),
             ("extra permission", GOOD_MANIFEST.replace(

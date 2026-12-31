@@ -193,6 +193,23 @@ def watchdog(proc, deadline, abort):
             _kernel.CloseHandle(job)
 
 
+def collect_node_summary(counts, line):
+    """Read one spec or TAP summary line, including colored output."""
+    summary = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+    match = re.fullmatch(r"(?:\u2139|#) (tests|pass|fail|skipped|todo) (\d+)", summary)
+    if match:
+        counts[match[1]] = int(match[2])
+
+
+def node_counts(counts):
+    skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+    failed = counts.get("fail", 0)
+    ran = counts.get("tests", 0)
+    if counts.get("pass") == 0 and ran > skipped and not failed:
+        failed = 1
+    return ran, failed, skipped
+
+
 def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
     start = time.monotonic()
     if deadline is not None and start >= deadline:
@@ -201,6 +218,7 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
                     ran=0, skipped=0, failed=1, executed=False)
     executed = False
     ran = failed = skipped = 0
+    node_summary = {}
     unittest_ran = None
     try:
         abort = abort or Abort()
@@ -216,7 +234,7 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
                     ran += passed + failures + ignored
                     failed += failures
                     skipped += ignored
-                if name in ("desktop_frontend", "web_node", "python"):
+                if name in ("desktop_frontend", "python"):
                     line = re.sub(r"\x1b\[[0-9;]*m", "", line)
                 if name == "desktop_frontend":
                     summary = line.strip()
@@ -226,18 +244,8 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
                         ran = sum(counts.values())
                         failed = counts.get("failed", 0)
                         skipped = counts.get("skipped", 0) + counts.get("todo", 0)
-                if name == "web_node":
-                    # node --test summary, from the spec ("\u2139 tests 534") or TAP ("# tests 534") reporter.
-                    summary = line.strip()
-                    node = re.match(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$", summary)
-                    if node:
-                        label, n = node[1], int(node[2])
-                        if label == "tests":
-                            ran = n
-                        elif label == "fail":
-                            failed = n
-                        else:
-                            skipped += n
+                if name in ("web_node", "mobile_test"):
+                    collect_node_summary(node_summary, line)
                 if name == "python":
                     # Keep only the summary lines, even for verbose test discovery.
                     if line.startswith("Ran "):
@@ -259,7 +267,10 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
     except OSError as error:
         emit(f"{name}: {error}\n")
         code = 1
-    if failed or (name not in {"docs", "desktop_npm_ci"} and ran <= skipped):
+    if name in ("web_node", "mobile_test"):
+        ran, failed, skipped = node_counts(node_summary)
+    non_tests = {"docs", "desktop_npm_ci", "mobile_npm_ci", "mobile_typecheck", "mobile_android_export"}
+    if failed or (name not in non_tests and ran <= skipped):
         code = code or 1
     result = dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
                   ran=ran, skipped=skipped, failed=failed or int(bool(code)))

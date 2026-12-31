@@ -88,6 +88,7 @@ class VerifyMobileTests(unittest.TestCase):
 
     def test_fails_on_zero_or_all_skipped_node_tests(self):
         for out in (
+            "# tests 2\n# pass 0\n# fail 0\n",
             "\u2139 tests 0\n\u2139 fail 0\n",
             "\u2139 tests 2\n\u2139 pass 0\n\u2139 fail 0\n\u2139 skipped 2\n",
         ):
@@ -96,6 +97,33 @@ class VerifyMobileTests(unittest.TestCase):
                 result = verify_mobile.run_mobile_suite(self.root, emit=lambda _l: None, step_runner=runner)
                 self.assertEqual(result["returncode"], 1)
                 self.assertEqual(result["failed_step"], "test")
+
+    def test_mobile_cli_runs_real_verifier_with_substitute_commands(self):
+        from tools import verify
+        launch = verify._launch
+        commands = []
+
+        def substitute(argv, cwd, *args, **kwargs):
+            commands.append(argv)
+            script = "pass"
+            if "--test" in argv:
+                script = r"print('# tests 3\n# pass 2\n# fail 0\n# skipped 1')"
+            if "--output-dir" in argv:
+                out = Path(argv[argv.index("--output-dir") + 1])
+                script = (f"from pathlib import Path; p=Path({str(out)!r})/'android'/'entry.js'; "
+                          "p.parent.mkdir(); p.write_bytes(b'js')")
+            return launch([sys.executable, "-I", "-B", "-c", script], cwd, *args, **kwargs)
+
+        with patch.object(verify, "ROOT", self.root), patch.object(verify, "_launch", substitute), \
+                patch.object(verify, "git", return_value=b""):
+            self.assertEqual(verify.main(["--suite", "mobile", "--json", str(self.root / "result.json")]), 0)
+        self.assertEqual(len(commands), 4)
+
+    def test_rejects_ios_only_export(self):
+        bundle = self.root / "_expo/static/js/ios/entry.js"
+        bundle.parent.mkdir(parents=True)
+        bundle.write_bytes(b"ios")
+        self.assertFalse(verify_mobile.has_android_bundle(self.root))
 
     def test_fails_on_missing_android_bundle(self):
         runner, _ = self._ok_runner(write_bundle=False)

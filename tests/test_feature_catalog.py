@@ -794,6 +794,8 @@ class FeatureCatalogTests(unittest.TestCase):
 
     def test_token_efficiency_live_wired_proof_rejects_spoofs_and_missing_ops(self):
         live_wired = catalog.catalog_live_wired
+        block = "{ const s = '}'; return '{'; }"
+        self.assertEqual(live_wired._extract_brace_block("fn " + block + " extra", "fn"), block)
         self.assertEqual(live_wired.check_token_efficiency_client_wiring(ROOT), [])
 
         files = (
@@ -833,6 +835,14 @@ class FeatureCatalogTests(unittest.TestCase):
                 "web/assets/token_efficiency.js",
                 "await request(V1_ROUTES.getTokenEfficiencyStatus)",
                 "const unusedRoute = V1_ROUTES.getTokenEfficiencyStatus",
+                "web",
+                "GET /v1/token-efficiency/status",
+            ),
+            (
+                "web status defaults to DELETE",
+                "web/assets/token_efficiency.js",
+                "} : undefined;",
+                '} : { method: "DELETE" };',
                 "web",
                 "GET /v1/token-efficiency/status",
             ),

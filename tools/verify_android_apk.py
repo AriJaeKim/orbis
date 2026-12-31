@@ -24,7 +24,7 @@ EXPO_APP_JSON = REPO_ROOT / "mobile" / "app.json"
 EXPO_PACKAGE = "com.orbis.mobile"
 MIN_VERSION_CODE = 15
 MAX_VERSION_CODE = 2100000000
-PINNED_EXPO_TARGET_SDK = 35
+PINNED_EXPO_TARGET_SDK = 36  # React Native 0.85.3 (mobile/package.json)
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 DEFAULT_PROFILE = "private-http"
 MANIFEST_PROFILES = {
@@ -99,6 +99,11 @@ def manifest_report(path):
     launcher = shutil.which("apkanalyzer")
     if not launcher:
         raise ValueError("Put Android SDK cmdline-tools (apkanalyzer) on PATH")
+    if launcher.lower().endswith(".bat"):
+        jar = Path(launcher).parent.parent / "lib" / "apkanalyzer-classpath.jar"
+        return subprocess.run(["java", "-classpath", str(jar), "com.android.tools.apk.analyzer.ApkAnalyzerCli",
+                               "manifest", "print", str(path)], check=True,
+                              stdout=subprocess.PIPE, encoding="utf-8", timeout=120).stdout
     return subprocess.run(["apkanalyzer", "manifest", "print", str(path)], check=True,
                           stdout=subprocess.PIPE, encoding="utf-8", timeout=120).stdout
 
@@ -287,13 +292,17 @@ def main():
     parser.add_argument("--output-dir", type=Path, help="Dedicated APK release directory")
     parser.add_argument("--require-release-sig", action="store_true")
     parser.add_argument("--expected-version", help="Required versionName (defaults to repository VERSION)")
-    parser.add_argument("--expected-code", type=int, help="Exact required versionCode")
+    parser.add_argument("--expected-code", type=int, help="Exact required versionCode (defaults to mobile/app.json)")
     parser.add_argument("--expected-target-sdk", type=int, default=PINNED_EXPO_TARGET_SDK,
                         help=f"Pinned Expo targetSdkVersion (default: {PINNED_EXPO_TARGET_SDK})")
     parser.add_argument("--profile", choices=tuple(MANIFEST_PROFILES), default=DEFAULT_PROFILE,
                         help="Expected allowBackup/usesCleartextTraffic manifest profile")
     args = parser.parse_args()
     try:
+        if args.expected_code is None:
+            version, args.expected_code = resolve_expo_release_inputs()
+            if args.expected_version is None:
+                args.expected_version = version
         if args.output_dir:
             package(
                 args.apk,
@@ -313,7 +322,7 @@ def main():
                 expected_target_sdk=args.expected_target_sdk,
                 profile=args.profile,
             )
-    except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         parser.exit(1, f"APK rejected: {exc}\n")
     print("APK verified")
 

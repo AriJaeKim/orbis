@@ -2,7 +2,6 @@
 import hashlib
 import os
 from pathlib import Path
-import re
 from runpy import run_path
 import shutil
 import tempfile
@@ -11,8 +10,6 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_FILES = ("package.json", "package-lock.json")
 BUNDLE_SUFFIXES = (".hbc", ".js", ".bundle")
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_NODE_SUMMARY_RE = re.compile(r"(?:\u2139|#) (tests|fail|skipped|todo) (\d+)$")
 
 _siblings = run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
 with _siblings(globals(), "verify_suites"):
@@ -42,20 +39,10 @@ def snapshot_manifests(mobile_dir):
 
 def parse_node_test_counts(output):
     """Extract (ran, failed, skipped) from node:test spec or TAP output."""
-    ran = failed = skipped = 0
-    for raw_line in output.splitlines():
-        line = _ANSI_RE.sub("", raw_line).strip()
-        match = _NODE_SUMMARY_RE.match(line)
-        if not match:
-            continue
-        label, count = match[1], int(match[2])
-        if label == "tests":
-            ran = count
-        elif label == "fail":
-            failed = count
-        else:
-            skipped += count
-    return ran, failed, skipped
+    counts = {}
+    for line in output.splitlines():
+        suites.collect_node_summary(counts, line)
+    return suites.node_counts(counts)
 
 
 def has_android_bundle(export_dir):
@@ -67,7 +54,8 @@ def has_android_bundle(export_dir):
         if not path.is_file() or path.stat().st_size <= 0:
             continue
         rel = path.relative_to(out).as_posix().lower()
-        if path.suffix.lower() in BUNDLE_SUFFIXES and ("android" in rel or "_expo/static/js" in rel):
+        android = "android" in rel.split("/")[:-1] or ".android." in path.name.lower()
+        if path.suffix.lower() in BUNDLE_SUFFIXES and android:
             return True
     return False
 

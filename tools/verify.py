@@ -421,7 +421,7 @@ def main(argv=None):
 
     def run_mobile_step(step_name, argv, cwd, *, emit=suites.safe_print, deadline=None, abort=None, **_ignored):
         lines = []
-        result = run(step_name, argv, cwd, env=core_env,
+        result = run(f"mobile_{step_name}", argv, cwd, env=core_env,
                      emit=lambda line: (lines.append(line), emit(line)), deadline=deadline, abort=abort)
         return result, "".join(lines)
 

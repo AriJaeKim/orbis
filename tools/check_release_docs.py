@@ -61,7 +61,9 @@ def _semver_key(tag):
         return None
     major, minor, patch, pre = match.groups()
     # Final releases sort after any prerelease of the same X.Y.Z.
-    return (int(major), int(minor), int(patch), 1 if pre is None else 0, pre or "")
+    identifiers = tuple((0, int(part)) if part.isascii() and part.isdigit() else (1, part)
+                        for part in pre.split(".")) if pre else ()
+    return (int(major), int(minor), int(patch), pre is None, identifiers)
 
 
 def select_preceding_tag(tags, candidate_tag):
@@ -93,6 +95,8 @@ def parse_native_versions(manifest_xml, project_yml, info_plist_bytes=None):
         errors.append(f"{NATIVE_ANDROID_MANIFEST}: invalid XML ({exc})")
     else:
         android_name = manifest.get(ANDROID_NS + "versionName")
+        if not android_name:
+            errors.append(f"{NATIVE_ANDROID_MANIFEST}: missing android:versionName")
         raw_code = manifest.get(ANDROID_NS + "versionCode", "")
         if not re.fullmatch(r"[0-9]+", raw_code) or int(raw_code) < 1:
             errors.append(f"{NATIVE_ANDROID_MANIFEST}: invalid android:versionCode {raw_code!r}")
@@ -151,10 +155,10 @@ def check_native_versions(root=ROOT, expected_version=None, *, baseline_ref=None
     if ios_name is not None and ios_name != expected_version:
         errors.append(f"{NATIVE_IOS_PROJECT}: expected {expected_version}, found {ios_name!r}")
 
-    if strict or baseline_ref:
+    if strict or baseline_ref is not None:
         run_git = git_runner or (lambda *args: _default_git(root, *args))
         ref = baseline_ref
-        if not ref:
+        if ref is None:
             try:
                 tags = run_git("tag", "--list", "v*").splitlines()
             except (OSError, subprocess.SubprocessError) as exc:
@@ -162,6 +166,16 @@ def check_native_versions(root=ROOT, expected_version=None, *, baseline_ref=None
                 return errors
             ref = select_preceding_tag(tags, candidate_tag or ("v" + expected_version))
         if not ref:
+            if baseline_ref is None:
+                try:
+                    shallow = run_git("rev-parse", "--is-shallow-repository").strip() == "true"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(f"cannot determine repository depth: {exc}")
+                    return errors
+                if shallow:
+                    print("WARNING: shallow checkout has no preceding tag. Skipping only the native "
+                          "build counter comparison. Fetch tags or supply --baseline-ref.", file=sys.stderr)
+                    return errors
             errors.append("native version baseline tag is missing (cannot verify increasing build numbers)")
             return errors
         try:
@@ -185,7 +199,7 @@ def check_native_versions(root=ROOT, expected_version=None, *, baseline_ref=None
     return errors
 
 
-def check(root=ROOT, strict=False, tag="", *, baseline_ref=None, require_native=False):
+def check(root=ROOT, strict=False, tag="", *, baseline_ref=None):
     errors = []
 
     def read(path):
@@ -255,11 +269,9 @@ def check(root=ROOT, strict=False, tag="", *, baseline_ref=None, require_native=
             compare(name, match[1])
     for issue in links.check(root)["broken"]:
         errors.append("{file}:{line}: {target}: {error}".format(**issue))
-    native_present = all((root / rel).is_file() for rel in (NATIVE_ANDROID_MANIFEST, NATIVE_IOS_PROJECT, NATIVE_IOS_PLIST))
-    if require_native or baseline_ref or native_present:
-        errors.extend(check_native_versions(
-            root, version, baseline_ref=baseline_ref, strict=strict, candidate_tag=tag,
-        ))
+    errors.extend(check_native_versions(
+        root, version, baseline_ref=baseline_ref, strict=strict, candidate_tag=tag,
+    ))
     return errors
 
 
@@ -340,8 +352,7 @@ def main():
     parser.add_argument("--baseline-ref", default=None, help="Baseline git tag/ref for native build-number checks")
     args = parser.parse_args()
     try:
-        errors = check(strict=args.strict_release, tag=args.tag, baseline_ref=args.baseline_ref,
-                       require_native=args.strict_release)
+        errors = check(strict=args.strict_release, tag=args.tag, baseline_ref=args.baseline_ref)
         errors += check_security() + check_workflow_pins()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors = [f"Invalid release input: {exc}"]

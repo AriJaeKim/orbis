@@ -131,7 +131,7 @@ def _extract_brace_block(code, start_pattern):
             if ch == in_str:
                 in_str = None
         else:
-            if ch in ('"', "`"):
+            if ch in ('"', "'", "`"):
                 in_str = ch
             elif ch == "{":
                 depth += 1
@@ -222,7 +222,10 @@ def check_token_efficiency_client_wiring(root=ROOT):
         req_body = _extract_brace_block(web_code, r"\basync\s+function\s+request\s*\(\s*url\s*,\s*body\s*\)")
         request_ok = (
             imports_routes
-            and bool(re.search(r"""method\s*:\s*["']POST["']""", req_body))
+            and bool(re.search(
+                r"""\bconst\s+opts\s*=\s*body\s*\?\s*\{\s*method\s*:\s*["']POST["']"""
+                r"""[^;]*\}\s*:\s*undefined\s*;""", req_body,
+            ))  # api(url, undefined) uses the default GET.
             and bool(re.search(r"\bapi\s*\(\s*url\s*,\s*opts\s*\)", req_body))
         )
         # Strip string/template literals before matching request(V1_ROUTES.*) call sites so inert strings cannot pass.
@@ -237,7 +240,7 @@ def check_token_efficiency_client_wiring(root=ROOT):
             if not request_ok:
                 failures.append(_failure(
                     entry_id, "web", f"{method} {path}",
-                    "web request helper does not import V1_ROUTES and issue api(url, opts) with POST body semantics",
+                    "web request helper does not import V1_ROUTES and issue api(url, opts) with default GET and POST body semantics",
                 ))
                 continue
             if expects_body:

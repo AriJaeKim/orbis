@@ -437,7 +437,9 @@ class ReleaseProfileTests(unittest.TestCase):
                     self.assertEqual(list(Path("release-out").iterdir()), [])
                     for stage in stages:
                         self.assertFalse((stage / uu.GOLDEN_FILE).exists())
-                        self.assertFalse(any(p.is_dir() and p.name != "docs" for p in stage.iterdir()))
+                        self.assertEqual({p.name for p in stage.iterdir() if p.is_dir()}, {"docs"})
+                        self.assertEqual({p.relative_to(stage).as_posix() for p in (stage / "docs").rglob("*")},
+                                         {"docs/licenses", "docs/licenses/Apache-2.0-security-guidance.txt"})
 
             os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
             uu.sign_native()
