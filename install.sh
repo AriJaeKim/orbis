@@ -34,7 +34,9 @@ OPTIONAL_DOCS="LICENSE NOTICE"
 
 REPO="${ORBIS_REPO:-$DEFAULT_REPO}"
 VERSION="${ORBIS_VERSION:-$DEFAULT_VERSION}"
-INSTALL_DIR="${ORBIS_INSTALL_DIR:-${HOME}/${DEFAULT_SUBDIR}}"
+if [ -n "${ORBIS_INSTALL_DIR:-}" ]; then INSTALL_DIR="$ORBIS_INSTALL_DIR"
+elif [ -n "${HOME:-}" ]; then INSTALL_DIR="${HOME}/${DEFAULT_SUBDIR}"
+else INSTALL_DIR=""; fi
 BASE_URL="${ORBIS_BASE_URL:-}"
 DRY_RUN="${ORBIS_DRY_RUN:-0}"
 INSTALL_SERVICE="${ORBIS_INSTALL_SERVICE:-0}"
@@ -304,8 +306,23 @@ signal_exit() {
   fi
 }
 
+validate_install_dir() {
+  dir="$1"
+  [ -n "$dir" ] || die "HOME is unset or empty; pass --dir <path> or set ORBIS_INSTALL_DIR."
+  case "$dir" in *:*) die "invalid install dir '$dir'; must not contain ':'." ;; esac
+  LC_ALL=C awk -v s="$dir" 'BEGIN { exit (s ~ /[[:cntrl:]]/) ? 1 : 0 }' || die "invalid install dir; must not contain control characters or newlines."
+}
+path_contains_dir() {
+  target="$1"; old_ifs="${IFS:- }"; IFS=:; set -f
+  for entry in ${PATH:-}; do
+    if [ "$entry" = "$target" ]; then set +f; IFS="$old_ifs"; return 0; fi
+  done
+  set +f; IFS="$old_ifs"; return 1
+}
+
 main() {
   parse_args "$@"
+  validate_install_dir "$INSTALL_DIR"
   PLATFORM="$(detect_platform)"
   LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
   lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer. If none is running, remove the leftover lock: rmdir '$LOCK_DIR'"
@@ -444,20 +461,17 @@ main() {
   printf '  CLI    : %s\n' "$cli_ver"
 
   if ! is_truthy "$NO_PATH"; then
-    case ":${PATH}:" in
-      *":${INSTALL_DIR}:"*) ;;
-      *)
-        case "$PLATFORM" in
-          macos-*)
-            printf '\nAdd this line to ~/.zshrc (zsh) or ~/.bash_profile (bash):\n'
-            printf '  # Homebrew normally uses /opt/homebrew/bin on Apple Silicon or /usr/local/bin on Intel.\n'
-            ;;
-          *) printf '\nAdd Orbis to your PATH:\n' ;;
-        esac
-        quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
-        printf "  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
-        ;;
-    esac
+    if ! path_contains_dir "$INSTALL_DIR"; then
+      case "$PLATFORM" in
+        macos-*)
+          printf '\nAdd this line to ~/.zshrc (zsh) or ~/.bash_profile (bash):\n'
+          printf '  # Homebrew normally uses /opt/homebrew/bin on Apple Silicon or /usr/local/bin on Intel.\n'
+          ;;
+        *) printf '\nAdd Orbis to your PATH:\n' ;;
+      esac
+      quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
+      printf "  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
+    fi
   fi
 
   if is_truthy "$INSTALL_SERVICE"; then

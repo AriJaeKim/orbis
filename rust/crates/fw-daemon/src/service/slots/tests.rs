@@ -181,3 +181,44 @@ fn apply_needs_a_running_supervisor() {
     assert!(error.to_string().contains("--supervise"), "{error}");
     assert_eq!(report(root.path()), Value::Null);
 }
+
+fn bundle_with_versions(root: &Path, name: &str, versions: &[&str], meta_version: u64) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for version in versions {
+        for program in PROGRAMS {
+            let fname = file_name(program);
+            let bytes = format!("{program} {version}").into_bytes();
+            fs::write(dir.join(&fname), &bytes).unwrap();
+            owned.push((format!("{}/{version}/{fname}", platform()), bytes));
+        }
+    }
+    let targets: Vec<_> = owned
+        .iter()
+        .map(|(target, bytes)| (target.clone(), bytes.as_slice()))
+        .collect();
+    repo::write_metadata(&dir, meta_version, &targets);
+    dir
+}
+
+#[test]
+fn channel_policy_selects_stable_over_higher_rc_and_leaves_pointer_on_dev_only() {
+    let root = TempDir::new("fw-slots-channel-policy");
+    let dir = root.path();
+
+    // Mixed bundle with complete 1.9.0 (stable) and 2.0.0-rc.1 (prerelease) selects 1.9.0.
+    let mixed = bundle_with_versions(dir, "mixed", &["1.9.0", "2.0.0-rc.1"], 2);
+    let verified_mixed = tuf_trust::verify_bundle(dir, &mixed, &repo::root(), repo::now()).unwrap();
+    let (chosen, _) = newest(&verified_mixed).unwrap();
+    assert_eq!(chosen, Version::parse("1.9.0").unwrap());
+
+    // Dev/RC-only bundle is rejected and leaves active-slot.json untouched.
+    let rc_only = bundle_with_versions(dir, "rc-only", &["2.0.0-rc.1", "2.1.0-alpha.1"], 3);
+    let err = stage_bundle(dir, &rc_only).unwrap_err();
+    assert!(
+        err.to_string().contains("no complete release"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(report(dir), Value::Null);
+}

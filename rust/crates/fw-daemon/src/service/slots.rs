@@ -11,6 +11,7 @@
 
 use super::{control, restart_request, supervisor, tuf_trust};
 use crate::{
+    release_channel::{self, ReleaseChannel},
     storage::{
         atomic, ensure_dir_no_reparse, invalid, read, regular, regular_exists_no_follow,
         verify_dir_no_reparse, verify_file_no_reparse,
@@ -228,14 +229,18 @@ pub(super) fn roll_back(dir: &Path, reason: &str) -> io::Result<()> {
     pointer.store(dir)
 }
 
-/// The newest version in `verified` that has all programs for this platform.
-fn newest(verified: &VerifiedTargets) -> io::Result<(Version, BTreeMap<String, TargetFile>)> {
+/// The newest version in `verified` that is eligible for `channel` and has all
+/// programs for this platform. Channel eligibility runs before ranking.
+fn newest_for_channel(
+    verified: &VerifiedTargets,
+    channel: ReleaseChannel,
+) -> io::Result<(Version, BTreeMap<String, TargetFile>)> {
     let platform = platform();
     let mut releases: BTreeMap<Version, BTreeMap<String, TargetFile>> = BTreeMap::new();
     for (name, target) in &verified.targets {
         if let [os, version, file] = name.split('/').collect::<Vec<_>>()[..]
             && os == platform
-            && let Ok(version) = Version::parse(version)
+            && let Some(version) = release_channel::eligible_slot_version(channel, version)
             && PROGRAMS.into_iter().any(|program| file_name(program) == file)
         {
             releases.entry(version).or_default().insert(file.to_owned(), target.clone());
@@ -244,7 +249,17 @@ fn newest(verified: &VerifiedTargets) -> io::Result<(Version, BTreeMap<String, T
     releases
         .into_iter()
         .rfind(|(_, files)| files.len() == PROGRAMS.len())
-        .ok_or_else(|| invalid(format!("the bundle has no complete release for {platform}")))
+        .ok_or_else(|| {
+            invalid(format!(
+                "the bundle has no complete release for {platform} eligible for {}",
+                channel.as_str()
+            ))
+        })
+}
+
+/// The newest stable version in `verified` that has all programs for this platform.
+fn newest(verified: &VerifiedTargets) -> io::Result<(Version, BTreeMap<String, TargetFile>)> {
+    newest_for_channel(verified, ReleaseChannel::Stable)
 }
 
 fn executable() -> Option<Permissions> {

@@ -154,6 +154,7 @@ pub struct RepoUpdater {
     install_dir: Option<PathBuf>,
     repo: String,
     current_version: String,
+    channel: ReleaseChannel,
     transport: Arc<dyn GitHubReleaseTransport>,
     lock: Mutex<()>,
     background_disabled: AtomicBool,
