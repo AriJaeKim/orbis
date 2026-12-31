@@ -123,6 +123,7 @@ impl BlackboardEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlackboardError {
     InvalidIdempotencyKey,
+    IdempotencyConflict,
     InvalidCursor,
     InvalidReader,
     InvalidTopic,
@@ -273,6 +274,11 @@ impl BlackboardStore {
                     [key], read_entry,
                 ).optional()?
             {
+                if original.topic != topic || original.body != body || original.author != author
+                    || original.kind != kind || original.ttl_ms != ttl_ms
+                {
+                    return Ok(Err(BlackboardError::IdempotencyConflict));
+                }
                 return Ok(Ok(original));
             }
             let hashes =

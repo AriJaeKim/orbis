@@ -558,12 +558,76 @@ fn acknowledgements_are_monotonic_scoped_and_durable_across_upgrade() {
     assert_eq!(store.ack("topic", "me", last).unwrap(), last);
     drop(store);
     let store = BlackboardStore::for_state_dir(dir.path());
-    for older in [first, page[0].cursor, last] {
-        assert_eq!(store.ack("topic", "me", older).unwrap(), last);
+    assert_eq!(store.ack("topic", "me", last).unwrap(), last);
+    for older in [first, page[0].cursor] {
+        assert_eq!(store.ack("topic", "me", older), Err(BlackboardError::InvalidCursor));
     }
     assert_eq!(store.ack("other", "me", last), Err(BlackboardError::InvalidCursor));
     let future = BlackboardCursor { seq: 999, ..last };
     assert_eq!(store.ack("topic", "me", future), Err(BlackboardError::InvalidCursor));
     assert_eq!(store.read_cursor("topic", "me").unwrap(), last);
     assert_eq!(store.read_cursor("topic", "you").unwrap(), BlackboardCursor::default());
+}
+
+#[test]
+fn retry_key_conflicts_with_changed_topic_or_payload() {
+    let dir = TempDir::new("board-key-conflict");
+    let board = BlackboardStore::for_state_dir(dir.path());
+    let post = entry("topic", "a", "note", "original");
+    let saved = board.append_idempotent(&post, BASE_MS, "key").unwrap();
+    for changed in [NewEntry { topic: "other", ..post }, NewEntry { body: "changed", ..post }] {
+        assert_eq!(board.append_idempotent(&changed, BASE_MS + 1, "key"),
+                   Err(BlackboardError::IdempotencyConflict));
+    }
+    assert_eq!(board.append_idempotent(&post, BASE_MS + 2, "key").unwrap(), saved);
+    assert_eq!(board.raw_count().unwrap(), 1);
+}
+
+#[test]
+fn acknowledgements_survive_ttl_and_retention_but_require_exact_topic_and_position() {
+    let dir = TempDir::new("board-pruned-ack");
+    let board = store_with(&dir, BlackboardConfig { max_entries_per_topic: 1, ..Default::default() });
+    let post = entry("topic", "a", "note", "first");
+    board.append(&post, BASE_MS).unwrap();
+    let first = board.query_topic_after("topic", Default::default(), 1, BASE_MS).unwrap()[0].cursor;
+    board.append(&entry("topic", "b", "note", "second"), BASE_MS).unwrap();
+    assert_eq!(board.raw_count().unwrap(), 1);
+    let second = board.query_topic_after("topic", first, 1, BASE_MS).unwrap()[0].cursor;
+    assert_eq!(board.ack("topic", "reader", first).unwrap(), first);
+    assert_eq!(board.purge_expired(BASE_MS + DEFAULT_TTL_MS).unwrap(), 1);
+    drop(board);
+    let board = BlackboardStore::for_state_dir(dir.path());
+    assert_eq!(board.ack("other", "reader", second), Err(BlackboardError::InvalidCursor));
+    for invalid in [
+        BlackboardCursor { updated_ms: BASE_MS + 1, ..second },
+        BlackboardCursor { seq: -1, ..second },
+        BlackboardCursor { seq: second.seq + 1, ..second },
+    ] {
+        assert_eq!(board.ack("topic", "reader", invalid), Err(BlackboardError::InvalidCursor));
+    }
+    assert_eq!(board.read_cursor("topic", "reader").unwrap(), first);
+    assert_eq!(board.ack("topic", "reader", second).unwrap(), second);
+    assert_eq!(board.read_cursor("topic", "reader").unwrap(), second);
+}
+
+#[test]
+fn reader_watermarks_evict_the_oldest_advance_at_the_global_cap() {
+    let dir = TempDir::new("board-reader-limit");
+    let board = BlackboardStore::for_state_dir(dir.path());
+    board.append(&entry("topic", "a", "note", "post"), BASE_MS).unwrap();
+    let pos = board.query_topic_after("topic", Default::default(), 1, BASE_MS).unwrap()[0].cursor;
+    board.ack("topic", "oldest", pos).unwrap();
+    let conn = Connection::open(board.db_path()).unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+         INSERT INTO blackboard_ack SELECT 'topic',cast(i AS BLOB),?,?,i+1 FROM n",
+        params![cursor::MAX_READER_ACKS as i64 - 1, pos.updated_ms, pos.seq],
+    ).unwrap();
+    for reader in ["new", "newer"] {
+        assert_eq!(board.ack("topic", reader, pos).unwrap(), pos);
+        let count: i64 = conn.query_row("SELECT count(*) FROM blackboard_ack", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, cursor::MAX_READER_ACKS as i64);
+    }
+    assert_eq!(board.read_cursor("topic", "oldest").unwrap(), BlackboardCursor::default());
+    assert_eq!(board.read_cursor("topic", "new").unwrap(), pos);
 }

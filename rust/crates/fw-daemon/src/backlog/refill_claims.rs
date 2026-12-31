@@ -58,7 +58,7 @@ pub(crate) fn record_refill_worker(dir: &Path, id: &str, pid: u32) -> io::Result
         Ledger::open(dir).map_err(|_| io::Error::other("refill ledger unavailable"))?;
     let changed = ledger
         .write(|tx| {
-            let now = distributed_claims::sweep(tx, Utc::now())?;
+            let now = distributed_claims::local_tick(tx, Utc::now())?;
             Ok(tx.execute(
                 "UPDATE refill_claims SET worker_pid=?, worker_start=?, heartbeat_ms=?
          WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",
@@ -98,7 +98,7 @@ pub(crate) fn reconcile_refills(store: &ThreadStore) -> io::Result<Recovery> {
 }
 
 fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Result<Recovery> {
-    let now = distributed_claims::sweep(tx, now)?;
+    let now = distributed_claims::local_tick(tx, now)?;
     let mut recovery = Recovery::default();
     let mut statement = tx.prepare(
         "SELECT item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms,

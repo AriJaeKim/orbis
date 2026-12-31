@@ -46,6 +46,7 @@ pub enum Error {
     Missing,
     Unavailable,
     StaleFenceEpoch(StaleFenceEpoch),
+    StaleFencingToken,
 }
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
@@ -72,8 +73,7 @@ pub struct TerminalReceipt {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Close {
-    // Legacy operator receipts can close work independently of a worker.
-    // An epoch binds the receipt to a specific, still-live claim.
+    // Only unclaimed rows accept an operator receipt without a lease epoch.
     claim_fence_epoch: Option<i64>,
     status: String,
     #[serde(alias = "terminal_receipt", alias = "terminal_receipt_json")]
@@ -373,21 +373,18 @@ impl Ledger {
         }
         self.write(|tx| {
             let now = Utc::now();
-            if let Some(token) = c.claim_fence_epoch {
-                if token <= 0 { return Err(Error::Invalid); }
-                let tick = distributed_claims::sweep(tx, now)?;
-                let (epoch, expires): (i64, Option<i64>) = tx.query_row(
-                    "SELECT claim_fence_epoch,claim_expires_at FROM backlog_items WHERE id=?",
-                    [id], |row| Ok((row.get(0)?, row.get(1)?)),
-                ).optional()?.ok_or(Error::Missing)?;
-                if token != epoch {
-                    return Err(Error::StaleFenceEpoch(StaleFenceEpoch {
-                        incoming: token.unsigned_abs(), current: epoch.unsigned_abs(),
-                    }));
-                }
-                if expires.is_none_or(|end| end <= tick.timestamp_millis()) {
-                    return Err(Error::Conflict);
-                }
+            let tick = distributed_claims::clock_tick(tx, now)?;
+            let (epoch, expires): (i64, Option<i64>) = tx.query_row(
+                "SELECT claim_fence_epoch,claim_expires_at FROM backlog_items WHERE id=?",
+                [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or(Error::Missing)?;
+            // The schema pairs claim_expires_at with claim_lease_id. Check under
+            // the receipt's write lock so a replacement cannot race this decision.
+            if (expires.is_some() || c.claim_fence_epoch.is_some())
+                && (epoch <= 0 || c.claim_fence_epoch != Some(epoch)
+                    || expires.is_none_or(|end| end <= tick.timestamp_millis()))
+            {
+                return Err(Error::StaleFencingToken);
             }
             let now = now.to_rfc3339();
             if r.kind == "superseded_by"

@@ -31,16 +31,17 @@ pub(super) fn resolve_repo_path<'a>(a: Option<&'a str>, b: Option<&'a str>) -> O
         .or_else(|| b.map(Path::new).filter(|p| file_scope::is_git_checkout(p)))
 }
 
-pub(super) fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>> {
+pub(super) fn holders_conn(conn: &Connection, repo: &str, now: DateTime<Utc>) -> Result<Vec<Holder>> {
     let mut stmt = conn.prepare(
         "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch,claim_fence_epoch
          FROM backlog_items
          WHERE repo=? AND terminal_receipt_json IS NULL
          AND (status='in_progress' OR claim_lease_id IS NOT NULL)
+         AND (claim_expires_at IS NULL OR claim_expires_at>?)
          AND (file_scope IS NOT NULL OR head_sha IS NOT NULL OR branch IS NOT NULL)
          ORDER BY seq",
     )?;
-    let mut rows = stmt.query([repo])?;
+    let mut rows = stmt.query(params![repo, now.timestamp_millis()])?;
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
         found.push(Holder {

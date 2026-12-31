@@ -120,6 +120,33 @@ fn a_thousand_operations_across_handoffs_never_have_two_leaders() {
 }
 
 #[test]
+fn former_leader_get_after_local_expiry_preserves_the_renewed_token() {
+    let (a, b) = pair();
+    let ids = enable(&a, 1);
+    assert_eq!(enable(&b, 1), ids);
+    let id = &ids[0];
+    let (status, grant) = claim(&a, id);
+    assert_eq!(status, 200, "{grant}");
+    let renew = json!({"lease_id":grant["lease_id"], "claim_fence_epoch":grant["claim_fence_epoch"]});
+    transfer(&a, &b);
+    assert_eq!(peer(&b, "heartbeat", id, renew.clone()).0, 200);
+
+    // Only the former leader's copy has expired.
+    let db = rusqlite::Connection::open(a.state_dir().join("backlog.sqlite3")).unwrap();
+    assert_eq!(db.execute("UPDATE backlog_items SET claim_expires_at=1 WHERE id=?", [id]).unwrap(), 1);
+    let before = claims(&a);
+    let store = crate::feature_requests::FeatureRequestStore::new(a.state_dir());
+    let head = crate::http::parse(b"GET /v1/backlog HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert_eq!(crate::backlog::respond(&head, Some(&store)).status, 200);
+    assert_eq!(Ledger::open(a.state_dir()).unwrap().reap_orphans(64).unwrap(), 0);
+    assert_eq!(claims(&a), before);
+
+    transfer(&b, &a);
+    let (status, body) = local(&a, &format!("{id}/heartbeat"), &renew);
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
 fn an_expiry_takeover_keeps_claims_and_fences_the_replaced_leader() {
     let (a, b, _, _) = witnessed();
     let ids = enable(&a.b, 2);

@@ -15,6 +15,11 @@ pub struct PositionedEntry {
     pub entry: BlackboardEntry,
 }
 
+// Keep only position metadata for the last full board of evictions. This
+// proves topic membership after deletion without keeping post bodies alive.
+const MAX_EVICTED_POSITIONS: usize = DEFAULT_MAX_ENTRIES;
+pub(super) const MAX_READER_ACKS: usize = DEFAULT_MAX_ENTRIES;
+
 fn initialized(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT 1 FROM sqlite_schema WHERE name='blackboard_clock' AND type='table'",
@@ -30,9 +35,44 @@ pub(super) fn initialize(conn: &Connection) -> rusqlite::Result<()> {
     if mode != "wal" {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    if initialized(conn)? {
+    if !initialized(conn)? {
+        initialize_clock(conn)?;
+    }
+    if conn.prepare_cached(
+        "SELECT 1 FROM sqlite_schema WHERE name='blackboard_evicted' AND type='table'",
+    )?.exists([])? {
         return Ok(());
     }
+    // A separate advance order keeps a slow but active reader ahead of
+    // abandoned readers, independent of message timestamps and clock skew.
+    conn.execute_batch(&format!(
+        "CREATE TABLE blackboard_evicted (
+            eviction INTEGER PRIMARY KEY, topic TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL, seq INTEGER NOT NULL UNIQUE
+         ) STRICT;
+         CREATE TRIGGER blackboard_eviction AFTER DELETE ON blackboard_entries BEGIN
+            INSERT INTO blackboard_evicted(topic,updated_ms,seq)
+                VALUES(OLD.topic,OLD.updated_ms,OLD.id);
+            DELETE FROM blackboard_evicted WHERE eviction <= last_insert_rowid()-{MAX_EVICTED_POSITIONS};
+         END;
+         ALTER TABLE blackboard_ack ADD COLUMN advanced INTEGER NOT NULL DEFAULT 0;
+         CREATE INDEX blackboard_ack_age ON blackboard_ack(advanced);"
+    ))?;
+    trim_acks(conn)
+}
+
+fn trim_acks(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM blackboard_ack WHERE (topic,reader) IN (
+             SELECT topic,reader FROM blackboard_ack ORDER BY advanced,topic,reader
+             LIMIT (SELECT max(0,count(*)-?1) FROM blackboard_ack)
+         )",
+        [MAX_READER_ACKS as i64],
+    )?;
+    Ok(())
+}
+
+fn initialize_clock(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "ALTER TABLE blackboard_entries ADD COLUMN idempotency_key BLOB;
          ALTER TABLE blackboard_entries ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0;
@@ -135,8 +175,9 @@ impl BlackboardStore {
         Ok(cursor.flatten().unwrap_or_default())
     }
 
-    /// Only a real position in this topic can advance the watermark. Repeated
-    /// and out-of-order acknowledgments return the current position unchanged.
+    /// Only a retained or recently evicted position from this topic can
+    /// advance the watermark. An exact retry is idempotent. Readers evicted
+    /// by the global cap resume from the oldest retained post.
     pub fn ack(
         &self,
         topic: &str,
@@ -146,23 +187,32 @@ impl BlackboardStore {
         let topic = validate_label(topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
         let topic = fw_core::redact::scrub_for_export_cow(topic, None);
         let reader = reader_key(reader)?;
+        if cursor.updated_ms < 0 || cursor.seq <= 0 {
+            return Err(BlackboardError::InvalidCursor);
+        }
         self.pool.write(|conn| {
             initialize(conn)?;
             let current = conn.query_row(
                 "SELECT updated_ms,seq FROM blackboard_ack WHERE topic=? AND reader=?",
                 params![topic.as_ref(),reader], position,
             ).optional()?.unwrap_or_default();
-            if cursor <= current {
+            if cursor == current {
                 return Ok(Ok(current));
             }
-            let changed = conn.execute(
-                "INSERT INTO blackboard_ack(topic,reader,updated_ms,seq)
-                 SELECT topic,?2,updated_ms,id FROM blackboard_entries
-                 WHERE topic=?1 AND updated_ms=?3 AND id=?4
-                 ON CONFLICT(topic,reader) DO UPDATE SET updated_ms=excluded.updated_ms,seq=excluded.seq",
+            if cursor < current || !conn.prepare_cached(
+                "SELECT 1 FROM blackboard_entries WHERE topic=?1 AND updated_ms=?2 AND id=?3
+                 UNION ALL
+                 SELECT 1 FROM blackboard_evicted WHERE topic=?1 AND updated_ms=?2 AND seq=?3"
+            )?.exists(params![topic.as_ref(), cursor.updated_ms, cursor.seq])? {
+                return Ok(Err(BlackboardError::InvalidCursor));
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO blackboard_ack(topic,reader,updated_ms,seq,advanced)
+                 VALUES(?1,?2,?3,?4,(SELECT coalesce(max(advanced),0)+1 FROM blackboard_ack))",
                 params![topic.as_ref(),reader,cursor.updated_ms,cursor.seq],
             )?;
-            Ok(if changed == 1 { Ok(cursor) } else { Err(BlackboardError::InvalidCursor) })
+            trim_acks(conn)?;
+            Ok(Ok(cursor))
         })?
     }
 }

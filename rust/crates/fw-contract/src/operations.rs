@@ -566,6 +566,8 @@ pub struct TerminalReceipt {
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloseBacklogRequest {
+    /// Required for a claimed item. Must match its live claim epoch.
+    pub claim_fence_epoch: Option<i64>,
     /// Done requires merged_pr or already_merged_history. Dropped requires
     /// dropped_by_owner or superseded_by.
     pub status: CloseStatus,

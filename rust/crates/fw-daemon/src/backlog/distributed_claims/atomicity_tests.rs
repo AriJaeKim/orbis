@@ -58,7 +58,7 @@ fn reaper_breaks_deadline_ties_and_fences_the_next_claim() {
     };
     assert!(matches!(
         db.close(id, close(1)),
-        Err(Error::StaleFenceEpoch(_))
+        Err(Error::StaleFencingToken)
     ));
     assert_eq!(status(&db, id).0, "in_progress");
     db.close(id, close(3)).unwrap();
@@ -174,4 +174,51 @@ fn expiry_beyond_the_batch_cannot_be_renewed_or_completed() {
     assert_eq!(db.reap_orphans(usize::MAX).unwrap(), 1);
     assert_eq!(run(&mut db, Op::Complete, Some(&last), request, 2).0, 409);
     assert_eq!(status(&db, &last), ("todo".into(), None));
+}
+
+#[test]
+fn close_requires_the_replacement_claim_epoch_even_for_null_or_omitted_tokens() {
+    let dir = TempDir::new("fenced-close");
+    let store = crate::feature_requests::FeatureRequestStore::new(dir.path());
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "replacement", None, &[]);
+    assert_eq!(run(&mut db, Op::Claim, Some(&id), by("old"), 0).0, 200);
+    let (_, grant) = execute(&mut db, Op::Claim, Some(&id), by("new"), Caller::Local, &Utc::now).unwrap();
+    assert_eq!(grant["claim_fence_epoch"], 3);
+    for epoch in [None, Some(Value::Null), Some(json!(1)), Some(json!(3))] {
+        let mut body = json!({"status":"done",
+            "receipt":{"kind":"merged_pr","at":Utc::now(),"reference":"fw#42","note":"merged"}});
+        if let Some(token) = epoch {
+            body["claim_fence_epoch"] = token;
+        }
+        let raw = format!("POST /v1/backlog/{id}/close HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.to_string().len());
+        let reply = respond(&crate::http::parse(raw.as_bytes()).unwrap(), Some(&store));
+        if body["claim_fence_epoch"] == 3 {
+            assert_eq!(reply.status, 200);
+            assert_eq!(status(&db, &id), ("done".into(), None));
+        } else {
+            assert_eq!(reply.status, 409);
+            assert_eq!(serde_json::from_slice::<Value>(&reply.body).unwrap()["error"], "stale_fencing_token");
+            assert_eq!(status(&db, &id), ("in_progress".into(), Some("new".into())));
+        }
+    }
+}
+
+#[test]
+fn direct_claim_reaps_target_beyond_batch_and_ignores_expired_scope_holders() {
+    let dir = TempDir::new("direct-expiry");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    for seq in 0..REAP_BATCH {
+        add(&mut db, "fw", &format!("item-{seq}"), None, &[]);
+    }
+    add(&mut db, "fw", "stale blocker", None, &["src/shared.rs"]);
+    let target = add(&mut db, "fw", "target", None, &["src/shared.rs"]);
+    db.0.execute_batch(
+        "UPDATE backlog_items SET status='in_progress',claim_lease_id=id,
+         claim_owner_host='pc',claim_worker_id='worker',claim_expires_at=1,claim_fence_epoch=1",
+    ).unwrap();
+    let (code, grant) = run(&mut db, Op::Claim, Some(&target), by("replacement"), 1);
+    assert_eq!(code, 200, "{grant}");
+    assert_eq!(grant["claim_fence_epoch"], 3);
+    assert_eq!(kinds(&db, &target), ["upsert", "lease_expired", "lease_claimed"]);
 }

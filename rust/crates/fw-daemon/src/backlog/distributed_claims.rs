@@ -203,11 +203,11 @@ fn refused(code: &str, id: &str, row: &Row) -> Result<Reply> {
 
 /// Whether automatic refill must leave `id` alone.
 /// Runs inside SQLite `BEGIN IMMEDIATE`, so it checks static policy scopes only (never spawns git).
-pub(super) fn refill_conflict(tx: &Transaction, id: &str, _now: DateTime<Utc>) -> Result<bool> {
+pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) -> Result<bool> {
     let sql = format!("SELECT 1 FROM backlog_items AS q WHERE {OPEN} AND id=?1");
     if !tx.prepare(&sql)?.exists([id])? { return Ok(true); }
     let row = load(tx, id, &Caller::Local)?;
-    let active = holders_conn(tx, &row.repo)?;
+    let active = holders_conn(tx, &row.repo, now)?;
     Ok(find_static_conflict(&active, id, &row.scope).is_some())
 }
 
@@ -241,6 +241,27 @@ pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<U
     Ok(now)
 }
 
+// Refill and maintenance have no leader term. Only the replicated claim
+// path may reap in lease_leader mode, after adopting the current deadlines.
+fn can_reap_locally(db: &Connection) -> bool {
+    db.path().and_then(|p| Path::new(p).parent()).is_some_and(|dir| !authority::refill_held(dir))
+}
+
+pub(super) fn local_tick(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    if can_reap_locally(tx) { sweep(tx, label) } else { clock_tick(tx, label) }
+}
+
+fn sweep_target(tx: &Transaction, label: DateTime<Utc>, id: Option<&str>) -> Result<DateTime<Utc>> {
+    let now = sweep(tx, label)?;
+    // The requested item can fall outside the bounded batch.
+    if let Some(id) = id && tx.prepare(
+        "SELECT 1 FROM backlog_items WHERE id=? AND claim_expires_at<=?"
+    )?.exists(params![id, now.timestamp_millis()])? {
+        reopen(tx, id, now, "lease_expired")?;
+    }
+    Ok(now)
+}
+
 const REAP_BATCH: usize = 64;
 
 impl Ledger {
@@ -248,6 +269,7 @@ impl Ledger {
     /// Call again after a full batch. The shared boot clock accounts for wall-clock steps.
     pub fn reap_orphans(&mut self, limit: usize) -> Result<usize> {
         self.write(|tx| {
+            if !can_reap_locally(tx) { return Ok(0); }
             reap_expired(tx, clock_tick(tx, Utc::now())?, limit.min(REAP_BATCH))
         })
     }
@@ -342,16 +364,16 @@ fn claim_with_probe_access<A: LedgerAccess>(
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
-        let snapshot = access.with_ledger(|db| {
-            sweep_expired(db, clock())?;
-            let row = load(&db.0, id, caller)?;
-            let active = holders_conn(&db.0, &row.repo)?;
+        let snapshot = access.with_ledger(|db| db.write(|tx| {
+            let now = sweep_target(tx, clock(), Some(id))?;
+            let row = load(tx, id, caller)?;
+            let active = holders_conn(tx, &row.repo, now)?;
             if let Some(reply) = claim_precheck(id, &row, &active)? {
                 return Ok(ClaimSnapshot::Immediate(reply));
             }
             let sig = holder_signature(&active);
             Ok(ClaimSnapshot::Probe { repo: row.repo, git: row.git, active, sig })
-        })?;
+        }))?;
         let ClaimSnapshot::Probe { repo, git, active, sig } = snapshot else {
             let ClaimSnapshot::Immediate(reply) = snapshot else { unreachable!() };
             return Ok(reply);
@@ -362,9 +384,9 @@ fn claim_with_probe_access<A: LedgerAccess>(
         }
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = sweep(tx, clock())?;
+                let now = sweep_target(tx, clock(), Some(id))?;
                 let row = load(tx, id, caller)?;
-                let live = holders_conn(tx, &repo)?;
+                let live = holders_conn(tx, &repo, now)?;
                 if let Some(reply) = claim_precheck(id, &row, &live)? {
                     return Ok(Some(reply));
                 }
@@ -428,7 +450,7 @@ fn claim_next_access<A: LedgerAccess>(
                     let repo: String = r.get(1)?;
                     if !caller.sees(&repo) { continue; }
                     if !busy.contains_key(&repo) {
-                        busy.insert(repo.clone(), holders_conn(tx, &repo)?);
+                        busy.insert(repo.clone(), holders_conn(tx, &repo, now)?);
                     }
                     let cand = OpenCandidate {
                         id: r.get(0)?, repo: repo.clone(), scope: file_scope::parse(r.get(2)?)?,
@@ -486,7 +508,7 @@ fn claim_next_access<A: LedgerAccess>(
                 let now = sweep(tx, clock())?;
                 if let Some((ref id, ref repo, ref snap_git, ref sig)) = selected {
                     let row = load(tx, id, caller)?;
-                    let live = holders_conn(tx, repo)?;
+                    let live = holders_conn(tx, repo, now)?;
                     if find_static_conflict(&live, id, &row.scope).is_some()
                         || (row.git.git_ref().is_some() && (row.git != *snap_git || holder_signature(&live) != *sig))
                     {
@@ -535,13 +557,7 @@ pub(super) fn execute_staged<A: LedgerAccess>(
         }
         _ => access.with_ledger(|db| {
             db.write(|tx| {
-                let now = sweep(tx, clock())?;
-                // A large wave of expirations can put this request beyond the sweep batch.
-                if let Some(id) = id && tx.prepare(
-                    "SELECT 1 FROM backlog_items WHERE id=? AND claim_expires_at<=?"
-                )?.exists(params![id, now.timestamp_millis()])? {
-                    reopen(tx, id, now, "lease_expired")?;
-                }
+                let now = sweep_target(tx, clock(), id)?;
                 // Older workers omit the epoch but must still prove lease ownership.
                 if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
                     load(tx, req_id()?, &caller)?;

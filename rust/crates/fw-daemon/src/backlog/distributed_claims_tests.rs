@@ -358,16 +358,17 @@ fn a_leased_task_is_visible_without_its_secret_and_closes_cleanly() {
     let dir = TempDir::new("claim-visible");
     let mut db = Ledger::open(dir.path()).unwrap();
     let id = add(&mut db, "fw", "task", None, &[]);
-    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].as_str().unwrap().to_owned();
+    let (_, granted) = execute(&mut db, Op::Claim, Some(&id), by("pc-a"), Caller::Local, &Utc::now).unwrap();
+    let lease = granted["lease_id"].as_str().unwrap();
     let item = serde_json::to_string(&snapshot::item(&db.0, &id).unwrap()).unwrap();
-    assert!(item.contains("pc-a") && !item.contains(&lease), "{item}");
+    assert!(item.contains("pc-a") && !item.contains(lease), "{item}");
     let mut stmt = db.0.prepare("SELECT detail_json FROM backlog_events").unwrap();
     for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
-        assert!(!row.unwrap().contains(&lease));
+        assert!(!row.unwrap().contains(lease));
     }
     drop(stmt);
     db.close(&id, Close {
-        claim_fence_epoch: None,
+        claim_fence_epoch: granted["claim_fence_epoch"].as_i64(),
         status: "done".into(),
         receipt: TerminalReceipt { kind: "merged_pr".into(), reference: "fw#1".into(), at: at(1), note: "merged".into() },
     })
