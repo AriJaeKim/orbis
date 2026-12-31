@@ -29,7 +29,10 @@ pub(crate) fn latest(history: &Value, now_ms: u64) -> Value {
 }
 
 mod pressure;
-pub(crate) use pressure::{Background, Cadence, Permit, Pressure};
+pub(crate) use pressure::{Background, Cadence, LiveTrim, Pressure};
+
+pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
+pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
 
 #[derive(Default)]
 struct HostLoad {

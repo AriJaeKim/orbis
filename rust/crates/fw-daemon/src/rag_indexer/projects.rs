@@ -17,9 +17,13 @@ pub(crate) fn projects_changed(live: Option<&LiveServices>, policy: Option<&RagP
         path.to_owned(),
         live.rag_root().map(Path::to_owned),
         store.clone(),
-        None,
+        Trigger::Projects,
     ) {
-        job.error = Some(reason);
+        if reason == SKIP_PRESSURE {
+            lock(&live.sync.1).skipped_reason = Some(reason);
+        } else {
+            job.error = Some(reason);
+        }
     }
 }
 

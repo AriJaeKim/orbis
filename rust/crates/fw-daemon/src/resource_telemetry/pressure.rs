@@ -1,6 +1,5 @@
 //! Local samples and their admission decisions are published under one lock.
-use super::{HostLoad, MAX_HOST_SAMPLE_AGE};
-use crate::live_routes::LiveTrim;
+use super::{DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT, HostLoad, MAX_HOST_SAMPLE_AGE};
 use std::{
     sync::{
         Arc, RwLock,
@@ -10,6 +9,13 @@ use std::{
 };
 
 type Reading = Option<(f64, Instant)>;
+
+pub(crate) trait LiveTrim: Send + Sync {
+    /// Publish the flag under the sample lock without taking a cache lock.
+    fn set(&self, held: bool);
+    /// Best-effort eviction after releasing the sample lock.
+    fn try_trim(&self);
+}
 
 impl HostLoad {
     fn fresh(&self, now: Instant) -> (Reading, Reading) {
@@ -72,14 +78,13 @@ struct State {
     cpu: Hold,
     reclaim_ram: Hold,
     live_ram: Hold,
-    live: Option<LiveTrim>,
+    live: Option<Arc<dyn LiveTrim>>,
     schedule_ram: Option<f64>,
     cadence: Hold,
 }
 
 impl State {
     fn limits(&self) -> (f64, f64) {
-        use crate::workload_balancer::{DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT};
         self.limits
             .unwrap_or((DEFAULT_MAX_NODE_RAM_PCT, DEFAULT_MAX_NODE_CPU_PCT))
     }
@@ -110,20 +115,11 @@ impl State {
     }
 
     fn configure(&mut self, limits: (f64, f64), now: Instant) {
-        let old = self.limits();
-        if old == limits {
+        if self.limits() == limits {
             return;
         }
         self.limits = Some(limits);
-        let (ram, cpu) = self.load.fresh(now);
-        // Re-evaluate changed gates, without releasing a hold on missing data.
-        if old.0 != limits.0 && ram.is_some() {
-            self.ram = Hold::default();
-            self.reclaim_ram = Hold::default();
-        }
-        if old.1 != limits.1 && cpu.is_some() {
-            self.cpu = Hold::default();
-        }
+        // A new limit can start a hold, but only new samples can end one.
         self.reset_recovery();
         self.evaluate(now);
         // Re-reading an old sample on configuration is not a recovery step.
@@ -164,7 +160,7 @@ impl Pressure {
         }
     }
 
-    pub(crate) fn bind_live(&self, live: LiveTrim) {
+    pub(crate) fn bind_live(&self, live: Arc<dyn LiveTrim>) {
         let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
         let trim = state.live_ram.held;
         live.set(trim);
@@ -263,6 +259,32 @@ impl Drop for Permit {
 mod tests {
     use super::*;
     use crate::resource_telemetry::ResourceTelemetry;
+
+    #[test]
+    fn reconfiguring_a_held_gate_requires_two_new_recovery_samples() {
+        let t = ResourceTelemetry::with_host_sample_for_test(85., 10.);
+        t.set_host_sample_for_test(84., 10.);
+        let limits = (84.5, 85.);
+        assert!(t.pressure.placement(limits).1);
+        t.set_host_sample_for_test(81., 10.);
+        assert!(t.pressure.placement(limits).1);
+        t.set_host_sample_for_test(81., 10.);
+        assert!(!t.pressure.placement(limits).1);
+
+        let budget = Background::new(t.pressure.clone());
+        for (ram, cpu, changed) in [(86., 10., (85., 85.)), (10., 86., (85., 90.))] {
+            t.set_host_sample_for_test(ram, cpu);
+            t.set_host_sample_for_test(10., 10.);
+            t.pressure.configure(changed);
+            assert!(budget.acquire().is_none());
+            t.set_host_sample_for_test(10., 10.);
+            assert!(t.pressure.placement(changed).1);
+            assert!(budget.acquire().is_none());
+            t.set_host_sample_for_test(10., 10.);
+            assert!(!t.pressure.placement(changed).1);
+            assert!(budget.acquire().is_some());
+        }
+    }
 
     #[test]
     fn w24_background_shared_counter_tracks_headroom_and_releases_on_unwind() {

@@ -38,6 +38,8 @@ const RAG_AUTO_SYNC_MAX_RAM_PCT: f64 = 85.0;
 const SKIP_RAM_CEILING: &str = "ram_ceiling";
 const SKIP_SYNC_RUNNING: &str = "sync_running";
 const SKIP_WORKER_UNAVAILABLE: &str = "worker_unavailable";
+const SKIP_PRESSURE: &str = "background_pressure";
+const PROJECT_RETRY: Duration = Duration::from_secs(5);
 const AUTO_SYNC_THREAD_NAME: &str = "rag-auto-sync";
 /// Largest `POST /v1/rag/sync/config` body (bytes); `{"enabled":true,"interval_secs":86400}` is 41.
 pub(crate) const MAX_CONFIG_BODY_BYTES: usize = 256;
@@ -72,6 +74,7 @@ struct AutoStatus {
     /// `FW_RAG_AUTO_SYNC_SECS` is set, so it overrides `config.json` and edits are refused.
     env_locked: bool,
     skipped_reason: Option<&'static str>,
+    retry_projects: bool,
     background: crate::resource_telemetry::Background,
 }
 
@@ -122,7 +125,7 @@ pub(crate) fn respond(
             return error(503, "policy_unavailable");
         };
         let root = live.rag_root().map(Path::to_owned);
-        if let Err(reason) = launch(&mut job, &live.sync, path, root, store, None) {
+        if let Err(reason) = launch(&mut job, &live.sync, path, root, store, Trigger::Manual) {
             return error(503, reason);
         }
     }
@@ -243,26 +246,47 @@ fn persist_config(skill_dir: &Path, interval: Option<Duration>) -> Result<(), &'
     storage::atomic(&path, &bytes, None).map_err(|_| "config_write_failed")
 }
 
-/// Starts a detached `rag-sync` worker; the caller holds the job lock and has checked `!running`.
 mod projects;
 pub(crate) use projects::projects_changed;
 
+enum Trigger {
+    Manual,
+    Timer,
+    Projects,
+}
+
+/// The caller holds the job lock. Only manual requests bypass maintenance admission.
 fn launch(
     job: &mut Job,
     state: &Arc<SyncJob>,
     path: PathBuf,
     fw_dir: Option<PathBuf>,
     store: RagPolicyStore,
-    permit: Option<crate::resource_telemetry::Permit>,
+    trigger: Trigger,
 ) -> Result<(), &'static str> {
-    // Manual, timer, project changes and deferred follow-ups all start here.
     if crate::estop::active(store.state_dir()) {
         return Err(crate::estop::BLOCKED);
     }
-    let state = Arc::clone(state);
+    let permit = match trigger {
+        Trigger::Manual => None,
+        Trigger::Timer | Trigger::Projects => {
+            let mut auto = lock(&state.1);
+            let Some(permit) = auto.background.acquire() else {
+                if matches!(trigger, Trigger::Projects) && !auto.retry_projects {
+                    auto.retry_projects = true;
+                    auto.generation += 1;
+                    state.2.notify_all();
+                }
+                return Err(SKIP_PRESSURE);
+            };
+            Some(permit)
+        }
+    };
+    let worker_state = Arc::clone(state);
     thread::Builder::new()
         .name("rag-sync".into())
         .spawn(move || {
+            let state = worker_state;
             let result = std::panic::catch_unwind(|| {
                 let _permit = permit;
                 sync(&path, &store, &state, fw_dir.as_deref())
@@ -270,11 +294,15 @@ fn launch(
             let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
             if job.projects_pending {
                 job.projects_pending = false;
-                if let Err(reason) = launch(&mut job, &state, path, fw_dir, store, None) {
-                    job.running = false;
-                    job.error = Some(reason);
+                match launch(&mut job, &state, path, fw_dir, store, Trigger::Projects) {
+                    Ok(()) => return,
+                    Err(SKIP_PRESSURE) => lock(&state.1).skipped_reason = Some(SKIP_PRESSURE),
+                    Err(reason) => {
+                        job.running = false;
+                        job.error = Some(reason);
+                        return;
+                    }
                 }
-                return;
             }
             job.running = false;
             match result {
@@ -285,6 +313,14 @@ fn launch(
                 }
             }
         }).map_err(|_| SKIP_WORKER_UNAVAILABLE)?;
+    // Every sweep includes the latest project roots, including a manual sweep.
+    let mut auto = lock(&state.1);
+    if auto.retry_projects {
+        auto.retry_projects = false;
+        auto.generation += 1;
+        auto.skipped_reason = None;
+        state.2.notify_all();
+    }
     *job = Job {
         id: job.id + 1,
         running: true,
@@ -373,7 +409,11 @@ impl AutoSyncWorker {
                     if worker_stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let Some(interval) = auto.interval else {
+                    let interval = if auto.retry_projects {
+                        PROJECT_RETRY
+                    } else if let Some(interval) = auto.interval {
+                        interval
+                    } else {
                         auto = wait(auto, None);
                         continue;
                     };
@@ -436,20 +476,16 @@ fn auto_tick(
         let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
         if job.running {
             Some(SKIP_SYNC_RUNNING)
-        } else if crate::estop::active(store.state_dir()) {
-            Some(crate::estop::BLOCKED)
-        } else if let Some(permit) = lock(&state.1).background.acquire() {
+        } else {
             launch(
                 &mut job,
                 state,
                 path.to_owned(),
                 Some(fw_dir.to_owned()),
                 store.clone(),
-                Some(permit),
+                Trigger::Timer,
             )
             .err()
-        } else {
-            Some("background_pressure")
         }
     };
     lock(&state.1).skipped_reason = skipped;

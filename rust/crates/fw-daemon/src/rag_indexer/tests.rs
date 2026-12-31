@@ -468,6 +468,60 @@ fn persist_config_creates_a_missing_file_and_never_clobbers_a_bad_one() {
 }
 
 #[test]
+fn project_changes_retry_after_shared_maintenance_releases_even_with_timer_off() {
+    let fx = AutoFixture::new("project-budget");
+    let budget = crate::resource_telemetry::Background::default();
+    let busy = budget.acquire().unwrap();
+    fx.state.bind_background(budget.clone());
+    let mut live = LiveServices::new().with_rag(Arc::new(
+        crate::live_routes::LocalRagBackend::new(fx.path.clone()),
+    ));
+    live.sync = fx.state.clone();
+    live.rag_root = Some(fx.fw_dir.clone());
+    let mut worker = AutoSyncWorker::spawn(
+        fx.state.clone(),
+        fx.path.clone(),
+        fx.fw_dir.clone(),
+        fx.store.clone(),
+        || Some(20.),
+    )
+    .unwrap();
+    projects_changed(Some(&live), Some(&fx.store));
+    assert_eq!((fx.job().0, fx.skipped()), (0, Some(SKIP_PRESSURE)));
+    drop(busy);
+    fx.wait("project retry", |f| f.job().0 == 1 && !f.job().1);
+    worker.shutdown();
+    assert_eq!(fx.skipped(), None);
+    assert_eq!(fx.state.report_interval_secs(), None);
+    assert!(budget.acquire().is_some());
+}
+
+#[test]
+fn deferred_project_sweep_checks_pressure_after_manual_sync() {
+    let fx = AutoFixture::new("project-follow-up");
+    let t = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(90., 10.);
+    fx.state.bind_background(crate::resource_telemetry::Background::new(t.pressure.clone()));
+    {
+        // Hold the job lock so the project change precedes worker completion.
+        let mut job = lock(&fx.state.0);
+        launch(
+            &mut job,
+            &fx.state,
+            fx.path.clone(),
+            Some(fx.fw_dir.clone()),
+            fx.store.clone(),
+            Trigger::Manual,
+        )
+        .unwrap();
+        job.projects_pending = true;
+    }
+    fx.wait("manual sync", |f| !f.job().1);
+    assert_eq!((fx.job().0, fx.skipped()), (1, Some(SKIP_PRESSURE)));
+    assert!(lock(&fx.state.0).error.is_none());
+    assert!(lock(&fx.state.1).retry_projects);
+}
+
+#[test]
 fn w24_background_rag_respects_probe_estop_and_other_workers() {
     let fx = AutoFixture::new("rag-budget");
     let budget = crate::resource_telemetry::Background::default();

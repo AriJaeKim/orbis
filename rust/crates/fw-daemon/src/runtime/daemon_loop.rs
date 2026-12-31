@@ -447,9 +447,9 @@ where
         })
         .transpose()?;
     let rag_auto_sync_worker = rag_auto_sync_plan
+        .inspect(|(state, _)| state.bind_background(background.clone()))
         .filter(|_| !options.shared_state)
         .map(|(state, path)| {
-            state.bind_background(background.clone());
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,

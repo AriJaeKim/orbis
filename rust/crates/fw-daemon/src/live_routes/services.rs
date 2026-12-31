@@ -128,18 +128,17 @@ pub(super) struct CachedLiveSnapshot {
 }
 
 /// The sampler never owns the service or waits for a live request.
-#[derive(Clone)]
-pub(crate) struct LiveTrim {
+struct CacheTrim {
     cache: Weak<Mutex<LiveSnapshotCacheState>>,
     shedding: Arc<AtomicBool>,
 }
 
-impl LiveTrim {
-    pub(crate) fn set(&self, held: bool) {
+impl crate::resource_telemetry::LiveTrim for CacheTrim {
+    fn set(&self, held: bool) {
         self.shedding.store(held, Ordering::Release);
     }
 
-    pub(crate) fn try_trim(&self) {
+    fn try_trim(&self) {
         let Some(cache) = self.cache.upgrade() else { return };
         let Ok(guard) = cache.try_lock() else { return };
         let body = guard.entry.as_ref().map(|e| e.body.clone());
@@ -399,11 +398,11 @@ impl LiveServices {
         self.cache().invalidate();
     }
 
-    pub(crate) fn live_trim(&self) -> LiveTrim {
-        LiveTrim {
+    pub(crate) fn live_trim(&self) -> Arc<dyn crate::resource_telemetry::LiveTrim> {
+        Arc::new(CacheTrim {
             cache: Arc::downgrade(&self.snapshot_cache),
             shedding: self.shedding.clone(),
-        }
+        })
     }
 
     pub(super) fn cache(&self) -> std::sync::MutexGuard<'_, LiveSnapshotCacheState> {

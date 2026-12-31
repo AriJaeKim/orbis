@@ -24,8 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
-pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
+pub use crate::resource_telemetry::{DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT};
 pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = fw_core::pacing::burn_plan::MAX_HEAVY;
 pub const DEFAULT_ANTI_PIN_SPREAD_PENALTY: f64 = 15.0;
 const POLICY_FILE: &str = "delegation-balance.json";
@@ -424,9 +423,7 @@ impl WorkloadBalancer {
     ) -> io::Result<()> {
         verify_dir_no_reparse(&self.state_dir)?;
         let bytes = serde_json::to_vec(policy).map_err(io::Error::other)?;
-        atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)?;
-        self.refresh_pressure(policy);
-        Ok(())
+        atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)
     }
 
     #[cfg(test)]
@@ -447,6 +444,7 @@ impl WorkloadBalancer {
             return Err(error(400, "invalid_balance_policy"));
         }
         self.replace_policy(&write, &policy).map_err(|_| unavailable())?;
+        self.refresh_pressure(&policy);
         Ok(policy)
     }
 
