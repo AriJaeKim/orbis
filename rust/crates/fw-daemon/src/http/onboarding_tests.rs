@@ -1,7 +1,8 @@
 // Included in `http::tests`, after `peer_verify_tests.rs`.
 
-use crate::http::onboarding::policy::Stage;
+use crate::http::onboarding::policy::{Stage, Stored};
 use crate::peer_identity::trust::PeerTrustStore;
+use fw_contract::onboarding::OnboardingState;
 
 const MODEL: &str = "gpt-6.1-terra";
 const REPO: &str = "github.com/example/library";
@@ -636,4 +637,135 @@ fn onboarding_preflight_names_receiver_limits_and_holds_nothing() {
     assert!(pc.stub.recorded_runs().is_empty());
     assert!(!pc.mesh.root.join("idempotency-receipts.json").exists());
     assert_eq!(pc.peer_code("POST", PREFLIGHT, &json!({"surprise":1})).0, 400);
+}
+
+#[test]
+fn onboarding_replayed_grant_cannot_undo_revocation() {
+    let pc = NewComputer::new();
+    let grant = wanted();
+    let grant_hash = pc.plan(&grant)["plan_hash"].clone();
+    let (status, granted) = pc.apply(&grant, &grant_hash, "grant-1");
+    assert_eq!((status, &granted["status"]), (200, &json!("applied")), "{granted}");
+    let grant_rev = granted["policy_revision"].as_u64().unwrap();
+    assert_eq!(pc.peer("POST", HANDOFF, &pc.handoff("del_before_revoke").to_string()).0, 201);
+
+    let mut revoke = wanted();
+    revoke["role"] = json!("local_only");
+    revoke["incoming"] = json!({"allow": false});
+    let revoked = pc.set_up(&revoke, "revoke-1");
+    let revoke_rev = revoked["policy_revision"].as_u64().unwrap();
+    assert!(revoke_rev > grant_rev);
+    assert_eq!(pc.offer(), (json!({}), json!([])));
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_revoke")),
+        (403, "incoming_not_allowed".into())
+    );
+
+    // 1. Replay with the same idempotency key while still retained in receipts.
+    let (status, replay) = pc.apply(&grant, &grant_hash, "grant-1");
+    assert_eq!(status, 200, "{replay}");
+    assert!(codes(&replay["drift"]).contains(&"policy_superseded".to_owned()), "{replay}");
+    assert_eq!(pc.offer(), (json!({}), json!([])));
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_replay_1")),
+        (403, "incoming_not_allowed".into())
+    );
+
+    // 2. Replay with a fresh idempotency key and the original grant plan hash.
+    let (status, fresh) = pc.apply(&grant, &grant_hash, "grant-new-key");
+    assert_eq!((status, &fresh["error"]["code"]), (409, &json!("onboarding_plan_changed")));
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_replay_2")),
+        (403, "incoming_not_allowed".into())
+    );
+
+    // 3. Evict the grant receipt past MAX_RECEIPTS and replay the original key and plan hash.
+    let settled = pc.plan(&revoke)["plan_hash"].clone();
+    for idx in 0..super::onboarding::policy::MAX_RECEIPTS {
+        let (status, row) = pc.apply(&revoke, &settled, &format!("evict-{idx}"));
+        assert_eq!((status, &row["status"]), (200, &json!("unchanged")), "{idx}: {row}");
+    }
+    let (status, evicted) = pc.apply(&grant, &grant_hash, "grant-1");
+    assert_eq!((status, &evicted["error"]["code"]), (409, &json!("onboarding_plan_changed")));
+    assert_eq!(pc.offer(), (json!({}), json!([])));
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_evict_replay")),
+        (403, "incoming_not_allowed".into())
+    );
+    let stored = Stored::load(&pc.mesh.root);
+    assert_eq!(stored.policy().unwrap().revision, revoke_rev);
+}
+
+#[test]
+fn onboarding_interrupted_grant_superseded_by_revoke_cannot_replay() {
+    let pc = NewComputer::new();
+    let grant = wanted();
+    let grant_hash = pc.plan(&grant)["plan_hash"].clone();
+
+    super::onboarding::FAIL_AT.set(Some(Stage::SharedProjects));
+    let (status, failed) = pc.apply(&grant, &grant_hash, "grant-interrupted");
+    super::onboarding::FAIL_AT.set(None);
+    assert_eq!(status, 503, "{failed}");
+    assert_eq!(Stored::load(&pc.mesh.root).state(), OnboardingState::Denied);
+
+    let mut revoke = wanted();
+    revoke["role"] = json!("local_only");
+    revoke["incoming"] = json!({"allow": false});
+    pc.set_up(&revoke, "revoke-after-crash");
+    assert_eq!(Stored::load(&pc.mesh.root).state(), OnboardingState::Active);
+    assert_eq!(pc.offer(), (json!({}), json!([])));
+
+    let (status, replay) = pc.apply(&grant, &grant_hash, "grant-interrupted");
+    assert_eq!((status, &replay["error"]["code"]), (409, &json!("onboarding_plan_changed")));
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_superseded")),
+        (403, "incoming_not_allowed".into())
+    );
+}
+
+#[test]
+fn onboarding_replayed_grant_while_revoke_pending_stays_denied() {
+    let pc = NewComputer::new();
+    let grant = wanted();
+    let grant_hash = pc.plan(&grant)["plan_hash"].clone();
+    assert_eq!(pc.apply(&grant, &grant_hash, "grant-1").0, 200);
+
+    let mut revoke = wanted();
+    revoke["role"] = json!("local_only");
+    revoke["incoming"] = json!({"allow": false});
+    let revoke_hash = pc.plan(&revoke)["plan_hash"].clone();
+    super::onboarding::FAIL_AT.set(Some(Stage::SharedProjects));
+    let (status, failed) = pc.apply(&revoke, &revoke_hash, "revoke-pending");
+    super::onboarding::FAIL_AT.set(None);
+    assert_eq!(status, 503, "{failed}");
+    assert_eq!(Stored::load(&pc.mesh.root).state(), OnboardingState::Denied);
+
+    let (status, replay) = pc.apply(&grant, &grant_hash, "grant-1");
+    assert_eq!((status, &replay["state"]), (200, &json!("denied")), "{replay}");
+    assert!(codes(&replay["drift"]).contains(&"onboarding_incomplete".to_owned()), "{replay}");
+    assert_eq!(
+        pc.peer_code("POST", HANDOFF, &pc.handoff("del_while_revoke_pending")),
+        (403, "onboarding_incomplete".into())
+    );
+}
+
+#[test]
+fn onboarding_replayed_grant_after_peer_unpin_cannot_reopen_access() {
+    let pc = NewComputer::new();
+    let grant = wanted();
+    let grant_hash = pc.plan(&grant)["plan_hash"].clone();
+    assert_eq!(pc.apply(&grant, &grant_hash, "grant-1").0, 200);
+
+    PeerTrustStore::unpin_peer(&pc.mesh.root, SENDER_ID).unwrap();
+    let (status, code) = pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_unpin"));
+    assert_eq!(status, 403);
+    assert!(matches!(code.as_str(), "verified_link_required" | "sender_identity_changed"), "{code}");
+    let (status, replay) = pc.apply(&grant, &grant_hash, "grant-1");
+    assert_eq!(status, 200, "{replay}");
+    assert!(codes(&replay["drift"]).contains(&"sender_identity_changed".to_owned()), "{replay}");
+    let (status, fresh) = pc.apply(&grant, &grant_hash, "grant-after-unpin");
+    assert_eq!((status, &fresh["error"]["code"]), (409, &json!("onboarding_plan_changed")));
+    let (status, code) = pc.peer_code("POST", HANDOFF, &pc.handoff("del_after_unpin_replay"));
+    assert_eq!(status, 403);
+    assert!(matches!(code.as_str(), "verified_link_required" | "sender_identity_changed"), "{code}");
 }

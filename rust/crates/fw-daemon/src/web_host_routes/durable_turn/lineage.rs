@@ -146,7 +146,7 @@ impl Lineage {
             .transpose()
             .map_err(|_| corrupt("plan"))?;
         let mut db = self.db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         db.prepare_cached("DELETE FROM continuation_runs WHERE thread_id=?")?.execute([thread_id])?;
         let now = Utc::now().to_rfc3339();
         let mut insert = db.prepare_cached(
@@ -196,7 +196,7 @@ impl Lineage {
         event: LineageEvent<'_>,
     ) -> rusqlite::Result<()> {
         let mut db = self.db()?;
-        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db = super::begin_write_tx(&mut db)?;
         emit(&db, thread_id, run_id, reason, None, event)?;
         db.commit()
     }
@@ -209,7 +209,7 @@ impl Lineage {
     ) -> rusqlite::Result<()> {
         const KEEP_EVENTS: i64 = 50_000;
         let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = super::begin_write_tx(&mut db)?;
         let cutoff: Option<i64> = tx.query_row(
             "SELECT (SELECT seq FROM turn_events ORDER BY seq DESC LIMIT 1 OFFSET ?)",
             [KEEP_EVENTS], |row| row.get(0),
@@ -243,12 +243,14 @@ impl Lineage {
     }
 
     pub(crate) fn mark_halt_notified(&self, thread: &str, run: &str) -> rusqlite::Result<()> {
-        self.db()?.prepare_cached(
+        let mut db = self.db()?;
+        let tx = super::begin_write_tx(&mut db)?;
+        tx.prepare_cached(
             "UPDATE continuation_runs SET halt_note_appended_at=?1
              WHERE thread_id=?2 AND run_id=?3 AND halt_reason IS NOT NULL
                AND halt_note_appended_at IS NULL"
         )?.execute(params![Utc::now().to_rfc3339(), thread, run])?;
-        Ok(())
+        tx.commit()
     }
 
     /// Threads whose newest recorded run never reached a terminal status.

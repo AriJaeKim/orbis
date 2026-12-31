@@ -94,10 +94,10 @@ fn durable_turn_dependency_migration_v3_to_v4_is_additive() {
     assert_eq!(["turns", "continuation_runs", "turn_events"].map(|t| columns(&db, t)), before);
     assert!(!columns(&db, "turn_dependencies").is_empty());
     assert!(!columns(&db, "dependency_deliveries").is_empty());
-    // A newer binary's version is never lowered by this one.
+    // A newer binary's version fails closed without being lowered or modified.
     db.pragma_update(None, "user_version", 9).unwrap();
     drop(db);
-    drop(Journal::open(&root).unwrap());
+    assert!(Journal::open(&root).is_err());
     let db = Connection::open(&path).unwrap();
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
     assert_eq!(version, 9);

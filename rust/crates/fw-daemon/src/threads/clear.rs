@@ -185,7 +185,7 @@ impl ThreadStore {
         let audit_path = self.clear_events_path(thread_id)?;
         let pending_path = self.pending_clear_events_path(thread_id)?;
         let summary = sanitize_handoff(summary)?;
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let (mut thread, message_count) = self.load_thread_state(thread_id, &thread_path)?;
         if thread.messages.last().map(|message| message.id.as_str())
             != Some(expected_last_message_id)

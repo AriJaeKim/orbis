@@ -1,5 +1,6 @@
 mod evaluation;
 mod overrides;
+mod rollback_recovery;
 mod windows;
 
 #[test]

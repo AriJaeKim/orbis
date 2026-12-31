@@ -416,15 +416,161 @@ mod attempt_tests {
     fn newer_version_is_never_lowered() {
         let root = crate::storage::tests::temp_root("turn-newer");
         std::fs::create_dir_all(&root).unwrap();
-        drop(Journal::open(&root).unwrap());
-        let db = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
-        db.execute_batch("ALTER TABLE turns ADD COLUMN future TEXT; PRAGMA user_version=7;").unwrap();
+        let path = root.join("prompt-turns.sqlite3");
+        let dead_owner = serde_json::to_string(&Owner {
+            pid: 999_999,
+            start_s: Some(1),
+            epoch: "old".into(),
+            heartbeat_ms: 1,
+        })
+        .unwrap();
+        let old_ts = (Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        let future_version = TURNS_USER_VERSION + 3;
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE turns(
+                prompt_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT, model TEXT,
+                status TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                error TEXT, reply_id TEXT, owner TEXT NOT NULL, future TEXT
+            );
+            CREATE TABLE continuation_runs(
+                thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, run_id TEXT NOT NULL,
+                status TEXT NOT NULL, requested_at_ms INTEGER NOT NULL, completed_at_ms INTEGER,
+                restart_continuation_of TEXT, started INTEGER NOT NULL DEFAULT 1,
+                latest_turn TEXT, plan_json TEXT, halt_reason TEXT,
+                updated_at TEXT NOT NULL, PRIMARY KEY(thread_id, ordinal)
+            );
+            {}
+            PRAGMA user_version={future_version};",
+            dependencies::V4_SCHEMA
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO turns(prompt_id, status, started_at, updated_at, owner)
+             VALUES('p_open', 'running', ?1, ?1, ?2)",
+            params![old_ts, dead_owner],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO turn_dependencies(parent_thread_id, parent_prompt_id, dep_kind, dep_id,
+                status, created_at, updated_at)
+             VALUES('t1', 'p_open', 'runtime_request', 'req_1', 'pending', ?1, ?1)",
+            params![old_ts],
+        )
+        .unwrap();
         drop(db);
-        let journal = Arc::new(Journal::open(&root).unwrap());
+
+        // Older daemon must fail closed without migrating columns or reconciling rows.
+        assert!(Journal::open(&root).is_err());
+        assert!(matches!(
+            maintain_store(&root),
+            crate::db_maintenance::StoreOutcome::Failed { .. }
+        ));
+
+        let db = Connection::open(&path).unwrap();
         assert_eq!(
-            journal.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            7
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            future_version
         );
-        journal.start("p", None, &request(), None).unwrap().launch().unwrap();
+        let turn_status: String = db
+            .query_row("SELECT status FROM turns WHERE prompt_id='p_open'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(turn_status, "running");
+        let dep_status: String = db
+            .query_row(
+                "SELECT status FROM turn_dependencies WHERE dep_id='req_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dep_status, "pending");
+        for (table, col) in [
+            ("turns", "tool_calls"),
+            ("turns", "accepted_at"),
+            ("continuation_runs", "halt_note_appended_at"),
+        ] {
+            let exists = db
+                .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name=?"))
+                .unwrap()
+                .exists([col])
+                .unwrap();
+            assert!(!exists, "{table}.{col} must not be added to a future journal");
+        }
+        let has_future = db
+            .prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='future'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(has_future);
+    }
+
+    #[test]
+    fn negative_prompt_journal_user_version_fails_closed() {
+        let root = crate::storage::tests::temp_root("turn-negative-ver");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("prompt-turns.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=-1;").unwrap();
+        drop(db);
+        assert!(Journal::open(&root).is_err());
+        assert!(matches!(
+            maintain_store(&root),
+            crate::db_maintenance::StoreOutcome::Failed { .. }
+        ));
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -1
+        );
+    }
+
+    #[test]
+    fn existing_connection_rejects_writes_after_external_user_version_upgrade() {
+        let (root, journal) = journal("turn-live-upgrade");
+        let lineage = Lineage::for_dir(&root).unwrap();
+        let mut run = journal.start("p1", Some("t"), &request(), None).unwrap();
+
+        let future_version = TURNS_USER_VERSION + 1;
+        let other = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+        other
+            .execute_batch(&format!("PRAGMA user_version={future_version};"))
+            .unwrap();
+        drop(other);
+
+        // Already-open connections must fail closed on every subsequent write.
+        let refused = journal.start("p2", Some("t"), &request(), None).err().unwrap();
+        assert_eq!(refused.response.status, 503);
+        assert_eq!(run.launch().unwrap_err().status, 503);
+        run.update("completed", None);
+        assert!(!run.finished);
+        assert!(journal
+            .register_dependency("t", "p1", fw_contract::turn_settlement::DependencyKind::RuntimeRequest, "req_1")
+            .is_err());
+        assert!(lineage
+            .record_event("t", "run_1", None, LineageEvent::Scheduled)
+            .is_err());
+        run.finished = true;
+
+        let check = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+        assert_eq!(
+            check.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            future_version
+        );
+        assert_eq!(
+            check.query_row("SELECT count(*) FROM turns WHERE prompt_id='p2'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        let p1_status: String = check
+            .query_row("SELECT status FROM turns WHERE prompt_id='p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1_status, "accepted");
+        assert_eq!(
+            check.query_row("SELECT count(*) FROM turn_dependencies", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
     }
 }
