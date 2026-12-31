@@ -37,6 +37,7 @@ fn prefix(method: &str, path: &str) -> &'static [u8] {
         (_, _, Some("local")) => b"orbis:peer:v1:report:",
         (_, _, Some("result")) => b"orbis:peer:v1:result:",
         (_, _, Some("projects")) => b"orbis:peer:v1:projects:",
+        (_, _, Some(_)) => b"orbis:peer:v1:unknown-scope:",
         _ => b"orbis:peer:v1:auth:",
     }
 }
@@ -112,6 +113,40 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_peer_scopes_have_explicit_domains() {
+        for (method, scope, domain) in [
+            ("GET", "local", "report"),
+            ("GET", "projects", "projects"),
+            ("GET", "result&id=1", "result"),
+            ("GET", "lease", "lease"),
+            ("GET", "config_sync", "config-pull"),
+            ("POST", "config_sync", "config-push"),
+            ("POST", "delegate", "delegate"),
+            ("POST", "schedule", "schedule"),
+            ("POST", "handoff", "handoff"),
+            ("POST", "handoff_preflight", "preflight"),
+            ("POST", "lease_handoff", "lease-handoff"),
+            ("POST", "t3_checkpoints", "checkpoints"),
+            ("POST", "backlog_claim", "claim"),
+            ("POST", "thread_inspect", "thread-inspect"),
+            ("POST", "thread_send", "thread-send"),
+            ("POST", "reconcile", "reconcile"),
+            ("REPLY", "reconcile", "reconcile-reply"),
+            ("REPLY", "config_sync", "config-reply"),
+        ] {
+            let path = format!("/v1/peers?scope={scope}");
+            assert_eq!(
+                prefix(method, &path),
+                format!("orbis:peer:v1:{domain}:").as_bytes()
+            );
+        }
+        assert_ne!(
+            prefix("POST", "/v1/peers?scope=future"),
+            prefix("POST", "/v1/auth/login")
+        );
+    }
 
     #[test]
     fn session_and_host_transcripts_are_distinct_even_for_the_same_scope() {

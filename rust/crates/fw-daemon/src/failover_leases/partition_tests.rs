@@ -6,12 +6,26 @@ use super::{
 };
 use serde_json::json;
 
+fn race<T>(old: impl FnOnce() -> u16 + Send, new: impl FnOnce() -> T) -> (u16, T) {
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let former = scope.spawn(|| {
+            gate.wait();
+            old()
+        });
+        gate.wait();
+        let result = new();
+        (former.join().unwrap(), result)
+    })
+}
+
 #[test]
 fn one_hundred_partitions_transfer_one_live_claim_without_double_grants() {
     let (a, b, wa, wb) = witnessed();
-    let ids = enable(&a.b, 1);
-    assert_eq!(enable(&b.b, 1), ids);
+    let ids = enable(&a.b, 2);
+    assert_eq!(enable(&b.b, 2), ids);
     let id = &ids[0];
+    let free = &ids[1];
     let mut last_term = 0;
     let mut grants = 0;
     for cycle in 0..100 {
@@ -35,9 +49,48 @@ fn one_hundred_partitions_transfer_one_live_claim_without_double_grants() {
         for _ in 0..10 {
             advance(old, new, POLL_MS);
             old.poll();
-            if new.poll() {
+            assert!(
+                !(old.b.can_dispatch() && new.b.can_dispatch()),
+                "old poll {cycle}"
+            );
+            let elected = new.poll();
+            assert!(
+                !(old.b.can_dispatch() && new.b.can_dispatch()),
+                "new poll {cycle}"
+            );
+            if old.b.can_dispatch() {
+                continue;
+            }
+            // Race both handlers in the no-owner gap and on the first
+            // successful takeover poll. The second item is genuinely free.
+            let (former, (status, won)) = race(
+                || claim(&old.b, free).0,
+                || {
+                    if elected {
+                        claim(&new.b, free)
+                    } else {
+                        // A local request would forward to the old leader.
+                        peer(
+                            &new.b,
+                            "claim",
+                            free,
+                            json!({"host_id":"pc","worker_id":"w"}),
+                        )
+                    }
+                },
+            );
+            let (expired, renewal) = race(
+                || local(&old.b, &format!("{id}/heartbeat"), &token).0,
+                || peer(&new.b, "heartbeat", id, token.clone()).0,
+            );
+            assert_eq!((former, expired), (503, 503), "cycle {cycle}");
+            if elected {
+                assert_eq!((status, renewal), (200, 200), "cycle {cycle}: {won}");
+                let release = json!({"lease_id": won["lease_id"], "claim_fence_epoch": won["claim_fence_epoch"]});
+                assert_eq!(local(&new.b, &format!("{free}/release"), &release).0, 200);
                 break;
             }
+            assert_eq!((status, renewal), (503, 503), "cycle {cycle}: {won}");
         }
         assert!(
             !old.b.can_dispatch() && new.b.can_dispatch(),
@@ -57,7 +110,9 @@ fn one_hundred_partitions_transfer_one_live_claim_without_double_grants() {
         assert_eq!(peer(&new.b, "heartbeat", id, token.clone()).0, 200);
         isolated.set_up(true);
         link(old, new, true);
-        assert!(!old.poll() && new.poll());
+        assert!(!old.poll());
+        assert!(!(old.b.can_dispatch() && new.b.can_dispatch()));
+        assert!(new.poll());
         assert!(!old.b.can_dispatch() && new.b.can_dispatch());
         assert_eq!(claim(&new.b, id).0, 409);
         assert_eq!(peer(&new.b, "release", id, token).0, 200);

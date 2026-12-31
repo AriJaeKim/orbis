@@ -85,19 +85,39 @@ impl PeerCache {
             } else {
                 PathKind::Direct(endpoint.ip.clone())
             };
+            let previous = self.routes.get(name);
+            // Discovery can omit a linked relay for a cycle. Missing evidence
+            // cannot lift its freshness gate or revive an offline endpoint.
+            let kind = match previous {
+                Some(old)
+                    if kind == PathKind::Unknown
+                        && matches!(old.kind, PathKind::Relay(_) | PathKind::Offline) =>
+                {
+                    old.kind.clone()
+                }
+                _ => kind,
+            };
             let route = Route {
                 kind,
                 ip: endpoint.ip.clone(),
                 port: endpoint.config.port,
             };
-            if self.routes.get(name).is_some_and(|old| **old == route) {
+            if previous.is_some_and(|old| **old == route) {
                 continue;
             }
-            if self.routes.contains_key(name)
-                || route.kind.relayed()
-                || route.kind == PathKind::Offline
-            {
-                self.forget_route(name);
+            if previous.is_some() || route.kind.relayed() || route.kind == PathKind::Offline {
+                // Replacing the Arc invalidates outstanding probes. A change
+                // of transport alone does not invalidate endpoint capacity.
+                if route.kind == PathKind::Offline
+                    || previous.is_none_or(|old| {
+                        old.ip != route.ip
+                            || old.port != route.port
+                            || old.kind == PathKind::Offline
+                    })
+                {
+                    self.evict_sample(name);
+                }
+                self.backoff.reset(name);
                 self.refresh_state(endpoint.session.is_some()).last = None;
             }
             self.routes.insert(name.clone(), Arc::new(route));
@@ -249,6 +269,14 @@ impl WorkloadBalancer {
 mod tests {
     use super::*;
 
+    fn sample_reply() -> Option<(u16, Vec<u8>)> {
+        let body = json!({
+            "schema_version": SCHEMA_VERSION, "agents": [], "models": {},
+            "capacity": {"ram_pct":12, "cpu_pct":22, "active_heavy_jobs":0, "capabilities":[]}
+        });
+        Some((200, serde_json::to_vec(&body).unwrap()))
+    }
+
     #[test]
     fn stale_relay_drops_report_and_blocks_reconciliation_until_a_fresh_probe() {
         let root = crate::storage::tests::TempDir::new("stale-relay");
@@ -257,20 +285,13 @@ mod tests {
         let name = "relay.example.org";
         let links = b.sync_links().unwrap();
         let ep = &links[name];
-        let reply = || {
-            let body = json!({
-                "schema_version": SCHEMA_VERSION, "agents": [], "models": {},
-                "capacity": {"ram_pct":12, "cpu_pct":22, "active_heavy_jobs":0, "capabilities":[]}
-            });
-            Some((200, serde_json::to_vec(&body).unwrap()))
-        };
         {
             let mut cache = b.peers.lock().unwrap();
             cache.update_routes(
                 &links,
                 BTreeMap::from([(name.into(), PathKind::Relay("tok".into()))]),
             );
-            cache.observe(ep.clone(), reply());
+            cache.observe(ep.clone(), sample_reply());
             assert!(cache.fresh(name).is_some());
         }
         assert!(b.reconcile_route_ready(name));
@@ -285,7 +306,11 @@ mod tests {
         let mut cache = b.peers.lock().unwrap();
         assert!(cache.observations.is_empty() && cache.reports.is_empty());
         assert_eq!(cache.links.len(), 1);
-        cache.observe(ep.clone(), reply());
+        cache.update_routes(&links, BTreeMap::new());
+        drop(cache);
+        assert!(!b.reconcile_route_ready(name));
+        let mut cache = b.peers.lock().unwrap();
+        cache.observe(ep.clone(), sample_reply());
         drop(cache);
         assert!(b.reconcile_route_ready(name));
     }
@@ -301,16 +326,23 @@ mod tests {
         let relay = PathKind::Relay("sea".into());
         let direct = PathKind::Direct("192.168.1.1:1234".into());
         cache.update_routes(&links, BTreeMap::from([(name.into(), relay.clone())]));
+        cache.observe(links[name].clone(), sample_reply());
+        let sampled = cache.observations[name].at;
         let prior = cache.routes[name].clone();
         let now = Instant::now();
         cache.backoff.record_failure(name, now);
         assert!(!cache.backoff.is_due(name, now));
         cache.update_routes(&links, BTreeMap::from([(name.into(), direct.clone())]));
         assert_eq!(cache.probe_order(&links[name]), &direct);
+        assert!(cache.fresh(name).is_some());
+        assert_eq!(cache.observations[name].at, sampled);
         assert!(cache.backoff.is_due(name, now));
         assert!(!cache.current_probe(&links[name], Some(&prior)));
         cache.update_routes(&links, BTreeMap::from([(name.into(), relay)]));
         assert!(!cache.current_probe(&links[name], Some(&prior)));
+        assert!(cache.fresh(name).is_some());
+        cache.update_routes(&links, BTreeMap::from([(name.into(), PathKind::Offline)]));
+        assert!(cache.fresh(name).is_none());
         cache.update_routes(&BTreeMap::new(), BTreeMap::new());
         assert!(cache.routes.is_empty() && cache.links.contains_key(name));
     }
