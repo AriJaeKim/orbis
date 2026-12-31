@@ -25,7 +25,7 @@ function loadScripts(html, read = name => fs.readFileSync(path.join(__dirname, "
     let name = "inline-" + sync.length, code = inline;
     if (src !== undefined) {
       assert.match(src, /^(?!\/\/)\/?[^:?#]+(?:[?#].*)?$/, "expected a local script: " + src);
-      name = new URL(src, "https://dashboard.local/").pathname.slice(1);
+      name = new URL(src, "https://example.invalid/").pathname.slice(1);
       assert.ok(!seen.has(name), "duplicate script: " + name);
       seen.add(name);
       code = name.startsWith("assets/bundles/") ? bundle(name.slice("assets/bundles/".length), checkedRead) : checkedRead(name);
