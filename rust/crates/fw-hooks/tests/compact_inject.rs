@@ -22,6 +22,7 @@ static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 const VERBOSE_PACE: &str = "USAGE PACE Sat 11:21 | weekly ~39.5% (even-pace ceiling 13.3%) left 87.1M = 1.5 full windows, reset Fri 13:00 (from the meter) | session (5h) 10:20-15:20 (end from the meter) ~11% of 58.4M (reading 11:00; window 20% elapsed) left 51.9M | OK: session has room; weekly OVER even pace by 26.1 pts: slow down, 100% before the reset is a failure";
 const COMPACT_PACE: &str = "PACE Sat 11:21|wk ~39.5% (even 13.3%) left 87.1M = 1.5 win, reset Fri 13:00|5h 10:20-15:20 ~11% of 58.4M (reading 11:00; 20% elapsed) left 51.9M|OK: room; wk OVER by 26.1 pts: slow down";
 const VERBOSE_DOWN: &str = "usage daemon is not running (last update 08:00); start it: fw-daemon --start; if it stays down, run: fleet-watch doctor --json";
+const NOMINAL: &str = "PACE 5h 11.0% wk 39.5% even 13.3%";
 const COMPACT_DOWN: &str = "usage daemon down (last update 08:00); start: fw-daemon --start; check: fleet-watch doctor --json";
 const VERBOSE_UPDATE: &str = "USAGE UPDATE | v2.0 ready (tell the user; apply only after they say yes, with: install the verified platform release)";
 const COMPACT_UPDATE: &str =
@@ -96,7 +97,20 @@ fn append_event(skill: &Path, line: &str) {
 }
 
 fn compute(skill: &Path, sid: &str, now: f64, cfg: &InjectConfig) -> String {
-    uh::compute_with_config(skill, sid, || now, LOCK_WAIT, cfg)
+    let mut out = Vec::new();
+    uh::run_io_with_clock(
+        skill,
+        json!({"session_id":sid}).to_string().as_bytes(),
+        &mut out,
+        cfg,
+        || now,
+        LOCK_WAIT,
+    );
+    if out.is_empty() {
+        String::new()
+    } else {
+        context_of(&out)
+    }
 }
 
 fn hook_stdout(skill: &Path, sid: &str, cfg: &InjectConfig) -> Vec<u8> {
@@ -213,31 +227,32 @@ fn end_to_end_first_look_compact_saves_bytes_vs_legacy() {
         &InjectConfig::compact_defaults(),
     );
     let legacy_expected = format!(
-        "{VERBOSE_PACE}\nUSAGE UPDATE | v2.0 ready (tell the user; apply only after they say yes, with: {})",
+        "{NOMINAL}\nUSAGE UPDATE | v2.0 ready (tell the user; apply only after they say yes, with: {})",
         "install the verified platform release"
     );
     assert_eq!(legacy, legacy_expected);
-    assert_eq!(compact, format!("{COMPACT_PACE}\n{COMPACT_UPDATE}"));
-    assert_eq!((legacy.len(), compact.len()), (458, 267));
+    assert_eq!(compact, format!("{NOMINAL}\n{COMPACT_UPDATE}"));
+    assert!(legacy.lines().next().unwrap().len() <= 64);
 
     // Whole hook stdout (envelope + newline), fresh sessions on both sides.
     let legacy_out = hook_stdout(legacy_dir.path(), "s2", &InjectConfig::default());
     let compact_out = hook_stdout(compact_dir.path(), "s2", &InjectConfig::compact_defaults());
     assert_eq!(context_of(&legacy_out), legacy_expected);
     assert!(compact_out.len() < legacy_out.len());
-    assert_eq!((legacy_out.len(), compact_out.len()), (546, 351));
+    assert_eq!(context_of(&compact_out), compact);
     assert!(compact_out.ends_with(b"}\n"));
     assert!(compact_out.starts_with(br#"{"hookSpecificOutput":{"hookEventName":"#));
 }
 
 #[test]
-fn legacy_default_output_is_unchanged_below_the_cap() {
+fn preview_matches_delivery_without_advancing_state() {
     let dir = skill_with_status("parity");
     let now = status_now();
     let via_clock = uh::compute_with_clock(dir.path(), "a", || now, LOCK_WAIT);
-    let via_cfg = compute(dir.path(), "b", now, &InjectConfig::default());
+    assert!(!dir.path().join("daemon/hook_seen.json").exists());
+    let via_cfg = compute(dir.path(), "a", now, &InjectConfig::default());
     assert_eq!(via_clock, via_cfg);
-    assert!(via_cfg.contains(VERBOSE_PACE));
+    assert!(via_cfg.contains(NOMINAL));
     // Legacy mode writes no dedup state.
     let seen = fs::read_to_string(dir.path().join("daemon").join("hook_seen.json")).unwrap();
     assert!(
@@ -398,7 +413,12 @@ fn end_to_end_dedup_suppresses_repeated_event_and_emits_new_one() {
     let seen: Value =
         serde_json::from_slice(&fs::read(skill.join("daemon").join("hook_seen.json")).unwrap())
             .unwrap();
-    let st = &seen["sessions"]["c"][inject::STATE_KEY];
+    let sessions = seen["sessions"].as_object().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let st = sessions
+        .values()
+        .find_map(|s| s.get(inject::STATE_KEY))
+        .unwrap();
     assert_eq!(
         st["h"],
         json!([
@@ -406,7 +426,9 @@ fn end_to_end_dedup_suppresses_repeated_event_and_emits_new_one() {
             line_hash("weekly crossed 60%")
         ])
     );
-    assert!(seen["sessions"]["l"].get(inject::STATE_KEY).is_none());
+    assert!(sessions
+        .values()
+        .any(|s| s.get(inject::STATE_KEY).is_none()));
 
     // With dedup off, compaction still runs and repeats are kept.
     let no_dedup = InjectConfig {
@@ -455,9 +477,9 @@ fn cap_utf8_never_splits_characters_and_never_exceeds_the_cap() {
 fn hook_output_is_capped_in_legacy_and_compact_modes() {
     let dir = skill_with_status("cap");
     let skill = dir.path();
-    let now = status_now();
-    compute(skill, "big", now, &InjectConfig::default());
-    compute(skill, "big-c", now, &InjectConfig::compact_defaults());
+    // Seed and read with the same real clock. A future cursor is untrusted.
+    hook_stdout(skill, "big", &InjectConfig::default());
+    hook_stdout(skill, "big-c", &InjectConfig::compact_defaults());
     // Five 3000-byte multi-byte alerts: 15 kB of context without a cap.
     for i in 0..5 {
         append_event(skill, &format!("{i}{}", "€".repeat(1000)));
@@ -487,9 +509,11 @@ fn hook_output_is_capped_in_legacy_and_compact_modes() {
             );
             continue;
         }
-        let ctx = context_of(&hook_stdout(skill, sid, &cfg));
+        let wire = hook_stdout(skill, sid, &cfg);
+        assert!(wire.len() <= inject::TURN_ONE_HOOK_BUDGET_BYTES);
+        let ctx = context_of(&wire);
         assert!(ctx.len() <= cap, "{sid}: {} > {cap}", ctx.len());
-        assert!(ctx.len() > cap - 8, "{sid}: cap should be nearly filled");
+        assert!(wire.len() > 1000 && ctx.starts_with('0'), "{sid}");
         assert!(ctx.ends_with(TRUNCATION_MARK), "{sid}");
     }
 }
@@ -622,7 +646,7 @@ fn binary_compact_flag_config_and_fail_open() {
     assert_eq!(code, 0);
     assert!(!context_of(&out).contains("USAGE PACE"));
 
-    // Malformed config and malformed stdin: fail open (exit 0, legacy text, no stderr).
+    // Malformed config and stdin cannot establish a trusted delivery.
     fs::write(dir.path().join("config.json"), b"{broken").unwrap();
     let (code, out, err) = run_shim(
         &["--module", "usage_hook", "--skill-dir", skill],
@@ -630,7 +654,7 @@ fn binary_compact_flag_config_and_fail_open() {
     );
     assert_eq!(code, 0);
     assert!(err.is_empty());
-    assert!(context_of(&out).contains("USAGE PACE"));
+    assert!(out.is_empty());
 
     // Non-context events print nothing.
     let (code, out, _) = run_shim(

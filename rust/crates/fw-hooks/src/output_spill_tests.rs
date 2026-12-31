@@ -18,12 +18,13 @@ fn only_context_events_spill_usage_output() {
     fs::create_dir_all(&daemon).unwrap();
     fs::write(
         skill.join("config.json"),
-        br#"{"hooks":{"output_spill":{"max_chars":1}}}"#,
+        br#"{"hooks":{"output_spill":{"max_chars":32}}}"#,
     )
     .unwrap();
     let status = serde_json::json!({
         "updated_at": chrono::Utc::now().to_rfc3339(),
-        "pace_line": "synthetic usage context"
+        "pace_line": "synthetic usage context",
+        "update": {"available": true, "message": "ordinary advisory"}
     });
     fs::write(daemon.join("status.json"), status.to_string()).unwrap();
     let mut out = Vec::new();
@@ -40,7 +41,11 @@ fn only_context_events_spill_usage_output() {
         &br#"{"hook_event_name":"SessionStart","session_id":"emit"}"#[..],
         &mut out,
     );
-    assert!(!out.is_empty());
+    let reply: Value = serde_json::from_slice(&out).unwrap();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(context, "synthetic usage context\n[output truncated; saved]");
     assert_eq!(
         fs::read_dir(skill.join(SPILL_SUBDIR).join("emit"))
             .unwrap()

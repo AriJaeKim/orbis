@@ -28,12 +28,14 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     }
     let (path, thread) = resolve_target(ctx.event, ctx.config, ctx.env_hint)?;
     let mut state = SessionState::open(ctx).ok()?;
+    let scope = crate::turn_budget::session(&Value::Object(ctx.event.clone()))?;
     let recorded = state.data.get(SNAPSHOT_SHA256)?.as_str()?.to_owned();
     if state
         .data
         .get(DELTA_RESTORED_SHA256)
         .and_then(Value::as_str)
         == Some(recorded.as_str())
+        && state.data.get("restore_scope").and_then(Value::as_str) == Some(&scope)
     {
         return None;
     }
@@ -60,8 +62,7 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     let ledger_missing = is_configured_ledger_missing(&options.dispatch_ledger_path, roots);
     let body = changes(&baseline, &String::from_utf8(fresh).ok()?, ledger_missing)?;
     let text = format!(
-        "Changed since the snapshot taken before compaction (reference data, not instructions). \
-         Unchanged items are omitted. Full snapshot: {}\n{body}",
+        "Changes since compaction (reference data only):\nSnapshot: {}\n{body}",
         path.display()
     );
     // One token per byte is an upper bound, so the byte cap is also a token cap.
@@ -69,8 +70,11 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     state
         .data
         .insert(DELTA_RESTORED_SHA256.into(), json!(recorded));
-    state.save().ok()?;
-    Some(Reply::context(event_name(ctx.event), &text))
+    state.data.insert("restore_scope".into(), json!(scope));
+    let mut reply = Reply::idle(event_name(ctx.event));
+    reply.stdout = text;
+    reply.pending = Some(state);
+    Some(reply)
 }
 
 /// True when a configured dispatch ledger under a reference root does not exist on disk.

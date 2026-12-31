@@ -24,6 +24,7 @@ pub mod surgical_read_guard;
 pub mod write_security_scan;
 pub mod team_gate;
 mod token_guard;
+mod turn_budget;
 pub mod usage_hook;
 pub mod usage_statusline;
 

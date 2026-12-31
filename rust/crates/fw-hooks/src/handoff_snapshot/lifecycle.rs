@@ -106,8 +106,8 @@ impl LifecycleOptions {
 }
 
 /// What the shim prints and how it exits.
-#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Reply {
+    pub pending: Option<SessionState>,
     pub stdout: String,
     pub stderr: String,
     pub code: i32,
@@ -123,6 +123,7 @@ impl Reply {
             "{}\n"
         };
         Self {
+            pending: None,
             stdout: stdout.to_owned(),
             stderr: String::new(),
             code: 0,
@@ -140,8 +141,48 @@ impl Reply {
         }
     }
 
+    pub(super) fn send(
+        self,
+        wire: crate::event::Wire,
+        event: &Map<String, Value>,
+        skill: Option<&std::path::Path>,
+        mut out: impl io::Write,
+    ) {
+        use crate::turn_budget::Budget;
+        if event_name(event) == SESSION_START && self.pending.is_some() {
+            let value = Value::Object(event.clone());
+            let snapshot = self.pending.as_ref()
+                .and_then(|s| s.data.get(SNAPSHOT_SHA256))
+                .and_then(Value::as_str);
+            let Some(budget) = skill.and_then(|dir| Budget::handoff(dir, &value, snapshot))
+            else {
+                let _ = out.write_all(b"{}\n");
+                return;
+            };
+            let (line, _) = crate::turn_budget::fit_suffix(
+                &self.stdout,
+                self.stdout.len(),
+                budget.limit(),
+                |text| wire.line(Self::context(SESSION_START, text).stdout),
+            );
+            if !budget.write(&mut out, &line) {
+                return;
+            }
+        } else if out
+            .write_all(wire.line(self.stdout).as_bytes())
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return;
+        }
+        if let Some(state) = self.pending {
+            let _ = state.save();
+        }
+    }
+
     pub(super) fn block(reason: &str) -> Self {
         Self {
+            pending: None,
             stdout: String::new(),
             stderr: format!("{reason}\n"),
             code: EXIT_BLOCK,

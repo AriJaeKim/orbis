@@ -2,20 +2,20 @@
   "usage_hook_context_then_silence": {
     "operation": "usage-hook",
     "files": {"daemon/status.json": {"fixture": "status"}},
-    "stdin": {"json": {"session_id": "sample-session", "hook_event_name": "PostToolUse"}},
+    "stdin": {"json": {"session_id": "sample-session", "cwd": "//fixture/repo", "hook_event_name": "PostToolUse"}},
     "stdout": [
-      {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "PACE | sample reading"}},
+      {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "PACE 5h ? wk 40.0% even 57.1%"}},
       ""
     ],
     "artifact": {
       "v": 1,
-      "sessions": {"sample-session": {"off": 0, "id": "", "err": null, "seen": 1795155900}}
+      "sessions": {"8b5accbf189461b2249d683664c027a91dabde5f61683564b395d65a898e0d9c": {"off": 0, "id": "", "err": null, "seen": 1795155900}}
     }
   },
   "usage_hook_corrupt_then_silence": {
     "operation": "usage-hook",
     "files": {"daemon/status.json": {"raw": "{broken"}},
-    "stdin": {"json": {"session_id": "sample-session", "hook_event_name": "PostToolUse"}},
+    "stdin": {"json": {"session_id": "sample-session", "cwd": "//fixture/repo", "hook_event_name": "PostToolUse"}},
     "stdout": [
       {
         "hookSpecificOutput": {
@@ -28,7 +28,7 @@
     "artifact": {
       "v": 1,
       "sessions": {
-        "sample-session": {"off": 0, "id": "", "err": null, "seen": 1795155900, "warned": 1795155900}
+        "8b5accbf189461b2249d683664c027a91dabde5f61683564b395d65a898e0d9c": {"off": 0, "id": "", "err": null, "seen": 1795155900, "warned": 1795155900}
       }
     }
   },
