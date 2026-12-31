@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    io::Write,
     path::{Component, Path, PathBuf},
 };
 
@@ -433,7 +434,9 @@ impl ThreadStore {
             let policy_json = journal.policy_json.as_deref().ok_or_else(|| {
                 StoreError::Corrupt("v3 upgrade journal missing policy payload".into())
             })?;
-            storage::atomic(&self.context_policy_path, policy_json.as_bytes(), None)?;
+            storage::atomic_with(&self.context_policy_path, None, |file| {
+                file.write_all(policy_json.as_bytes())
+            })?;
         }
         storage::remove_if_present(&self.v3_upgrade_journal_path())?;
         Ok(())
@@ -450,7 +453,9 @@ impl ThreadStore {
         let max_profiles = max_v3_upgrade_profiles();
         let prepared = self.prepare_legacy_override_migrations(policy, max_profiles)?;
         if prepared.is_empty() {
-            storage::atomic(&self.context_policy_path, policy_bytes, None)?;
+            storage::atomic_with(&self.context_policy_path, None, |file| {
+                file.write_all(policy_bytes)
+            })?;
             return Ok(Vec::new());
         }
         let policy_json = std::str::from_utf8(policy_bytes)
