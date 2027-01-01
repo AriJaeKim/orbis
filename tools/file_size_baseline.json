@@ -42,12 +42,6 @@
       "lineage_id": "desktop/src-tauri/src/updates.rs",
       "mode": "advisory"
     },
-    "desktop/src/App.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2006,
-      "lineage_id": "desktop/src/App.tsx",
-      "mode": "advisory"
-    },
     "desktop/src/OnboardingModal.tsx": {
       "advisory_until": "2027-03-31",
       "initial_lines": 717,
@@ -154,24 +148,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 715,
       "lineage_id": "desktop/src/components/glass-theme/glassThemeModel.ts",
-      "mode": "advisory"
-    },
-    "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1715,
-      "lineage_id": "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/components/layout-canvas/layoutCanvas.test.tsx": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1955,
-      "lineage_id": "desktop/src/components/layout-canvas/layoutCanvas.test.tsx",
-      "mode": "advisory"
-    },
-    "desktop/src/components/layout-canvas/layoutCanvasState.ts": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 973,
-      "lineage_id": "desktop/src/components/layout-canvas/layoutCanvasState.ts",
       "mode": "advisory"
     },
     "desktop/src/components/live-chat/LiveChatComposerPanel.tsx": {
@@ -572,9 +548,13 @@
     }
   },
   "retired_lineages": {
+    "desktop/src/App.tsx": "desktop/src/App.tsx",
     "desktop/src/components/cloud-hud/cloud-hud.css": "desktop/src/components/cloud-hud/cloud-hud.css",
     "desktop/src/components/commercial-ops/commercial-ops.css": "desktop/src/components/commercial-ops/commercial-ops.css",
+    "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx": "desktop/src/components/layout-canvas/DesktopLayoutCanvas.tsx",
     "desktop/src/components/layout-canvas/layout-canvas.css": "desktop/src/components/layout-canvas/layout-canvas.css",
+    "desktop/src/components/layout-canvas/layoutCanvas.test.tsx": "desktop/src/components/layout-canvas/layoutCanvas.test.tsx",
+    "desktop/src/components/layout-canvas/layoutCanvasState.ts": "desktop/src/components/layout-canvas/layoutCanvasState.ts",
     "desktop/src/components/live-chat/live-chat.css": "desktop/src/components/live-chat/live-chat.css",
     "desktop/src/components/orchestrator-page/OrchestratorPage.tsx": "desktop/src/components/orchestrator-page/OrchestratorPage.tsx",
     "desktop/src/components/pretool-settings/preToolSettingsModel.ts": "desktop/src/components/pretool-settings/preToolSettingsModel.ts",

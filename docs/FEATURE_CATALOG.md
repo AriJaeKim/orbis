@@ -451,6 +451,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | Folder | TSX components |
 | --- | --- |
 | . | `App`, `BacklogLease`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `HostBadge`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel`, `chatViewport`, `lazyPanels`, `routeRegistry` |
+| app | `BottomNav`, `ChatHost`, `Overview`, `ProjectThreads`, `ShellDialogs`, `ShellHeader`, `SubagentHost`, `UsageView`, `WorkView`, `envelopeCards`, `meterCards`, `providerCards`, `statusBadges` |
 | components | `ArtifactCard`, `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `DaemonRecoveryCard`, `FleetMeshSharingCard`, `FleetThreads`, `HtmlPreviewCard`, `LinkHost`, `LinkViewer`, `MasterDetailPane`, `MediaLightbox`, `MediaPlayers`, `MemoryPressureBanner`, `PanelErrorBoundary`, `PeerConfigSyncCard`, `PeerSecurityCard`, `PeerThreads`, `RagCorpusStrip`, `ReplyDisclosure`, `SourceLines`, `StateViews`, `SubagentInspectorDrawer`, `T3ThreadTranscript`, `TraceInspectorCard`, `TranscriptImages`, `TufteMicroCharts`, `streamSettings` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
@@ -467,7 +468,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/fleet-telemetry-bar | `FleetTelemetryBar` |
 | components/glass-theme | `InterfaceStylePicker` |
 | components/home | `HomeCockpit` |
-| components/layout-canvas | `DesktopLayoutCanvas` |
+| components/layout-canvas | `ChildElements`, `DesktopLayoutCanvas`, `LayoutGrid`, `LayoutTileCard`, `LayoutToolbar`, `ModulePicker`, `SavedLayoutPreview`, `TileEditBar`, `TileResizeHandles` |
 | components/license | `LicenseCard` |
 | components/live-chat | `ChatComposer`, `ChatTarget`, `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
