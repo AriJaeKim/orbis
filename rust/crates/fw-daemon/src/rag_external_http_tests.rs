@@ -153,7 +153,9 @@ fn qdrant_adapter_sends_document_inference_object_or_vector_never_bare_string() 
 
 #[test]
 fn chroma_rejects_invalid_ids_before_caching() {
-    for id in ["a\r\nb", "a b", ".", "..", "a|b", "a\0b", "a/b", "a%2fb"] {
+    for id in [
+        "a\r\nb", "a b", ".", "..", "a..b", "a|b", "a\0b", "a/b", "a%2fb",
+    ] {
         let (url, _, server) = start_mock_sequence(vec![(
             "200 OK",
             json!({ "id": id }).to_string(),
@@ -195,21 +197,25 @@ fn request_rejects_invalid_path_before_connecting() {
 }
 
 #[test]
-fn response_refreshes_remaining_timeout_before_each_read() {
-    let mut response = b"HTTP/1.0 200 OK\r\n\r\nbody".as_slice();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut budgets = Vec::new();
-    let result = read_http_response(&mut response, deadline, |unread, remaining| {
-        budgets.push(remaining);
-        if unread.is_empty() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        thread::sleep(Duration::from_millis(5));
-        Ok(())
-    });
-    assert_eq!(result, Err(ExternalRagError::Timeout));
-    assert_eq!(budgets.len(), 2);
-    assert!(budgets[1] < budgets[0]);
+fn fragmented_socket_reads_refresh_the_remaining_timeout() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let mut stream = DeadlineTcpStream::new(
+        socket.try_clone().unwrap(),
+        Instant::now() + Duration::from_secs(5),
+    );
+    let mut fragment = [0; 2];
+    peer.write_all(&[0x16, 0x03]).unwrap();
+    stream.read_exact(&mut fragment).unwrap();
+    assert_eq!(fragment, [0x16, 0x03]);
+    let first = socket.read_timeout().unwrap().unwrap();
+
+    thread::sleep(Duration::from_millis(25));
+    peer.write_all(&[0x03, 0x00]).unwrap();
+    stream.read_exact(&mut fragment).unwrap();
+    assert_eq!(fragment, [0x03, 0x00]);
+    assert!(socket.read_timeout().unwrap().unwrap() < first);
 }
 
 #[test]

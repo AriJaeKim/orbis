@@ -8,6 +8,7 @@
 //! bounded timeouts, and bounded response sizes.
 #![forbid(unsafe_code)]
 
+use crate::preview_routes::fetch::DeadlineTcpStream;
 use crate::{
     browser_url_policy::{EgressPolicy, UrlResolveError},
     ports::retrieval::RawRagProbeHit,
@@ -246,7 +247,6 @@ pub(crate) fn response_content_length(
 fn read_http_response<R: Read>(
     stream: &mut R,
     deadline: Instant,
-    mut set_timeout: impl FnMut(&R, Duration) -> io::Result<()>,
 ) -> Result<(u16, Vec<u8>), ExternalRagError> {
     let mut buf = Vec::with_capacity(READ_CHUNK_BYTES);
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -278,7 +278,6 @@ fn read_http_response<R: Read>(
                 return Ok((status, buf[header_len..total].to_vec()));
             }
         }
-        set_timeout(stream, time_left(deadline)?).map_err(map_io_err)?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -326,10 +325,8 @@ fn send_http_request(
             Err(e) => last_err = map_io_err(e),
         }
     }
-    let mut stream = tcp.ok_or(last_err)?;
-    let rem = time_left(deadline)?;
-    stream.set_write_timeout(Some(rem)).map_err(map_io_err)?;
-    stream.set_read_timeout(Some(rem)).map_err(map_io_err)?;
+    // A single rustls read can perform multiple socket reads for a fragmented record.
+    let mut stream = DeadlineTcpStream::new(tcp.ok_or(last_err)?, deadline);
 
     let req_path = if path.starts_with('/') {
         path.to_owned()
@@ -361,9 +358,7 @@ fn send_http_request(
     match endpoint.scheme {
         Scheme::Http => {
             stream.write_all(&wire).map_err(map_io_err)?;
-            read_http_response(&mut stream, deadline, |tcp, remaining| {
-                tcp.set_read_timeout(Some(remaining))
-            })
+            read_http_response(&mut stream, deadline)
         }
         Scheme::Https => {
             let roots =
@@ -381,9 +376,7 @@ fn send_http_request(
                 .map_err(|_| ExternalRagError::TransportFailed)?;
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
             tls_stream.write_all(&wire).map_err(map_io_err)?;
-            read_http_response(&mut tls_stream, deadline, |tls, remaining| {
-                tls.get_ref().set_read_timeout(Some(remaining))
-            })
+            read_http_response(&mut tls_stream, deadline)
         }
     }
 }
@@ -470,7 +463,7 @@ fn resolve_chroma_collection(
             let id = parsed
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|s| validate_external_collection(s))
+                .filter(|s| !s.contains("..") && validate_external_collection(s))
                 .ok_or(ExternalRagError::InvalidResponse)?
                 .to_owned();
             if let Ok(mut guard) = cache.lock() {
@@ -505,7 +498,6 @@ fn external_reader_rejects_ambiguous_or_invalid_lengths() {
             read_http_response(
                 &mut response.as_bytes(),
                 Instant::now() + Duration::from_secs(1),
-                |_, _| Ok(()),
             ),
             Err(ExternalRagError::InvalidResponse),
             "{value:?}"
