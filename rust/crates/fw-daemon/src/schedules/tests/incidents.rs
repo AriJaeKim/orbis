@@ -245,3 +245,76 @@ fn a_successful_schedule_creates_no_database() {
     finish(&store, &id, 1, false, Succeeded, "ok");
     assert!(!dir.join(DB).exists());
 }
+
+#[test]
+fn incident_backoff_survives_restart_and_allows_one_overdue_probe() {
+    let path = temp_test_dir("incident-breaker").join(SCHEDULES_FILE_NAME);
+    let (svc, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    let id = svc.store().create(interval_req("probe", 60), NOW_MS).unwrap().id;
+    let mut due = NOW_MS + 60_000;
+    for delay in [60_000, 120_000, 240_000] {
+        dispatcher.then(Err("provider_error"), Some(1));
+        assert_eq!(svc.tick(due).failed, 1);
+        let row = svc.store().get(&id).unwrap().unwrap();
+        let next = row.next_run_at_ms.unwrap();
+        assert!((delay..=delay + delay / 10).contains(&(next - due)));
+        assert!(svc.store().tick_due(next - 1).unwrap().is_empty());
+        due = next;
+    }
+    drop(svc);
+    let store = ScheduleStore::open(path).unwrap();
+    assert_eq!(store.preview_saved(&id, 1, due).unwrap().occurrences[0].utc_ms, due);
+    let now = due + 600_000;
+    let runs = store.tick_due(now).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].scheduled_for_ms, due);
+    assert!(store.tick_due(now + 60_000).unwrap().is_empty());
+    assert_eq!(store.count_due(now + 60_000), 0);
+    assert!(store.preview_saved(&id, 1, now + 60_000).unwrap().occurrences.is_empty());
+    let receipt = OccurrenceOutcome { status: Succeeded, finished_at_ms: now + 60_001, summary: None };
+    let finish = || store.record_occurrence_outcome(&id, &runs[0].occurrence_id, receipt.clone()).unwrap();
+    assert!(matches!(finish(), OccurrenceOutcomeDisposition::Recorded { .. }));
+    assert_eq!(finish(), OccurrenceOutcomeDisposition::Duplicate);
+    let next = store.tick_due(now + 60_002).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].run_number, 5);
+    assert_eq!(only(&store).status, ScheduleIncidentStatus::Resolved);
+}
+
+#[test]
+fn incident_backoff_aligns_cron_schedules_to_next_valid_slot() {
+    use chrono::TimeZone;
+    let ms = |day: u32, hour: u32, min: u32, sec: u32| {
+        chrono::Utc
+            .with_ymd_and_hms(2096, 6, day, hour, min, sec)
+            .unwrap()
+            .timestamp_millis()
+    };
+    // Narrow daily window (09:00..=09:02 UTC): backoff past 09:02 must jump to next day 09:00.
+    let (svc, dispatcher) = service(ScheduleStore::in_memory());
+    let mut req = interval_req("cron-window", 60);
+    req.cadence = ScheduleCadence::Cron { expression: "0-2 9 * * *".into() };
+    let id = svc.store().create(req, ms(1, 8, 59, 0)).unwrap().id;
+    dispatcher.then(Err("provider_error"), Some(1));
+    assert_eq!(svc.tick(ms(1, 9, 0, 0)).failed, 1);
+    assert_eq!(svc.store().get(&id).unwrap().unwrap().next_run_at_ms, Some(ms(1, 9, 1, 0)));
+    dispatcher.then(Err("provider_error"), Some(1));
+    assert_eq!(svc.tick(ms(1, 9, 1, 0)).failed, 1);
+    let next = svc.store().get(&id).unwrap().unwrap().next_run_at_ms;
+    assert_eq!(next, Some(ms(2, 9, 0, 0)));
+    assert!(svc.store().tick_due(ms(2, 8, 59, 59)).unwrap().is_empty());
+
+    // Repeating 5-minute cron: 4th failure pushes deadline to 09:23:xx, aligning to 09:25:00.
+    let (svc, dispatcher) = service(ScheduleStore::in_memory());
+    let mut req = interval_req("cron-five", 60);
+    req.cadence = ScheduleCadence::Cron { expression: "*/5 * * * *".into() };
+    let id = svc.store().create(req, ms(1, 8, 59, 0)).unwrap().id;
+    for min in [0, 5, 10, 15] {
+        dispatcher.then(Err("provider_error"), Some(1));
+        assert_eq!(svc.tick(ms(1, 9, min, 0)).failed, 1);
+    }
+    let aligned = svc.store().get(&id).unwrap().unwrap().next_run_at_ms;
+    assert_eq!(aligned, Some(ms(1, 9, 25, 0)));
+    assert!(svc.store().tick_due(ms(1, 9, 24, 59)).unwrap().is_empty());
+    assert_eq!(svc.store().tick_due(ms(1, 9, 25, 0)).unwrap().len(), 1);
+}

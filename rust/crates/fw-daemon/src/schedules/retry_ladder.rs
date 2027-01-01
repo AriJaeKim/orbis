@@ -63,11 +63,17 @@ impl ScheduleRecord {
                 .any(|other| !other.manual && other.run_number > run_number)
         {
             self.retry = None;
+            incidents::backoff(self, run_number);
         }
     }
 }
 
 pub(super) fn terminal(record: &mut ScheduleRecord, run: Finished) {
+    book_retry(record, run);
+    incidents::backoff(record, run.run_number);
+}
+
+fn book_retry(record: &mut ScheduleRecord, run: Finished) {
     // Only a newer scheduled run supersedes this run on the ladder.
     if record.run_history.iter().any(|entry| {
         !entry.manual && entry.run_number > run.run_number

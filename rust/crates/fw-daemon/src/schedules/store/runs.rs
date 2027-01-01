@@ -421,9 +421,8 @@ impl ScheduleStore {
     /// run history.
     ///
     /// Fails closed: a duplicate, stale (evicted), or mismatched token returns
-    /// its disposition with zero mutations and zero disk writes. A recorded
-    /// outcome only fills in that history entry; it never touches
-    /// `next_run_at_ms`, `run_count`, `status`, or `last_outcome`.
+    /// its disposition with zero mutations and zero disk writes. A new receipt
+    /// may update stall handling or extend the next deadline after failures.
     pub fn record_occurrence_outcome(
         &self,
         schedule_id: &str,
@@ -492,6 +491,7 @@ impl ScheduleStore {
             map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
                 .filter(|record| record.next_run_at_ms.is_some_and(|due| due <= now_ms))
+                .filter(|record| !incidents::probing(record))
                 .count()
         })
     }
@@ -550,6 +550,9 @@ impl ScheduleStore {
                     continue;
                 };
 
+                if incidents::probing(record) {
+                    continue;
+                }
                 if let Some(recovery_ms) = quota_recovery_fire_ms(
                     &record.cadence,
                     scheduled_for_ms,

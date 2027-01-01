@@ -422,8 +422,8 @@ fn telemetry(
     };
     let (session_cap, weekly_cap) = provider_caps(providers, provider);
     if limit_reached
-        || session.is_some_and(|w| w.pct >= session_cap.unwrap_or(HARD_CAP_PCT))
-        || weekly.is_some_and(|w| w.pct >= weekly_cap.unwrap_or(HARD_CAP_PCT))
+        || session.is_some_and(|w| w.pct >= session_cap.unwrap_or(HARD_CAP_PCT).min(HARD_CAP_PCT))
+        || weekly.is_some_and(|w| w.pct >= weekly_cap.unwrap_or(HARD_CAP_PCT).min(HARD_CAP_PCT))
     {
         out.available = Some(false);
         return out;

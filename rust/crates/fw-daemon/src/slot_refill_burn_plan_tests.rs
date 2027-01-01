@@ -546,3 +546,104 @@ fn slot_refill_model_specific_burn_goal_restricts_models_and_blocks_disallowed_m
     assert!(!streams.parallel.contains("codex"), "disallowed model goal must not activate parallel burn");
     assert!(!streams.burn_eligible.contains("codex"), "disallowed model goal must not mark provider burn-eligible");
 }
+
+#[test]
+fn slot_refill_refusal_limits_the_next_healthy_batch_and_replay() {
+    // A fixed pool targets one worker and would mask the adaptive ceiling.
+    let (dir, svc, runner, mut rt) = setup_env(
+        4,
+        json!([{"project_id":"orbis","refill_mode":"always"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    let at = Utc::now() - Duration::seconds(10);
+    let mut status = json!({
+        "provider_pacing_modes":{"codex":"normal"},
+        "meters":{"codex":meter_at_weekly_pct(at, 15., 4, "weekly")}
+    });
+    status["meters"]["codex"]["limit_reached"] = json!("rate_limit_reached");
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    status["meters"]["codex"]["limit_reached"] = json!(false);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(1));
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 1);
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(2));
+    let recovered = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(recovered["launched"], 1, "{recovered}");
+    assert_eq!(runner.recorded_runs().len(), 2);
+}
+
+#[test]
+fn slot_refill_refusal_recovers_while_web_prompt_is_active() {
+    let (dir, svc, runner, mut rt) = setup_env(
+        4,
+        json!([{"project_id":"orbis","refill_mode":"always"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    let tick_with_prompt = |rt: &mut SlotRefillRuntime, status: &Value| -> Value {
+        tick(rt, status, Some(epoch_now()), || Some(1), Some(&svc), || Some(40.0)).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        doc["summary"].clone()
+    };
+    let at = Utc::now() - Duration::seconds(10);
+    let mut status = json!({
+        "provider_pacing_modes":{"codex":"normal"},
+        "meters":{"codex":meter_at_weekly_pct(at, 15., 4, "weekly")}
+    });
+    status["meters"]["codex"]["limit_reached"] = json!("rate_limit_reached");
+    assert_eq!(tick_with_prompt(&mut rt, &status)["launched"], 0);
+    status["meters"]["codex"]["limit_reached"] = json!(false);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(1));
+    assert_eq!(tick_with_prompt(&mut rt, &status)["launched"], 1);
+    assert_eq!(tick_with_prompt(&mut rt, &status)["launched"], 0);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(2));
+    let recovered = tick_with_prompt(&mut rt, &status);
+    assert_eq!(recovered["launched"], 1, "{recovered}");
+    assert_eq!(runner.recorded_runs().len(), 2);
+}
+
+#[test]
+fn slot_refill_settled_peer_after_burn_clears_dirty_and_recovers_after_refusal() {
+    let (dir, svc, runner, mut rt) = setup_env(
+        4,
+        json!([{"project_id":"orbis","refill_mode":"always"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    // Peer tracked during burn, then burn ends before the peer settles.
+    enable_burn(&dir);
+    rt.peers.track("settled", "linked", "parent", "openai");
+    ToggleStore::new(&dir).apply_patch(&serde_json::from_value(json!({
+        "provider_pacing":{"codex":{"pre_reset_burn_window_mins":0}},
+        "burn_mode":{"codex":false}
+    })).unwrap(), 125).unwrap();
+    let at = Utc::now() - Duration::seconds(10);
+    let mut status = json!({
+        "provider_pacing_modes":{"codex":"normal"},
+        "meters":{"codex":meter_at_weekly_pct(at, 15., 4, "weekly")}
+    });
+    status["meters"]["codex"]["limit_reached"] = json!("rate_limit_reached");
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    assert_eq!(rt.peers.len(), 0);
+    assert!(rt.peers.dirty("codex"));
+    // Pre-settlement healthy sample keeps dirty set, but permits one bounded probe.
+    status["meters"]["codex"]["limit_reached"] = json!(false);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(1));
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 1);
+    assert!(rt.peers.dirty("codex"));
+    // A second pre-settlement sample cannot exceed the single bounded probe.
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(2));
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    assert!(rt.peers.dirty("codex"));
+    // Post-settlement healthy sample clears dirty outside burn and advances recovery.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    status["meters"]["codex"]["as_of"] = json!(Utc::now());
+    let recovered = run_tick(&mut rt, &dir, &status, &svc);
+    assert!(!rt.peers.dirty("codex"));
+    assert_eq!(recovered["launched"], 1, "{recovered}");
+    assert_eq!(runner.recorded_runs().len(), 2);
+}

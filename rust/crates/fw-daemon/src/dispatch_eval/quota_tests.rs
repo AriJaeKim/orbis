@@ -276,3 +276,19 @@ fn known_quota_exhausted_survives_missing_or_unusable_companion_window() {
     stale["meters"]["claude"]["stale"] = json!(true);
     assert!(!known_quota_exhausted(&stale, ProviderKind::Claude, at));
 }
+
+#[test]
+fn schedule_defers_at_global_cap_without_reporting_full_exhaustion() {
+    let at = now();
+    let reset = at.timestamp() + 900;
+    for key in ["five_hour", "weekly"] {
+        let mut status = healthy_meters(5., 5., 5.);
+        status["meters"]["codex"][key] = json!({"pct":94.99, "resets_at_epoch":reset});
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", at), None);
+        status["meters"]["codex"][key]["pct"] = json!(95.);
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", at), Some(reset * 1000));
+        assert_eq!(exhausted_reset_ms(&status, "codex", at), None);
+        status["meters"]["codex"]["stale"] = json!(true);
+        assert_eq!(schedule_quota_reset_ms(&status, "codex", at), None);
+    }
+}

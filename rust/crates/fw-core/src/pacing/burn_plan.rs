@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const WORKER_CAP_PCT: f64 = 85.0;
+/// Global quota ceiling. Worker admission can apply a stricter reserve.
+pub const HARD_CAP_PCT: f64 = 95.0;
 pub const MAX_HEAVY: usize = 2;
 pub const RAM_START_PCT: f64 = 85.0;
 pub const RAM_STOP_PCT: f64 = 90.0;
@@ -44,6 +46,42 @@ pub fn same_reset(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
 }
 
 const READINGS: i8 = 2;
+const HALF_LIFE_HOURS: f64 = 4.0;
+
+/// Incremental PI in units of one admission. Clamp the state itself so
+/// saturation cannot accumulate credit behind an admission or host limit.
+#[derive(Clone, Debug, Default)]
+struct Velocity {
+    previous_error: f64,
+    output: f64,
+}
+
+impl Velocity {
+    fn update(&mut self, error: f64, elapsed_hours: f64, up: bool, down: bool) -> i8 {
+        const KP: f64 = 1.0;
+        const KI_PER_HOUR: f64 = 0.5;
+        if self.output * error < 0.0 {
+            self.output = 0.0;
+        }
+        let delta = KP * (error - self.previous_error) + KI_PER_HOUR * error * elapsed_hours;
+        self.previous_error = if (error > 0.0 && !up) || (error < 0.0 && !down) {
+            0.0
+        } else {
+            error
+        };
+        self.output = (self.output + delta).clamp(
+            if down { -1.0 } else { 0.0 },
+            if up { 1.0 } else { 0.0 },
+        );
+        if error > 0.0 && self.output >= 0.1 {
+            1
+        } else if error < 0.0 && self.output <= -0.1 {
+            -1
+        } else {
+            0
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
@@ -202,6 +240,7 @@ pub struct History {
     weekly_delta: f64,
     paired_weekly: f64,
     paired_short: f64,
+    velocity: Velocity,
     streak: i8,
     step: i8,
     active_at_step: usize,
@@ -259,6 +298,13 @@ impl History {
                 if r.observed_at == old.observed_at {
                     return self.mismatch.map_or(Ok(false), Err);
                 }
+                // Weight both sides of each ratio by the age of the sample.
+                // Unattributed intervals age prior evidence but add no zeroes.
+                let retain = (-hours(old.observed_at, r.observed_at) / HALF_LIFE_HOURS).exp2();
+                self.worker_hours *= retain;
+                self.weekly_delta *= retain;
+                self.paired_weekly *= retain;
+                self.paired_short *= retain;
                 if let Some(h) = worker_hours.filter(|h| h.is_finite() && *h > 0.0) {
                     self.worker_hours += h;
                     self.weekly_delta += delta;
@@ -324,6 +370,7 @@ impl History {
         if available <= 0.0 {
             return BurnPlan::hold("weekly_cap");
         }
+        let elapsed = self.observed_at().map_or(0.0, |at| hours(at, r.observed_at));
         let fresh = match self.observe(r, d.worker_hours) {
             Ok(fresh) => fresh,
             Err(reason) => return BurnPlan::hold(reason),
@@ -383,18 +430,21 @@ impl History {
         if !allow_increase {
             self.streak = self.streak.min(0);
             self.step = self.step.min(0);
+            self.velocity.output = self.velocity.output.min(0.0);
         }
         if fresh {
             let actual = measured * d.active as f64;
-            let direction = if calibrating {
-                0
-            } else if allow_increase && actual < LOW * rate {
-                1
-            } else if actual > HIGH * rate {
-                -1
+            let error = if calibrating || (LOW * rate..=HIGH * rate).contains(&actual) {
+                0.0
             } else {
-                0
+                ((rate - actual) / rate).clamp(-1.0, 1.0)
             };
+            let direction = self.velocity.update(
+                error,
+                elapsed,
+                allow_increase && out.target_concurrent_workers > d.active,
+                d.active > 0,
+            );
             self.streak = if direction != 0 && self.streak.signum() == direction {
                 self.streak + direction
             } else {

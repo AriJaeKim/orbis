@@ -154,6 +154,57 @@ fn effect(record: &ScheduleRecord, run: &ScheduleRunRecord) -> Option<Effect> {
     }
 }
 
+// Two consecutive incident failures start a refractory period. At three,
+// admit just one probe after the cooldown. Use the existing durable receipt
+// history and deadline so a restart cannot shorten or re-roll the delay.
+const OPEN_AFTER: usize = 3;
+const MAX_BACKOFF_MS: i64 = 60 * 60 * 1_000;
+
+fn failures(record: &ScheduleRecord) -> usize {
+    record.run_history.iter().rev()
+        .filter(|run| !run.manual)
+        .skip_while(|run| run.status == OccurrenceStatus::Pending)
+        .take_while(|run| matches!(effect(record, run), Some(Effect::Failed { .. })))
+        .count()
+}
+
+pub(super) fn probing(record: &ScheduleRecord) -> bool {
+    record.run_history.iter().rev().find(|run| !run.manual)
+        .is_some_and(|run| run.status == OccurrenceStatus::Pending)
+        && failures(record) >= OPEN_AFTER
+}
+
+pub(super) fn backoff(record: &mut ScheduleRecord, number: u64) {
+    use sha2::{Digest, Sha256};
+
+    // Manual runs, late receipts and explicit retry rungs keep their semantics.
+    let Some(run) = record.run_history.iter().rev().find(|r| !r.manual) else { return };
+    if run.run_number != number || record.status != ScheduleStatus::Active
+        || record.retry.is_some() || run.status != OccurrenceStatus::Failed
+    {
+        return;
+    }
+    let count = failures(record);
+    if count < 2 {
+        return;
+    }
+    let base = (120_000_i64 << (count - 2).min(5)).min(MAX_BACKOFF_MS);
+    // Deterministic positive jitter, bounded to 10% and the one-hour ceiling.
+    let digest = Sha256::digest(run.occurrence_id.as_bytes());
+    let jitter = base * i64::from(digest[0]) / (10 * 255);
+    let until = run.finished_at_ms.unwrap_or(run.fired_at_ms)
+        .saturating_add((base + jitter).min(MAX_BACKOFF_MS));
+    if let Some(next) = &mut record.next_run_at_ms {
+        let target = (*next).max(until);
+        *next = match &record.cadence {
+            ScheduleCadence::Cron { .. } => {
+                compute_next_run_ms(&record.cadence, target.saturating_sub(1)).unwrap_or(target)
+            }
+            ScheduleCadence::Interval { .. } => target,
+        };
+    }
+}
+
 /// Every run that `new` finishes and `old` had not, oldest first per schedule.
 pub(super) fn changes(
     old: &BTreeMap<String, ScheduleRecord>,

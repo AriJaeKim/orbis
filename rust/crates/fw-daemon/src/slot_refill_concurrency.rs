@@ -167,3 +167,152 @@ pub(crate) fn stream_concurrency(
         StreamConcurrency::Normal
     }
 }
+
+pub(crate) fn account_identity(meter: &Value) -> Value {
+    serde_json::json!([
+        meter["account_id"], meter["account"], meter["plan_type"], meter["limit_id"]
+    ])
+}
+
+/// Per-provider AIMD for automatic refill. A live rate-limit refusal cuts
+/// actual concurrency in half. Probe one stream higher only after a distinct
+/// healthy sample at the reduced ceiling. Idle ticks never earn credit.
+#[derive(Default)]
+pub(crate) struct AdaptiveCeiling {
+    account: Value,
+    last: Option<f64>,
+    limit: Option<usize>,
+}
+
+impl AdaptiveCeiling {
+    pub(crate) fn observe(
+        &mut self,
+        status: &Value,
+        kind: crate::dispatch_eval::ProviderKind,
+        active: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Option<usize> {
+        use crate::dispatch_eval::{self as eval, MeterReading};
+        if eval::is_demo_object(status) {
+            return self.limit;
+        }
+        let Some(meter) = eval::cloud_meter(status, kind) else { return self.limit };
+        let Some(at) = eval::meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.)
+            else { return self.limit };
+        let reading = eval::read_cloud_meter(status, kind, now);
+        let limit_reached = match &reading {
+            MeterReading::Known { limit_reached, .. } => *limit_reached,
+            MeterReading::Unusable(_) if eval::fresh_limit_reached(status, kind, now) => true,
+            MeterReading::Unusable(_) => return self.limit,
+        };
+        let account = account_identity(meter);
+        if self.account != account {
+            self.account = account;
+            self.last = None;
+            self.limit = None;
+        }
+        if self.last.is_some_and(|last| at <= last) {
+            return self.limit;
+        }
+        self.last = Some(at);
+        if limit_reached {
+            // Unknown occupancy permits only a single recovery probe.
+            let used = active.unwrap_or(1).min(self.limit.unwrap_or(usize::MAX));
+            self.limit = Some((used / 2).max(1));
+        } else if let (Some(used), Some(limit)) = (active, self.limit)
+            && used >= limit
+            && eval::check_cloud_quota(&Value::Null, kind, &reading, Some(status)).is_ok()
+        {
+            self.limit = Some(limit.saturating_add(1));
+        }
+        self.limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch_eval::ProviderKind;
+    use serde_json::json;
+
+    #[test]
+    fn refusal_halves_once_and_only_saturated_fresh_success_recovers() {
+        let now = Utc::now();
+        let mut ceiling = AdaptiveCeiling::default();
+        let mut poll = |age: i64, active, refused: bool, stale: bool, account: &str| {
+            let meter = json!({"ok":true, "as_of":now.timestamp() - age, "account_id":account,
+                "stale":stale, "limit_reached":refused, "five_hour":{"pct":10.}, "weekly":{"pct":20.}});
+            ceiling.observe(&json!({"meters":{"codex":meter}}), ProviderKind::Codex, active, now)
+        };
+        assert_eq!(poll(10, Some(8), true, true, "a"), None);
+        assert_eq!(poll(9, Some(8), true, false, "a"), Some(4));
+        assert_eq!(poll(9, Some(4), true, false, "a"), Some(4));
+        assert_eq!(poll(8, Some(4), true, false, "a"), Some(2));
+        assert_eq!(poll(7, Some(1), false, false, "a"), Some(2));
+        assert_eq!(poll(6, None, false, false, "a"), Some(2));
+        assert_eq!(poll(5, Some(2), false, false, "a"), Some(3));
+        assert_eq!(poll(4, Some(3), false, false, "b"), None);
+    }
+
+    #[test]
+    fn refusal_with_missing_windows_halves_while_recovery_requires_complete_telemetry() {
+        let now = Utc::now();
+        let mut ceiling = AdaptiveCeiling::default();
+        let observe = |ceiling: &mut AdaptiveCeiling, meter: Value, active| {
+            ceiling.observe(&json!({"meters":{"codex":meter}}), ProviderKind::Codex, active, now)
+        };
+        // Fresh refusal with missing weekly still halves actual concurrency.
+        let missing_weekly = json!({"ok":true, "stale":false, "as_of":now.timestamp() - 10,
+            "account_id":"a", "limit_reached":"rate_limit_reached", "five_hour":{"pct":10.}});
+        assert_eq!(observe(&mut ceiling, missing_weekly.clone(), Some(8)), Some(4));
+        assert_eq!(observe(&mut ceiling, missing_weekly, Some(4)), Some(4));
+        // Fresh refusal with both windows absent still halves.
+        let no_windows = json!({"ok":true, "stale":false, "as_of":now.timestamp() - 9,
+            "account_id":"a", "limit_reached":true});
+        assert_eq!(observe(&mut ceiling, no_windows, Some(4)), Some(2));
+        // Stale refusal with missing windows is ignored.
+        let stale_refusal = json!({"ok":true, "stale":true, "as_of":now.timestamp() - 8,
+            "account_id":"a", "limit_reached":true});
+        assert_eq!(observe(&mut ceiling, stale_refusal, Some(2)), Some(2));
+        // Healthy sample missing a companion window cannot recover the ceiling.
+        let incomplete_healthy = json!({"ok":true, "stale":false, "as_of":now.timestamp() - 7,
+            "account_id":"a", "limit_reached":false, "five_hour":{"pct":10.}});
+        assert_eq!(observe(&mut ceiling, incomplete_healthy, Some(2)), Some(2));
+        // Complete healthy telemetry at saturation recovers by one slot.
+        let complete_healthy = json!({"ok":true, "stale":false, "as_of":now.timestamp() - 6,
+            "account_id":"a", "limit_reached":false, "five_hour":{"pct":10.}, "weekly":{"pct":20.}});
+        assert_eq!(observe(&mut ceiling, complete_healthy, Some(2)), Some(3));
+    }
+
+    #[test]
+    fn recovery_advances_when_usage_exceeds_lowered_ceiling() {
+        let now = Utc::now();
+        let mut ceiling = AdaptiveCeiling::default();
+        let mut poll = |age: i64, active, refused: bool| {
+            let meter = json!({"ok":true, "as_of":now.timestamp() - age, "account_id":"a",
+                "stale":false, "limit_reached":refused, "five_hour":{"pct":10.}, "weekly":{"pct":20.}});
+            ceiling.observe(&json!({"meters":{"codex":meter}}), ProviderKind::Codex, active, now)
+        };
+        assert_eq!(poll(10, Some(4), true), Some(2));
+        // Direct orchestrator work holding usage above the ceiling still earns recovery.
+        assert_eq!(poll(9, Some(5), false), Some(3));
+        assert_eq!(poll(8, Some(3), false), Some(4));
+        assert_eq!(poll(7, Some(2), false), Some(4));
+    }
+
+    #[test]
+    fn account_switch_resets_ceiling_even_with_older_cached_timestamp() {
+        let now = Utc::now();
+        let mut ceiling = AdaptiveCeiling::default();
+        let mut poll = |age: i64, active, refused: bool, account: &str| {
+            let meter = json!({"ok":true, "as_of":now.timestamp() - age, "account_id":account,
+                "stale":false, "limit_reached":refused, "five_hour":{"pct":10.}, "weekly":{"pct":20.}});
+            ceiling.observe(&json!({"meters":{"codex":meter}}), ProviderKind::Codex, active, now)
+        };
+        assert_eq!(poll(5, Some(4), true, "a"), Some(2));
+        // New account's cached timestamp predates old account's last observation.
+        assert_eq!(poll(10, Some(1), false, "b"), None);
+        // Switching again to a refused account with an even older timestamp applies its refusal.
+        assert_eq!(poll(15, Some(6), true, "c"), Some(3));
+    }
+}
