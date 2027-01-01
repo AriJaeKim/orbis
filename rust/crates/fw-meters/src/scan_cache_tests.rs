@@ -695,3 +695,18 @@ fn versioned_cache_files_can_coexist() {
         CacheLoad::Loaded { dropped: 0 }
     );
 }
+
+#[test]
+fn streaming_cache_enforces_size_and_trailing_data_on_load_and_save() {
+    let tmp = TempDir::new();
+    let path = tmp.path("cache.json");
+    let mut json = vec![b' '; 2 << 20];
+    json.extend_from_slice(br#"{"version":2,"files":[]}"#);
+    std::fs::write(&path, &json).unwrap();
+    assert_eq!(ScanCache::load(&path).load_status(), CacheLoad::Loaded { dropped: 0 });
+    append(&path, "x");
+    assert_eq!(ScanCache::load(&path).load_status(), CacheLoad::Discarded);
+    File::options().write(true).open(&path).unwrap().set_len(MAX_CACHE_BYTES + 1).unwrap();
+    assert_eq!(ScanCache::load(&path).load_status(), CacheLoad::Discarded);
+    assert_eq!(ScanCache::new().save(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}

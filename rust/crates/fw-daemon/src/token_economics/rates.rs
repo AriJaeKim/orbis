@@ -26,17 +26,15 @@ fn decode(bytes: &[u8]) -> io::Result<RateTable> {
 pub(super) fn load(source: &Path, dir: Option<&Path>) -> io::Result<RateTable> {
     let Some(dir) = dir else {
         // Standalone loopback readers have no daemon-owned state directory.
-        return decode(&storage::read(source, MAX_RATE_BYTES)?);
+        return decode(&state_store::export(source, MAX_RATE_BYTES, None)?);
     };
     state_store::transaction(&dir.join(DATABASE), |db, fresh| {
-        let bytes = storage::read(source, MAX_RATE_BYTES)?;
-        if let Some(saved) = state_store::get(db, "rates", MAX_RATE_BYTES)?
-            && saved == bytes
-        {
-            return Ok(decode(&saved)?);
-        }
+        let saved = state_store::get(db, "rates", MAX_RATE_BYTES)?;
+        let bytes = state_store::export(source, MAX_RATE_BYTES, saved.as_deref())?;
         let table = decode(&bytes)?;
-        state_store::put(db, "rates", &bytes, fresh)?;
+        if saved.as_deref() != Some(bytes.as_ref()) {
+            state_store::put(db, "rates", &bytes, fresh)?;
+        }
         Ok(table)
     })
 }

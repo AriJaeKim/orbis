@@ -5,3 +5,6 @@ mod gliclass;
 pub use gliclass::OnnxGliClassClassifier;
 #[cfg(feature = "inference")]
 mod runtime;
+
+#[cfg(any(feature = "inference", test))]
+mod idle;

@@ -41,8 +41,7 @@ fn read_config(dir: &Path) -> Option<Value> {
 fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
     let t = ToggleStore::new(dir).load().ok()?;
     let config = read_config(dir)?;
-    let policy = effective_policy(dir, &t, &config)?;
-    Some((t, policy, config))
+    effective_policy(dir, &t, &config).map(|policy| (t, policy, config))
 }
 
 /// A host guard for this computer replaces the general limits.
@@ -102,6 +101,8 @@ pub(crate) fn prompt_count(web: Option<&crate::web_host_routes::WebHostConfig>) 
 
 #[path = "slot_refill_route.rs"]
 mod routing;
+#[path = "slot_refill_fingerprint.rs"]
+mod fingerprint;
 use routing::Routes;
 
 /// Open the backlog read-only. The inner None means there is no backlog yet.
@@ -130,16 +131,8 @@ fn backlog(
         return Some(());
     };
     let tx = db.transaction().ok()?;
-    let mut keys = tx.prepare("SELECT DISTINCT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL LIMIT ?").ok()?;
-    input.snapshot.active_conflict_keys = keys
-        .query_map([(MAX_KEYS + 1) as i64], |r| r.get(0))
-        .ok()?
-        .collect::<rusqlite::Result<_>>()
-        .ok()?;
+    input.snapshot.active_conflict_keys = fingerprint::conflict_keys(&tx)?;
     use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
-    if input.snapshot.active_conflict_keys.len() > MAX_KEYS {
-        return None;
-    }
     // Match both the planner's normalized keys and the claim's physical paths.
     let busy: Vec<_> = input.snapshot.active_conflict_keys.iter()
         .map(|path| workspace_key(Path::new(path)))
@@ -344,7 +337,6 @@ fn local(
     let burn = streams.allows_burn();
     routes.burn_eligible = streams.burn_eligible;
     routes.burn_weights = streams.burn_weights;
-    routes.seed_burn_assigned();
     let mut input = Input {
         snapshot: SlotSnapshot {
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
@@ -361,6 +353,11 @@ fn local(
         candidates: vec![],
     };
     routes.budget = None;
+    if automatic_refill(t) && routes.cursor.is_none() && routes.idle.probe(dir, &mut input) {
+        routes.empty_backlog = true;
+        return Some(input);
+    }
+    routes.seed_burn_assigned();
     if automatic_refill(t)
         && let Some(policy) = policy.as_ref().filter(|p| p.elastic)
     {
@@ -384,10 +381,10 @@ fn automatic_refill(t: &ToggleState) -> bool {
 
 pub(crate) use routing::MeterUpdates;
 use routing::HeldCursor;
-
 pub(crate) struct SlotRefillRuntime {
     pub(crate) meters: MeterUpdates,
     classifications: routing::Classifications,
+    idle: fingerprint::IdlePlan,
     controller: burn::Controller,
     peers: peer::Pending,
     pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
@@ -418,6 +415,7 @@ impl SlotRefillRuntime {
         Self {
             meters: Default::default(),
             classifications: Default::default(),
+            idle: Default::default(),
             controller: Default::default(),
             peers: Default::default(),
             failover: None,
@@ -491,6 +489,7 @@ pub(crate) fn tick(
         routes.checks.repos = runtime.repos.clone();
     }
     routes.cursor = runtime.cursor.take();
+    routes.idle = std::mem::take(&mut runtime.idle);
     let open_prs = live_open_prs_count(runtime.pr_snapshot.as_ref(), dir);
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
@@ -530,7 +529,8 @@ pub(crate) fn tick(
     if let Some(pool) = &budget {
         pool.limit(&mut candidates);
     }
-    let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
+    runtime.idle = std::mem::take(&mut routes.idle);
+    let assignments = runtime.idle.plan(&policy, &snapshot, &candidates, routes.empty_backlog);
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
     let cap = crate::engine_limits_gate::refill_capacity(
@@ -749,7 +749,7 @@ pub(crate) fn tick(
     }
     candidates.retain(|c| !held_providers.contains(&c.provider));
     let planned = planned.map(|n| if held_providers.is_empty() { n } else { n.min(launched + candidates.len()) });
-    runtime.classifications = routes.classifications;
+    runtime.classifications = routes.classifications.finish_tick();
     // A stop can also be observed during a claim or the post-claim refresh.
     let estop_blocked = dispatch_status == crate::estop::BLOCKED || crate::estop::active(dir);
     // Preserve dispatch telemetry, but never republish a rejected plan to the hook.
