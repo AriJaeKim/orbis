@@ -163,21 +163,29 @@ def section(text, header):
 
 
 def alarm_count(text, package):
-    rows = section(text, "Alarm Stats:")
-    if rows is None:
+    lines = text.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip() == "Alarm Stats:"]
+    if len(starts) != 1:
         return None
-    header = re.compile(r"\S+[:/]" + re.escape(package) + r":?(?=\s|$)")
-    matches = [i for i, row in enumerate(rows) if header.match(row)]
-    if not matches:
-        return 0
-    if len(matches) != 1:
-        return None
-    i = matches[0]
-    aggregate = header.sub("", rows[i]).strip()
-    if not aggregate and i + 1 < len(rows) and not re.match(r"\S+[:/]", rows[i + 1]):
-        aggregate = rows[i + 1]
-    counts = re.findall(r"\b(\d+)\s+wakeups?\b", aggregate)
-    return int(counts[0]) if len(counts) == 1 else None
+    # AOSP prints package totals at the same indentation as the section title.
+    aggregate = re.compile(
+        r"^\s*(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+)\s.*\brunning,\s*(\d+)\s+wakeups:"
+    )
+    title = lines[starts[0]]
+    title_indent = len(title) - len(title.lstrip())
+    seen = False
+    count = None
+    for line in lines[starts[0] + 1:]:
+        match = aggregate.match(line)
+        if match:
+            seen = True
+            if match["pkg"] == package:
+                if count is not None:
+                    return None
+                count = int(match[2])
+        elif len(line) - len(line.lstrip()) <= title_indent and re.fullmatch(r"[^:]+:", line.strip()):
+            break
+    return (count or 0) if seen else None
 
 
 def battery_count(text, package):

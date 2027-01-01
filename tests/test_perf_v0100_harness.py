@@ -330,9 +330,22 @@ class AndroidTests(unittest.TestCase):
         device.return_value.assert_any_call("cat", "/proc/42/status")
         self.assertEqual(sleep.call_count, 3600 // apk.IDLE_POLL_S)
 
+    def test_same_indent_alarm_stats(self):
+        for indent in ("  ", ""):
+            with self.subTest(indent=indent):
+                header = f"{indent}Alarm Stats:\n"
+                other = f"{indent}u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
+                app = "u0a15/org.app +10ms running, 4 wakeups: 6 alarms\n"
+                for prefix in ("", "*ACTIVE* "):
+                    dump = header + other + indent + "    Nested detail:\n" + indent + prefix + app
+                    self.assertEqual(apk.alarm_count(dump, "org.app"), 4)
+                self.assertEqual(apk.alarm_count(header + other, "org.app"), 0)
+                for tail in ("", "unknown format\n", header + other, f"{indent}Next section:\n" + other):
+                    self.assertIsNone(apk.alarm_count(header + tail, "org.app"))
+
     def test_aosp_wakeups(self):
         alarms = "Alarm Stats:\n  u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
-        app = "  u0a15:org.app\n    +10ms running, 1 wakeups: 2 alarms\n"
+        app = "  u0a15:org.app +10ms running, 1 wakeups: 2 alarms\n"
         self.assertEqual(apk.alarm_count(alarms, "org.app"), 0)
         self.assertEqual(apk.alarm_count(alarms + app, "org.app"), 1)
         self.assertIsNone(apk.alarm_count(alarms + app * 2, "org.app"))
@@ -348,7 +361,7 @@ class AndroidTests(unittest.TestCase):
     @patch.object(apk.time, "sleep")
     @patch.object(apk, "device")
     def test_idle_identity_and_first_alarm(self, device, sleep):
-        start = ["42", MEMINFO, "org.app", "42", "Alarm Stats:\n", "  Apk org.app:\n"]
+        start = ["42", MEMINFO, "org.app", "42", "Alarm Stats:\nu0a22:org.other +1s running, 7 wakeups: 8 alarms\n", "  Apk org.app:\n"]
         end = ["Alarm Stats:\n  u0a15:org.app +1ms running, 1 wakeups: 1 alarms",
                "  Apk org.app:\n    Wakeup alarm *walarm*:sync: 1 times"]
         interval = apk.IDLE_POLL_S + 1
@@ -359,10 +372,17 @@ class AndroidTests(unittest.TestCase):
         device.return_value.side_effect = start + ["org.app", "42"] + end + ["org.app", "43"]
         with self.assertRaises(ValueError):
             apk.candidate("phone", "org.app", idle_s=interval)
-        device.return_value.side_effect = start + ["org.app", "42"] + end + ["org.app", "42"]
-        result = apk.candidate("phone", "org.app", idle_s=interval)
-        self.assertEqual(result["wakeups_per_min"], 60 / interval)
-        self.assertEqual(result["status"], "FAIL")
+        for indent in ("  ", ""):
+            with self.subTest(indent=indent):
+                before = "".join(indent + line for line in start[-2].splitlines(True))
+                after = before + indent + "*ACTIVE* u0a15:org.app +1ms running, 1 wakeups: 1 alarms"
+                battery = start[-1]
+                device.return_value.side_effect = (
+                    start[:-2] + [before, battery, "org.app", "42", after, battery, "org.app", "42"]
+                )
+                result = apk.candidate("phone", "org.app", idle_s=interval)
+                self.assertEqual(result["wakeups_per_min"], 60 / interval)
+                self.assertEqual(result["status"], "FAIL")
         for first, last in (("org.app\nWebView", "org.app"), ("org.app", "org.app\nWebView")):
             device.return_value.side_effect = start + [first, "42"] + start[-2:] + [last, "42"]
             result = apk.candidate("phone", "org.app", idle_s=interval)
