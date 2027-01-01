@@ -43,8 +43,8 @@
   // ═══════════════════════════════════════════════════════════════
   const PRESET_DEFAULTS = {
     "openai-compatible": { label: "Base URL", placeholder: "https://api.openai.com/v1", env: "OPENAI_API_KEY", model: "gpt-4.1" },
-    "anthropic-compatible": { label: "Base URL", placeholder: "https://api.anthropic.com", env: "ANTHROPIC_API_KEY", model: "claude-sonnet-4-5" },
-    "openrouter": { label: "Base URL", placeholder: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY", model: "anthropic/claude-sonnet-4" },
+    "anthropic-compatible": { label: "Base URL", placeholder: "https://api.anthropic.com", env: "ANTHROPIC_API_KEY", model: "claude-sonnet-5-6" },
+    "openrouter": { label: "Base URL", placeholder: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY", model: "anthropic/claude-sonnet-5.6" },
     "ollama": { label: "Base URL", placeholder: "http://127.0.0.1:11434", env: "", model: "llama3.3:latest" },
     "llama.cpp": { label: "Base URL", placeholder: "http://127.0.0.1:8080/v1", env: "", model: "local-gguf" },
     "vllm": { label: "Base URL", placeholder: "http://127.0.0.1:8000/v1", env: "VLLM_API_KEY", model: "Qwen/Qwen2.5-Coder-32B" },

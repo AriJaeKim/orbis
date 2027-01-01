@@ -76,15 +76,17 @@ const RUNTIME_ENV_VARS: &[&str] = &["COMSPEC", "PATHEXT", "SHELL", "TEMP", "TMP"
 
 /// Variables that change what a linker, interpreter or shell loads. No script or timer
 /// may set or inherit them.
-pub const FORBIDDEN_ENV_KEYS: [&str; 19] = [
+pub const FORBIDDEN_ENV_KEYS: [&str; 21] = [
     "PATH",
     "PATHEXT",
     "COMSPEC",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PYTHONSTARTUP",
     "PYTHONPATH",
     "PYTHONHOME",
@@ -435,6 +437,10 @@ mod passthrough_tests {
             "PATH",
             "Node_Options",
             "LD_PRELOAD",
+            "LD_AUDIT",
+            "ld_audit",
+            "NODE_PATH",
+            "Node_Path",
         ] {
             assert_eq!(passthrough_from(name, |_| Some("1".into())), None, "{name}");
         }

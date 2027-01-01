@@ -287,6 +287,8 @@ pub(super) enum MergeTreeProbe {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MergeProbeError {
     InvalidRef,
+    /// A well-formed ref or object that this checkout does not have.
+    RefNotFound,
     InvalidRepo,
     OutputTruncated,
     EmptyConflictOutput,
@@ -579,6 +581,23 @@ impl Drop for IsolatedBareGitDir {
     }
 }
 
+/// Returns `RefNotFound` only when git itself reports one of `refs` as absent, else `failure`.
+fn missing_ref_or(
+    repo_path: &Path, refs: &[&str], deadline: Instant, failure: MergeProbeError,
+) -> MergeProbeError {
+    for reference in refs {
+        let commit = format!("{reference}^{{commit}}");
+        match run_repo_git_readonly(repo_path, &["rev-parse", "--verify", "--quiet", &commit], deadline) {
+            // Quiet exit 1 means "no such commit". Damaged objects and repos exit 128 or print.
+            Ok(out) if out.code == Some(1) && out.stderr.is_empty() => return MergeProbeError::RefNotFound,
+            Ok(out) if out.code == Some(0) => {}
+            Ok(_) => return failure,
+            Err(err) => return err,
+        }
+    }
+    failure
+}
+
 fn resolve_probe_inputs(
     repo_path: &Path, base: &str, head_a: &str, head_b: &str, deadline: Instant,
 ) -> std::result::Result<(PathBuf, String, String, String), MergeProbeError> {
@@ -619,7 +638,8 @@ fn resolve_probe_inputs(
     }
     if output.code != Some(0) {
         let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(MergeProbeError::GitFailed(if msg.is_empty() { "rev_parse_failed".into() } else { msg }));
+        let failure = MergeProbeError::GitFailed(if msg.is_empty() { "rev_parse_failed".into() } else { msg });
+        return Err(missing_ref_or(repo_path, &[base, head_a, head_b], deadline, failure));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -697,7 +717,8 @@ pub(super) fn resolve_merge_base_by(
     }
     if output.code != Some(0) {
         let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(MergeProbeError::GitFailed(if msg.is_empty() { "merge_base_failed".into() } else { msg }));
+        let failure = MergeProbeError::GitFailed(if msg.is_empty() { "merge_base_failed".into() } else { msg });
+        return Err(missing_ref_or(repo_path, &[head_a, head_b], deadline, failure));
     }
     let line = String::from_utf8_lossy(&output.stdout);
     valid_hex_oid(line.lines().next().unwrap_or(""))

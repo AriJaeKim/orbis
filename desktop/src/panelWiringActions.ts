@@ -1,5 +1,6 @@
 import type { AgentBrainApplyResult } from "./components/agent-brain/AgentBrainPanel";
-import type { AgentFileEntry } from "./components/agent-brain/agentBrainState";
+import { createDefaultAgentBrainState, WORKSPACE_MODES, type AgentFileEntry } from "./components/agent-brain/agentBrainState";
+import type { AgentFileBaselines, AgentFileConflict } from "./components/agent-brain/agentFileSettings";
 import type { ConnectorConfig } from "./components/connectors/connectorsModel";
 import type { ProSafetyConfig } from "./components/operator-controls/proSafetyState";
 import type { HostSweeperPruneRequest } from "./components/pro-power/ProPowerPanel";
@@ -57,29 +58,80 @@ export function renderAgentFile(agent: AgentFileEntry): string {
 
 const utf8 = (value: string) => new TextEncoder().encode(value);
 
-/// Writes each enabled agent to its slot with compare-and-swap, so a concurrent edit is never overwritten.
+const AGENT_FILE = /^---\nname: (.*)\nrole: (.*)\nmodel: (.*)\nworkspace: (.*)\nsource: (.*)\n---\n\n([\s\S]*)$/;
+
+/// Shows live memory in the draft's fields. Text this panel did not write is kept whole as the instructions.
+function parseAgentFile(draft: AgentFileEntry, content: string): AgentFileEntry {
+  const [, name, role, modelPin, workspace, filePath, instructions] = AGENT_FILE.exec(content) ?? [];
+  const mode = WORKSPACE_MODES.find(({ id }) => id === workspace);
+  return mode ? { ...draft, name, role, modelPin, workspaceMode: mode.id, filePath, instructions: instructions.trim() }
+    : { ...draft, instructions: content.trim() };
+}
+
+/// Reads every agent's slot, whose hash guards the later save. Live memory replaces an untouched sample. Any other
+/// draft that differs may hold unsaved edits, so it is kept and reported as a conflict.
+export async function loadAgentFiles(files: readonly AgentFileEntry[], read: Read = s4Json) {
+  const samples = new Set(createDefaultAgentBrainState().agentFiles.map(renderAgentFile));
+  const baselines: AgentFileBaselines = new Map();
+  const conflicts: AgentFileConflict[] = [];
+  const loaded = await Promise.all(files.map(async (draft) => {
+    const slot = agentMemorySlot(draft.id);
+    if (!slot) return draft;
+    const live = asObject(asObject(await read("GET", WIRING_ROUTES.memoryFile(slot)), "memory file").memory_file, "memory file");
+    if (live.slot_key !== slot || typeof live.exists !== "boolean") throw new Error("Invalid memory file");
+    if (!live.exists) {
+      baselines.set(draft.id, { sha256: null, rendered: null });
+      return draft;
+    }
+    if (typeof live.content !== "string" || typeof live.sha256 !== "string") throw new Error("Invalid memory file");
+    const file = parseAgentFile(draft, live.content);
+    const rendered = renderAgentFile(file);
+    baselines.set(draft.id, { sha256: live.sha256, rendered });
+    const local = renderAgentFile(draft);
+    if (local === rendered || samples.has(local)) return file;
+    conflicts.push({ host: file, content: live.content });
+    return draft;
+  }));
+  return { files: loaded, baselines, conflicts };
+}
+
+/// Saves each edited, enabled agent against the hash read when the panel loaded, so a concurrent edit is reported
+/// and never overwritten. An agent without a baseline may only create its slot. Successful saves update `baselines`.
 /// Disabled agents are left as they are: the daemon has no delete route for memory files.
-export async function applyAgentFiles(files: readonly AgentFileEntry[], read: Read = s4Json): Promise<AgentBrainApplyResult> {
+export async function applyAgentFiles(
+  files: readonly AgentFileEntry[], baselines: AgentFileBaselines, read: Read = s4Json,
+): Promise<AgentBrainApplyResult> {
+  const conflicts: string[] = [];
   try {
     for (const agent of files.filter((entry) => entry.enabled)) {
       const slot = agentMemorySlot(agent.id);
       const content = renderAgentFile(agent);
       const bytes = utf8(content);
       if (!slot || bytes.byteLength > MAX_MEMORY_FILE_BYTES) return { ok: false };
-      const current = asObject(asObject(await read("GET", WIRING_ROUTES.memoryFile(slot)), "memory file").memory_file, "memory file");
-      if (current.exists === true && current.content === content) continue;
-      const body: Json = current.exists === true
-        ? { content, expected_sha256: current.sha256 }
-        : { content, create_only: true };
-      if (current.exists === true && typeof current.sha256 !== "string") return { ok: false };
-      const reply = asObject(await read("PUT", WIRING_ROUTES.memoryFile(slot), body), "memory file save");
+      const { sha256, rendered } = baselines.get(agent.id) ?? { sha256: null, rendered: null };
+      if (rendered === content) continue;
+      const body: Json = sha256 === null ? { content, create_only: true } : { content, expected_sha256: sha256 };
+      let reply: Json;
+      try {
+        reply = asObject(await read("PUT", WIRING_ROUTES.memoryFile(slot), body), "memory file save");
+      } catch (error) {
+        if ((error as { http_status?: number } | null)?.http_status !== 409) throw error;
+        conflicts.push(agent.name);
+        continue;
+      }
       const saved = asObject(reply.memory_file, "memory file save");
-      if (reply.ok !== true || saved.slot_key !== slot || saved.sha256 !== await sha256Hex(bytes)) return { ok: false };
+      const savedSha = await sha256Hex(bytes);
+      if (reply.ok !== true || saved.slot_key !== slot || saved.sha256 !== savedSha) return { ok: false };
+      baselines.set(agent.id, { sha256: savedSha, rendered: content });
     }
-    return { ok: true };
   } catch {
     return { ok: false };
   }
+  return conflicts.length === 0 ? { ok: true } : {
+    ok: false,
+    message: `Not saved, because the host has a different file: ${conflicts.join(", ")}. `
+      + "Your draft is kept; reopen the panel to choose a version.",
+  };
 }
 
 // ---- Provider connect: the daemon's provider readiness check ----

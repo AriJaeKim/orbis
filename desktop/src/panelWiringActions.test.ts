@@ -3,7 +3,8 @@ import { createDefaultAgentBrainState } from "./components/agent-brain/agentBrai
 import { candidateSetHash, sha256Hex } from "./panelS4Actions";
 import { S4_ROUTES, type Json } from "./panelS4Feeds";
 import {
-  agentMemorySlot, applyAgentFiles, approveGuardRule, authorizeSafetyChange, daemonGuardPreview, pruneApprovedWorktrees,
+  agentMemorySlot, applyAgentFiles, approveGuardRule, authorizeSafetyChange, daemonGuardPreview, loadAgentFiles,
+  pruneApprovedWorktrees,
   renderAgentFile, testConnector, testProviderConnection, WIRING_ROUTES,
 } from "./panelWiringActions";
 
@@ -32,29 +33,95 @@ describe("applyAgentFiles", () => {
     for (const id of ["shared", "nul", "com1", "a__b", "Upper", "../x", ""]) expect(agentMemorySlot(id)).toBeNull();
   });
 
-  it("creates a missing slot and confirms the saved hash", async () => {
-    const content = renderAgentFile({ ...agent, enabled: true });
-    const sha = await sha256Hex(encode(content));
+  const file = (content: string | null, sha256: string | null) =>
+    ({ schema_version: 1, memory_file: { slot_key: slot, exists: content !== null, content: content ?? "", sha256 } });
+  const liveSha = "a".repeat(64);
+
+  it("creates a missing slot, then saves again from the new hash", async () => {
+    const edited = { ...agent, instructions: "Edited." };
+    const shas = await Promise.all([agent, edited].map((entry) => sha256Hex(encode(renderAgentFile(entry)))));
     const { read, calls } = fakeDaemon({
-      [`GET ${route}`]: [{ schema_version: 1, memory_file: { slot_key: slot, exists: false, content: "", sha256: null } }],
-      [`PUT ${route}`]: [{ schema_version: 1, ok: true, memory_file: { slot_key: slot, sha256: sha } }],
+      [`GET ${route}`]: [file(null, null)],
+      [`PUT ${route}`]: shas.map((sha256) => ({ ok: true, memory_file: { slot_key: slot, sha256 } })),
     });
-    expect(await applyAgentFiles([{ ...agent, enabled: true }, { ...agent, id: "agent-off", enabled: false }], read)).toEqual({ ok: true });
-    expect(calls.map(([m, r]) => `${m} ${r}`)).toEqual([`GET ${route}`, `PUT ${route}`]);
-    expect(calls[1][2]).toEqual({ content, create_only: true });
+    const { files, baselines } = await loadAgentFiles([agent], read);
+    expect(files).toEqual([agent]);
+    expect(await applyAgentFiles([agent, { ...agent, id: "agent-off", enabled: false }], baselines, read)).toEqual({ ok: true });
+    expect(await applyAgentFiles([agent], baselines, read)).toEqual({ ok: true });
+    expect(await applyAgentFiles([edited], baselines, read)).toEqual({ ok: true });
+    expect(calls.filter(([method]) => method === "PUT").map(([, , body]) => body)).toEqual([
+      { content: renderAgentFile(agent), create_only: true },
+      { content: renderAgentFile(edited), expected_sha256: shas[0] },
+    ]);
   });
 
-  it("updates with compare-and-swap, skips unchanged files and fails on a mismatched reply", async () => {
-    const content = renderAgentFile({ ...agent, enabled: true });
-    const update = fakeDaemon({
-      [`GET ${route}`]: [{ memory_file: { slot_key: slot, exists: true, content: "old", sha256: "a".repeat(64) } }],
-      [`PUT ${route}`]: [{ ok: true, memory_file: { slot_key: slot, sha256: "b".repeat(64) } }],
+  it("never replaces live memory with an untouched sample", async () => {
+    const mine = renderAgentFile({ ...agent, name: "Mine", modelPin: "gpt-6.3-astra", workspaceMode: "isolated", instructions: "Keep." });
+    for (const content of [mine, "# Notes\nplain memory"]) {
+      const { read, calls } = fakeDaemon({ [`GET ${route}`]: [file(content, liveSha)] });
+      const { files, baselines } = await loadAgentFiles([agent], read);
+      expect(content === mine ? renderAgentFile(files[0]) : files[0].instructions).toBe(content);
+      expect(await applyAgentFiles(files, baselines, read)).toEqual({ ok: true });
+      expect(calls.map(([method]) => method)).toEqual(["GET"]);
+    }
+  });
+
+  it("keeps an unsaved draft that differs from the host file and reports the conflict", async () => {
+    const content = renderAgentFile({ ...agent, instructions: "Host." });
+    const draft = { ...agent, instructions: "My unsaved edit." };
+    const { read } = fakeDaemon({ [`GET ${route}`]: [file(content, liveSha)] });
+    const loaded = await loadAgentFiles([draft], read);
+    expect(loaded.files).toEqual([draft]);
+    expect(loaded.conflicts).toEqual([{ host: { ...agent, instructions: "Host." }, content }]);
+    expect(loaded.baselines.get(agent.id)).toEqual({ sha256: liveSha, rendered: content });
+    // An untouched sample and a draft that already matches are not conflicts.
+    for (const same of [agent, { ...agent, instructions: "Host." }]) {
+      expect(await loadAgentFiles([same], read)).toMatchObject({ files: [{ instructions: "Host." }], conflicts: [] });
+    }
+  });
+
+  it("saves the retired sample pin changed to inherit against the loaded hash", async () => {
+    const reviewer = createDefaultAgentBrainState().agentFiles.find(({ id }) => id === "agent-reviewer")!;
+    const reviewerSlot = agentMemorySlot(reviewer.id)!;
+    const reviewerRoute = WIRING_ROUTES.memoryFile(reviewerSlot);
+    const old = renderAgentFile({ ...reviewer, modelPin: "claude-opus-4-6" });
+    const content = renderAgentFile(reviewer);
+    const { read, calls } = fakeDaemon({
+      [`GET ${reviewerRoute}`]: [{ memory_file: { slot_key: reviewerSlot, exists: true, content: old, sha256: liveSha } }],
+      [`PUT ${reviewerRoute}`]: [{ ok: true, memory_file: { slot_key: reviewerSlot, sha256: await sha256Hex(encode(content)) } }],
     });
-    expect(await applyAgentFiles([{ ...agent, enabled: true }], update.read)).toEqual({ ok: false });
-    expect(update.calls[1][2]).toEqual({ content, expected_sha256: "a".repeat(64) });
-    const same = fakeDaemon({ [`GET ${route}`]: [{ memory_file: { slot_key: slot, exists: true, content, sha256: "c".repeat(64) } }] });
-    expect(await applyAgentFiles([{ ...agent, enabled: true }], same.read)).toEqual({ ok: true });
-    expect(same.calls).toHaveLength(1);
+    const { files, baselines, conflicts } = await loadAgentFiles([reviewer], read);
+    expect([files[0].modelPin, conflicts]).toEqual(["claude-opus-4-6", []]);
+    expect(await applyAgentFiles([{ ...files[0], modelPin: "inherit" }], baselines, read)).toEqual({ ok: true });
+    expect(calls.slice(1)).toEqual([["PUT", reviewerRoute, { content, expected_sha256: liveSha }]]);
+  });
+
+  it("reports a concurrent change and keeps the load-time hash", async () => {
+    const { read, calls } = fakeDaemon({
+      [`GET ${route}`]: [file(renderAgentFile(agent), liveSha)],
+      [`PUT ${route}`]: () => { throw { code: "daemon_error", http_status: 409 }; },
+    });
+    const { files, baselines } = await loadAgentFiles([agent], read);
+    const edited = [{ ...files[0], instructions: "My edit." }];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await applyAgentFiles(edited, baselines, read)).toMatchObject({ ok: false, message: expect.stringContaining("reopen") });
+    }
+    // An agent that was never read may only create its slot.
+    expect(await applyAgentFiles(edited, new Map(), read)).toMatchObject({ ok: false });
+    const content = renderAgentFile(edited[0]);
+    expect(calls.map(([method, , body]) => [method, body])).toEqual([
+      ["GET", undefined],
+      ["PUT", { content, expected_sha256: liveSha }],
+      ["PUT", { content, expected_sha256: liveSha }],
+      ["PUT", { content, create_only: true }],
+    ]);
+  });
+
+  it("fails on a mismatched save and on an unreadable slot", async () => {
+    const { read } = fakeDaemon({ [`PUT ${route}`]: [{ ok: true, memory_file: { slot_key: slot, sha256: "b".repeat(64) } }] });
+    expect(await applyAgentFiles([agent], new Map(), read)).toEqual({ ok: false });
+    await expect(loadAgentFiles([agent], read)).rejects.toThrow();
+    await expect(loadAgentFiles([agent], async () => file("text", null))).rejects.toThrow("Invalid memory file");
   });
 });
 

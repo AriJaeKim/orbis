@@ -10,7 +10,7 @@
     "about": "Copy this file to config.json in the same folder and change what differs for you. Every key is optional: a missing or null key uses the default shown below. An unreadable config.json is ignored (the scripts print a warning) and all defaults apply.",
     "feature_meter": "Feature-lane admission (usage-ledger/scripts/feature_meter.py). max_streams caps concurrent streams per purpose (writer, reviewer, verifier): \"unlimited\" (the default; null means the same) or any positive whole number, raised or lowered freely. session_review_reserve_pct (default 85.0) reserves 15% of every 5-hour session window strictly for blind reviews, verifications, and critical fixes (holding author/writer/implementation/build dispatches with session_review_reserve until reset while allowing review/blind_review/verification/critical_fix up to session_hard_cap_pct 99.0). Over pace, or with no five-hour meter, a stream still runs degraded at degraded_streams (1) and returns to max_streams on the next decision once burn mode is on or the condition clears; a hold is always 0 streams. Its other keys may only tighten the built-in defaults.",
     "burn_mode": "Per-provider boolean pacing override. Only true bypasses over-pace holds for that provider. Fresh readings and the 99% hard cap still apply.",
-    "burn_mode_models": "Optional per-model boolean burn_mode overrides (e.g. {\"gemini-4-neon\": true, \"gemini-4-hydrogen\": true, \"claude-opus-5-5\": false}). When set for a model ID, overrides the provider-level burn_mode so shared providers can burn specific models without burning others. Unset models fall back to provider-level burn_mode. Fresh readings and the 99% hard cap still apply.",
+    "burn_mode_models": "Optional per-model boolean burn_mode overrides (e.g. {\"gemini-4-neon\": true, \"gemini-4-hydrogen\": true, \"claude-opus-5-6\": false}). When set for a model ID, overrides the provider-level burn_mode so shared providers can burn specific models without burning others. Unset models fall back to provider-level burn_mode. Fresh readings and the 99% hard cap still apply.",
     "providers": "Optional versioned provider registry (schema_version 1, docs/PROVIDERS_SCHEMA.md). Maps provider IDs to BYO-subscription, BYOK (env-var-only api_key_env, never raw keys), or local loopback endpoint entries. Omitting or leaving {} preserves existing config behavior.",
     "min_subagents_per_provider": "Opt-in per-provider minimum concurrent subagents floor (0 = off, 1..50 = target concurrent subagents per eligible provider such as 5, or a per-provider map {\"default\": 0, \"anthropic\": 5, \"openai\": 5, \"gemini\": 5}). Active only when allow is true, pace_mode is normal/catch_up/burn (never hold/step_down/unknown), and host memory pressure is below 90% (on Windows, max of physical RAM usage and system commit usage so neither pressure dimension is under-reported; on POSIX, /proc/meminfo physical RAM usage; unknown memory fails closed to 1; invalid values fail closed to 0).",
     "integrations": "T3 Code is optional. Set t3.enabled to true for T3-integrated mode. The source hooks pack reads this same key in its own hook config.",
@@ -61,7 +61,7 @@
     "step_down": true,
     "pace_exemptions": true,
     "worker_tiers": {
-      "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      "anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
       "openai": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
       "gemini": ["gemini-4-neon", "gemini-4-hydrogen"]
     },

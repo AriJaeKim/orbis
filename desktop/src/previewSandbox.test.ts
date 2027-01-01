@@ -245,3 +245,15 @@ describe("preview link script", () => {
     expect(postMessage).not.toHaveBeenCalled();
   });
 });
+
+describe("author policy in nested templates", () => {
+  it("removes refresh tags at every template depth and keeps the rest", () => {
+    const refresh = '<meta http-equiv="refresh" content="0;url=https://a.test/">';
+    for (const depth of [1, 2, 5]) {
+      const html = "<template>".repeat(depth) + refresh + "<p>kept</p>" + "</template>".repeat(depth);
+      const srcdoc = buildPreviewSrcdoc(html);
+      expect(srcdoc).not.toMatch(/http-equiv="?refresh/i);
+      expect(srcdoc).toContain("<p>kept</p>");
+    }
+  });
+});

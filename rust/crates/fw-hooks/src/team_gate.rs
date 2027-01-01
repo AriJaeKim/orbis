@@ -623,3 +623,35 @@ fn empty_config_uses_shared_worker_tiers() {
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(gate.worker_tiers, fw_core::pacing::team_gate::default_worker_tiers());
 }
+
+#[test]
+fn default_tiers_admit_current_sonnet_as_a_step_down() {
+    let (gate, _) = settings(&Map::from_iter([("step_down".into(), Value::Bool(true))]));
+    let held = PoolDecision {
+        state: HOLD.into(),
+        reason: "over_pace".into(),
+        meter: None,
+        gap_pts: None,
+        usage_percent: None,
+        agents: vec![],
+        dispatchers: vec![],
+        meters: vec![],
+        enabled: true,
+        latched: true,
+        since: 0.0,
+        previous: None,
+        burn_providers: vec![],
+        pace_only: true,
+        step_down: Some("anthropic".into()),
+        provider: None,
+        retry_at: None,
+        failover: None,
+    };
+    let (driver, _) = gate.worker_drivers.iter().find(|(_, p)| *p == "anthropic").unwrap();
+    let admits = |model| is_step_down_model(&held, Some(driver), Some(model), &gate);
+    assert!(admits("claude-sonnet-5-6"));
+    assert!(admits("claude-haiku-5-5"));
+    for refused in ["claude-opus-5-6", "claude-sonnet-5-5"] {
+        assert!(!admits(refused), "{refused}");
+    }
+}

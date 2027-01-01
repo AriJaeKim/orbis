@@ -72,6 +72,15 @@
         }
         let confirmed_revision = Some(saved.updated_at_ms);
         let approved = RunCustomScriptRequest { confirmed_revision, ..Default::default() };
+        for unseen in [
+            RunCustomScriptRequest { args: vec!["--force".into()], ..approved.clone() },
+            RunCustomScriptRequest {
+                env: [("TARGET".to_string(), "prod".to_string())].into(), ..approved.clone()
+            },
+        ] {
+            assert_eq!(store.run(&saved.id, unseen, test_now()),
+                Err(CustomScriptsError::InvalidInput("confirm_run_overrides_forbidden")));
+        }
         assert!(store.run(&saved.id, approved, test_now()).unwrap().success);
         assert_eq!(store.run(&saved.id, Default::default(), test_now()),
             Err(CustomScriptsError::ConfirmationRequired));
