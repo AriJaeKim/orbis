@@ -225,7 +225,10 @@ pub fn evaluate_context_action_for_tokens(
 
 /// Context-aware evaluation that resolves per-model/per-task/per-effort token threshold overrides
 /// and optional auto-selected context windows before evaluating. Clearing runs before compaction.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent observation the policy weighs"
+)]
 pub fn evaluate_context_action_for_context(
     policy: &ContextPolicy,
     model: Option<&str>,

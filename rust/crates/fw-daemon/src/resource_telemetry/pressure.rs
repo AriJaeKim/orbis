@@ -237,7 +237,7 @@ impl Background {
     pub(crate) fn acquire(&self) -> Option<Permit> {
         let state = self.pressure.0.try_read().ok()?;
         let limit = state.background_limit(Instant::now());
-        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        #[allow(deprecated, reason = "try_update is newer than the daemon's Rust 1.89 minimum")]
         self.active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < limit).then_some(active + 1)

@@ -40,6 +40,7 @@ impl PlatformSleepInhibitor {
 
 #[cfg(target_os = "windows")]
 impl SleepInhibitor for PlatformSleepInhibitor {
+    #[allow(unsafe_code, reason = "asks Windows to stay awake")]
     fn acquire(&mut self) -> Result<(), String> {
         use windows_sys::Win32::System::Power::{
             ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
@@ -56,12 +57,13 @@ impl SleepInhibitor for PlatformSleepInhibitor {
         Ok(())
     }
 
+    #[allow(unsafe_code, reason = "clears the stay-awake request")]
     fn release(&mut self) {
         use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
         if !self.held {
             return;
         }
-        // SAFETY: Restores the thread execution state to allow normal system sleep.
+        // SAFETY: SetThreadExecutionState has no pointer arguments. This clears the acquire request.
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
         }

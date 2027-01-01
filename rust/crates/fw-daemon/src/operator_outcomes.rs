@@ -91,7 +91,7 @@ pub(crate) fn new_correlation_id() -> String {
 
 /// Construct a terminal [`OperatorOutcomeRecord`] with sanitized bounded fields.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "each argument is one field of the audit record")]
 pub(crate) fn build_record(
     now: DateTime<Utc>,
     action: &str,

@@ -144,6 +144,7 @@ fn observed(path: &Path) -> Option<f64> {
 use storage::lock as meter_lock;
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "locks the meter file through LockFileEx")]
 fn meter_lock(path: &Path) -> io::Result<Option<fs::File>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
@@ -160,7 +161,10 @@ fn meter_lock(path: &Path) -> io::Result<Option<fs::File>> {
             .truncate(false),
     )?;
     // Match msvcrt.locking in usage_statusline.py: byte zero of the shared sidecar.
+    // SAFETY: OVERLAPPED holds only integers, a raw pointer and a handle; all-zero is valid.
     let mut offset: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns the live handle and is not opened for overlapped I/O, so the call
+    // finishes with `offset` before it returns. `offset` is writable and outlives the call.
     if unsafe {
         LockFileEx(
             file.as_raw_handle(),
@@ -514,7 +518,10 @@ mod tests {
         }
         if mode == "tree" {
             // Deliberately leave the descendant for the probe's tree guard.
-            #[allow(clippy::zombie_processes)]
+            #[allow(
+                clippy::zombie_processes,
+                reason = "the probe's process tree guard must reap this descendant"
+            )]
             let _child = fixture("grandchild").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             while !Path::new("ready").exists() {

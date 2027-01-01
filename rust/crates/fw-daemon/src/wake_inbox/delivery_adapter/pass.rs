@@ -179,7 +179,10 @@ impl Worker {
     }
 
     /// Handle one queued message. Returns whether a delivery was attempted.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "tests inject the clock and sender next to the real delivery inputs"
+    )]
     fn step(
         &mut self,
         ctx: &Context<'_>,

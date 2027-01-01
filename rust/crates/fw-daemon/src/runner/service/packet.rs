@@ -29,7 +29,10 @@ impl SessionService {
         self.packet_with_history(parent, isolation, worktree, prompt, text_envelope_bytes, &[], Audience::Delegate.bytes())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate packet input or size limit"
+    )]
     pub(crate) fn packet_with_history(
         &self,
         parent: &str,

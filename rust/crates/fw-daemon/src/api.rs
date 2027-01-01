@@ -63,6 +63,7 @@ pub(crate) struct Api {
 // Round up so a fractional millisecond does not wake the loop just before
 // its deadline and force another poll for the remainder.
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "polls the listener socket through libc")]
 fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
     use std::os::fd::AsRawFd;
     let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -73,6 +74,7 @@ fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "polls the listener socket through WSAPoll")]
 fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
     use std::os::windows::io::AsRawSocket;
     // The pinned windows-sys features omit WinSock. Use the same system

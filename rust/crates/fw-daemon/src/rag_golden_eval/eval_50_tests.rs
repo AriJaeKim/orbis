@@ -39,7 +39,6 @@ struct EvalSymbol {
     shade: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn sym(
     file: &'static str,
     name: &'static str,

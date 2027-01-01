@@ -3,6 +3,18 @@
 use std::collections::{HashMap, HashSet};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+/// The route, session service and failover state that one refill attempt launches with.
+pub(crate) struct RefillContext<'a> {
+    pub(crate) svc: &'a crate::runner::SessionService,
+    pub(crate) provider: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) effort: Option<crate::dispatch_eval::EffortLevel>,
+    /// The `updated_at` stamp the item must still have.
+    pub(crate) revision: &'a str,
+    pub(crate) failover: Option<&'a crate::workload_balancer::WorkloadBalancer>,
+    pub(crate) peer: Option<&'a dyn super::peer::PeerLaunch>,
+}
+
 fn launcher(name: &str) -> bool {
     matches!(name, "cargo" | "cargo-clippy" | "node" | "java" | "dotnet")
         || name
@@ -123,6 +135,7 @@ fn snapshot(system: &mut System) -> Option<(Jobs, Vec<sysinfo::Pid>)> {
 // parent IDs directly from the same Toolhelp snapshot, then ask sysinfo for
 // command lines only for the launcher PIDs. Keep no handles between ticks.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "walks the process snapshot through Win32")]
 fn snapshot(_: &mut System) -> Option<(Jobs, Vec<sysinfo::Pid>)> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE};

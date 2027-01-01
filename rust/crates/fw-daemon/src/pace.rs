@@ -573,7 +573,10 @@ fn suggested_pacing_action(
 
 /// Evaluate shadow drift between a prior-week-calibrated weekly projection and a fresh,
 /// verified same-account, same-reset-window provider meter reading.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent, separately missing usage reading"
+)]
 pub(crate) fn evaluate_prior_week_drift(
     cfg: &Config,
     calibration_source: Option<WeeklyCalibrationSource>,

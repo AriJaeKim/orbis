@@ -104,7 +104,10 @@ impl Drop for Fixture {
             {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
+                    #[allow(
+                        clippy::permissions_set_readonly_false,
+                        reason = "clears read-only on throwaway fixtures"
+                    )]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(&p, perms);
                 }
@@ -368,7 +371,10 @@ fn recover_preserves_backup_permissions_from_opened_handle() {
         // Clear readonly bits so Fixture::drop can clean up cleanly on Windows.
         for p in [&target, &backup] {
             let mut perms = fs::metadata(p).unwrap().permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
+            #[allow(
+                clippy::permissions_set_readonly_false,
+                reason = "clears read-only on throwaway fixtures"
+            )]
             perms.set_readonly(false);
             fs::set_permissions(p, perms).unwrap();
         }

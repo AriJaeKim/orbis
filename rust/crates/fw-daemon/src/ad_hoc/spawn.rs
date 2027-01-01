@@ -1,5 +1,8 @@
 impl AdHocStore {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate optional store or request field"
+    )]
     fn spawn_tracked(
         &self,
         req: AdHocCreateRequest,

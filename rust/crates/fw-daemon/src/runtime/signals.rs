@@ -11,6 +11,7 @@ extern "C" fn signal(_: libc::c_int) {
     SIGNAL.store(true, Ordering::Relaxed)
 }
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Windows calls this handler through its C ABI")]
 unsafe extern "system" fn signal(event: u32) -> i32 {
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT,
@@ -23,8 +24,12 @@ unsafe extern "system" fn signal(event: u32) -> i32 {
         _ => 0,
     }
 }
+#[allow(unsafe_code, reason = "installs the stop handler through the OS")]
 pub fn install_signals() -> io::Result<()> {
     #[cfg(unix)]
+    // SAFETY: an all-zero sigaction is valid and sigemptyset then initializes its mask. The
+    // handler has the C signature sigaction expects and only stores to an atomic, which is
+    // async-signal-safe. `action` outlives each call and the old-action pointer may be null.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = signal as *const () as usize;
@@ -36,6 +41,8 @@ pub fn install_signals() -> io::Result<()> {
         }
     }
     #[cfg(windows)]
+    // SAFETY: `signal` is a static function with the required handler signature. Windows calls
+    // it on its own thread, where it only stores to an atomic.
     if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(signal), 1) } == 0 {
         return Err(io::Error::last_os_error());
     }

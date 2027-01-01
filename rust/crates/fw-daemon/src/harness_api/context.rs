@@ -89,7 +89,10 @@ pub(super) fn thread_system(
 /// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
 /// for assembled history (nor total messages when `system` + `prompt` fit within `budget_bytes`).
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test wrapper that forwards the separate assembly inputs"
+)]
 pub(super) fn assemble_thread_messages(
     thread: &ThreadRecord,
     system: Option<String>,
@@ -104,20 +107,17 @@ pub(super) fn assemble_thread_messages(
         thread,
         system,
         prompt,
-        "",
-        budget_bytes,
-        input,
-        policy,
-        store,
-        now,
-        &input.target,
+        AssemblyContext { volatile_tail: "", budget_bytes, input, policy, store, now, authorized_provider: &input.target },
     )
 }
 
 /// Variant of [`assemble_thread_messages`] that inserts turn-volatile context (`git`, `routine`,
 /// `observation_digest`) into the final user turn before `RAG_TAIL_MARKER_BEGIN` PRIOR to
 /// token budgeting, `restore_budget`/`trim_restore_history`, and `ml_isolation_enabled` scanning.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "integration tests call this stable shape with separate inputs"
+)]
 pub(super) fn assemble_thread_messages_with_tail(
     thread: &ThreadRecord,
     system: Option<String>,
@@ -133,17 +133,14 @@ pub(super) fn assemble_thread_messages_with_tail(
         thread,
         system,
         prompt,
-        volatile_tail,
-        budget_bytes,
-        input,
-        policy,
-        store,
-        now,
-        &input.target,
+        AssemblyContext { volatile_tail, budget_bytes, input, policy, store, now, authorized_provider: &input.target },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards the separate assembly inputs of its callers unchanged"
+)]
 fn assemble_for_provider(
     thread: &ThreadRecord,
     system: Option<String>,
@@ -159,29 +156,29 @@ fn assemble_for_provider(
         thread,
         system,
         prompt,
-        "",
-        budget_bytes,
-        input,
-        policy,
-        store,
-        now,
-        authorized_provider,
+        AssemblyContext { volatile_tail: "", budget_bytes, input, policy, store, now, authorized_provider },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The limits, policy and provider that bound one assembled prompt.
+struct AssemblyContext<'a> {
+    volatile_tail: &'a str,
+    budget_bytes: usize,
+    input: &'a PromptBody,
+    policy: &'a ContextPolicy,
+    store: &'a ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
+    /// Only this provider may receive stored tool output.
+    authorized_provider: &'a str,
+}
+
 fn assemble_for_provider_with_tail(
     thread: &ThreadRecord,
     system: Option<String>,
     prompt: String,
-    volatile_tail: &str,
-    budget_bytes: usize,
-    input: &PromptBody,
-    policy: &ContextPolicy,
-    store: &ThreadStore,
-    now: chrono::DateTime<chrono::Utc>,
-    authorized_provider: &str,
+    context: AssemblyContext<'_>,
 ) -> Result<Assembly, Response> {
+    let AssemblyContext { volatile_tail, budget_bytes, input, policy, store, now, authorized_provider } = context;
     let (post_clear, handoff_active) = thread
         .verified_history()
         .map_err(|_| error(409, "invalid_handoff"))?;
@@ -309,10 +306,10 @@ fn assemble_for_provider_with_tail(
             Some("tool_calls" | "tool_use" | "function_call")
         )
     });
-    let decision = lifecycle::decide(
+    let decision = lifecycle::decide(lifecycle::DecisionContext {
         input,
-        &effective,
-        &profile,
+        policy: &effective,
+        profile: &profile,
         used,
         capacity,
         idle,
@@ -320,15 +317,15 @@ fn assemble_for_provider_with_tail(
         mid_tool_chain,
         store,
         thread,
-        latest.is_some(),
-        latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
-        inherited.auto_compact_enabled,
-        &|| {
+        has_reply: latest.is_some(),
+        bookmark_available: latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
+        compact_enabled: inherited.auto_compact_enabled,
+        handoff_tokens: &|| {
             let last = latest.filter(|m| !m.partial && !m.content.trim().is_empty())?;
             let plan = thread.plan_clear(&last.content, now).ok()?;
             Some(estimate_text_tokens(&plan.summary))
         },
-    )?;
+    })?;
     // Do not overwrite an unconsumed bookmark with a second clear.
     let action = if restore_sha.is_some() && decision.action == ContextAction::ClearWithHandoff {
         ContextAction::None

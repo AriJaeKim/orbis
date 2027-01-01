@@ -92,7 +92,10 @@ pub(super) fn send_watchdog(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tests inject the pool and client next to the real message fields"
+)]
 fn send_watchdog_with(
     pool: &'static pool::Pool,
     dir: &Path,

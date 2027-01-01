@@ -492,7 +492,10 @@ impl ThreadStore {
 
     /// Commit a projection only against the same policy, generation and transcript.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test wrapper that forwards the separate projection fields"
+    )]
     pub(crate) fn commit_projection(
         &self,
         id: &str,
@@ -522,7 +525,10 @@ impl ThreadStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate field of one atomic projection commit"
+    )]
     pub(crate) fn commit_projection_with_alert(
         &self,
         id: &str,

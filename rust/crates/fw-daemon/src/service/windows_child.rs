@@ -12,6 +12,7 @@ use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
 
 pub(super) struct Runner(OwnedHandle);
 impl Runner {
+    #[allow(unsafe_code, reason = "waits on the owned process handle through Win32")]
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         let handle = self.0.as_raw_handle();
         let mut code = 0;
@@ -54,6 +55,7 @@ fn build_command_line(exe: &[u16], dir: &Path, staging: bool) -> Vec<u16> {
     args
 }
 
+#[allow(unsafe_code, reason = "starts the process through CreateProcessW")]
 pub(super) fn spawn(runner: &Path, dir: &Path, staging: bool) -> io::Result<Runner> {
     crate::storage::verify_dir_no_reparse(dir)?;
     crate::storage::verify_file_no_reparse(runner)?;

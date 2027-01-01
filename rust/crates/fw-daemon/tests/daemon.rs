@@ -383,6 +383,7 @@ if [ "$2" = start ]; then "$FW_TEST_RUNNER" --run --state-dir "$FW_TEST_STATE" <
 
 #[cfg(unix)]
 #[test]
+#[allow(unsafe_code, reason = "sends SIGTERM through libc")]
 fn sigterm_releases_lock_without_setting_persistent_stop() {
     let d = State::new();
     let mut child = Command::new(binary())
@@ -392,6 +393,7 @@ fn sigterm_releases_lock_without_setting_persistent_stop() {
         .spawn()
         .unwrap();
     until(|| live_status(&d.0).is_ok());
+    // SAFETY: kill takes only integers. `child` has not been reaped, so its PID is not reused.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());

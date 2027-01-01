@@ -301,7 +301,10 @@ pub(crate) fn discover_with_drift(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or request field"
+)]
 pub(crate) fn respond(
     refresh: bool,
     body: &[u8],
@@ -323,11 +326,13 @@ pub(crate) fn respond(
         key,
         &cold_probe,
         probe,
-        refresh,
-        body,
-        models,
-        drift,
-        events,
-        now,
+        ProbeContext {
+            refresh,
+            body,
+            models,
+            drift,
+            events,
+            now,
+        },
     )
 }

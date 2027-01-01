@@ -69,14 +69,17 @@ const SOLE_CONSOLE_OWNER: u32 = 1;
 /// so they own no console. A console that lists only this process was made for it (for
 /// example by Task Scheduler); release it so its window closes.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "detaches the console through Win32")]
 fn release_background_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
     if !env::args_os().any(|a| a == "--background-run" || a == "--supervise") {
         return;
     }
     let mut pids = [0u32; 2];
+    // SAFETY: `pids` is writable for the whole call and the count is its exact length.
     let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
     if attached == SOLE_CONSOLE_OWNER {
+        // SAFETY: FreeConsole takes no arguments. This process is the console's only user.
         unsafe { FreeConsole() };
     }
 }

@@ -65,6 +65,7 @@ pub(super) fn install(id: &str, runner: &Path, dir: &Path, staging: bool) -> io:
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "reads the user ID through libc")]
 fn domain() -> String {
     // SAFETY: getuid takes no arguments and cannot fail.
     format!("gui/{}", unsafe { libc::getuid() })

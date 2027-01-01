@@ -118,6 +118,7 @@ mod confinement {
     }
 
     #[test]
+    #[allow(unsafe_code, reason = "makes the forbidden syscall the filter must kill")]
     fn case_filter_kills_forbidden_file_access() {
         const CHILD: &str = "GOLDEN_TEST_CASE_FILTER";
         if std::env::var_os(CHILD).is_some() {

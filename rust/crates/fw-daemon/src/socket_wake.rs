@@ -26,6 +26,7 @@ mod unix {
             let _ = self.1.shutdown(Shutdown::Write);
         }
 
+        #[allow(unsafe_code, reason = "waits on the socket through the platform poll call")]
         pub(crate) fn wait_readable(
             &self,
             socket: &TcpStream,

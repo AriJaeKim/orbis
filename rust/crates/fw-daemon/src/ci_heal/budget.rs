@@ -654,7 +654,10 @@ impl BudgetStore {
     }
 
     /// Remove the active attempt matching head SHA, job and kind. `adjust` may change counters.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the attempt key, owner check and adjustment are independent inputs"
+    )]
     fn settle(
         &self,
         pr_key: &str,

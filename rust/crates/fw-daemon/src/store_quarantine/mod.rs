@@ -493,7 +493,7 @@ fn snapshots(store: &Path, name: &str) -> io::Result<Vec<(u128, PathBuf)>> {
 // Each move must fail if a competing recovery has already published the
 // destination. In particular rollback must never replace a live database.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "calls MoveFileExW, which refuses to replace the target")]
 pub(crate) fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     use fw_core::storage::VerifiedDir;
     use std::os::windows::ffi::OsStrExt;

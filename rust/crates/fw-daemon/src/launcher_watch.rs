@@ -101,6 +101,7 @@ pub fn resolve_watch_mode(
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "reads the parent process ID through getppid")]
 fn current_parent_pid() -> Option<u32> {
     // SAFETY: `getppid` is always safe to call on Unix and cannot fail.
     let ppid = unsafe { libc::getppid() };
@@ -129,6 +130,7 @@ fn proc_stat_uses_state_after_final_paren() {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "probes the process through kill")]
 pub(crate) fn is_process_alive(pid: u32) -> bool {
     let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
@@ -152,6 +154,7 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "probes the process through Win32")]
 pub(crate) fn is_process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{

@@ -290,6 +290,7 @@ pub fn check_disk_space(free: Option<u64>, required: u64, reserve: u64) -> io::R
 
 /// Bytes available to this process on the volume holding `dir`, or `None` if unknown.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads free space through GetDiskFreeSpaceExW")]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -308,6 +309,7 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
 }
 /// Bytes available to this process on the volume holding `dir`, or `None` if unknown.
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "reads free space through statvfs")]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -318,7 +320,11 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
     }
     // SAFETY: statvfs returned success, so the struct is initialised.
     let stat = unsafe { stat.assume_init() };
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ across Unix targets"
+    )]
     (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
 }
 /// Unsupported platforms never report free space, so updates fail closed.

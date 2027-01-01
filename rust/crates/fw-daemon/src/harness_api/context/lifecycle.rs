@@ -217,27 +217,45 @@ pub(super) struct Decision {
     pub backstop_snapshot_alert: bool,
 }
 
-/// `compact_enabled` is the thread's saved switch. A small selected window turns compaction
-/// off in `policy` because clearing owns it, but a blocked clear still needs the backstop.
-/// `has_reply` is whether a saved reply exists, even an interrupted one. `handoff_tokens` sizes
-/// the handoff a clear would restore, or `None` if none can be planned.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn decide(
-    input: &PromptBody,
-    policy: &ContextPolicy,
-    profile: &ThreadProfile,
-    used: u64,
-    capacity: u64,
-    idle: u32,
-    prefix_tokens: u64,
-    mid_tool_chain: bool,
-    store: &ThreadStore,
-    thread: &ThreadRecord,
-    has_reply: bool,
-    bookmark_available: bool,
-    compact_enabled: bool,
-    handoff_tokens: &dyn Fn() -> Option<u64>,
-) -> Result<Decision, Response> {
+/// What one prompt's context decision weighs.
+pub(super) struct DecisionContext<'a> {
+    pub input: &'a PromptBody,
+    pub policy: &'a ContextPolicy,
+    pub profile: &'a ThreadProfile,
+    pub used: u64,
+    pub capacity: u64,
+    pub idle: u32,
+    pub prefix_tokens: u64,
+    pub mid_tool_chain: bool,
+    pub store: &'a ThreadStore,
+    pub thread: &'a ThreadRecord,
+    /// Whether a saved reply exists, even an interrupted one.
+    pub has_reply: bool,
+    pub bookmark_available: bool,
+    /// The thread's saved switch. A small selected window turns compaction off in `policy`
+    /// because clearing owns it, but a blocked clear still needs the backstop.
+    pub compact_enabled: bool,
+    /// Sizes the handoff a clear would restore, or `None` if none can be planned.
+    pub handoff_tokens: &'a dyn Fn() -> Option<u64>,
+}
+
+pub(super) fn decide(context: DecisionContext<'_>) -> Result<Decision, Response> {
+    let DecisionContext {
+        input,
+        policy,
+        profile,
+        used,
+        capacity,
+        idle,
+        prefix_tokens,
+        mid_tool_chain,
+        store,
+        thread,
+        has_reply,
+        bookmark_available,
+        compact_enabled,
+        handoff_tokens,
+    } = context;
     let runtime = &profile.runtime;
     let window = policy.effective_window_tokens(capacity).unwrap_or(capacity);
 
