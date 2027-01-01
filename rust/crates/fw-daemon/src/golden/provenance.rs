@@ -1,12 +1,9 @@
 use super::{Result, UNAVAILABLE, canonical::*, limits::*};
+use crate::binary_frame::{FRAME, MAX_BINARY_BYTES, frame_markers};
 use crate::storage;
 use fw_core::signing::{EMBEDDED_UPDATE_KEY, verify_ed25519};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
-
-const FRAME_BYTES: usize = env!("ORBIS_GOLDEN_FRAME").len();
-#[used]
-static FRAME: [u8; FRAME_BYTES] = *env!("ORBIS_GOLDEN_FRAME").as_bytes().first_chunk().unwrap();
 
 pub fn retain() {
     std::hint::black_box(&FRAME);
@@ -16,7 +13,6 @@ const SIDECAR: &str = "golden-artifacts.json";
 const DAEMON: &str = "fw-daemon";
 const CLI: &str = "fw-golden";
 const WORKER: &str = "fw-golden-worker";
-const MAX_BINARY_BYTES: usize = 512 << 20;
 const SIGNATURE_HEX_LEN: usize = 128;
 const TARGET: &str = env!("ORBIS_BUILD_TARGET");
 const COMMIT: &str = env!("ORBIS_BUILD_COMMIT");
@@ -111,12 +107,8 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 fn binary(dir: &Path, bin: &str, signed: Option<&Signed>) -> Result<Vec<u8>> {
     let file = name(bin);
     let bytes = read(&dir.join(&file), MAX_BINARY_BYTES)?;
-    // Use the same retained array as the handshake. Avoid a second literal frame.
-    // Slice the sentinels at runtime to keep a single copy in stripped binaries.
-    let frame = std::hint::black_box(&FRAME[..]);
-    let start = frame.iter().position(|&b| b == b'{').ok_or(UNAVAILABLE)?;
-    let end = frame.iter().rposition(|&b| b == b'}').ok_or(UNAVAILABLE)?;
-    if [frame, &frame[..start], &frame[end + 1..]]
+    let (start, end) = frame_markers();
+    if [std::hint::black_box(&FRAME[..]), start, end]
         .iter()
         .any(|needle| memchr::memmem::find_iter(&bytes, needle).count() != 1)
     {

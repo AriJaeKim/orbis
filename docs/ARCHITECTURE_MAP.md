@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**76 API families / 323 paths / 411 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**76 API families / 324 paths / 412 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -177,6 +177,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/delegation | `/v1/delegation/balance/policy` | PUT |
 | /v1/devices | `/v1/devices/{id}/action` | POST |
 | /v1/devices | `/v1/devices/{id}/screenshot` | POST |
+| /v1/diagnostics | `/v1/diagnostics/binaries` | GET |
 | /v1/diagnostics | `/v1/diagnostics/export` | POST |
 | /v1/dispatch | `/v1/dispatch/evaluate` | POST |
 | /v1/dispatch | `/v1/dispatch/ledger` | GET, PATCH, POST |

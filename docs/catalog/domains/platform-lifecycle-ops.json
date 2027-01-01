@@ -173,6 +173,34 @@
       ]
     },
     {
+      "id": "binary-diagnostics",
+      "status": "Live & Wired",
+      "summary": "**GET /v1/diagnostics/binaries** · {status}. Run `fleet-watch ops diagnostics-binaries` to inspect the daemon and its three sibling executables over the authenticated local API. Each row reports the path, presence, SHA-256, embedded commit, and clean flag. The daemon row also reports the running commit and whether its path and clean build frame match the installed daemon. Unknown observations are null. `all_match` requires four matching clean commits. Supply `ORBIS_BUILD_COMMIT` and `ORBIS_BUILD_CLEAN=1` for a verified clean build.",
+      "title": "Binary diagnostics",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/resource_lookup.rs",
+          "\"/v1/diagnostics/binaries\" => Some(Resource::DiagnosticsBinaries)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "return binary_diagnostics::respond();"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "\"diagnostics-binaries\" => (\"GET\", \"/v1/diagnostics/binaries\")"
+        ],
+        [
+          "desktop/src/generated/v1-contract.ts",
+          "getDiagnosticsBinaries: BinaryDiagnostics"
+        ],
+        [
+          "mobile/src/generated/v1-client.ts",
+          "async getDiagnosticsBinaries"
+        ]
+      ]
+    },
+    {
       "id": "live-install-doctor",
       "status": "Live & Wired",
       "summary": "**Installation diagnostics** · {status}. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. GET /v1/doctor reports SHA-256 chain verification for emergency stops and operator actions under [audit_chain](ERROR_CODES.md). The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.",

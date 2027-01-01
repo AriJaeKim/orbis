@@ -118,6 +118,7 @@ AUDITED_ROUTES = {
     "/v1/coach/tick": {"POST"},
     "/v1/coach/lessons": {"GET"},
     "/v1/dispatch/evaluate": {"POST"},
+    "/v1/diagnostics/binaries": {"GET"},
     "/v1/cutover/readiness": {"GET"},
     "/v1/standalone/cutover": {"GET"},
     "/v1/schedules/{id}/notepad": {"DELETE", "GET", "PUT"},

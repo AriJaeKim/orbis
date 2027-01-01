@@ -39,6 +39,7 @@ pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_save
 use crate::{bearer, worktree_activity};
 mod bodies;
 mod connection;
+mod binary_diagnostics;
 mod doctor_route;
 mod head;
 mod hook_timer_routes;

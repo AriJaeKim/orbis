@@ -8,8 +8,8 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | --- | --- |
 | Workspace crates | 11 |
 | API route families | 76 |
-| API paths | 323 |
-| API operations (excluding HEAD) | 411 |
+| API paths | 324 |
+| API operations (excluding HEAD) | 412 |
 | MCP tools | 77 |
 | CLI commands | 21 |
 | Web tabs | 4 |
@@ -30,7 +30,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **273 of 277** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **407** entries. Manifest overrides determine **7** entries.
+Found client requests for **274 of 278** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **407** entries. Manifest overrides determine **7** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -115,7 +115,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Browser pairing (origin-bound) | `/v1/pairing/approve`, `/v1/pairing/begin`, `/v1/pairing/device`, `/v1/pairing/disconnect`, `/v1/pairing/sessions` |
 | Build hygiene | `/v1/hygiene/config`, `/v1/hygiene/run`, `/v1/hygiene/status` |
 | Connectors | `/v1/connectors`, `/v1/connectors/{id}/test` |
-| Diagnostics & health | `/v1/diagnostics/export`, `/v1/doctor`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
+| Diagnostics & health | `/v1/diagnostics/binaries`, `/v1/diagnostics/export`, `/v1/doctor`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
 | Feature requests & backlog | `/v1/backlog`, `/v1/backlog/bookmarks`, `/v1/backlog/claim-next`, `/v1/backlog/propose`, `/v1/backlog/split-slice`, `/v1/backlog/status-summary`, `/v1/backlog/{id}/claim`, `/v1/backlog/{id}/close`, `/v1/backlog/{id}/complete`, `/v1/backlog/{id}/dismiss`, `/v1/backlog/{id}/heartbeat`, `/v1/backlog/{id}/promote`, `/v1/backlog/{id}/release`, `/v1/feature-requests`, `/v1/feature-requests/{id}` |
 | Fleet & dashboard | `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/fleet/threads`, `/v1/live` |
 | Import & export | `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service` |
@@ -155,6 +155,8 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 **Windows install rollback** · Live & Wired. [install.ps1](../install.ps1) checks the archive for all required binaries before replacing files. If a copy fails, it attempts to restore backups and remove new files in reverse order. It reports rollback failures and stops the install.
 
 **POSIX install rollback** · Live & Wired. On macOS and Linux, [install.sh](../install.sh) stages the release under an exclusive install lock and checks the installed CLI version before committing. On failure it restores previous files and removes new files. If a backup is unavailable, it leaves the affected destination in place and reports the recovery path.
+
+**GET /v1/diagnostics/binaries** · Live & Wired. Run `fleet-watch ops diagnostics-binaries` to inspect the daemon and its three sibling executables over the authenticated local API. Each row reports the path, presence, SHA-256, embedded commit, and clean flag. The daemon row also reports the running commit and whether its path and clean build frame match the installed daemon. Unknown observations are null. `all_match` requires four matching clean commits. Supply `ORBIS_BUILD_COMMIT` and `ORBIS_BUILD_CLEAN=1` for a verified clean build.
 
 **Installation diagnostics** · Live & Wired. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. GET /v1/doctor reports SHA-256 chain verification for emergency stops and operator actions under [audit_chain](ERROR_CODES.md). The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.
 

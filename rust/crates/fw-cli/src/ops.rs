@@ -24,6 +24,7 @@ Usage:
   fleet-watch ops <action> [options]
 
 Actions:
+  diagnostics-binaries GET  /v1/diagnostics/binaries
   cutover-readiness    GET  /v1/cutover/readiness
   safe-console-check   POST /v1/cutover/safe-console-check
   standalone-cutover   GET  /v1/standalone/cutover
@@ -71,6 +72,7 @@ Options:
 /// Actions whose refusal prints the daemon's reason code.
 fn coded_route(action: &str) -> Option<(&'static str, &'static str)> {
     Some(match action {
+        "diagnostics-binaries" => ("GET", "/v1/diagnostics/binaries"),
         "hygiene-status" => ("GET", "/v1/hygiene/status"),
         "hygiene-config" => ("PATCH", "/v1/hygiene/config"),
         "hygiene-run" => ("POST", "/v1/hygiene/run"),
@@ -178,6 +180,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         i += 1;
     }
 
+    if action == "diagnostics-binaries" && (id.is_some() || body_raw.is_some()) {
+        return invalid_args("diagnostics-binaries takes neither --id nor --body", as_json);
+    }
     if action.starts_with("analytics-") && (id.is_some() || body_raw.is_some()) {
         return invalid_args("analytics reads take neither --id nor --body", as_json);
     }
@@ -400,6 +405,14 @@ mod tests {
                 assert!(out.stderr.contains("peer_already_pinned"), "{action}: {}", out.stderr);
             }
         }
+    }
+
+    #[test]
+    fn diagnostics_binaries_reads_the_operator_report() {
+        let out = serve_action("diagnostics-binaries", "/v1/diagnostics/binaries", "200 OK",
+            "application/json", r#"{"schema_version":1,"all_match":false}"#);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap()["all_match"], false);
     }
 
     #[test]

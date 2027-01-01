@@ -115,6 +115,7 @@ pub(super) fn representation_for(
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
         | Resource::Doctor
+        | Resource::DiagnosticsBinaries
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::CoachLessonsPropose

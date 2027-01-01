@@ -76,6 +76,7 @@ fn is_handoff_snapshot_invocation(args: &[std::ffi::OsString]) -> bool {
 }
 
 fn main() {
+    std::hint::black_box(env!("ORBIS_GOLDEN_FRAME"));
     let start = Instant::now();
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == OsStr::new("--version") {

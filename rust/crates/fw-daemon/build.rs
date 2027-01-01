@@ -3,6 +3,7 @@ use std::env;
 const COMMIT_HEX_LEN: usize = 40;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../fw-daemon/build.rs");
     for var in ["ORBIS_BUILD_COMMIT", "ORBIS_BUILD_CLEAN", "TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }

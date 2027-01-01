@@ -111,10 +111,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
         ),
         ("GET", "/v1/slot-refill/pools") => read(content::<ProjectPoolsResponse>(schemas)),
+        ("GET", "/v1/diagnostics/binaries") => read(content::<fw_contract::binary_diagnostics::BinaryDiagnostics>(schemas)),
         ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
         ("POST", "/v1/hooks/repair") => write(
-            content::<HookRepairRequest>(schemas),
-            content::<RepairReport>(schemas),
+            content::<HookRepairRequest>(schemas), content::<RepairReport>(schemas),
         ),
         ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
         ("POST", "/v1/rag/threads/search") => write(

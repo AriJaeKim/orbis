@@ -56,6 +56,7 @@ export const V1_ROUTES = Object.freeze({
   getDelegatesId: "/v1/delegates/{id}",
   getDelegationBalance: "/v1/delegation/balance",
   putDelegationBalancePolicy: "/v1/delegation/balance/policy",
+  getDiagnosticsBinaries: "/v1/diagnostics/binaries",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",

@@ -329,6 +329,9 @@ pub(super) fn respond(
         }
         return json_response(200, &value);
     }
+    if res == Resource::DiagnosticsBinaries {
+        return binary_diagnostics::respond();
+    }
     if res == Resource::Doctor {
         return doctor_route::respond(snap, environment, host_memory, panel_dir(), now);
     }

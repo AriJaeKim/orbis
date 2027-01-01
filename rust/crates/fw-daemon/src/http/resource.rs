@@ -253,6 +253,7 @@ pub(super) enum Resource<'a> {
     ExportConfigsMd,
     ExportInfo,
     ImportService,
+    DiagnosticsBinaries,
     DiagnosticsExport,
     UpdaterStatus,
     UpdaterCheck,

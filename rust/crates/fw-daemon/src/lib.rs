@@ -19,6 +19,7 @@ pub mod backlog;
 pub mod backlog_bookmarks;
 mod balance_input;
 mod bearer;
+mod binary_frame;
 pub mod browser_url_policy;
 pub mod cache_advice;
 mod calibration;

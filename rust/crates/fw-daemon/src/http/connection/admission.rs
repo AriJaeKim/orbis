@@ -64,7 +64,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::Peers | Resource::PeerIdentity | Resource::PeerIdentityHost
         | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
         | Resource::DelegationBalance | Resource::DelegationBalancePolicy
-        | Resource::TailscaleStatus | Resource::Doctor | Resource::StandaloneCutover
+        | Resource::TailscaleStatus | Resource::Doctor | Resource::DiagnosticsBinaries | Resource::StandaloneCutover
         | Resource::CoachLessons | Resource::CoachLessonsPropose | Resource::License
         | Resource::LicenseImport | Resource::Toggles | Resource::McpConfigs | Resource::McpServers
         | Resource::McpServer(_) | Resource::CodexApiSettings | Resource::ProviderPacingMode
