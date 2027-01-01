@@ -1,4 +1,5 @@
 import { FileRow, FolderBranch } from "./RagDirectoryRows";
+import { RagCorpusStrip } from "../RagCorpusStrip";
 import { useId, useMemo, useReducer } from "react";
 
 import "./ragDirectory.css";
@@ -72,6 +73,14 @@ export function RagDirectoryPanelView({
     [filtered.autoExpandedFolders],
   );
 
+  const languages = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { language } of tree.sanitizedDocs) {
+      if (language) counts.set(language, (counts.get(language) ?? 0) + 1);
+    }
+    return Array.from(counts, ([language, count]) => ({ language, count }));
+  }, [tree.sanitizedDocs]);
+
   function handleToggleFolder(path: string) {
     dispatch({
       type: "toggle_folder",
@@ -87,6 +96,7 @@ export function RagDirectoryPanelView({
 
   const { summary } = tree;
   const hasVisibleNodes = filtered.rootFolders.length > 0 || filtered.rootFiles.length > 0;
+  const indexedAtMs = Date.parse(summary.lastIndexedAt ?? "");
 
   return (
     <section className="rd-root" aria-label={title}>
@@ -135,6 +145,13 @@ export function RagDirectoryPanelView({
           </div>
         ) : null}
       </header>
+
+      <RagCorpusStrip
+        files={summary.totalDocs}
+        chunks={summary.totalChunks}
+        languages={languages}
+        freshnessAgeSeconds={Number.isNaN(indexedAtMs) ? null : Math.max(0, (Date.now() - indexedAtMs) / 1000)}
+      />
 
       <div className="rd-toolbar">
         <div className="rd-search-wrap">

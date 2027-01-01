@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_MASTER_PX,
@@ -7,6 +7,7 @@ import {
   MAX_MASTER_PX,
   MIN_MASTER_PX,
 } from "./MasterDetailPane";
+import { ApprovalInboxPanel } from "./approval-inbox/ApprovalInboxPanel";
 
 interface SampleItem {
   id: string;
@@ -185,5 +186,25 @@ describe("MasterDetailPane", () => {
 
     const statuses = screen.getAllByRole("status");
     expect(statuses.some((el) => el.textContent === "No active worktrees")).toBe(true);
+  });
+});
+
+describe("MasterDetailPane in the approval inbox", () => {
+  const request = (id: string, title: string) => ({
+    id, revision: `rev-${id}`, category: "policy_change", risk: "low", title, preview: `preview ${id}`,
+    requestedBy: "agent", requestedAt: "2026-12-07T00:00:00Z",
+  });
+
+  it("inspects the selected request's revision without adding decision controls", () => {
+    const { container } = render(
+      <ApprovalInboxPanel requests={[request("one", "First"), request("two", "Second")]} />,
+    );
+    const inspector = container.querySelector<HTMLDetailsElement>("details.ai-inspector")!;
+    expect(inspector.open).toBe(false);
+    fireEvent.click(inspector.querySelector("summary")!);
+    fireEvent.click(within(inspector).getByRole("option", { name: /Second/ }));
+    expect(inspector.textContent).toContain("rev-two");
+    expect(inspector.textContent).toContain("preview two");
+    expect(within(inspector).queryByRole("button", { name: /Approve|Reject/ })).toBeNull();
   });
 });

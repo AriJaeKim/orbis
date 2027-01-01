@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RagCorpusStrip } from "./RagCorpusStrip";
+import { RagDirectoryPanel } from "./rag-directory";
 
 afterEach(() => {
   cleanup();
@@ -105,5 +106,20 @@ describe("RagCorpusStrip", () => {
     expect(dashes.length).toBe(7);
     expect(container.textContent).not.toContain("0 MB");
     expect(container.textContent).not.toContain("0s ago");
+  });
+});
+
+describe("RagCorpusStrip in the RAG directory panel", () => {
+  it("shows document, chunk and language totals from the indexed tree", () => {
+    render(<RagDirectoryPanel documents={[
+      { path: "src/a.ts", chunkCount: 3, byteSize: 10, language: "TypeScript", status: "ready" },
+      { path: "src/b.ts", chunkCount: 4, byteSize: 10, language: "TypeScript", status: "ready" },
+    ]} />);
+    const strip = screen.getByLabelText("RAG Corpus");
+    expect(strip.textContent).toContain("TypeScript");
+    expect(strip.textContent).toContain("7");
+    expect(strip.querySelector(".fw-rag-bar")).toBeTruthy();
+    // No vector, repository or disk source here, so those stay unknown.
+    expect(strip.querySelectorAll(".fw-rag-unknown").length).toBeGreaterThan(0);
   });
 });

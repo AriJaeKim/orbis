@@ -31,6 +31,7 @@ import {
 } from "./approvalInboxModel";
 import { isLiveTauri } from "../../api";
 import { noticeFor, secretInteraction, t3Interaction } from "./approvalInteractionModel";
+import { MasterDetailPane } from "../MasterDetailPane";
 import { InteractionCard, SignInForm } from "./InteractionCard";
 import { interactionStore, ownerPendingLabel, useInteractions, type InteractionStore } from "./useInteractions";
 import "./approvalInbox.css";
@@ -63,6 +64,36 @@ export interface ApprovalInboxPanelViewProps {
   /// Closes a waiting request so it can never be decided or executed. Omitted: no cancel action.
   onCancel?: (id: string) => void;
   cancelStates?: ReadonlyMap<string, CancelState>;
+}
+
+const requestKey = (item: ApprovalRequest) => item.id;
+
+/// Read-only details of one request, including the revision a decision binds to. Decisions stay in the list.
+function RequestInspector({ items }: { items: readonly ApprovalRequest[] }) {
+  return (
+    <details className="ai-inspector">
+      <summary>Inspect request details</summary>
+      <MasterDetailPane
+        items={items}
+        getKey={requestKey}
+        storageKey="fw:approval-inbox-master-width"
+        masterTitle="Requests"
+        listAriaLabel="Requests to inspect"
+        detailAriaLabel="Request details"
+        renderMasterItem={(item) => <span>{item.title} · {RISK_LABELS[item.risk]}</span>}
+        renderDetail={(item) => (
+          <dl className="ai-meta">
+            <dt>Request</dt><dd>{item.id}</dd>
+            <dt>Revision</dt><dd>{item.revision ?? "—"}</dd>
+            <dt>Category</dt><dd>{CATEGORY_LABELS[item.category]}</dd>
+            <dt>Requested by</dt><dd>{item.requestedBy}</dd>
+            <dt>Requested at</dt><dd>{item.requestedAt || "—"}</dd>
+            <dt>Preview</dt><dd>{item.preview || "—"}</dd>
+          </dl>
+        )}
+      />
+    </details>
+  );
 }
 
 /// Pure view for deterministic SSR testing and the stateful panel.
@@ -252,6 +283,7 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
           })}
         </ul>
       )}
+      {visible.length > 0 && <RequestInspector items={visible} />}
     </section>
   );
 }

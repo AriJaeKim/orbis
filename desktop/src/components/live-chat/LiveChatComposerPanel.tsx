@@ -7,10 +7,11 @@ import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type Att
 import { COMPOSER_FILE_ACCEPT } from "../../composerUploads";
 import { modelEffort } from "../../carbon";
 import type { SendMode } from "../../midTurn";
-import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
-import { useId, useRef, useState, type ChangeEvent } from "react";
+import { useReplyDisclosure } from "../ReplyDisclosure";
+import { useId, useMemo, useRef, useState, type ChangeEvent } from "react";
 import "./live-chat.css";
-import { ActivityCard, ChatMessageContent } from "../ChatMessageContent";
+import { MessageItem } from "./MessageItem";
+import { projectMessages } from "./messageProjection";
 import "../orchestrator-page/orchestratorPage.css";
 import { loadProviderConnectConfigs, validateProviderConfig } from "../provider-connect/providerConnectPanelModel";
 import {
@@ -23,7 +24,6 @@ import {
 import {
   contextUsagePct,
   formatAutoDelegateLabel,
-  formatBytes,
   formatContextMeter,
   type LiveChatAction,
 } from "./liveChatState";
@@ -35,11 +35,9 @@ import {
   MODELS_BY_FAMILY,
   PROVIDER_FAMILIES,
   type AutoDelegatePreset,
-  type ChatMessage,
   type EffortLevel,
   type LiveChatState,
   type ProviderFamily,
-  type ToolCallCard,
 } from "./types";
 
 export type { LiveChatComposerPanelProps } from "./useLiveChatComposer";
@@ -68,23 +66,6 @@ function voiceLabel(state: LiveChatState["voice"]): string {
   if (state.status === "listening") return `Voice: Listening (${state.engine})`;
   if (state.status === "unavailable") return `Voice: Unavailable (${state.engine})`;
   return `Voice: ${state.engine} Ready`;
-}
-
-function toolStatusLabel(status: ToolCallCard["status"]): string {
-  switch (status) {
-    case "pending_approval":
-      return "Needs Approval";
-    case "approved":
-      return "Approved";
-    case "rejected":
-      return "Rejected";
-    case "running":
-      return "Running";
-    case "completed":
-      return "Completed";
-    case "failed":
-      return "Failed";
-  }
 }
 
 export function LiveChatComposerView({
@@ -141,9 +122,9 @@ export function LiveChatComposerView({
     e.target.value = "";
   }
 
-  const output = useReplyDisclosure(state.threadId, state.messages.filter(m => m.role === "assistant"));
-  const sent = state.messages.filter(m => m.role === "user");
-  const feed = useStickToBottom<HTMLElement>(state.threadId, state.messages, sent[sent.length - 1]?.id);
+  const { replies, lastUserId } = useMemo(() => projectMessages(state.messages), [state.messages]);
+  const output = useReplyDisclosure(state.threadId, replies);
+  const feed = useStickToBottom<HTMLElement>(state.threadId, state.messages, lastUserId);
 
   return (
     <section className="lc-panel" aria-label="Live thread chat and prompt composer">
@@ -513,113 +494,6 @@ export function LiveChatComposerView({
   );
 }
 
-interface MessageItemProps {
-  message: ChatMessage;
-  disclosure: ReplyToggle;
-  onToggleCard: (cardId: string) => void;
-  onApprove?: (cardId: string) => void;
-  onReject?: (cardId: string) => void;
-  onRestore?: () => void;
-  pendingToolIds?: ReadonlySet<string>;
-}
-
-function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, pendingToolIds, onRestore }: MessageItemProps) {
-  const kind = message.role === "assistant" ? "orchestrator" : message.role;
-  const roleLabel =
-    message.role === "user" ? "You" : message.role === "assistant" ? "Agent" : "System";
-
-  return (
-    <article className={`orch-entry orch-${kind} lc-msg lc-msg-${message.role}`}>
-      <div className="lc-msg-head">
-        <span className="lc-msg-role">{roleLabel}</span>
-        {message.streaming && <span className="lc-streaming-pill">Streaming</span>}
-      </div>
-
-      <ChatMessageContent kind={kind} images={message.images}
-        text={message.text} createdAt={message.createdAt} ragTrace={message.ragTrace} disclosure={disclosure} />
-
-      {message.attachments && message.attachments.length > 0 && (
-        <div className="lc-chips" aria-label="Message attachments">
-          {message.attachments.map((att) => (
-            <span key={att.id} className="lc-file-chip">
-              <span className="lc-file-name">{att.filename}</span>
-              <span className="lc-file-size">{formatBytes(att.sizeBytes)}</span>
-            </span>
-          ))}
-        </div>
-      )}
-
-      {message.delivery === "waiting" && <div className="lc-delivery" role="status">Queued for next turn</div>}
-      {message.delivery === "steering" && <div className="lc-delivery" role="status">Sending follow-up?</div>}
-      {message.delivery === "steered" && <div className="lc-delivery" role="status">Steered</div>}
-      {message.delivery === "queued" && <div className="lc-delivery" role="status">Queued for current turn</div>}
-      {message.delivery === "pending" && <div className="lc-delivery" role="status">Pending</div>}
-      {message.delivery === "rejected" && (
-        <div className="lc-delivery lc-delivery-rejected" role="status">
-          <span>Not sent{message.deliveryReason ? `: ${message.deliveryReason}` : "."}</span>
-          {onRestore && !message.restored && (
-            <button type="button" className="lc-restore-btn" onClick={onRestore}>Restore to composer</button>
-          )}
-          {message.restored && <span>Restored to composer.</span>}
-        </div>
-      )}
-      {message.delivery === "unknown" && (
-        <div className="lc-delivery lc-delivery-unknown" role="status">
-          Delivery unknown: the host may have received this. It was not resent automatically.
-          {message.clientRequestId && onRestore && !message.restored && (
-            <button type="button" className="lc-restore-btn" onClick={onRestore}>Restore for retry</button>
-          )}
-        </div>
-      )}
-      {message.interrupted && (
-        <div className="lc-delivery lc-delivery-interrupted" role="status">Run interrupted; partial output kept.</div>
-      )}
-
-      {message.toolCalls && message.toolCalls.length > 0 && (
-        <div className="lc-tool-list">
-          {message.toolCalls.map((card) => {
-            const expanded = !(card.collapsed ?? false);
-            const isPending = card.status === "pending_approval";
-            const waitingForHost = pendingToolIds?.has(card.id) ?? false;
-            return (
-              <ActivityCard key={card.id} title={card.toolName} status={card.status}
-                label={toolStatusLabel(card.status)} expanded={expanded} onToggle={() => onToggleCard(card.id)}
-                summary={card.summary}>
-                {card.argsPreview && <pre className="lc-tool-pre">{card.argsPreview}</pre>}
-                {card.diffLines && card.diffLines.length > 0 && (
-                  <pre className="lc-tool-pre">{card.diffLines.join("\n")}</pre>
-                )}
-                {isPending && (
-                  <div className="lc-tool-actions">
-                    <button
-                      type="button"
-                      className="lc-btn lc-btn-approve"
-                      disabled={!onApprove || waitingForHost}
-                      onClick={() => onApprove?.(card.id)}
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      className="lc-btn lc-btn-danger"
-                      disabled={!onReject || waitingForHost}
-                      onClick={() => onReject?.(card.id)}
-                    >
-                      Reject
-                    </button>
-                    {waitingForHost && <span role="status">Waiting for host confirmation…</span>}
-                    {!onApprove && !onReject && <span>Tool decisions require an active run and a host backend.</span>}
-                  </div>
-                )}
-              </ActivityCard>
-            );
-          })}
-        </div>
-      )}
-    </article>
-  );
-}
-
 export function LiveChatComposerPanel(props: LiveChatComposerPanelProps) {
   if (props.recordedThread) return <RecordedComposers {...props} />;
   return <ThreadLiveChatComposer key={props.threadId} {...props} />;
@@ -655,10 +529,11 @@ function RecordedComposer({ props, selected, retained, writable }: {
   const view = useLiveChatComposer(props, !selected, writable && (selected || canContinue.current));
   const store = useAttachmentStore(view.state);
   const { draft, attachments, messages } = view.state;
+  const hasDelivery = useMemo(() => messages.some(msg => msg.delivery), [messages]);
   useChatLayoutEffect(() => {
     if (!selected) return;
-    if (draft || attachments.length || messages.some(msg => msg.delivery)) retained.add(props.threadId);
+    if (draft || attachments.length || hasDelivery) retained.add(props.threadId);
     else retained.delete(props.threadId);
-  }, [retained, props.threadId, selected, draft, attachments, messages]);
+  }, [retained, props.threadId, selected, draft, attachments, hasDelivery]);
   return selected ? <LiveChatComposerView {...view} attachmentStore={store} /> : null;
 }
