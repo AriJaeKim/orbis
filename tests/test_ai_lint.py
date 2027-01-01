@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,10 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.ai_lint import cli
+from tools.ai_lint.common import LintError, RULE_ALIASES
 from tools.ai_lint.contract_rules import check_catalog_monotonicity, check_route_and_head_parity
-from tools.ai_lint.duplication_rules import check_fwl008, check_q402
+from tools.ai_lint.duplication_rules import _js_normalized_stmts, check_fwl008, check_q402
 from tools.ai_lint.python_rules import check_python_file
-from tools.ai_lint.rust_rules import check_fwl002, check_fwl003, check_fwl007, check_q101
+from tools.ai_lint.rust_rules import check_fwl002, check_fwl003, check_fwl007, check_q101, scan_allow_attrs
 from tools.ai_lint.web_eslint_rules import check_q102
 
 
@@ -255,6 +257,60 @@ class AiLintRulesTest(unittest.TestCase):
             self.assertEqual((c1, c2), (1, 1))
             self.assertEqual(out1.getvalue(), out2.getvalue())
             self.assertEqual(len([line for line in out1.getvalue().splitlines() if json.loads(line)]), 2)
+
+    def test_q101_balanced_parens_with_parens_in_reason_string(self):
+        src = '/* lead comment */\n#[allow(dead_code, reason = "see foo()")]\nfn tricky() {}\n'
+        items = scan_allow_attrs(src, "rust/crates/demo/src/tricky.rs")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["lint"], "dead_code")
+        self.assertEqual(items[0]["symbol"], "tricky")
+        self.assertEqual(items[0]["line"], 2)
+        self.assertTrue(items[0]["has_reason"])
+
+    def test_js_literal_regex_no_exponential_backtracking(self):
+        evil = '"' + r"\a" * 30
+        start = time.perf_counter()
+        _js_normalized_stmts(evil)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)
+
+    def test_rule_aliases_do_not_conflate_distinct_rules(self):
+        self.assertNotEqual(RULE_ALIASES.get("Q201"), "FWL004")
+        self.assertNotEqual(RULE_ALIASES.get("Q301"), "FWL003")
+        self.assertEqual(RULE_ALIASES["Q101"], "FWL001")
+        self.assertEqual(RULE_ALIASES["Q401"], "FWL002")
+
+    def test_unknown_rule_and_duplication_syntax_error_exit_2(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/bad.py", "def broken(:\n  pass\n")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(cli.main(["--all", "--repo-root", str(root), "--rule", "BOGUS"]), 2)
+            with self.assertRaises(LintError):
+                check_fwl008([root / "tools/bad.py"], root)
+            with self.assertRaises(LintError):
+                check_q402([root / "tools/bad.py"], root)
+
+    def test_base_sha_baseline_and_head_commit_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_sha = _make_git_repo(root, {
+                "tools/a.py": "x = 1\n",
+                "tools/ai_lint/baseline.json": json.dumps({"schema_version": 1, "web_inner_html": {}}),
+            })
+            # Working tree edits baseline.json, but --base-sha must read base_sha's baseline.
+            _write(root, "tools/ai_lint/baseline.json", json.dumps({"schema_version": 1, "web_inner_html": {"web/x.js": 5}}))
+            _write(root, "web/x.js", "el.innerHTML = 'bad';\n")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc = cli.main(["--base-sha", base_sha, "--repo-root", str(root), "--rule", "Q102"])
+            self.assertEqual(rc, 1)
+
+            # --head <commit> reads committed clean blob, ignoring dirty working tree file.
+            _write(root, "tools/a.py", "import os\n")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_head = cli.main(["--base-sha", base_sha, "--head", base_sha, "--repo-root", str(root), "--rule", "FWL006"])
+            self.assertEqual(rc_head, 0)
 
 
 if __name__ == "__main__":

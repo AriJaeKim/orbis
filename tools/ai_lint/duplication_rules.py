@@ -8,11 +8,18 @@ import hashlib
 from pathlib import Path
 import re
 
-from tools.ai_lint.common import Diagnostic, line_col_at, read_text_lf, rel_posix
+from tools.ai_lint.common import Diagnostic, LintError, line_col_at, read_text_lf, rel_posix
 from tools.internal_module_rust_strip import _balanced_end, strip_rust_comments_and_strings
 
 FWL008_MIN_LINES = 8
 Q402_MIN_STATEMENTS = 12
+
+_JS_LITERAL_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])*'"
+    r"|`(?:\\.|[^`\\])*`"
+    r"|\b\d+(?:\.\d+)?\b"
+)
 
 _PY_OR_JS_FN_RE = re.compile(
     r"(?:^|\n)[ \t]*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\([^)]*\)[^{]*\{"
@@ -44,17 +51,17 @@ def _extract_brace_functions(text: str, rel: str, regex: re.Pattern[str]) -> lis
     return out
 
 
-def check_fwl008(files: list[Path], root: Path) -> list[Diagnostic]:
+def check_fwl008(files: list[Path], root: Path, file_contents: dict[str, str] | None = None) -> list[Diagnostic]:
     """FWL008 (report-only): detect token/line-normalized identical function bodies >=8 lines across files."""
     buckets: dict[str, list[tuple[str, int, str, int]]] = defaultdict(list)
     for path in files:
         rel = rel_posix(path, root)
-        raw = read_text_lf(path)
+        raw = file_contents[rel] if file_contents is not None and rel in file_contents else read_text_lf(path)
         if path.suffix == ".py":
             try:
                 tree = ast.parse(raw, filename=rel)
-            except SyntaxError:
-                continue
+            except SyntaxError as exc:
+                raise LintError(f"Python syntax error in {rel}:{exc.lineno}:{exc.offset}: {exc.msg}") from exc
             lines = raw.splitlines()
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno:
@@ -130,7 +137,7 @@ def _js_normalized_stmts(body: str) -> list[str]:
         def _keep(m: re.Match[str]) -> str:
             literals.append(m.group(0))
             return f"__LIT{len(literals) - 1}__"
-        masked = re.sub(r"""(["'`])(?:\\.|(?!\1).)*\1|\b\d+(?:\.\d+)?\b""", _keep, s)
+        masked = _JS_LITERAL_RE.sub(_keep, s)
         masked = re.sub(r"\b(?:const|let|var)\s+[A-Za-z_]\w*", "VAR", masked)
         masked = re.sub(r"\s+", " ", masked)
         for i, lit in enumerate(literals):
@@ -139,17 +146,17 @@ def _js_normalized_stmts(body: str) -> list[str]:
     return stmts
 
 
-def check_q402(files: list[Path], root: Path) -> list[Diagnostic]:
+def check_q402(files: list[Path], root: Path, file_contents: dict[str, str] | None = None) -> list[Diagnostic]:
     """Q402 (advisory, independent of FWL008): detect >=12-statement AST-equivalent pure helpers with literals retained."""
     buckets: dict[str, list[tuple[str, int, str, int]]] = defaultdict(list)
     for path in files:
         rel = rel_posix(path, root)
-        raw = read_text_lf(path)
+        raw = file_contents[rel] if file_contents is not None and rel in file_contents else read_text_lf(path)
         if path.suffix == ".py":
             try:
                 tree = ast.parse(raw, filename=rel)
-            except SyntaxError:
-                continue
+            except SyntaxError as exc:
+                raise LintError(f"Python syntax error in {rel}:{exc.lineno}:{exc.offset}: {exc.msg}") from exc
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     stmt_count = sum(1 for n in ast.walk(node) if isinstance(n, ast.stmt)) - 1

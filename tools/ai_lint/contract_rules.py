@@ -7,6 +7,7 @@ import re
 
 from tools.ai_lint.common import Diagnostic, LintError, git_show_text, normalize_newlines, read_text_lf
 from tools.daemon_routes import code, method_policy, operations, rust
+from tools.generate_architecture_map import routing_source
 
 WIRING_RANK = {
     "Dead / Legacy": 0,
@@ -17,14 +18,37 @@ WIRING_RANK = {
 
 _ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*(Live & Wired|Partially Wired / Drifted|Built / Unwired|Dead / Legacy)\s*\|\s*(.*?)\s*\|$", re.M)
 _CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+_DAEMON_REL = "rust/crates/fw-daemon/src"
 
 
-def extract_daemon_http_surface(daemon_src: Path) -> tuple[set[tuple[str, str]], dict[str, list[str]], set[str]]:
+def _strip_rust_test_text(raw: str) -> str:
+    source = re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", raw, maxsplit=1)[0]
+    source = re.sub(
+        r"(?ms)^#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*(?:pub )?(?:fn|mod) \w+[^\n]*?\{.*?^}",
+        "",
+        source,
+    )
+    return code(source)
+
+
+def extract_daemon_http_surface(daemon_src: Path, *, git_root: Path | None = None, rev: str | None = None) -> tuple[set[tuple[str, str]], dict[str, list[str]], set[str]]:
     """Extract (non_head_ops, method_policy_map, head_allowed_resources) via tools/daemon_routes.py."""
-    http_path = daemon_src / "http.rs"
-    if not http_path.is_file():
-        raise LintError(f"missing daemon HTTP entry point: {http_path}")
-    http_src = rust(http_path)
+    if rev is not None and git_root is not None:
+        def load(name: str) -> str:
+            text = git_show_text(git_root, rev, f"{_DAEMON_REL}/{name}.rs")
+            if text is None:
+                return ""
+            return _strip_rust_test_text(text)
+
+        http_src = routing_source(load)
+        if not http_src:
+            raise LintError(f"missing daemon HTTP entry point at {rev}:{_DAEMON_REL}/http.rs")
+    else:
+        http_path = daemon_src / "http.rs"
+        if not http_path.is_file():
+            raise LintError(f"missing daemon HTTP entry point: {http_path}")
+        http_src = routing_source(lambda name: rust(daemon_src / f"{name}.rs"))
+
     if "fn resource(" in http_src:
         non_head = operations(daemon_src, http_src)
         policy = method_policy(http_src)
@@ -97,15 +121,37 @@ def check_route_and_head_parity(
     return diags
 
 
-def check_q301(root: Path, base_sha: str | None = None, baseline_catalog: dict[str, int] | None = None) -> list[Diagnostic]:
-    """Run Q301 contract/HEAD/catalog checks."""
+def check_q301(
+    root: Path,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    baseline_catalog: dict[str, int] | None = None,
+) -> list[Diagnostic]:
+    """Run Q301 contract/HEAD/catalog checks (including daemon route & HEAD parity)."""
     diags: list[Diagnostic] = []
     catalog_path = root / "docs/FEATURE_CATALOG.md"
-    if base_sha and catalog_path.is_file():
+    if base_sha:
         base_cat = git_show_text(root, base_sha, "docs/FEATURE_CATALOG.md")
+        cur_cat = git_show_text(root, head_sha, "docs/FEATURE_CATALOG.md") if head_sha else (
+            read_text_lf(catalog_path) if catalog_path.is_file() else None
+        )
         if base_cat is not None:
-            diags.extend(check_catalog_monotonicity(base_cat, read_text_lf(catalog_path)))
-    elif baseline_catalog is not None and catalog_path.is_file():
+            if cur_cat is None:
+                raise LintError("docs/FEATURE_CATALOG.md missing in candidate revision")
+            diags.extend(check_catalog_monotonicity(base_cat, cur_cat))
+        daemon_src = root / _DAEMON_REL
+        if daemon_src.is_dir():
+            base_http = git_show_text(root, base_sha, f"{_DAEMON_REL}/http.rs")
+            if base_http is not None:
+                base_ops, base_policy, _ = extract_daemon_http_surface(daemon_src, git_root=root, rev=base_sha)
+                if head_sha:
+                    cur_ops, cur_policy, _ = extract_daemon_http_surface(daemon_src, git_root=root, rev=head_sha)
+                else:
+                    cur_ops, cur_policy, _ = extract_daemon_http_surface(daemon_src)
+                diags.extend(check_route_and_head_parity(base_ops, cur_ops, base_policy, cur_policy))
+    elif baseline_catalog is not None:
+        if not catalog_path.is_file():
+            raise LintError(f"missing {catalog_path}")
         cur_entries = parse_catalog_entries(read_text_lf(catalog_path))
         for raw_key, base_rank in sorted(baseline_catalog.items()):
             domain, _, feat = raw_key.partition("::")

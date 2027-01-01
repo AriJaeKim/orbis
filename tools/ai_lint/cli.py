@@ -21,11 +21,13 @@ from tools.ai_lint.common import (
     LintError,
     REPO_ROOT,
     RULE_ALIASES,
+    SUPPORTED_RULES,
     format_jsonl,
     git_changed_files,
     git_show_text,
     iter_files,
     load_baseline,
+    load_baseline_text,
     read_text_lf,
     resolve_commit,
     save_baseline,
@@ -52,6 +54,8 @@ def _expand_rules(raw_rules: list[str] | None) -> set[str] | None:
     expanded: set[str] = set()
     for r in raw_rules:
         key = r.strip().upper()
+        if key not in SUPPORTED_RULES:
+            raise LintError(f"unknown rule {r!r}; supported: {', '.join(sorted(SUPPORTED_RULES))}")
         expanded.add(key)
         if key in RULE_ALIASES:
             expanded.add(RULE_ALIASES[key])
@@ -89,6 +93,28 @@ def _build_baseline(root: Path) -> dict[str, object]:
     }
 
 
+def _load_effective_baseline(root: Path, resolved_base: str | None, baseline_path: Path, explicit_baseline: bool) -> dict[str, object]:
+    # Never trust a PR's own working-tree baseline when comparing against --base-sha.
+    if resolved_base and not explicit_baseline:
+        base_raw = git_show_text(root, resolved_base, "tools/ai_lint/baseline.json")
+        if base_raw is not None:
+            return load_baseline_text(base_raw, f"{resolved_base}:tools/ai_lint/baseline.json")
+        return {}
+    return load_baseline(baseline_path, required=explicit_baseline)
+
+
+def _load_head_contents(root: Path, resolved_head: str | None, files: list[Path]) -> dict[str, str] | None:
+    if not resolved_head:
+        return None
+    contents: dict[str, str] = {}
+    for p in files:
+        rel = p.resolve().relative_to(root.resolve()).as_posix()
+        blob = git_show_text(root, resolved_head, rel)
+        if blob is not None:
+            contents[rel] = blob
+    return contents
+
+
 def _collect_diagnostics(
     root: Path,
     *,
@@ -97,13 +123,15 @@ def _collect_diagnostics(
     run_all: bool,
     rules: set[str] | None,
     baseline_path: Path,
+    explicit_baseline: bool,
 ) -> list[Diagnostic]:
+    if not root.is_dir():
+        raise LintError(f"repository root not found: {root}")
     want = lambda r: rules is None or r in rules or RULE_ALIASES.get(r, "") in rules
-    baseline = load_baseline(baseline_path)
-    diags: list[Diagnostic] = []
-
     resolved_base = resolve_commit(root, base_sha) if base_sha else None
     resolved_head = resolve_commit(root, head_sha) if head_sha else None
+    baseline = _load_effective_baseline(root, resolved_base, baseline_path, explicit_baseline)
+    diags: list[Diagnostic] = []
 
     changed: set[str] | None = None
     if resolved_base and not run_all:
@@ -114,6 +142,8 @@ def _collect_diagnostics(
         scoped_rust = [p for p in rust_files if p.resolve().relative_to(root.resolve()).as_posix() in changed]
     else:
         scoped_rust = rust_files
+    head_rust = _load_head_contents(root, resolved_head, scoped_rust)
+    all_head_rust = _load_head_contents(root, resolved_head, rust_files)
 
     if scoped_rust and (want("Q101") or want("FWL001")):
         base_texts: dict[str, str] | None = None
@@ -126,26 +156,37 @@ def _collect_diagnostics(
                     base_texts[rel] = b
         raw_keys = baseline.get("allow_keys", [])
         bkeys = {tuple(str(x).split("|", 3)) for x in raw_keys if isinstance(x, str) and x.count("|") == 3}
-        diags.extend(check_q101(scoped_rust, root, base_texts=base_texts, baseline_keys=bkeys if base_texts is None else None))
+        diags.extend(check_q101(
+            scoped_rust, root,
+            base_texts=base_texts,
+            baseline_keys=bkeys if base_texts is None else None,
+            file_contents=head_rust,
+        ))
 
     if scoped_rust and want("FWL002"):
         bfns = baseline.get("long_rust_functions")
-        diags.extend(check_fwl002(scoped_rust, root, bfns if isinstance(bfns, dict) else None))
+        diags.extend(check_fwl002(scoped_rust, root, bfns if isinstance(bfns, dict) else None, file_contents=head_rust))
 
-    if rust_files and (want("FWL003") or want("Q301")):
-        bconsts = set(baseline.get("unread_constants", [])) if isinstance(baseline.get("unread_constants"), list) else None
-        if want("FWL003"):
-            diags.extend(check_fwl003(rust_files, root, bconsts))
+    if rust_files and want("FWL003"):
+        bconsts: set[str] | None = None
+        if isinstance(baseline.get("unread_constants"), list):
+            bconsts = set(baseline.get("unread_constants", []))
+        elif resolved_base:
+            base_rust_all = _load_head_contents(root, resolved_base, rust_files)
+            bconsts = {f"{rel}::{name}" for rel, _, _, name in scan_unread_constants(rust_files, root, file_contents=base_rust_all)}
+        diags.extend(check_fwl003(rust_files, root, bconsts, file_contents=all_head_rust))
 
     if rust_files and want("FWL007"):
-        diags.extend(check_fwl007(rust_files, root))
+        diags.extend(check_fwl007(rust_files, root, file_contents=all_head_rust))
 
     py_files = iter_files(root, PYTHON_DIRS, (".py",))
     if changed is not None:
         py_files = [p for p in py_files if p.resolve().relative_to(root.resolve()).as_posix() in changed]
     if any(want(r) for r in ("Q201", "FWL004", "FWL005", "FWL006", "Q401")):
         for p in py_files:
-            diags.extend(check_python_file(p, root, rules))
+            rel = p.resolve().relative_to(root.resolve()).as_posix()
+            override = git_show_text(root, resolved_head, rel) if resolved_head else None
+            diags.extend(check_python_file(p, root, rules, text_override=override))
 
     if want("Q102"):
         base_eslint = git_show_text(root, resolved_base, "desktop/eslint.config.js") if resolved_base else None
@@ -154,14 +195,15 @@ def _collect_diagnostics(
 
     if want("Q301"):
         bcat = baseline.get("catalog_ranks") if isinstance(baseline.get("catalog_ranks"), dict) else None
-        diags.extend(check_q301(root, base_sha=resolved_base, baseline_catalog=None if resolved_base else bcat))
+        diags.extend(check_q301(root, base_sha=resolved_base, head_sha=resolved_head, baseline_catalog=None if resolved_base else bcat))
 
     if want("FWL008") or want("Q402"):
         dup_files = iter_files(root, ("tools", "desktop/src", "mobile/src", "web/assets", "rust/crates"), (".py", ".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx"))
+        dup_head = _load_head_contents(root, resolved_head, dup_files)
         if want("FWL008"):
-            diags.extend(check_fwl008(dup_files, root))
+            diags.extend(check_fwl008(dup_files, root, file_contents=dup_head))
         if want("Q402"):
-            diags.extend(check_q402(dup_files, root))
+            diags.extend(check_q402(dup_files, root, file_contents=dup_head))
 
     return sorted(diags, key=lambda d: d.sort_key())
 
@@ -175,14 +217,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="Emit sorted JSONL to stdout (or OUT file path).")
     parser.add_argument("--rule", action="append", default=None, help="Filter to rule ID(s).")
     parser.add_argument("--update-baseline", action="store_true", help="Write baseline JSON from current repo.")
-    parser.add_argument("--baseline", default=str(BASELINE_PATH), help="Path to baseline.json.")
+    parser.add_argument("--baseline", default=None, help="Explicit path to baseline.json.")
     parser.add_argument("--repo-root", default=str(REPO_ROOT), help="Repository root directory.")
     args = parser.parse_args(argv)
 
     root = Path(args.repo_root).resolve()
-    baseline_path = Path(args.baseline)
+    explicit_baseline = args.baseline is not None
+    baseline_path = Path(args.baseline) if explicit_baseline else BASELINE_PATH
     try:
         if args.update_baseline:
+            if not root.is_dir():
+                raise LintError(f"repository root not found: {root}")
             save_baseline(_build_baseline(root), baseline_path)
             return 0
         if not args.run_all and not args.base_sha:
@@ -195,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             run_all=args.run_all,
             rules=rules,
             baseline_path=baseline_path,
+            explicit_baseline=explicit_baseline,
         )
     except LintError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -206,7 +252,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.jsonl == "-":
             sys.stdout.write(payload)
         else:
-            Path(args.jsonl).write_text(payload, encoding="utf-8", newline="\n")
+            try:
+                Path(args.jsonl).write_text(payload, encoding="utf-8", newline="\n")
+            except OSError as exc:
+                print(f"error: cannot write --jsonl output {args.jsonl}: {exc}", file=sys.stderr)
+                return 2
         for d in errors[:20]:
             print(d.format_text(), file=sys.stderr)
     else:

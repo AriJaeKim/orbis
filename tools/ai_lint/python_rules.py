@@ -168,10 +168,10 @@ def count_python_decisions(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return count
 
 
-def check_python_file(path: Path, root: Path, rules: set[str] | None = None) -> list[Diagnostic]:
+def check_python_file(path: Path, root: Path, rules: set[str] | None = None, *, text_override: str | None = None) -> list[Diagnostic]:
     """Run Python AST rules on a single file."""
     rel = rel_posix(path, root)
-    text = read_text_lf(path)
+    text = text_override if text_override is not None else read_text_lf(path)
     tree = _parse_python(text, rel)
     diags: list[Diagnostic] = []
     want = lambda r: rules is None or r in rules

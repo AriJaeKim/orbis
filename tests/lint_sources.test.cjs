@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
@@ -8,25 +8,21 @@ const { test } = require("node:test");
 const REPO_ROOT = path.resolve(__dirname, "..");
 const LINT_SCRIPT = path.join(REPO_ROOT, "tools", "lint_sources.mjs");
 
-function findDesktopRoot() {
+function findEslintDir() {
+  if (process.env.ORBIS_ESLINT_DIR && existsSync(path.join(process.env.ORBIS_ESLINT_DIR, "node_modules", "eslint"))) {
+    return process.env.ORBIS_ESLINT_DIR;
+  }
   const local = path.join(REPO_ROOT, "desktop");
   if (existsSync(path.join(local, "node_modules", "eslint"))) return local;
-  const wtRoot = path.dirname(REPO_ROOT);
-  if (existsSync(wtRoot)) {
-    for (const entry of readdirSync(wtRoot)) {
-      const cand = path.join(wtRoot, entry, "desktop");
-      if (existsSync(path.join(cand, "node_modules", "eslint"))) return cand;
-    }
-  }
   return null;
 }
 
-const DESKTOP_ROOT = findDesktopRoot();
+const ESLINT_DIR = findEslintDir();
 
 function runLint(args) {
   const full = [LINT_SCRIPT, ...args];
-  if (DESKTOP_ROOT && !args.includes("--desktop-root")) {
-    full.push("--desktop-root", DESKTOP_ROOT);
+  if (ESLINT_DIR && !args.includes("--eslint-dir")) {
+    full.push("--eslint-dir", ESLINT_DIR);
   }
   return spawnSync(process.execPath, full, { encoding: "utf8", timeout: 30000 });
 }
@@ -46,7 +42,7 @@ function withTemp(fn) {
   }
 }
 
-test("Q202 flags duplicate keys, duplicate imports, and unreachable code", { skip: !DESKTOP_ROOT }, () => {
+test("Q202 flags duplicate keys, duplicate imports, and unreachable code", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
     write(root, "desktop/src/bad.ts", [
       'import { a } from "./x";',
@@ -67,7 +63,17 @@ test("Q202 flags duplicate keys, duplicate imports, and unreachable code", { ski
   });
 });
 
-test("Q202 clean fixture exits 0", { skip: !DESKTOP_ROOT }, () => {
+test("Q202 ignores inline eslint-disable directives", { skip: !ESLINT_DIR }, () => {
+  withTemp((root) => {
+    write(root, "desktop/src/suppressed.ts", "export function f() {\n  return 1;\n  // eslint-disable-next-line no-unreachable\n  const dead = 2;\n}\n");
+    const res = runLint(["--all", "--jsonl", "--repo-root", root]);
+    assert.equal(res.status, 1, res.stderr);
+    const items = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(items.some((item) => item.alias === "no-unreachable"));
+  });
+});
+
+test("Q202 clean fixture exits 0", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
     write(root, "desktop/src/ok.ts", 'import { a, b } from "./x";\nexport const obj = { a, b };\n');
     const res = runLint(["--all", "--jsonl", "--repo-root", root]);
@@ -76,9 +82,9 @@ test("Q202 clean fixture exits 0", { skip: !DESKTOP_ROOT }, () => {
   });
 });
 
-test("Q202 maps #part bundle diagnostics to exact fragment file and line", { skip: !DESKTOP_ROOT }, () => {
+test("Q202 maps #part bundle diagnostics (incl. no trailing newline) to exact fragment file and line", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
-    write(root, "web/assets/bundles/app.js", "//#part parts/p1.js\n//#part parts/p2.js\n");
+    write(root, "web/assets/bundles/app.js", "//#part parts/p1.js\n//#part parts/p2.js");
     write(root, "web/assets/bundles/parts/p1.js", "const ok = 1;\n");
     write(root, "web/assets/bundles/parts/p2.js", "function f() {\n  return 1;\n  const dead = 2;\n}\n");
     const res = runLint(["--all", "--jsonl", "--repo-root", root]);
@@ -90,7 +96,18 @@ test("Q202 maps #part bundle diagnostics to exact fragment file and line", { ski
   });
 });
 
-test("Q202 exits 2 on malformed syntax and missing base-sha", { skip: !DESKTOP_ROOT }, () => {
+test("Q202 rejects unsafe #part traversal and non-.js extensions with exit 2", { skip: !ESLINT_DIR }, () => {
+  withTemp((root) => {
+    write(root, "web/assets/bundles/app.js", "//#part ../../secret.js\n");
+    assert.equal(runLint(["--all", "--repo-root", root]).status, 2);
+  });
+  withTemp((root) => {
+    write(root, "web/assets/bundles/app.js", "//#part parts/bad.txt\n");
+    assert.equal(runLint(["--all", "--repo-root", root]).status, 2);
+  });
+});
+
+test("Q202 exits 2 on malformed syntax and missing base-sha", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
     write(root, "desktop/src/broken.ts", "export function ( { \n");
     const bad = runLint(["--all", "--repo-root", root]);
@@ -104,7 +121,7 @@ test("Q202 exits 2 on malformed syntax and missing base-sha", { skip: !DESKTOP_R
   });
 });
 
-test("Q202 CRLF and LF produce byte-identical JSONL output", { skip: !DESKTOP_ROOT }, () => {
+test("Q202 CRLF and LF produce byte-identical JSONL output", { skip: !ESLINT_DIR }, () => {
   const src = "export function f() {\n  return 1;\n  const dead = 2;\n}\n";
   withTemp((r1) => withTemp((r2) => {
     write(r1, "desktop/src/x.ts", src, false);

@@ -14,12 +14,14 @@ GIT_TIMEOUT_S = 30
 RULE_ALIASES = {
     "Q101": "FWL001",
     "FWL001": "Q101",
-    "Q201": "FWL004",
-    "Q301": "FWL003",
-    "FWL003": "Q301",
     "Q401": "FWL002",
     "FWL002": "Q401",
 }
+
+SUPPORTED_RULES = frozenset({
+    "Q101", "FWL001", "Q102", "Q201", "Q301", "Q401", "FWL002",
+    "FWL003", "FWL004", "FWL005", "FWL006", "FWL007", "FWL008", "Q402",
+})
 
 
 class LintError(RuntimeError):
@@ -134,17 +136,23 @@ def resolve_commit(root: Path, rev: str) -> str:
 
 
 def git_show_text(root: Path, rev: str, rel_path: str) -> str | None:
-    """Read a file from a git revision as LF text, returning None if absent."""
-    proc = subprocess.run(
-        ["git", "show", f"{rev}:{rel_path}"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=GIT_TIMEOUT_S,
-        check=False,
-    )
+    """Read a file from a git revision as LF text, returning None if absent.
+
+    Raises LintError on IO errors or timeouts so failures cannot masquerade as missing files.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{rev}:{rel_path}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LintError(f"git show {rev}:{rel_path} failed: {exc}") from exc
     if proc.returncode != 0:
         return None
     return normalize_newlines(proc.stdout)
@@ -159,16 +167,23 @@ def git_changed_files(root: Path, base_sha: str, head_sha: str | None = None) ->
     return sorted({line.strip().replace("\\", "/") for line in raw.splitlines() if line.strip()})
 
 
-def load_baseline(path: Path = BASELINE_PATH) -> dict[str, object]:
-    if not path.is_file():
-        return {}
+def load_baseline_text(raw: str, source_label: str) -> dict[str, object]:
+    """Parse baseline JSON text, raising LintError on malformed content."""
     try:
-        data = json.loads(read_text_lf(path))
+        data = json.loads(raw)
     except ValueError as exc:
-        raise LintError(f"malformed baseline JSON at {path}: {exc}") from exc
+        raise LintError(f"malformed baseline JSON at {source_label}: {exc}") from exc
     if not isinstance(data, dict):
-        raise LintError(f"baseline JSON at {path} must be an object")
+        raise LintError(f"baseline JSON at {source_label} must be an object")
     return data
+
+
+def load_baseline(path: Path = BASELINE_PATH, *, required: bool = False) -> dict[str, object]:
+    if not path.is_file():
+        if required:
+            raise LintError(f"missing baseline JSON at {path}")
+        return {}
+    return load_baseline_text(read_text_lf(path), str(path))
 
 
 def save_baseline(data: dict[str, object], path: Path = BASELINE_PATH) -> None:
