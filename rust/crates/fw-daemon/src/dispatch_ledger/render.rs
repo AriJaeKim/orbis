@@ -4,6 +4,7 @@ use super::{
     DispatchLedgerDocument, DispatchLedgerError, DispatchRow, RENDER_BYTES_DEFAULT,
     RENDER_BYTES_MAX, RENDER_BYTES_MIN, SHORT_SHA_CHARS,
 };
+use fw_core::text_hex::fit_utf8;
 
 /// Render one deterministic Markdown line for a dispatch row.
 #[must_use]
@@ -39,17 +40,6 @@ pub fn render_row_line(row: &DispatchRow) -> String {
         parts.push(format!("thread: {thread_id}"));
     }
     parts.join(" · ")
-}
-
-fn fit_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
 }
 
 /// Return rows ordered by urgency (`state.sort_rank()`) then `id`.
@@ -92,7 +82,7 @@ pub fn render_markdown(
     );
     if active.is_empty() {
         text.push_str("Nothing in flight.\n");
-        return Ok(fit_utf8(&text, limit));
+        return Ok(fit_utf8(&text, limit).to_owned());
     }
     for (idx, row) in active.iter().enumerate() {
         let mut line = render_row_line(row);
@@ -105,9 +95,9 @@ pub fn render_markdown(
         let reserve = if remaining_after > 0 { tail.len() } else { 0 };
         if text.len() + line.len() + reserve > limit {
             text.push_str(&tail);
-            return Ok(fit_utf8(&text, limit));
+            return Ok(fit_utf8(&text, limit).to_owned());
         }
         text.push_str(&line);
     }
-    Ok(fit_utf8(&text, limit))
+    Ok(fit_utf8(&text, limit).to_owned())
 }

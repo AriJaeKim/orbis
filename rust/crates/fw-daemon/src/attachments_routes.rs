@@ -17,6 +17,7 @@ use crate::uploads::{
     save_decoded_attachment,
 };
 use chrono::{DateTime, Utc};
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_core::json::{Limits, parse_strict};
 use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::Deserialize;
@@ -38,6 +39,7 @@ pub const TRANSCRIBE_CMD_ENV: &str = "FW_TRANSCRIBE_CMD";
 pub const MAX_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum time the transcription command may run.
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(90);
+const TRANSCRIBE_POLL: Duration = Duration::from_millis(50);
 /// Maximum transcript length returned to the client.
 const MAX_TRANSCRIPT_CHARS: usize = 8_000;
 
@@ -340,32 +342,24 @@ fn run_transcriber(cmd: &str, audio: &Path) -> Result<String, &'static str> {
         let _ = tx.send(buf);
     });
     let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err("transcribe_failed");
-                }
-                let remaining = TRANSCRIBE_TIMEOUT.saturating_sub(start.elapsed());
-                let Ok(out) = rx.recv_timeout(remaining) else {
-                    return Err("transcribe_timeout");
-                };
-                let text: String = String::from_utf8_lossy(&out)
-                    .trim()
-                    .chars()
-                    .take(MAX_TRANSCRIPT_CHARS)
-                    .collect();
-                return Ok(text);
+    let deadline = start + TRANSCRIBE_TIMEOUT;
+    match wait_child_until(&mut child, deadline, TRANSCRIBE_POLL, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) => {
+            if !status.success() {
+                return Err("transcribe_failed");
             }
-            Ok(None) if start.elapsed() < TRANSCRIBE_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+            let remaining = TRANSCRIBE_TIMEOUT.saturating_sub(start.elapsed());
+            let Ok(out) = rx.recv_timeout(remaining) else {
                 return Err("transcribe_timeout");
-            }
+            };
+            let text: String = String::from_utf8_lossy(&out)
+                .trim()
+                .chars()
+                .take(MAX_TRANSCRIPT_CHARS)
+                .collect();
+            Ok(text)
         }
+        _ => Err("transcribe_timeout"),
     }
 }
 

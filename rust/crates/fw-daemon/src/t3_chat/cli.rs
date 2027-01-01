@@ -1,5 +1,6 @@
 //! Local T3 CLI transport. Bound both the receipt and the child lifetime.
 use super::{CLI_POLL, CLI_TIMEOUT, MAX_BODY, Path};
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -65,28 +66,20 @@ pub(super) fn run(cmd: &mut Command, input: Vec<u8>, recheck: Option<&dyn Fn(boo
         return Err(super::DeliveryError::NotSendable);
     }
     let writer = std::thread::spawn(move || pipe.write_all(&input));
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                writer
-                    .join()
-                    .map_err(|_| std::io::Error::other("stdin failed"))??;
-                let bytes = rx
-                    .recv_timeout(CLI_TIMEOUT.saturating_sub(start.elapsed()))
-                    .map_err(std::io::Error::other)??;
-                if bytes.len() > MAX_BODY {
-                    break;
-                }
+    let deadline = start + CLI_TIMEOUT;
+    match wait_child_until(&mut child, deadline, CLI_POLL, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) if status.success() => {
+            writer
+                .join()
+                .map_err(|_| std::io::Error::other("stdin failed"))??;
+            let bytes = rx
+                .recv_timeout(CLI_TIMEOUT.saturating_sub(start.elapsed()))
+                .map_err(std::io::Error::other)??;
+            if bytes.len() <= MAX_BODY {
                 return Ok(bytes);
             }
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < CLI_TIMEOUT => std::thread::sleep(CLI_POLL),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
         }
+        _ => {}
     }
     Err(super::DeliveryError::Unconfirmed)
 }

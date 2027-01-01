@@ -11,6 +11,7 @@ use super::{
     MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, PIPE_CHUNK_BYTES, WorktreeError,
 };
 use crate::storage::verify_dir_no_reparse;
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_core::git_read::Repository;
 use fw_meters::ChildGuard;
 use std::{
@@ -203,22 +204,21 @@ pub(super) fn run_git_bounded_with_timeout(
     let stdout_rx = spawn_pipe_reader(guard.child_mut().stdout.take(), max_stdout);
     let stderr_rx = spawn_pipe_reader(guard.child_mut().stderr.take(), max_stderr);
 
-    let status = loop {
-        match guard.child_mut().try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    guard.terminate_tree();
-                    return Err(git_timed_out(timeout));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(GIT_WAIT_POLL_INTERVAL.min(remaining));
-            }
-            Err(err) => {
-                guard.terminate_tree();
-                return Err(WorktreeError::Io(err));
-            }
+    let waited = wait_child_until(
+        guard.child_mut(),
+        deadline,
+        GIT_WAIT_POLL_INTERVAL,
+        TimeoutPolicy::Detach,
+    );
+    let status = match waited {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            guard.terminate_tree();
+            return Err(git_timed_out(timeout));
+        }
+        Err(err) => {
+            guard.terminate_tree();
+            return Err(WorktreeError::Io(err));
         }
     };
     // The direct child is done; kill leftover descendants so their pipe handles close.

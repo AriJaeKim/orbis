@@ -9,6 +9,7 @@ use crate::core_compat::json::{
 use crate::core_compat::storage::{
     abspath, atomic_write_bytes, check_leaf_regular, expand_user, lock_sidecar, LockError,
 };
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
@@ -24,6 +25,7 @@ pub const FUTURE_SKEW_S: f64 = 300.0;
 pub const LOCK_SUFFIX: &str = ".lock";
 pub const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_POLL: Duration = Duration::from_millis(20);
+const REAP_POLL: Duration = Duration::from_millis(10);
 pub const METER_REFRESH_S: f64 = 30.0;
 pub const WRAP_FILE: &str = "statusline_wrapped.json";
 pub const WRAP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -588,19 +590,10 @@ fn taskkill_tree(pid: u32, drain_deadline: Instant) {
     else {
         return;
     };
-    loop {
-        match tk.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
-            Ok(None) => {
-                let rem = drain_deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    let _ = tk.kill();
-                    let _ = tk.wait();
-                    break;
-                }
-                thread::sleep(rem.min(Duration::from_millis(10)));
-            }
-        }
+    let exit = wait_child_until(&mut tk, drain_deadline, REAP_POLL, TimeoutPolicy::Detach);
+    if matches!(exit, Ok(None)) {
+        let _ = tk.kill();
+        let _ = tk.wait();
     }
 }
 
@@ -612,12 +605,10 @@ fn end_tree(child: &mut Child, job: Option<&WinJob>, drain_deadline: Instant) {
     }
     if job_ok {
         let grace = (Instant::now() + Duration::from_millis(50)).min(drain_deadline);
-        while Instant::now() < grace {
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
-            }
-            let rem = grace.saturating_duration_since(Instant::now());
-            thread::sleep(rem.min(Duration::from_millis(5)));
+        let poll = Duration::from_millis(5);
+        let exit = wait_child_until(child, grace, poll, TimeoutPolicy::Detach);
+        if !matches!(exit, Ok(None)) {
+            return;
         }
     }
     // Only invoke taskkill while the child itself is still alive (never on an exited PID).
@@ -695,31 +686,13 @@ fn run_wrapped_with_limits(
     });
 
     let deadline = Instant::now() + timeout;
-    let mut child_exited = false;
     let mut writer_done = false;
     let mut stdout_bytes: Option<Vec<u8>> = None;
-    let mut timed_out = false;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                child_exited = true;
-                break;
-            }
-            Ok(None) => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    timed_out = true;
-                    break;
-                }
-                thread::sleep(rem.min(Duration::from_millis(10)));
-            }
-            Err(_) => {
-                timed_out = true;
-                break;
-            }
-        }
-    }
+    let child_exited = matches!(
+        wait_child_until(&mut child, deadline, REAP_POLL, TimeoutPolicy::Detach),
+        Ok(Some(_))
+    );
+    let mut timed_out = !child_exited;
 
     if !timed_out {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -744,21 +717,7 @@ fn run_wrapped_with_limits(
         end_tree(&mut child, drain_deadline);
 
         if !child_exited {
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => {
-                        child_exited = true;
-                        break;
-                    }
-                    Ok(None) => {
-                        let rem = drain_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        thread::sleep(rem.min(Duration::from_millis(10)));
-                    }
-                }
-            }
+            let _ = wait_child_until(&mut child, drain_deadline, REAP_POLL, TimeoutPolicy::Detach);
         }
         if !writer_done {
             let rem = drain_deadline.saturating_duration_since(Instant::now());
@@ -779,7 +738,6 @@ fn run_wrapped_with_limits(
         if reader_done {
             let _ = reader.join();
         }
-        let _ = child_exited;
         return None;
     }
 

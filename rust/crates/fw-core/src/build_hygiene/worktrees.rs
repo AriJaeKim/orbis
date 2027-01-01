@@ -1,8 +1,10 @@
 use super::*;
 use crate::child_env::{self, Child};
+use crate::child_wait::{TimeoutPolicy, wait_child_until};
 use std::process::{Command, Stdio};
 
 const BASES: [&str; 4] = ["main", "master", "dev", "staging"];
+const CAPTURE_POLL: Duration = Duration::from_millis(5);
 
 fn git(path: &Path) -> Command {
     let mut cmd = child_env::command("git", Child::Tool);
@@ -87,18 +89,10 @@ pub(super) fn capture(cmd: &mut Command, deadline: Instant, max_wait: Duration) 
         let data = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| reject("Git inspection timed out"))??;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return if status.success() {
-                    Ok(data)
-                } else {
-                    Err(reject("Git inspection failed"))
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(reject("Git inspection timed out"));
-            }
-            thread::sleep(Duration::from_millis(5));
+        match wait_child_until(&mut child, deadline, CAPTURE_POLL, TimeoutPolicy::Detach)? {
+            Some(status) if status.success() => Ok(data),
+            Some(_) => Err(reject("Git inspection failed")),
+            None => Err(reject("Git inspection timed out")),
         }
     })();
     if result.is_err() {

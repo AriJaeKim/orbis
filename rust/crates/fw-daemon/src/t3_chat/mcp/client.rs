@@ -2,6 +2,7 @@
 //! scopes for this send, keep the response in memory and release our own grant.
 use super::{Path, SecretValue, id_field, wire};
 use crate::t3_chat::{CLI_POLL, client};
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use std::{
     io::Read,
     path::PathBuf,
@@ -104,20 +105,10 @@ fn command(dir: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
             let _ = tx.send(bytes);
         }
     });
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                return rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok();
-            }
-            Ok(Some(_)) => return None,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(CLI_POLL),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    match wait_child_until(&mut child, deadline, CLI_POLL, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) if status.success() => rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok(),
+        _ => None,
     }
 }

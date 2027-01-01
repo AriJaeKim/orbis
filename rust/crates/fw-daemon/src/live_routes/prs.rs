@@ -7,6 +7,7 @@ use crate::storage::{
     read as storage_read, regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse,
 };
 use chrono::{DateTime, Utc};
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets::redact_string,
@@ -28,6 +29,7 @@ pub const MAX_PR_CACHE_BYTES: usize = MIB_BYTES;
 pub const PR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Subprocess timeout for `gh pr list` background refresh.
 const GH_PR_TIMEOUT: Duration = Duration::from_secs(8);
+const GH_PR_POLL: Duration = Duration::from_millis(20);
 
 /// Single open PR entry projected into `open_prs.items`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,25 +163,10 @@ fn run_bounded_gh(args: &[&str]) -> Option<Vec<u8>> {
         buf
     });
     let deadline = Instant::now() + GH_PR_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
+    let waited = wait_child_until(&mut child, deadline, GH_PR_POLL, TimeoutPolicy::KillAndWait);
+    let Ok(Some(status)) = waited else {
+        let _ = reader.join();
+        return None;
     };
     let buf = reader.join().ok()?;
     if !status.success() || buf.len() > MAX_PR_CACHE_BYTES {

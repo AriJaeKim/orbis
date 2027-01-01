@@ -1,4 +1,5 @@
 use super::*;
+use fw_core::context_precedence::migrate_token_pair;
 
 pub const POLICY_SCHEMA: u8 = 3;
 
@@ -8,61 +9,6 @@ fn max_compact_for_window(context_window_k_tokens: Option<u32>) -> u64 {
             .saturating_sub(1)
             .min(MAX_THRESHOLD_TOKENS)
     })
-}
-
-fn migrate_token_pair(
-    compact: Option<u64>,
-    clear: Option<u64>,
-    max_compact: u64,
-    implied_compact: Option<u64>,
-) -> (Option<u64>, Option<u64>, bool) {
-    match (compact, clear) {
-        (Some(c), Some(cl)) => {
-            if cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= c && c <= max_compact {
-                return (Some(c), Some(cl), false);
-            }
-            if max_compact < MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
-                return (None, None, true);
-            }
-            let max_clear = max_compact - MIN_CLEAR_COMPACT_HEADROOM_TOKENS;
-            let raw_clear = c.min(cl).clamp(MIN_THRESHOLD_TOKENS, max_clear);
-            let new_compact = c
-                .max(cl)
-                .max(raw_clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
-                .min(max_compact);
-            let new_clear = raw_clear.min(new_compact - MIN_CLEAR_COMPACT_HEADROOM_TOKENS);
-            (Some(new_compact), Some(new_clear), true)
-        }
-        (Some(c), None) if c > max_compact => {
-            if max_compact < MIN_THRESHOLD_TOKENS {
-                (None, None, true)
-            } else {
-                (Some(max_compact), None, true)
-            }
-        }
-        (None, Some(cl)) => {
-            let cap = implied_compact.map(|ic| ic.min(max_compact));
-            if let Some(target_compact) = cap {
-                if cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > target_compact {
-                    let bounded = if target_compact
-                        >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS
-                    {
-                        Some(target_compact - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
-                    } else if max_compact >= MIN_THRESHOLD_TOKENS {
-                        Some(cl.min(max_compact))
-                    } else {
-                        None
-                    };
-                    return (None, bounded, bounded != Some(cl));
-                }
-            } else if cl > max_compact {
-                let bounded = (max_compact >= MIN_THRESHOLD_TOKENS).then_some(max_compact);
-                return (None, bounded, true);
-            }
-            (None, Some(cl), false)
-        }
-        _ => (compact, clear, false),
-    }
 }
 
 fn implied_compact_for_window(context_window_k_tokens: Option<u32>, compact_pct: u8) -> Option<u64> {
@@ -134,7 +80,7 @@ pub fn migrate_legacy_policy(mut policy: ContextPolicy) -> (ContextPolicy, bool)
     let (new_compact, new_clear, pair_changed) = migrate_token_pair(
         policy.auto_compact_threshold_tokens,
         policy.auto_clear_threshold_tokens,
-        max_compact,
+        MIN_THRESHOLD_TOKENS, max_compact,
         implied_compact,
     );
     if pair_changed {
@@ -152,7 +98,7 @@ pub fn migrate_legacy_policy(mut policy: ContextPolicy) -> (ContextPolicy, bool)
             .auto_clear_threshold_tokens
             .or(policy.auto_clear_threshold_tokens);
         let (mc, mcl, ov_changed) =
-            migrate_token_pair(eff_compact, eff_clear, max_compact, implied_compact);
+            migrate_token_pair(eff_compact, eff_clear, MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
         if ov_changed {
             changed = true;
             if mc.is_none() && mcl.is_none() {
@@ -253,7 +199,7 @@ pub(crate) fn migrate_legacy_overrides(
     ) {
         (Some(c), Some(cl)) => {
             let (mc, mcl, pair_changed) =
-                migrate_token_pair(Some(c), Some(cl), max_compact, implied_compact);
+                migrate_token_pair(Some(c), Some(cl), MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
             if pair_changed {
                 overrides.auto_compact_threshold_tokens = mc;
                 overrides.auto_clear_threshold_tokens = mcl;
@@ -263,7 +209,7 @@ pub(crate) fn migrate_legacy_overrides(
         (None, Some(cl)) => {
             if let Some(gc) = global.auto_compact_threshold_tokens {
                 let (mc, mcl, pair_changed) =
-                    migrate_token_pair(Some(gc), Some(cl), max_compact, implied_compact);
+                    migrate_token_pair(Some(gc), Some(cl), MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
                 if pair_changed {
                     overrides.auto_compact_threshold_tokens = mc;
                     overrides.auto_clear_threshold_tokens = mcl;
@@ -271,7 +217,7 @@ pub(crate) fn migrate_legacy_overrides(
                 }
             } else {
                 let (_, mcl, pair_changed) =
-                    migrate_token_pair(None, Some(cl), max_compact, implied_compact);
+                    migrate_token_pair(None, Some(cl), MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
                 if pair_changed {
                     overrides.auto_clear_threshold_tokens = mcl;
                     changed = true;

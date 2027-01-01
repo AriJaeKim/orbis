@@ -1,6 +1,7 @@
 //! Run the installed projector on explicit saves only. Never execute a helper on GET.
 use super::{RULES_FILE, Rules, read_local, read_rules, tier0};
 use crate::storage;
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -191,13 +192,10 @@ fn render(fw_dir: &Path, rules: &Rules) -> Result<Projections, &'static str> {
         });
         let _ = tx.send(result.map(|_| bytes));
     });
-    loop {
-        match guard.child_mut().try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Err("Sync script failed"),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(SYNC_POLL_INTERVAL),
-            _ => return Err("Sync did not finish"),
-        }
+    match wait_child_until(guard.child_mut(), deadline, SYNC_POLL_INTERVAL, TimeoutPolicy::Detach) {
+        Ok(Some(status)) if status.success() => {}
+        Ok(Some(_)) => return Err("Sync script failed"),
+        _ => return Err("Sync did not finish"),
     }
     let bytes = rx
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))

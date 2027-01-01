@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use serde_json::Value;
 
 use crate::contract::{ShellError, ShellErrorCode};
@@ -87,21 +88,10 @@ pub fn run_json(program: &OsString, args: &[OsString], limits: Limits) -> Result
     });
 
     let deadline = Instant::now() + limits.timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ShellError::new(ShellErrorCode::Timeout));
-            }
-            Ok(None) => thread::sleep(POLL_EVERY),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ShellError::new(ShellErrorCode::CommandFailed));
-            }
-        }
+    let status = match wait_child_until(&mut child, deadline, POLL_EVERY, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) => status,
+        Ok(None) => return Err(ShellError::new(ShellErrorCode::Timeout)),
+        Err(_) => return Err(ShellError::new(ShellErrorCode::CommandFailed)),
     };
     let out = rx.recv_timeout(READER_GRACE).map_err(|_| ShellError::new(ShellErrorCode::Timeout))?;
     if out.len() > cap {

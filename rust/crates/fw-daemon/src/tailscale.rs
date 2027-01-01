@@ -238,6 +238,7 @@ fn exchange_unix(request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>
 #[cfg(any(unix, test))]
 fn unix_cli_status(absent: bool, request: &[u8], deadline: std::time::Instant) -> Option<Vec<u8>> {
     use std::{io::Read, path::Path, process::Stdio, time::Instant};
+    use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
     if !absent || Instant::now() >= deadline {
         return None;
     }
@@ -267,17 +268,16 @@ fn unix_cli_status(absent: bool, request: &[u8], deadline: std::time::Instant) -
         stdout.take(MAX_TAILSCALE_OUTPUT_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
         (bytes.len() <= MAX_TAILSCALE_OUTPUT_BYTES).then_some(bytes)
     });
-    while reader.is_ok() && Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.ok()?.join().ok()?,
-            Ok(Some(_)) => return None,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
+    let Ok(reader) = reader else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let poll = Duration::from_millis(10);
+    match wait_child_until(&mut child, deadline, poll, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) if status.success() => reader.join().ok()?,
+        _ => None,
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
 }
 
 /// Options controlling pairing URL derivation and Serve port checks.

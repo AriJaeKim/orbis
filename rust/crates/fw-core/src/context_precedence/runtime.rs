@@ -35,9 +35,13 @@ fn max_compact_for_window(window_k: Option<u64>) -> u64 {
     })
 }
 
-fn migrate_token_pair(
+/// Bring a saved `(compact, clear)` token pair under the clear-first headroom rule within
+/// `max_compact`. The flag is `true` when the pair changed. Shared with `fw-daemon` policy
+/// migration, which passes its own `min_threshold`.
+pub fn migrate_token_pair(
     compact: Option<u64>,
     clear: Option<u64>,
+    min_threshold: u64,
     max_compact: u64,
     implied_compact: Option<u64>,
 ) -> (Option<u64>, Option<u64>, bool) {
@@ -46,11 +50,11 @@ fn migrate_token_pair(
             if cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= c && c <= max_compact {
                 return (Some(c), Some(cl), false);
             }
-            if max_compact < MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+            if max_compact < min_threshold + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
                 return (None, None, true);
             }
             let max_clear = max_compact - MIN_CLEAR_COMPACT_HEADROOM_TOKENS;
-            let raw_clear = c.min(cl).clamp(MIN_THRESHOLD_TOKENS, max_clear);
+            let raw_clear = c.min(cl).clamp(min_threshold, max_clear);
             let new_compact = c
                 .max(cl)
                 .max(raw_clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
@@ -59,7 +63,7 @@ fn migrate_token_pair(
             (Some(new_compact), Some(new_clear), true)
         }
         (Some(c), None) if c > max_compact => {
-            if max_compact < MIN_THRESHOLD_TOKENS {
+            if max_compact < min_threshold {
                 (None, None, true)
             } else {
                 (Some(max_compact), None, true)
@@ -70,10 +74,10 @@ fn migrate_token_pair(
             if let Some(target_compact) = cap {
                 if cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > target_compact {
                     let bounded = if target_compact
-                        >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                        >= min_threshold + MIN_CLEAR_COMPACT_HEADROOM_TOKENS
                     {
                         Some(target_compact - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
-                    } else if max_compact >= MIN_THRESHOLD_TOKENS {
+                    } else if max_compact >= min_threshold {
                         Some(cl.min(max_compact))
                     } else {
                         None
@@ -81,7 +85,7 @@ fn migrate_token_pair(
                     return (None, bounded, bounded != Some(cl));
                 }
             } else if cl > max_compact {
-                let bounded = (max_compact >= MIN_THRESHOLD_TOKENS).then_some(max_compact);
+                let bounded = (max_compact >= min_threshold).then_some(max_compact);
                 return (None, bounded, true);
             }
             (None, Some(cl), false)
@@ -164,7 +168,7 @@ fn migrate_legacy_orbis_policy_json(policy: &mut Value) -> bool {
         .get("auto_clear_threshold_tokens")
         .and_then(parse_positive_u64);
     let (new_compact, new_clear, pair_changed) =
-        migrate_token_pair(global_compact, global_clear, max_compact, implied_compact);
+        migrate_token_pair(global_compact, global_clear, MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
     if pair_changed {
         set_optional_u64(obj, "auto_compact_threshold_tokens", new_compact);
         set_optional_u64(obj, "auto_clear_threshold_tokens", new_clear);
@@ -189,7 +193,7 @@ fn migrate_legacy_orbis_policy_json(policy: &mut Value) -> bool {
                     .and_then(parse_positive_u64)
                     .or(post_clear);
                 let (mc, mcl, ov_changed) =
-                    migrate_token_pair(eff_c, eff_cl, max_compact, implied_compact);
+                    migrate_token_pair(eff_c, eff_cl, MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
                 if ov_changed {
                     if mc.is_none() && mcl.is_none() {
                         continue;
@@ -456,16 +460,16 @@ fn check_profile(
         (c, Some(cl)) if !global.legacy_policy => (c.or(global.compact_tokens), Some(cl)),
         (c, None) if !global.legacy_policy => (c, None),
         (Some(c), Some(cl)) => {
-            let (mc, mcl, _) = migrate_token_pair(Some(c), Some(cl), max_compact, implied_compact);
+            let (mc, mcl, _) = migrate_token_pair(Some(c), Some(cl), MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
             (mc, mcl)
         }
         (None, Some(cl)) => {
             let (mc, mcl, _) =
-                migrate_token_pair(global.compact_tokens, Some(cl), max_compact, implied_compact);
+                migrate_token_pair(global.compact_tokens, Some(cl), MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
             (mc, mcl)
         }
         (Some(c), None) => {
-            let (mc, mcl, _) = migrate_token_pair(Some(c), None, max_compact, implied_compact);
+            let (mc, mcl, _) = migrate_token_pair(Some(c), None, MIN_THRESHOLD_TOKENS, max_compact, implied_compact);
             (mc, mcl)
         }
         (None, None) => (None, None),

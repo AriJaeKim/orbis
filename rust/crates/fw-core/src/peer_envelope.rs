@@ -8,6 +8,7 @@
 //! Peer signing keys are strictly separated from the embedded release-signing key.
 
 use crate::signing::{EMBEDDED_UPDATE_KEY, prime_order, verify_ed25519};
+use crate::text_hex::hex_nibble;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -166,15 +167,6 @@ pub fn decode_hex_exact<const N: usize>(input: &str) -> Result<[u8; N], PeerEnve
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Constant-time equality over equal-length slices.

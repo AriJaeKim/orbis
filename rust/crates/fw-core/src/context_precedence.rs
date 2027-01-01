@@ -19,6 +19,7 @@ mod claude_codex;
 pub mod hook_command;
 mod providers;
 mod runtime;
+pub use runtime::migrate_token_pair;
 #[cfg(test)]
 mod tests;
 

@@ -10,6 +10,7 @@ use super::rag_vectors::populate_vector_stats;
 use super::services::LiveServices;
 use crate::http::{Head, Response, SCHEMA_VERSION, error, json_response};
 use chrono::{DateTime, Utc};
+use fw_core::text_hex::hex_nibble;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
@@ -296,11 +297,3 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
