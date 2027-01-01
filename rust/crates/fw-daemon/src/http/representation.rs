@@ -141,7 +141,7 @@ pub(super) fn representation_for(
         | Resource::ProviderIngest
         | Resource::CutoverReadiness
         | Resource::ProviderAuth
-        | Resource::EventsStream
+        | Resource::SyncStream | Resource::EventsStream
         | Resource::Threads
         | Resource::Thread(_)
         | Resource::ThreadTail(_)

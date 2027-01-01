@@ -88,7 +88,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::PromptBudget
         | Resource::ScheduleArtifact(_, _) | Resource::ScheduleNotepad(_)
         | Resource::ScheduleIncidents | Resource::ScheduleIncident(_) | Resource::HookTimers | Resource::HookTimer(_)
-        | Resource::HookTimerLogs(_) | Resource::EventsStream | Resource::WebUiIndex
+        | Resource::HookTimerLogs(_) | Resource::SyncStream | Resource::EventsStream | Resource::WebUiIndex
         | Resource::WebUiSpaFallback | Resource::WebUiAsset(_) | Resource::WebUiVendorThree(_)
         | Resource::ApkDownload | Resource::ApkDownloadNamed(_) | Resource::ApkManifest | Resource::Healthz
         | Resource::LocalLlmStatus | Resource::LocalLlmStop | Resource::LocalLlmConfig

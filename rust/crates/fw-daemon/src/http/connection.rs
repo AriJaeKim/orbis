@@ -1,7 +1,5 @@
 //! Connection lifecycle and request dispatch.
-
 use super::*;
-
 mod admission;
 
 impl LoopbackServer {
@@ -147,6 +145,9 @@ impl LoopbackServer {
                         let caller = scoped.as_ref()?;
                         crate::auth_store::StreamSession::for_caller(root?, caller.environment, &caller.browser)
                     };
+                    if res == Resource::SyncStream {
+                        return self.start_sync(stream, conn_slot, &head, &raw, snap, peer, stream_session());
+                    }
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = match crate::sse::stream_cursor(head.last_event_id, head.query) {
                             Ok(cursor) => cursor,
@@ -239,7 +240,6 @@ impl LoopbackServer {
                 return;
             }
         };
-
         if let Some(content_len) = need_body {
             let body_until = Instant::now() + body_read_deadline(content_len);
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
@@ -253,7 +253,6 @@ impl LoopbackServer {
                 return;
             }
         }
-
         if let Ok(mut head) = parse_head(&raw)
             && let Some(res) = worktree_routes::request_resource(&head)
         {

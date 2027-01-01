@@ -29,6 +29,7 @@ pub(super) fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> Li
             }),
             updated_at: updated_at.map(|ts| truncate_utf8(&ts, TRUNCATED_SHORT_FIELD_MAX_BYTES)),
         },
+        LiveEvent::UiThemeChanged { .. } => event,
         LiveEvent::DaemonDraining { .. } => LiveEvent::DaemonDraining {
             reason: "shutdown".into(),
             peers: Vec::new(),

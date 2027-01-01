@@ -277,6 +277,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/merge-train/build" => Some(Resource::MergeTrainBuild),
         SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
+        "/v1/sync/stream" => Some(Resource::SyncStream),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
         HARNESS_PROMPT_PATH => Some(Resource::HarnessPrompt),
         "/v1/context-policy" => Some(Resource::ContextPolicy),

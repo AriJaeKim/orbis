@@ -240,6 +240,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/delegates", Internal, "List delegated tasks", true),
     route("POST", "/v1/delegates", Internal, "Start a delegated task", true),
     route("GET", "/v1/delegates/{id}", Internal, "Read one delegated task", true),
+    route("GET", "/v1/sync/stream", Internal, "Upgrade to a binary OBP/1 WebSocket (subprotocol obp.v1)", true),
     route("GET", "/v1/events/stream", Internal, "Stream daemon events over SSE", true),
     route("GET", "/v1/wake/inbox", Internal, "Read wake events", true),
     route("GET", "/v1/blackboard", Internal, "Read a page of blackboard topic posts", true),

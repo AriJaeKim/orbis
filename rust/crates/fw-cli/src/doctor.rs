@@ -44,6 +44,7 @@ use crate::status::{self, MAX_SOURCE_BYTES};
 mod context_precedence;
 #[path = "doctor_onboarding.rs"]
 mod onboarding;
+mod sync_stream;
 
 pub const DOCTOR_SCHEMA: &str = "fleet-watch.doctor/1";
 pub const PLAN_SCHEMA: &str = "fleet-watch.setup-plan/1";
@@ -1685,6 +1686,7 @@ pub fn run_soak_check(inputs: &DoctorInputs) -> DoctorOutcome {
         Err(reason) => checks.push(Check::new("v1_health", CheckState::Blocked, reason)),
     }
 
+    checks.push(sync_stream::probe(port, token));
     // 2. Authenticated schema-versioned core v1 endpoints
     for (component, path, allow_unavailable) in [
         ("v1_status", "/v1/status", false),
@@ -1977,8 +1979,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = "soak-check-test-token-0123456789abcdef";
-        // 6 endpoint probes + 2 * SOAK_LATENCY_SAMPLE_COUNT latency samples
-        let expected_requests = 6 + SOAK_LATENCY_SAMPLE_COUNT * 2;
+        let expected_requests = 7 + SOAK_LATENCY_SAMPLE_COUNT * 2;
         let expected_auth = format!("authorization: bearer {token}");
         let server = std::thread::spawn(move || {
             for _ in 0..expected_requests {
@@ -1986,12 +1987,13 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
+                let mut parts = req.split_whitespace();
                 let has_auth = req.to_ascii_lowercase().contains(&expected_auth);
-                let (status, body) = match (method, path) {
+                let (status, body) = match (parts.next().unwrap(), parts.next().unwrap()) {
+                    ("GET", "/v1/sync/stream") if has_auth => {
+                        sync_stream::stub(&mut stream, &req);
+                        continue;
+                    }
                     ("GET", "/v1/health") => (
                         "200 OK",
                         json!({"schema_version": 1, "ok": true, "service": "fw-daemon"}),
@@ -2021,13 +2023,9 @@ mod tests {
                         json!({"schema_version": 1, "error": {"code": "not_found"}}),
                     ),
                 };
-                let body_bytes = serde_json::to_vec(&body).unwrap();
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_bytes.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(&body_bytes);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                    Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
 

@@ -8,6 +8,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
         Resource::RuntimeRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::SyncStream => method == "GET",
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Traces => matches!(method, "GET" | "HEAD" | "DELETE"),
         Resource::Trace(_) => matches!(method, "GET" | "HEAD"),

@@ -1,7 +1,6 @@
 //! Resources recognized by the loopback HTTP router.
 use super::*;
 mod estop_input;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource<'a> {
     Approvals,
@@ -164,6 +163,7 @@ pub(super) enum Resource<'a> {
     /// `GET /v1/hook-timers/{id}/logs`.
     HookTimerLogs(&'a str),
     EventsStream,
+    SyncStream,
     HarnessPrompt,
     WebUiIndex,
     WebUiSpaFallback,

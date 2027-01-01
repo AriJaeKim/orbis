@@ -83,10 +83,13 @@ impl Mode {
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<ServerConfig, rustls::Error> {
-        ServerConfig::builder_with_provider(self.provider())
+        let mut config = ServerConfig::builder_with_provider(self.provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
-            .with_single_cert(certs, key)
+            .with_single_cert(certs, key)?;
+        // Each listener mode has independent rotating keys. Keep 0-RTT disabled.
+        config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+        Ok(config)
     }
 }
 
@@ -500,6 +503,55 @@ mod tests {
         toggles::ToggleStore,
     };
     use serde_json::json;
+
+    #[test]
+    fn tls13_reconnect_resumes_with_stateless_tickets() {
+        use rustls::{ClientConnection, HandshakeKind, ProtocolVersion};
+        let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = id.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let mode = Mode::HybridPreferred;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der());
+        let mut config = mode.server(vec![cert], key.into()).unwrap();
+        assert!(config.ticketer.enabled());
+        assert_eq!(config.max_early_data_size, 0);
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        let server = Arc::new(config);
+        let client = Arc::new(mode.client(roots).unwrap());
+        for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
+            let mut c = ClientConnection::new(client.clone(), "localhost".try_into().unwrap()).unwrap();
+            let mut s = ServerConnection::new(server.clone()).unwrap();
+            // Drain post-handshake NewSessionTicket records before reconnecting.
+            for _ in 0..10 {
+                if !c.wants_write() && !s.wants_write() {
+                    break;
+                }
+                let mut wire = Vec::new();
+                while c.wants_write() {
+                    c.write_tls(&mut wire).unwrap();
+                }
+                let mut incoming = &wire[..];
+                while !incoming.is_empty() {
+                    s.read_tls(&mut incoming).unwrap();
+                    s.process_new_packets().unwrap();
+                }
+                wire.clear();
+                while s.wants_write() {
+                    s.write_tls(&mut wire).unwrap();
+                }
+                let mut incoming = &wire[..];
+                while !incoming.is_empty() {
+                    c.read_tls(&mut incoming).unwrap();
+                    c.process_new_packets().unwrap();
+                }
+            }
+            assert!(!s.is_handshaking() && !c.is_handshaking());
+            assert_eq!(c.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+            assert_eq!(c.handshake_kind(), Some(expected));
+            assert_eq!(s.handshake_kind(), Some(expected));
+        }
+    }
 
     #[test]
     fn native_listener_reports_each_handshake_and_enforces_saved_mode() {

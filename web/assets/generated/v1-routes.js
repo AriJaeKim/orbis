@@ -226,6 +226,7 @@ export const V1_ROUTES = Object.freeze({
   getSlotRefillPools: "/v1/slot-refill/pools",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
+  getSyncStream: "/v1/sync/stream",
   getTailscaleStatus: "/v1/tailscale/status",
   postTeamInvite: "/v1/team/invite",
   postTeamRole: "/v1/team/role",
