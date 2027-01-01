@@ -102,6 +102,7 @@ PURE = (
     "test_verify_web_node.py",
     "test_wave10b_failure_evidence.py",
     "test_wave10b_guardrails.py",
+    "test_web_preview_browser.py",
     "test_wiring_waivers.py",
     "test_xmemory_bench.py",
 )
