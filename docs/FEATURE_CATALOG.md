@@ -469,7 +469,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/home | `HomeCockpit` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
-| components/live-chat | `ChatComposer`, `ChatTarget`, `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
+| components/live-chat | `ChatComposer`, `ChatTarget`, `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame`, `MessageItem` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
 | components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard`, `ReadinessCards` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |

@@ -30,13 +30,7 @@
     "Dead / Legacy": []
   },
   "Desktop top-level components": {
-    "Built / Unwired": [
-      "CoreGateWaterfall.tsx",
-      "MasterDetailPane.tsx",
-      "RagCorpusStrip.tsx",
-      "StateViews.tsx",
-      "TufteMicroCharts.tsx"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   }
