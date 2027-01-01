@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, RunEvent, Window, WindowEvent};
 
 use crate::single_instance::Instance;
 
-const MAIN_WINDOW: &str = "main";
+use crate::origin::MAIN_WINDOW;
 /// The page asks for the pending view when it hears this; the event carries no data.
 const DEEP_LINK_SCRIPT: &str = "window.dispatchEvent(new Event('orbis:deep-link'))";
 /// How often the first process looks for a later launch.
@@ -63,26 +63,42 @@ pub fn setup(app: &tauri::App, instance: Instance) {
     }
 }
 
+// The ESTOP entry opens the local confirmation controls. A tray click never resumes work.
+#[cfg(any(windows, target_os = "macos", test))]
+const TRAY: [(&str, &str); 6] = [
+    ("home", "Now"),
+    ("chats", "Chat"),
+    ("work", "Work"),
+    ("system", "System"),
+    ("estop", "ESTOP?"),
+    ("quit", "Quit"),
+];
+
 #[cfg(any(windows, target_os = "macos"))]
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    const SHOW: &str = "show";
-    const QUIT: &str = "quit";
     // Without an icon the tray entry is invisible, so closing must not hide the window.
     let icon = app.default_window_icon().cloned().ok_or(tauri::Error::InvalidWindowHandle)?;
-    let show = MenuItem::with_id(app, SHOW, "Show Orbis", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, QUIT, "Quit Orbis", true, None::<&str>)?;
+    let menu = Menu::new(app)?;
+    for (id, label) in TRAY {
+        menu.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)?;
+    }
     TrayIconBuilder::new()
         .icon(icon)
         .tooltip("Orbis")
-        .menu(&Menu::with_items(app, &[&show, &quit])?)
+        .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            SHOW => show_main(app),
-            QUIT => app.exit(0),
-            _ => {}
+        .on_menu_event(|app, event| {
+            if let Some((view, _)) = TRAY.into_iter().find(|(id, _)| *id == event.id().as_ref()) {
+                if view == "quit" {
+                    app.exit(0);
+                } else {
+                    show_main(app);
+                    open_view(app, view);
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
@@ -135,6 +151,12 @@ pub fn on_run_event(app: &AppHandle, event: RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_routes_are_fixed_and_estop_is_not_an_external_link() {
+        assert_eq!(TRAY.map(|entry| entry.0), ["home", "chats", "work", "system", "estop", "quit"]);
+        assert_eq!(crate::deep_link::parse("orbis://view/estop"), None);
+    }
 
     #[test]
     fn a_pending_view_is_delivered_once() {

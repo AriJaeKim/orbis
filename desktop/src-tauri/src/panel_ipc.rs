@@ -9,6 +9,7 @@
 use serde_json::Value;
 
 mod estop;
+mod hud;
 mod settings_put;
 mod monitoring;
 mod onboarding;
@@ -177,6 +178,8 @@ pub struct PanelRequest {
     pub route: String,
     #[serde(default)]
     pub body: Option<Value>,
+    #[serde(default)]
+    pub previous_hud: Option<Value>,
 }
 
 fn valid_identifier(value: &str) -> bool {
@@ -380,6 +383,15 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
     else {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
+    if route == hud::ROUTE {
+        if request.body.is_some() {
+            return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+        }
+        return hud::read(api, request.previous_hud.as_ref());
+    }
+    if request.previous_hud.is_some() {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
     let mut target = request.route;
     let body = match (method, request.body) {
         ("DELETE", payload) if route == LOCAL_ESTOP => {

@@ -1094,7 +1094,8 @@ export function App(
       try {
         // Rust only hands out names from its allowlist; an unknown one is still ignored here.
         const name = await invoke<string | null>("take_deep_link");
-        const target = resolveRoute(name);
+        if (name === "estop") setPanelNav(prev => ({ panelId: "estop", seq: prev.seq + 1 }));
+        const target = resolveRoute(name === "estop" ? "panels" : name);
         if (!target) return;
         onViewIntent(target);
         selectViewRef.current(target);

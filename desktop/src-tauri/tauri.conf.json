@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "dragDropEnabled": false,
         "title": "Orbis",
         "width": 1180,
@@ -22,7 +23,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'sha256-Lc5YfLOYGnZH2D7G5X7rxFMbwgQWKkwnG2jlOLYuV9M='; object-src 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: orbis-media: http://orbis-media.localhost; media-src 'self' blob: orbis-media: http://orbis-media.localhost; frame-src 'self'; connect-src ipc: http://ipc.localhost"
+      "capabilities": ["default"],
+      "csp": "base-uri 'none'; default-src 'self'; script-src 'self' 'sha256-Lc5YfLOYGnZH2D7G5X7rxFMbwgQWKkwnG2jlOLYuV9M='; object-src 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: orbis-media: http://orbis-media.localhost; media-src 'self' blob: orbis-media: http://orbis-media.localhost; frame-src 'self'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

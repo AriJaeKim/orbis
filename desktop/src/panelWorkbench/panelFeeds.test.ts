@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { describe, expect, it, vi } from "vitest";
-import { loadHud, mapBacklog, mapContextPolicy, mapProviderAuth, mapRagContents } from "./panelFeeds";
+import { V1_ROUTES } from "../generated/v1-client";
+import { createHudLoader, loadHud, mapBacklog, mapContextPolicy, mapProviderAuth, mapRagContents } from "./panelFeeds";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -107,5 +108,69 @@ describe("loadHud", () => {
   it("BL-0095: passes a negative disk headroom through instead of dropping it", async () => {
     vi.mocked(invoke).mockResolvedValue({ providers: [], diskHeadroomGb: -2, diskVerified: true });
     expect((await loadHud()).diskHeadroomGb).toBe(-2);
+  });
+
+  it("degrades out-of-range percentages and non-finite disk headroom to unknown without failing other readings", async () => {
+    const load = createHudLoader();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      activeStreams: 2,
+      ramVerified: true,
+      ramHeadroomPct: 105,
+      diskVerified: true,
+      diskHeadroomGb: Number.POSITIVE_INFINITY,
+      approvalsVerified: true,
+      nextApprovalAlert: null,
+      providers: [
+        { provider: "Claude", verified: true, usedPct: -1 },
+        { provider: "Codex", verified: true, usedPct: 42 },
+        { provider: "Gemini", verified: true, usedPct: Number.NaN },
+      ],
+    });
+    expect(await load()).toEqual({
+      activeStreams: 2,
+      ramHeadroomPct: null,
+      ramVerified: false,
+      diskHeadroomGb: null,
+      diskVerified: false,
+      nextApprovalAlert: null,
+      approvalsVerified: true,
+      providers: [
+        { provider: "Claude", usedPct: null, verified: false, statusLabel: "Unknown" },
+        { provider: "Codex", usedPct: 42, verified: true, statusLabel: "Verified" },
+        { provider: "Gemini", usedPct: null, verified: false, statusLabel: "Unknown" },
+      ],
+    });
+  });
+});
+
+describe("native glasses feed", () => {
+  it("applies sparse updates against the last received frame, including explicit clears", async () => {
+    const load = createHudLoader();
+    const full = { streams: 0, ram: 10, disk: -2, Claude: 5, Codex: null, Gemini: 0, pending: true };
+    vi.mocked(invoke).mockResolvedValueOnce(full).mockRejectedValueOnce(new Error("lost"))
+      .mockResolvedValueOnce({ ram: null, Claude: 0, pending: null }).mockResolvedValueOnce({});
+    expect(await load()).toMatchObject({ activeStreams: 0, nextApprovalAlert: "Pending" });
+    await expect(load()).rejects.toThrow("lost");
+    const changed = await load();
+    expect(invoke).toHaveBeenLastCalledWith("daemon_panel_request", { request: {
+      method: "GET", route: V1_ROUTES.getGlassesHud, previous_hud: full,
+    } });
+    expect(changed).toMatchObject({ ramHeadroomPct: null, ramVerified: false, diskHeadroomGb: -2,
+      nextApprovalAlert: null, approvalsVerified: false });
+    expect(changed.providers.map(p => p.usedPct)).toEqual([0, null, 0]);
+    expect(await load()).toEqual(changed);
+  });
+
+  it("refuses incomplete initial frames and excludes raw approval and status text", async () => {
+    const load = createHudLoader();
+    vi.mocked(invoke).mockResolvedValueOnce({}).mockResolvedValueOnce({
+      providers: [{ provider: "Claude", statusLabel: "secret", usedPct: 1, verified: false }],
+      approvalsVerified: true, nextApprovalAlert: "secret", token: "secret",
+    });
+    await expect(load()).rejects.toThrow("Invalid HUD delta");
+    const result = await load();
+    expect(JSON.stringify(result)).not.toContain("secret");
+    expect(result.providers[0].usedPct).toBeNull();
+    expect(result.nextApprovalAlert).toBe("Pending");
   });
 });

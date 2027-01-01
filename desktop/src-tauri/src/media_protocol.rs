@@ -2,22 +2,12 @@
 //! here, in Rust; nothing the page can read ever carries it, and no cookie is set.
 use crate::daemon_client::media::{protocol_target, stream};
 use crate::daemon_client::{self, DaemonClientError};
+use crate::origin::{allowed, allowed_origin, MAIN_WINDOW};
 use tauri::http::{header, Request, Response};
 use tauri::{Runtime, UriSchemeContext, UriSchemeResponder};
 
 pub const SCHEME: &str = "orbis-media";
-const WINDOW: &str = "main";
-const APP_ORIGINS: [&str; 3] = [
-    "tauri://localhost",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-];
-const DEV_ORIGIN: &str = "http://localhost:1420";
 const LOCKED: &str = "default-src 'none'; sandbox";
-
-fn app_origin(origin: &str) -> bool {
-    APP_ORIGINS.contains(&origin) || (cfg!(debug_assertions) && origin == DEV_ORIGIN)
-}
 
 /// The essence of a `Content-Type`, without parameters.
 pub(crate) fn essence(content_type: &str) -> String {
@@ -34,7 +24,7 @@ fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
             .get(name)
             .map(|v| v.to_str().unwrap_or(""))
     };
-    if label != WINDOW
+    if label != MAIN_WINDOW
         || value("sec-fetch-dest").is_some_and(|d| {
             !matches!(
                 d.trim().to_ascii_lowercase().as_str(),
@@ -45,17 +35,10 @@ fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
         return false;
     }
     if let Some(origin) = value("origin") {
-        return app_origin(origin);
+        return allowed_origin(origin);
     }
     match value("referer") {
-        Some(referer) => tauri::Url::parse(referer).is_ok_and(|url| {
-            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-            app_origin(&format!(
-                "{}://{}{port}",
-                url.scheme(),
-                url.host_str().unwrap_or("")
-            ))
-        }),
+        Some(referer) => tauri::Url::parse(referer).is_ok_and(|url| allowed(&url)),
         // The media elements ask in CORS mode, so every platform names the app.
         None => false,
     }
@@ -163,7 +146,7 @@ mod tests {
     use super::*;
     use crate::daemon_client::{validate_local_api, DaemonErrorCode, LocalApi};
 
-    const APP: &str = "http://tauri.localhost";
+    use crate::origin::APP;
 
     fn request(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<Vec<u8>> {
         let mut builder = Request::builder().method(method).uri(uri);
@@ -240,10 +223,8 @@ mod tests {
             let headers = [("origin", APP), ("sec-fetch-dest", dest)];
             assert!(trusted("main", &request("GET", url, &headers)), "{dest}");
         }
-        for origin in APP_ORIGINS {
-            assert!(trusted("main", &request("GET", url, &[("origin", origin)])));
-        }
-        let referer = [("referer", "http://tauri.localhost/index.html")];
+        let page = format!("{APP}/index.html");
+        let referer = [("referer", page.as_str())];
         assert!(trusted("main", &request("GET", url, &referer)));
     }
 

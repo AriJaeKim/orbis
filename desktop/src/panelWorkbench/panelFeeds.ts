@@ -7,7 +7,7 @@ import type { RagServerSnapshot } from "../components/rag-visualizer/ragVisualiz
 import type { ReconcileDecisionHandler, SubmitDecisionHandler } from "../components/approval-inbox/approvalInboxModel";
 import {
   defaultTeamCloudState,
-  type InviteDraft, type TeamRole, type XrealHudTelemetry,
+  type InviteDraft, type TeamRole,
 } from "../components/cloud-hud/cloudHudState";
 import type { BookmarkItemView } from "../queueBookmarksModel";
 import { bookmarkList, count, mapBacklog, mapProviderAuth, mapRagContents, object, receipt, teammate, text } from "./panelFeedModels";
@@ -467,21 +467,4 @@ export async function updateRole(id: string, role: TeamRole) {
   return { ok: result.ok === true && result.role === role, role, receipt: receipt(result) };
 }
 
-export async function loadHud(): Promise<XrealHudTelemetry> {
-  const hud = await apiJson("GET", V1_ROUTES.getGlassesHud);
-  if (!Array.isArray(hud.providers)) throw new Error("HUD unavailable");
-  const percent = (v: unknown) => typeof v === "number" && v >= 0 && v <= 100 ? v : null;
-  return {
-    activeStreams: count(hud.activeStreams),
-    providers: hud.providers.map((entry) => {
-      const p = object(entry);
-      const provider = p.provider;
-      if (provider !== "Claude" && provider !== "Codex" && provider !== "Gemini") throw new Error("Invalid HUD provider");
-      return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
-    }),
-    ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
-    diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
-    nextApprovalAlert: text(hud.nextApprovalAlert),
-  };
-}
+export { createHudLoader, loadHud } from "./hudFeed";

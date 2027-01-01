@@ -191,12 +191,14 @@ class PreviewContainment(unittest.TestCase):
 
     def test_protocol_restricts_origin_and_destination_before_fetch(self):
         code = source("desktop/src-tauri/src/media_protocol.rs").split("#[cfg(test)]")[0]
+        origin = source("desktop/src-tauri/src/origin.rs").split("#[cfg(test)]")[0]
         self.assertIn('SCHEME: &str = "orbis-media";', code)
         self.assertIn('if !trusted(label, request) {', code)
         self.assertIn('return empty(403);', code.split("if !trusted(label, request) {")[1].split("}")[0])
         self.assertIn('if let Some(origin) = value("origin")', code)
-        self.assertIn("return app_origin(origin);", code)
-        self.assertIn("APP_ORIGINS.contains(&origin)", code)
-        self.assertNotIn('"null"', code)
+        self.assertIn("return allowed_origin(origin);", code)
+        self.assertIn("trusted_origin(origin, cfg!(debug_assertions) && tauri::is_dev())", origin)
+        self.assertIn("origin == APP || (dev && origin == DEV)", origin)
+        self.assertNotIn('"null"', code + origin)
         self.assertIn('value("sec-fetch-dest").is_some_and', code)
         self.assertRegex(code, r'!matches!\([^,]+,\s*"image"\s*\|\s*"video"\s*\|\s*"audio"\s*\)')

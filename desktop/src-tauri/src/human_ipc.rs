@@ -195,7 +195,7 @@ fn exchange(
     api: &LocalApi, method: &str, path: &str, cookie: Option<&str>, body: Option<Vec<u8>>,
 ) -> Result<Reply, OwnerError> {
     let request = build_request(api, method, path, cookie, body.as_deref());
-    body.map(wipe);
+    if let Some(body) = body { wipe(body); }
     let Ok(mut stream) = connect_loopback(api.addr()) else {
         wipe(request);
         return Err(OwnerError::unsent(OFFLINE));
@@ -257,7 +257,7 @@ fn owner_request<T: DeserializeOwned>(
     valid: impl FnOnce(&T) -> bool,
 ) -> Result<T, OwnerError> {
     let Some(cookie) = jar.cookie_for(api) else {
-        body.map(wipe);
+        if let Some(body) = body { wipe(body); }
         return Err(OwnerError::unsent(SIGN_IN));
     };
     let reply = exchange(api, method, path, Some(&cookie), body)?;
@@ -337,7 +337,7 @@ fn attempt(
 
 fn finish_secret(jar: &OwnerJar, api: &LocalApi, id: &str, value: Option<String>) -> Result<ApprovalSecretReceipt, OwnerError> {
     if !valid_id(id, "sec_", SECRET_ID_HEX) {
-        value.map(|value| wipe(value.into_bytes()));
+        if let Some(value) = value { wipe(value.into_bytes()); }
         return Err(OwnerError::unsent("invalid_request_id"));
     }
     let (verb, status, body) = match value {
