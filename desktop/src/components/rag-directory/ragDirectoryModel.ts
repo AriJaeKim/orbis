@@ -337,7 +337,7 @@ export function formatCount(value: number | null | undefined): string {
  * Formats a byte count using 1024-based binary thresholds (`< 1024` -> `B`,
  * `< 1024 * 1024` -> `KB`, `>= 1024 * 1024` -> `MB` with `.toFixed(1)`).
  *
- * Intentionally independent from `mobile/src/api/threadMedia.ts`:
+ * Intentionally independent from `mobile threadMedia.ts`:
  * - Normalizes inputs via `sanitizeNonNegativeInt` (floors finite non-negative numbers
  *   to integers and returns `UNKNOWN_COUNT_DISPLAY` for negative, non-finite, or nullish inputs).
  * - Uses `"KB"` / `"MB"` unit labels and `UNKNOWN_COUNT_DISPLAY` (`"—"`) for unknown values.

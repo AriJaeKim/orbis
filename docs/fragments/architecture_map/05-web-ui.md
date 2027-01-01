@@ -11,6 +11,7 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 
 - `assets/boot_requests.js`
 - `assets/bundles/network.js`
+- `assets/dom_helpers.js`
 - `assets/connect_guide.js`
 - `assets/bundles/visible-timers.js`
 - `assets/bundles/press-hold.js`
