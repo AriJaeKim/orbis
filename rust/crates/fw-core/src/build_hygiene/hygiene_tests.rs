@@ -215,54 +215,23 @@ fn worktree_removal_requires_time_reserve_and_finishes_under_dedicated_limit() {
     // deadline must NOT kill `git worktree remove` mid-flight.
     let f_finish = TempPool::new();
     let wt_b = f_finish.linked_checkout("topic-b", 120);
-    // Count the exact number of budget checks inside one `eligible` pass so we
-    // trigger the approaching deadline on the final check right before removal.
-    let per_eligible = Cell::new(0usize);
-    let count_stopped = || {
-        per_eligible.set(per_eligible.get() + 1);
-        false
-    };
-    let probe_budget = Budget {
-        left: Cell::new(50_000),
-        deadline: Instant::now() + Duration::from_secs(15),
-        worktree_remove_reserve: Duration::from_millis(1),
-        worktree_remove_limit: Duration::from_secs(20),
-        stopped: &count_stopped,
-    };
-    let mut dry_report = BuildHygieneReport {
-        dry_run: true,
-        ..Default::default()
-    };
-    worktrees::clean_old_worktrees(&wt_b, 0, &[], &probe_budget, &mut dry_report).unwrap();
-    let final_check = per_eligible.get() * 2 + 4;
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let reserve = Duration::from_millis(1);
-    let remove_limit = Duration::from_secs(20);
-    let checks = Cell::new(0usize);
-    let stopped = || {
-        let count = checks.get() + 1;
-        checks.set(count);
-        if count == final_check {
-            while deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(15) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        false
-    };
     let budget = Budget {
         left: Cell::new(50_000),
-        deadline,
-        worktree_remove_reserve: reserve,
-        worktree_remove_limit: remove_limit,
-        stopped: &stopped,
+        deadline: Instant::now() + Duration::from_secs(5),
+        worktree_remove_reserve: Duration::from_millis(100),
+        worktree_remove_limit: Duration::from_secs(30),
+        stopped: &|| false,
     };
     let mut report = BuildHygieneReport::default();
-    worktrees::clean_old_worktrees(&wt_b, 0, &[], &budget, &mut report).unwrap();
-    assert!(
-        Instant::now() >= deadline,
-        "shared sweep deadline should have elapsed during removal"
-    );
+    worktrees::clean_old_worktrees_with(&wt_b, 0, &[], &budget, &mut report, |cmd, deadline, limit| {
+        // Delay only after admission, so even a fast Git runs past the shared deadline.
+        assert!(deadline > budget.deadline);
+        assert_eq!(limit, budget.worktree_remove_limit);
+        std::thread::sleep(budget.remaining());
+        assert!(budget.exhausted());
+        worktrees::capture(cmd, deadline, limit)
+    })
+    .unwrap();
     assert_eq!(report.removed_worktrees, std::slice::from_ref(&wt_b));
     assert!(report.partially_removed.is_empty(), "{report:?}");
     assert!(!wt_b.exists(), "checkout should be completely removed");
@@ -346,6 +315,40 @@ fn empty_orbis_retirement_dirs_are_cleaned_while_nonempty_markerless_dirs_surviv
             .any(|s| s.path == target && s.reason == "unrecognized Cargo output"),
         "{guarded:?}"
     );
+}
+
+#[test]
+fn scope_all_advances_past_first_worktree_deferred_on_fresh_budget() {
+    let f = TempPool::new();
+    let first = f.linked_checkout("aaa-wt", 1);
+    let second = f.linked_checkout("bbb-wt", 1);
+    let key = f.cfg.roots[0].to_string_lossy().into_owned();
+    let sweep = |cursors: &BTreeMap<String, String>, limits| {
+        sweep_with_options(
+            &f.cfg,
+            Scope::All,
+            false,
+            cursors,
+            limits,
+            |_| Some(100 * GIB),
+            || false,
+            |_| Some(()),
+        )
+        .unwrap()
+    };
+    let deferred = sweep(
+        &BTreeMap::new(),
+        SweepLimits {
+            max_duration: Duration::from_secs(10),
+            worktree_remove_reserve: Duration::from_secs(15),
+            ..Default::default()
+        },
+    );
+    assert!(deferred.budget_exhausted && first.exists() && second.exists());
+    assert_eq!(deferred.child_cursors[&key], "aaa-wt");
+    let resumed = sweep(&deferred.child_cursors, SweepLimits::default());
+    assert_eq!(resumed.removed_worktrees, [second]);
+    assert!(first.exists() && resumed.child_cursors.is_empty());
 }
 
 #[test]

@@ -363,7 +363,7 @@ pub fn sweep_with_options<P>(
             {
                 report.budget_exhausted = true;
                 report.skip(&path, reject(worktrees::INSUFFICIENT_WORKTREE_RESERVE));
-                first_reserve_skipped.get_or_insert_with(|| name.clone());
+                first_reserve_skipped.get_or_insert_with(|| resume_at_cursor(&name));
                 completed_root = false;
                 break;
             }
@@ -393,7 +393,12 @@ pub fn sweep_with_options<P>(
                 ) {
                     Ok(worktrees::WorktreeClean::Done) => (),
                     Ok(worktrees::WorktreeClean::DeferredForReserve) => {
-                        first_reserve_skipped = Some(name.clone());
+                        first_reserve_skipped = Some(if processed_any_child {
+                            resume_at_cursor(&name)
+                        } else {
+                            // A fresh sweep already tried this child. Give the next one a turn.
+                            name.clone()
+                        });
                         completed_root = false;
                     }
                     Err(error) => report.skip(&path, error),
@@ -401,7 +406,7 @@ pub fn sweep_with_options<P>(
             }
             if budget.exhausted() || (budget.stopped)() {
                 if processed_any_child || (budget.stopped)() {
-                    resume_at_exhausted = Some(name);
+                    resume_at_exhausted = Some(resume_at_cursor(&name));
                 }
                 completed_root = false;
                 break;
@@ -412,10 +417,8 @@ pub fn sweep_with_options<P>(
             next_cursors.remove(&root_key);
             report.completed_roots.push(root.clone());
         } else {
-            if let Some(child) = first_reserve_skipped.or(resume_at_exhausted) {
-                next_cursors.insert(root_key, resume_at_cursor(&child));
-            } else if let Some(child) = last_started {
-                next_cursors.insert(root_key, child);
+            if let Some(cursor) = first_reserve_skipped.or(resume_at_exhausted).or(last_started) {
+                next_cursors.insert(root_key, cursor);
             }
             break 'roots;
         }

@@ -60,7 +60,7 @@ fn read(budget: &Budget<'_>, path: &Path, args: &[&str]) -> io::Result<Vec<u8>> 
     )
 }
 
-fn capture(cmd: &mut Command, deadline: Instant, max_wait: Duration) -> io::Result<Vec<u8>> {
+pub(super) fn capture(cmd: &mut Command, deadline: Instant, max_wait: Duration) -> io::Result<Vec<u8>> {
     use std::{io::Read, sync::mpsc, thread};
     let deadline = deadline.min(Instant::now() + max_wait);
     if Instant::now() >= deadline {
@@ -319,6 +319,17 @@ pub(super) fn clean_old_worktrees(
     budget: &Budget<'_>,
     report: &mut BuildHygieneReport,
 ) -> io::Result<WorktreeClean> {
+    clean_old_worktrees_with(path, age, excluded_dirs, budget, report, capture)
+}
+
+pub(super) fn clean_old_worktrees_with(
+    path: &Path,
+    age: u64,
+    excluded_dirs: &[String],
+    budget: &Budget<'_>,
+    report: &mut BuildHygieneReport,
+    run_remove: impl FnOnce(&mut Command, Instant, Duration) -> io::Result<Vec<u8>>,
+) -> io::Result<WorktreeClean> {
     let checkout = eligible(path, age, excluded_dirs, budget)?;
     if !report.dry_run {
         let has_remove_reserve = |report: &mut BuildHygieneReport| -> io::Result<bool> {
@@ -359,7 +370,7 @@ pub(super) fn clean_old_worktrees(
         let mut remove = git(&checkout.main);
         remove.args(["worktree", "remove", "--"]).arg(path);
         let remove_deadline = Instant::now() + budget.worktree_remove_limit;
-        if let Err(error) = capture(&mut remove, remove_deadline, budget.worktree_remove_limit) {
+        if let Err(error) = run_remove(&mut remove, remove_deadline, budget.worktree_remove_limit) {
             if eligible(path, age, excluded_dirs, budget).is_ok_and(|current| current == checkout) {
                 return Err(error);
             }

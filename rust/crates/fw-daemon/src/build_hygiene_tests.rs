@@ -592,7 +592,7 @@ fn finished_at_is_captured_after_sweep_completes() {
     fs::create_dir(&dir).unwrap();
     let pool = tmp.path().join("pool");
     fs::create_dir(&pool).unwrap();
-    create_aged_target_project(&pool, "project", 1);
+    let target = create_aged_target_project(&pool, "project", 1);
     send(
         &dir,
         "PATCH",
@@ -603,27 +603,24 @@ fn finished_at_is_captured_after_sweep_completes() {
     );
     let activity = Arc::default();
     let cfg = load(&dir).unwrap();
-    let sweep_ran = std::cell::Cell::new(false);
+    assert!(target.is_dir());
     let (report, _) = execute_with(
         &dir,
         &cfg,
         Request {
-            dry_run: true,
+            dry_run: false,
             scope: Scope::Targets,
             reason: "clock-check".into(),
         },
         None,
         &activity,
         || {
-            assert!(sweep_ran.get(), "finished_at clock must be invoked after sweep runs");
+            assert!(!target.try_exists().unwrap(), "finished_at preceded target removal");
             1_700_000_123
         },
         SweepLimits::default(),
         None,
-        || {
-            sweep_ran.set(true);
-            false
-        },
+        || false,
     )
     .ok()
     .unwrap();
