@@ -722,6 +722,7 @@ test("RAG request body uses the daemon's field names (engine, external_url, adap
       ragExternalApiKeyEnv: { value: fields.apiKeyEnv || "" }, engRagExternalApiKeyEnv: { value: fields.apiKeyEnv || "" },
       ragExternalTimeoutMs: { value: fields.timeoutMs ?? "" }, engRagExternalTimeoutMs: { value: fields.timeoutMs ?? "" },
       ragBgeModelDir: { value: fields.bgeDir || "" }, engRagBgeModelDir: { value: fields.bgeDir || "" },
+      ragSendBgeVec: fields.vec || null, engRagSendBgeVec: fields.vec || null,
       ragBgeBadge: null, ragBgeStatusHint: null,
       RAG_ENGINE_LABELS: { hybrid_bge_small: "H", binary_compact_1bit: "B", external_http: "E", off: "Off" }, toast() {}, JSON, String, Number,
       apiJson: async (path, opts) => { sent.push([path, JSON.parse(opts.body)]); return reply; }
@@ -733,12 +734,12 @@ test("RAG request body uses the daemon's field names (engine, external_url, adap
   return (async () => {
     let r = await run(
       "external_http",
-      { url: " http://127.0.0.1:6333 ", adapter: "qdrant", collection: "orbis", timeoutMs: "2500" },
-      { ok: true, status: 200, data: { ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333" } }
+      { url: " http://127.0.0.1:6333 ", adapter: "qdrant", collection: "orbis", timeoutMs: "2500", vec: { type: "checkbox", checked: true } },
+      { ok: true, status: 200, data: { ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333", send_local_bge_query_vector: true } }
     );
     assert.deepEqual(r.sent, [["/v1/rag/engine", {
-      engine: "external_http", external_url: "http://127.0.0.1:6333",
-      external_adapter: "qdrant", external_collection: "orbis", external_timeout_ms: 2500
+      engine: "external_http", external_url: "http://127.0.0.1:6333", external_adapter: "qdrant",
+      external_collection: "orbis", external_timeout_ms: 2500, send_local_bge_query_vector: true
     }]]);
     assert.equal(r.ctx.activeRagEngine, "external_http");
     assert.equal(r.status.at(-1)[1], "is-ok");

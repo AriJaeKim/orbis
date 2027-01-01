@@ -84,15 +84,6 @@ export type BacklogResponse = {
   counts: BacklogCounts;
   items: Array<BacklogItem>;
 };
-export type BgeModelAvailability = {
-  mode: string;
-  model_dir?: string | null;
-  model_file_present: boolean;
-  ort_runtime_present: boolean;
-  ready: boolean;
-  setup_hint?: string | null;
-  tokenizer_file_present: boolean;
-};
 export type BindingPatch = {
   branch?: string | null;
   failover_opt_in?: boolean | null;
@@ -111,14 +102,6 @@ export type CloseBacklogRequest = {
   status: CloseStatus;
 };
 export type CloseStatus = "done" | "dropped";
-export type ExternalRagAdapter = "generic" | "qdrant" | "chroma";
-export type ExternalRagProbeResult = {
-  adapter: ExternalRagAdapter;
-  error?: string | null;
-  latency_ms: number;
-  reachable: boolean;
-  status_code?: number | null;
-};
 export type OverridePatch = {
   auto_bookmark_enabled?: boolean | null;
   auto_clear_enabled?: boolean | null;
@@ -231,65 +214,6 @@ export type PromptThreadCreate = {
   project_id?: string | null;
   provider?: string | null;
   title?: string | null;
-};
-export type RagEngineConfig = {
-  bge_model_dir?: string | null;
-  engine: RagEngineType;
-  external_adapter?: ExternalRagAdapter | null;
-  external_api_key_env?: string | null;
-  external_collection?: string | null;
-  external_timeout_ms?: number | null;
-  external_url?: string | null;
-  schema_version: number;
-  updated_at_ms: number;
-};
-export type RagEngineOption = {
-  description: string;
-  id: RagEngineType;
-  is_default: boolean;
-  label: string;
-  requires_url: boolean;
-};
-export type RagEngineResponse = {
-  bge_model_dir?: string | null;
-  bge_status?: BgeModelAvailability | null;
-  choices: Array<RagEngineOption>;
-  config: RagEngineConfig;
-  engine: RagEngineType;
-  external_adapter?: ExternalRagAdapter | null;
-  external_api_key_env?: string | null;
-  external_collection?: string | null;
-  external_health?: ExternalRagProbeResult | null;
-  external_timeout_ms?: number | null;
-  external_url?: string | null;
-  schema_version: number;
-  updated_at_ms: number;
-};
-export type RagEngineType = "hybrid_bge_small" | "binary_compact_1bit" | "fts5_keyword_only" | "external_http" | "tree_index" | "hybrid" | "off";
-export type RagEngineUpdate = {
-  bge_model_dir?: string | null;
-  engine: RagEngineType;
-  external_adapter?: ExternalRagAdapter | null;
-  external_api_key_env?: string | null;
-  external_collection?: string | null;
-  external_timeout_ms?: number | null;
-  external_url?: string | null;
-};
-export type RagEngineUpdated = {
-  bge_model_dir?: string | null;
-  bge_status?: BgeModelAvailability | null;
-  choices: Array<RagEngineOption>;
-  config: RagEngineConfig;
-  engine: RagEngineType;
-  external_adapter?: ExternalRagAdapter | null;
-  external_api_key_env?: string | null;
-  external_collection?: string | null;
-  external_health?: ExternalRagProbeResult | null;
-  external_timeout_ms?: number | null;
-  external_url?: string | null;
-  ok: boolean;
-  schema_version: number;
-  updated_at_ms: number;
 };
 export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by" | "completed_by_claim";
 export type TerminalReceipt = {

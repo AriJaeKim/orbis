@@ -41,7 +41,11 @@
       class: "settings-input mono", type: "number", min: "100", max: "15000", step: "100",
       placeholder: "Timeout ms (3000)", "aria-label": "External RAG timeout ms"
     });
-    if (!adapter.parentNode) grid.append(adapter, collection, apiKeyEnv, timeoutMs);
+    const bgeVecWrap = mk("label", prefix + "SendBgeVecWrap", { class: "fw-wave-status mono" });
+    bgeVecWrap.style.cssText = "display:flex;align-items:center;gap:6px;grid-column:1/-1;";
+    const sendBgeVec = mk("input", prefix + "SendBgeVec", { type: "checkbox" });
+    if (!sendBgeVec.parentNode) bgeVecWrap.append(sendBgeVec, "Send BGE vectors (Qdrant/Chroma)");
+    if (!adapter.parentNode) grid.append(adapter, collection, apiKeyEnv, timeoutMs, bgeVecWrap);
     if (!grid.parentNode) {
       if (host.tagName === "INPUT" && host.parentNode) {
         grid.hidden = true;
@@ -50,7 +54,7 @@
         host.append(grid);
       }
     }
-    return { bgeRow, bgeDir, bgeHint, extraRow: grid, adapter, collection, apiKeyEnv, timeoutMs };
+    return { bgeRow, bgeDir, bgeHint, extraRow: grid, adapter, collection, apiKeyEnv, timeoutMs, sendBgeVec };
   }
 
   const ragExtra = ensureRagConfigInputs(ragCustomRow, "fwRag");
@@ -61,6 +65,7 @@
   const ragExternalCollection = ragExtra.collection || document.getElementById("fwRagExternalCollection");
   const ragExternalApiKeyEnv = ragExtra.apiKeyEnv || document.getElementById("fwRagExternalApiKeyEnv");
   const ragExternalTimeoutMs = ragExtra.timeoutMs || document.getElementById("fwRagExternalTimeoutMs");
+  const ragSendBgeVec = ragExtra.sendBgeVec || document.getElementById("fwRagSendBgeVec");
   const engExtra = ensureRagConfigInputs(engRagCustomUrl, "fwEngineRag");
   const engRagBgeModelDir = engExtra.bgeDir || document.getElementById("fwEngineRagBgeModelDir");
   const engRagBgeRow = engExtra.bgeRow || engRagBgeModelDir;
@@ -69,6 +74,7 @@
   const engRagExternalCollection = engExtra.collection || document.getElementById("fwEngineRagExternalCollection");
   const engRagExternalApiKeyEnv = engExtra.apiKeyEnv || document.getElementById("fwEngineRagExternalApiKeyEnv");
   const engRagExternalTimeoutMs = engExtra.timeoutMs || document.getElementById("fwEngineRagExternalTimeoutMs");
+  const engRagSendBgeVec = engExtra.sendBgeVec || document.getElementById("fwEngineRagSendBgeVec");
 
   function syncRagEngineControls() {
     const warn = activeRagEngine === "off" || ragEngineUnavailable(activeRagEngine);
@@ -121,6 +127,11 @@
     setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
     setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
     setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
+    if (data.send_local_bge_query_vector !== undefined) {
+      for (const cb of [ragSendBgeVec, engRagSendBgeVec]) {
+        if (cb && cb.checked === before.get(cb)) cb.checked = !!data.send_local_bge_query_vector;
+      }
+    }
     if (data.bge_status && typeof data.bge_status === "object") {
       const ready = !!data.bge_status.ready;
       if (ragBgeBadge) {
@@ -141,9 +152,11 @@
     const fields = [
       ragCustomUrl, engRagCustomUrl, ragExternalAdapter, engRagExternalAdapter,
       ragExternalCollection, engRagExternalCollection, ragExternalApiKeyEnv, engRagExternalApiKeyEnv,
-      ragExternalTimeoutMs, engRagExternalTimeoutMs, ragBgeModelDir, engRagBgeModelDir
+      ragExternalTimeoutMs, engRagExternalTimeoutMs, ragBgeModelDir, engRagBgeModelDir,
+      ragSendBgeVec, engRagSendBgeVec
     ];
-    return new Map(fields.filter(Boolean).map(field => [field, field.value]));
+    const readField = f => (f.type === "checkbox" ? f.checked : f.value);
+    return new Map(fields.filter(Boolean).map(field => [field, readField(field)]));
   }
 
   var ragEngineLive = false;
@@ -210,6 +223,8 @@
         const parsedTimeout = Number(rawTimeoutStr);
         payload.external_timeout_ms = Number.isFinite(parsedTimeout) ? Math.trunc(parsedTimeout) : rawTimeoutStr;
       }
+      const sendVecEl = fromSettings ? engRagSendBgeVec : ragSendBgeVec;
+      if (sendVecEl) payload.send_local_bge_query_vector = !!sendVecEl.checked;
     } else if (engine === "hybrid_bge_small") {
       const dirEl = fromSettings ? engRagBgeModelDir : ragBgeModelDir;
       const bgeDir = String((dirEl && dirEl.value) || "").trim();
@@ -266,6 +281,11 @@
     engRagApplyBtn.addEventListener("click", () => applyRagEngine(engRagSelect && engRagSelect.value, true));
   }
   if (ragRefreshBtn) ragRefreshBtn.addEventListener("click", loadRagEngine);
+  const bindVecReset = (cb, els) => {
+    if (cb) els.forEach(el => el && el.addEventListener("change", () => { cb.checked = false; }));
+  };
+  bindVecReset(ragSendBgeVec, [ragCustomUrl, ragExternalAdapter, ragExternalCollection]);
+  bindVecReset(engRagSendBgeVec, [engRagCustomUrl, engRagExternalAdapter, engRagExternalCollection]);
 
   function putSettings(path, data) {
     return apiJson(path, {

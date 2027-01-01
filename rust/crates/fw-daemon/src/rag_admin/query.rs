@@ -4,21 +4,30 @@ pub(crate) fn respond_query(
     services: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
+    respond_query_with_timings(head, choices, services, policy_dir).0
+}
+
+fn respond_query_with_timings(
+    head: &Head<'_>,
+    choices: Option<&crate::modular_choices::ModularChoicesStore>,
+    services: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> (Response, Option<crate::dynamic_rag::RagStageTimings>) {
     let started = Instant::now();
     let input: QueryRequest = match query_input(head) {
         Ok(input) => input,
-        Err(response) => return response,
+        Err(response) => return (response, None),
     };
     let query = input.query.trim();
     if query.is_empty() || input.query.chars().count() > MAX_QUERY_CHARS {
-        return error(400, "invalid_query");
+        return (error(400, "invalid_query"), None);
     }
     if !(1..=MAX_HIT_LIMIT).contains(&input.limit) {
-        return error(400, "invalid_limit");
+        return (error(400, "invalid_limit"), None);
     }
     let project_id = input.project_id.as_deref();
     if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
-        return error(400, "invalid_project_id");
+        return (error(400, "invalid_project_id"), None);
     }
     use crate::rag_backend_select::{RagBackendSelection, RagQueryBackend, load_rag_backend};
     let (backend, engine_cfg) = match choices.filter(|store| store.rag_engine_path().exists()) {
@@ -27,72 +36,79 @@ pub(crate) fn respond_query(
             RagBackendSelection::Selected { backend, .. } => {
                 (backend, store.load_rag_engine().ok())
             }
-            RagBackendSelection::Disabled { .. } => return error(503, "rag_disabled"),
+            RagBackendSelection::Disabled { .. } => return (error(503, "rag_disabled"), None),
             RagBackendSelection::SettingsUnavailable => {
-                return error(503, "rag_settings_unavailable");
+                return (error(503, "rag_settings_unavailable"), None);
             }
         },
     };
     let terms = extract_query_terms(query);
-    let search = Instant::now();
     // Local indexes can still contain withdrawn files. The validated request
     // limit bounds each candidate list to at most 4 * MAX_HIT_LIMIT.
     let candidate_limit = input.limit * 4;
+    let mut lexical_ms: Option<u64> = None;
+    let mut vector_ms: Option<u64> = None;
     let (mut primary, mut secondary) = match backend {
         RagQueryBackend::ExternalHttp => {
             let Some(cfg) = engine_cfg.as_ref() else {
-                return error(503, "rag_settings_unavailable");
+                return (error(503, "rag_settings_unavailable"), None);
             };
+            let ext_started = Instant::now();
             let safe_query = external_query(query);
-            let query_vec = choices.and_then(|s| {
-                let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
-                    s.state_dir(),
-                    cfg.bge_model_dir.as_deref(),
-                );
-                let embedder =
-                    crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir).as_ready_arc()?;
-                embedder
-                    .embed(&safe_query, std::time::Duration::from_millis(500))
-                    .ok()
-                    .map(|e| e.vector)
-            });
-            match crate::rag_external_http::query_external_rag(
+            let query_vec =
+                external_http_query_vector(cfg, choices.map(|s| s.state_dir()), &safe_query);
+            let hits = match crate::rag_external_http::query_external_rag(
                 cfg,
                 &safe_query,
                 project_id,
                 input.limit,
                 query_vec.as_deref(),
             ) {
-                Ok(hits) => (hits, Vec::new()),
-                Err(err) => return error(503, err.as_code()),
-            }
+                Ok(hits) => hits,
+                Err(err) => return (error(503, err.as_code()), None),
+            };
+            vector_ms = Some(ext_started.elapsed().as_millis() as u64);
+            (hits, Vec::new())
         }
         RagQueryBackend::BinaryCompact1Bit => {
+            let vec_started = Instant::now();
             let persisted = choices
                 .map(|s| {
                     crate::rag_binary_compact::BinaryCompactStore::for_state_dir(s.state_dir())
                 })
                 .and_then(|store| store.search_text(query, project_id, candidate_limit).ok())
                 .unwrap_or_default();
-            let lexical = services
-                .and_then(|live| live.rag.as_deref())
-                .and_then(|index| index.search_local(&terms, project_id, candidate_limit))
-                .unwrap_or_default();
+            if choices.is_some() {
+                vector_ms = Some(vec_started.elapsed().as_millis() as u64);
+            }
+            let lexical = if let Some(index) = services.and_then(|live| live.rag.as_deref()) {
+                let lex_started = Instant::now();
+                let hits = index
+                    .search_local(&terms, project_id, candidate_limit)
+                    .unwrap_or_default();
+                lexical_ms = Some(lex_started.elapsed().as_millis() as u64);
+                hits
+            } else {
+                Vec::new()
+            };
             if persisted.is_empty()
                 && lexical.is_empty()
                 && services.and_then(|l| l.rag.as_deref()).is_none()
             {
-                return error(503, "rag_query_unavailable");
+                return (error(503, "rag_query_unavailable"), None);
             }
             (lexical, persisted)
         }
         RagQueryBackend::HybridBgeSmall => {
             let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
-                return error(503, "rag_query_unavailable");
+                return (error(503, "rag_query_unavailable"), None);
             };
+            let lex_started = Instant::now();
             let Some(lexical) = index.search_local(&terms, project_id, candidate_limit) else {
-                return error(503, "rag_query_unavailable");
+                return (error(503, "rag_query_unavailable"), None);
             };
+            lexical_ms = Some(lex_started.elapsed().as_millis() as u64);
+            let vec_started = Instant::now();
             let semantic = query_bge_semantic_hits(
                 choices,
                 engine_cfg.as_ref(),
@@ -102,12 +118,14 @@ pub(crate) fn respond_query(
                 project_id,
                 candidate_limit,
             );
+            vector_ms = Some(vec_started.elapsed().as_millis() as u64);
             (lexical, semantic)
         }
         RagQueryBackend::Sqlite | RagQueryBackend::TreeIndex | RagQueryBackend::Hybrid => {
             let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
-                return error(503, "rag_query_unavailable");
+                return (error(503, "rag_query_unavailable"), None);
             };
+            let lex_started = Instant::now();
             let lexical = || index.search_local(&terms, project_id, candidate_limit);
             let tree = || {
                 crate::rag_sqlite::documents::tree_search(
@@ -124,34 +142,51 @@ pub(crate) fn respond_query(
                 RagQueryBackend::Hybrid => (lexical(), tree()),
                 _ => unreachable!(),
             };
+            lexical_ms = Some(lex_started.elapsed().as_millis() as u64);
             if hits.is_none() && sections.is_none() {
-                return error(503, "rag_query_unavailable");
+                return (error(503, "rag_query_unavailable"), None);
             }
             (hits.unwrap_or_default(), sections.unwrap_or_default())
         }
     };
 
-    let lexical_ms = search.elapsed().as_millis() as u64;
     let db = services
         .and_then(|live| live.rag.as_deref())
         .and_then(|index| index.sync_path());
     let is_external = backend == RagQueryBackend::ExternalHttp;
     if !is_external {
         let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
-            return error(503, "rag_query_unavailable");
+            return (error(503, "rag_query_unavailable"), None);
         };
         for candidates in [&mut primary, &mut secondary] {
             candidates.retain(|hit| policy.allows(&hit.source, &hit.path));
         }
     }
+    let mut fusion_ms: Option<u64> = None;
     let raw = match backend {
-        RagQueryBackend::BinaryCompact1Bit => crate::rag_binary_compact::rescore_and_fuse_binary(
-            query, secondary, primary, input.limit,
-        ),
-        RagQueryBackend::HybridBgeSmall => {
-            crate::rag_bge_embedder::fuse_hybrid_rrf(primary, secondary, input.limit)
+        RagQueryBackend::BinaryCompact1Bit => {
+            let fuse_started = Instant::now();
+            let fused = crate::rag_binary_compact::rescore_and_fuse_binary(
+                query,
+                secondary,
+                primary,
+                input.limit,
+            );
+            fusion_ms = Some(fuse_started.elapsed().as_millis() as u64);
+            fused
         }
-        RagQueryBackend::Hybrid => rank_hybrid(primary, secondary),
+        RagQueryBackend::HybridBgeSmall => {
+            let fuse_started = Instant::now();
+            let fused = crate::rag_bge_embedder::fuse_hybrid_rrf(primary, secondary, input.limit);
+            fusion_ms = Some(fuse_started.elapsed().as_millis() as u64);
+            fused
+        }
+        RagQueryBackend::Hybrid => {
+            let fuse_started = Instant::now();
+            let fused = rank_hybrid(primary, secondary);
+            fusion_ms = Some(fuse_started.elapsed().as_millis() as u64);
+            fused
+        }
         _ => primary,
     };
     let home = default_home_dir();
@@ -184,7 +219,10 @@ pub(crate) fn respond_query(
         .collect();
     let elapsed = started.elapsed().as_millis() as u64;
     let timings = crate::dynamic_rag::RagStageTimings {
-        lexical_ms: Some(lexical_ms),
+        lexical_ms,
+        vector_ms,
+        fusion_ms,
+        total_ms: vector_ms.map(|_| elapsed),
         ..Default::default()
     };
     crate::rag_telemetry::record_query(query, !hits.is_empty(), &timings, elapsed);
@@ -197,14 +235,17 @@ pub(crate) fn respond_query(
     });
     if head.method == "POST" {
         result["total_ms"] = json!(elapsed);
-        return json_response(200, &result);
+        return (json_response(200, &result), Some(timings));
     }
     // Keep volatile timing out of the GET representation. Recheck policy and
     // redact every hit before computing or comparing the wire validator.
-    fw_http_proto::tagged_json(
-        head,
-        serde_json::to_vec(&result).expect("JSON value"),
-        "private, no-cache",
+    (
+        fw_http_proto::tagged_json(
+            head,
+            serde_json::to_vec(&result).expect("JSON value"),
+            "private, no-cache",
+        ),
+        Some(timings),
     )
 }
 
@@ -474,9 +515,19 @@ mod stage_rrf_tests {
             body_start: 0,
             body: &body,
         };
-        let resp = respond_query(&head, Some(&store), None, Some(dir.path()));
+        let (resp, timings) =
+            respond_query_with_timings(&head, Some(&store), None, Some(dir.path()));
         handle.join().unwrap();
         assert_eq!(resp.status, 200);
+        let timings = timings.expect("ExternalHttp query should record timings");
+        assert!(
+            timings.lexical_ms.is_none(),
+            "ExternalHttp must not report lexical_ms: {timings:?}"
+        );
+        assert!(
+            timings.vector_ms.is_some(),
+            "ExternalHttp must populate vector_ms: {timings:?}"
+        );
         let wire = captured.lock().unwrap().clone();
         assert!(
             !wire.contains(synthetic_secret),
@@ -486,5 +537,58 @@ mod stage_rrf_tests {
             wire.contains("<redacted>"),
             "expected redaction marker: {wire}"
         );
+    }
+
+    #[test]
+    fn external_http_query_records_vector_timing_without_lexical_ms() {
+        use std::{
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener},
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"hits":[{"source":"ext","path":"doc/2","snippet":"ok","score":0.8}]}"#;
+                let resp = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = crate::storage::tests::TempDir::new("fw-rag-admin-ext-timing");
+        let store = crate::modular_choices::ModularChoicesStore::new(dir.path());
+        store
+            .set_rag_engine(
+                &crate::modular_choices::RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some(format!("http://127.0.0.1:{port}/query")),
+                    ..Default::default()
+                },
+                1_765_000_000_000,
+            )
+            .unwrap();
+        let request = concat!(
+            "POST /v1/rag/query HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            r#"{"query":"check external timing","limit":2}"#
+        );
+        let head = fw_http_proto::parse_head(request.as_bytes()).unwrap();
+        let (resp, timings) =
+            respond_query_with_timings(&head, Some(&store), None, Some(dir.path()));
+        handle.join().unwrap();
+        assert_eq!(resp.status, 200);
+        let timings = timings.expect("timings recorded");
+        assert!(timings.lexical_ms.is_none());
+        assert!(timings.vector_ms.is_some());
+        assert!(timings.fusion_ms.is_none());
+        assert!(timings.total_ms.is_some());
     }
 }

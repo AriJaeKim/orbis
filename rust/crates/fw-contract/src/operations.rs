@@ -181,6 +181,8 @@ pub struct RagEngineConfig {
     pub external_collection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub send_local_bge_query_vector: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bge_model_dir: Option<String>,
     pub updated_at_ms: i64,
@@ -201,6 +203,8 @@ pub struct RagEngineUpdate {
     #[serde(default)]
     pub external_timeout_ms: Option<u64>,
     #[serde(default)]
+    pub send_local_bge_query_vector: Option<bool>,
+    #[serde(default)]
     pub bge_model_dir: Option<String>,
 }
 
@@ -217,6 +221,8 @@ pub struct RagEngineResponse {
     pub external_collection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub send_local_bge_query_vector: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bge_model_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

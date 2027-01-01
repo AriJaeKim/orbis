@@ -93,6 +93,7 @@ pub(crate) fn respond_rag_engine(
             "external_api_key_env": config.external_api_key_env,
             "external_collection": config.external_collection,
             "external_timeout_ms": config.external_timeout_ms,
+            "send_local_bge_query_vector": config.send_local_bge_query_vector,
             "bge_model_dir": config.bge_model_dir,
             "bge_status": bge_status,
             "updated_at_ms": config.updated_at_ms,

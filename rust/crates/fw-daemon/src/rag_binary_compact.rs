@@ -24,6 +24,9 @@ use std::{
 pub const BINARY_COMPACT_DB_REL: &str = "index/binary_compact.sqlite3";
 /// Default dimensionality for zero-dependency SimHash binary vectors (384 bits = 48 bytes; 32x vs 1536 B f32).
 pub const DEFAULT_BINARY_DIMS: usize = 384;
+/// Digest version tag prefixed onto `binary_sync_digests` values so algorithm or
+/// dimensionality changes force re-sync rather than silent row skips.
+const BINARY_SYNC_DIGEST_VERSION: &str = "simhash-v1";
 /// Maximum supported vector dimensionality.
 pub const MAX_BINARY_DIMS: usize = 4096;
 /// Minimum normalized Hamming similarity (`[-1.0, 1.0]`) required to return a binary hit,
@@ -609,6 +612,21 @@ fn charge(remaining: &mut usize, bytes: usize) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Collision-free primary key for a symbol occurrence tuple, immune to `:` / `::` / `C:` / `\0`.
+fn binary_symbol_id(repo: &str, file: &str, name: &str, ordinal: usize) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for field in [repo.as_bytes(), file.as_bytes(), name.as_bytes()] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+    hasher.update(&(ordinal as u64).to_le_bytes());
+    format!("sym1:{}", hasher.finalize().to_hex())
+}
+
+fn format_binary_sync_digest(dims: usize, raw_digest: &str) -> String {
+    format!("{BINARY_SYNC_DIGEST_VERSION}:{dims}:{raw_digest}")
+}
+
 /// Read the next page of `symbols`: rows seen, changed rows, and skipped unchanged rows.
 fn read_symbol_page(
     stmt: &mut rusqlite::Statement<'_>,
@@ -638,19 +656,22 @@ fn read_symbol_page(
         if file.is_empty() {
             continue;
         }
-        let key_bytes = repo.len() + file.len() + name.len();
-        // The occurrence tuple and live ID each hold the same three fields.
-        charge(remaining, 2 * key_bytes + 4 * size_of::<String>() + 32)?;
         let entry = occ.entry((repo.clone(), file.clone(), name.clone())).or_insert(0);
         let ordinal = *entry;
         *entry += 1;
-        let id = format!("{repo}:{file}:{name}:{ordinal}");
+        let id = binary_symbol_id(&repo, &file, &name, ordinal);
+        let key_bytes = repo.len() + file.len() + name.len();
+        // Charge both the occurrence map entry and the live hashed primary key.
+        charge(remaining, key_bytes + id.len() + 4 * size_of::<String>() + 32)?;
         let snippet = if doc_summary.is_empty() { signature } else { doc_summary };
-        let digest = if sym_digest.is_empty() {
-            blake3::hash(format!("{file}\0{kind}\0{name}\0{snippet}").as_bytes()).to_hex().to_string()
+        let raw_digest = if sym_digest.is_empty() {
+            blake3::hash(format!("{file}\0{kind}\0{name}\0{snippet}").as_bytes())
+                .to_hex()
+                .to_string()
         } else {
             sym_digest
         };
+        let digest = format_binary_sync_digest(DEFAULT_BINARY_DIMS, &raw_digest);
         live.push(id.clone());
         if existing.get(&id).map(String::as_str) == Some(digest.as_str()) {
             skipped += 1;
