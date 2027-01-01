@@ -488,8 +488,17 @@ pub fn default_key_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(DEFAULT_KEY_REL_PATH))
 }
 
+/// Whether the Bloom filter is mandatory, read through `env_get`. Missing and unrecognized
+/// values leave it optional.
+pub fn require_bloom_with(env_get: impl Fn(&str) -> Option<String>) -> bool {
+    env_get(ENV_PRIVACY_REQUIRE_BLOOM)
+        .as_deref()
+        .and_then(crate::env_bool::parse)
+        == Some(true)
+}
+
 pub fn require_bloom_from_env() -> bool {
-    crate::env_bool::enabled(ENV_PRIVACY_REQUIRE_BLOOM)
+    require_bloom_with(|name| std::env::var(name).ok())
 }
 
 pub fn canonicalize_token(raw: &str) -> Option<String> {
@@ -673,6 +682,19 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_bloom_reads_the_shared_bool_vocabulary_and_defaults_off() {
+        let with = |value: Option<&str>| {
+            require_bloom_with(|name| {
+                assert_eq!(name, ENV_PRIVACY_REQUIRE_BLOOM);
+                value.map(str::to_owned)
+            })
+        };
+        assert!(["1", "true", "on", "YES"].into_iter().all(|on| with(Some(on))));
+        let off = [None, Some(""), Some("0"), Some("false"), Some("maybe")];
+        assert!(!off.into_iter().any(with));
+    }
 
     #[test]
     fn hmac_sha256_matches_known_vector() {

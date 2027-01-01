@@ -667,6 +667,13 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
         "next_before_id":null,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])});
     subthreads::attach(db, id, &page.subthreads, &mut data)?;
+    // A hint only. A store it cannot read must not cost the reader the thread.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Ok(Some(window)) = crate::idle_compaction::projected_window(db, id, now_ms) {
+        data["idle_compaction_window"] = json!({
+            "run_id": window.run_id, "start_ms": window.start_ms, "end_ms": window.end_ms,
+        });
+    }
     Ok(data)
 }
 

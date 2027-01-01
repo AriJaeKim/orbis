@@ -182,9 +182,13 @@ fn read_zip_entries(zip_bytes: &[u8]) -> HashMap<String, Vec<u8>> {
         let name = String::from_utf8(zip_bytes[name_start..name_start + name_len].to_vec()).unwrap();
         let data_start = name_start + name_len + extra_len;
         let data_end = data_start + comp_len;
-        let mut decoder = DeflateDecoder::new(&zip_bytes[data_start..data_end]);
+        let data = &zip_bytes[data_start..data_end];
         let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).unwrap();
+        match u16::from_le_bytes(zip_bytes[pos + 8..pos + 10].try_into().unwrap()) {
+            0 => raw.extend_from_slice(data),
+            8 => drop(DeflateDecoder::new(data).read_to_end(&mut raw).unwrap()),
+            other => panic!("unexpected zip method {other}"),
+        }
         entries.insert(name, raw);
         pos = data_end;
     }

@@ -16,7 +16,7 @@ pub const MAX_SCAN_LINES: usize = 4_000;
 pub const MAX_LINE_CHARS: usize = 512;
 /// Maximum structured matched error lines returned for diagnostics.
 pub const MAX_EXCERPT_LINES: usize = 5;
-/// Maximum characters per excerpt line.
+/// Maximum characters per excerpt line, enforced by [`bound_excerpt_line`].
 pub const MAX_EXCERPT_LINE_CHARS: usize = 160;
 
 /// Deterministic CI failure category.
@@ -448,6 +448,14 @@ fn is_rustfmt_v2_diff_line(lower: &str) -> bool {
         .is_some_and(|(_, digits)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Cut an excerpt line to [`MAX_EXCERPT_LINE_CHARS`] characters, never inside a UTF-8 sequence.
+fn bound_excerpt_line(mut line: String) -> String {
+    if let Some((end, _)) = line.char_indices().nth(MAX_EXCERPT_LINE_CHARS) {
+        line.truncate(end);
+    }
+    line
+}
+
 /// Emit strictly fixed-vocabulary structured metadata (never raw untrusted log text).
 fn structured_excerpt(rule: &Rule, matched_indices: &[usize]) -> Vec<String> {
     let action = rule.class.recommended_action();
@@ -455,13 +463,13 @@ fn structured_excerpt(rule: &Rule, matched_indices: &[usize]) -> Vec<String> {
         .iter()
         .take(MAX_EXCERPT_LINES)
         .map(|&idx| {
-            format!(
+            bound_excerpt_line(format!(
                 "rule={} class={} action={} matched_line={}",
                 rule.id,
                 rule.class.as_str(),
                 action.as_str(),
                 idx + 1
-            )
+            ))
         })
         .collect()
 }
@@ -536,57 +544,18 @@ mod tests {
 
     #[test]
     fn classifies_all_failure_fixtures_deterministically() {
+        use {FailureClass::*, RecommendedAction::*};
         let cases = [
-            (
-                "infrastructure_runner_cancelled.txt",
-                FailureClass::Infrastructure,
-                RecommendedAction::RerunFailedJobs,
-            ),
-            (
-                "infrastructure_network_reset.txt",
-                FailureClass::Infrastructure,
-                RecommendedAction::RerunFailedJobs,
-            ),
-            (
-                "known_flake_sqlite_busy.txt",
-                FailureClass::KnownFlake,
-                RecommendedAction::RerunFailedJobs,
-            ),
-            (
-                "known_flake_port_in_use.txt",
-                FailureClass::KnownFlake,
-                RecommendedAction::RerunFailedJobs,
-            ),
-            (
-                "test_failure_rust_panic.txt",
-                FailureClass::TestFailure,
-                RecommendedAction::RepairAttempt,
-            ),
-            (
-                "test_failure_pytest.txt",
-                FailureClass::TestFailure,
-                RecommendedAction::RepairAttempt,
-            ),
-            (
-                "lint_clippy_deny.txt",
-                FailureClass::LintOrClippy,
-                RecommendedAction::RepairAttempt,
-            ),
-            (
-                "lint_rustfmt_diff.txt",
-                FailureClass::LintOrClippy,
-                RecommendedAction::RepairAttempt,
-            ),
-            (
-                "stale_generated_lockfile.txt",
-                FailureClass::StaleGeneratedFiles,
-                RecommendedAction::RepairAttempt,
-            ),
-            (
-                "unknown_mystery_error.txt",
-                FailureClass::Unknown,
-                RecommendedAction::EscalateHuman,
-            ),
+            ("infrastructure_runner_cancelled.txt", Infrastructure, RerunFailedJobs),
+            ("infrastructure_network_reset.txt", Infrastructure, RerunFailedJobs),
+            ("known_flake_sqlite_busy.txt", KnownFlake, RerunFailedJobs),
+            ("known_flake_port_in_use.txt", KnownFlake, RerunFailedJobs),
+            ("test_failure_rust_panic.txt", TestFailure, RepairAttempt),
+            ("test_failure_pytest.txt", TestFailure, RepairAttempt),
+            ("lint_clippy_deny.txt", LintOrClippy, RepairAttempt),
+            ("lint_rustfmt_diff.txt", LintOrClippy, RepairAttempt),
+            ("stale_generated_lockfile.txt", StaleGeneratedFiles, RepairAttempt),
+            ("unknown_mystery_error.txt", Unknown, EscalateHuman),
         ];
 
         for (name, expected_class, expected_action) in cases {
@@ -689,6 +658,24 @@ mod tests {
         assert!(result.truncated);
         assert_eq!(result.class, FailureClass::StaleGeneratedFiles);
         assert_eq!(result.action, RecommendedAction::RepairAttempt);
+    }
+
+    #[test]
+    fn excerpt_lines_are_cut_on_a_char_boundary_and_no_rule_needs_the_cut() {
+        for (ch, width) in [("a", 1), ("é", 2), ("漢", 3), ("🦀", 4)] {
+            let exact = ch.repeat(MAX_EXCERPT_LINE_CHARS);
+            assert_eq!(bound_excerpt_line(exact.clone()), exact);
+            let cut = bound_excerpt_line(format!("{exact}{ch}tail"));
+            assert_eq!(cut, exact);
+            assert_eq!(cut.len(), MAX_EXCERPT_LINE_CHARS * width);
+        }
+        // A cut would drop `matched_line`, which the diagnostic view parses.
+        for rule in RULES {
+            let last_line = [MAX_SCAN_LINES - 1];
+            let line = structured_excerpt(rule, &last_line).remove(0);
+            assert!(line.ends_with(&format!("matched_line={MAX_SCAN_LINES}")), "{line}");
+            assert!(line.chars().count() <= MAX_EXCERPT_LINE_CHARS, "{line}");
+        }
     }
 
     #[test]

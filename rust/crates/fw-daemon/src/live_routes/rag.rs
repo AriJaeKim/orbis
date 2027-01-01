@@ -2,6 +2,10 @@
 use super::helpers::{default_home_dir, has_parent_dir, round_dp, system_time_to_rfc3339};
 use super::probes::elapsed_ms;
 use crate::storage::{regular_exists_no_follow, verify_parent_no_reparse};
+use fw_core::rag_directory::{
+    MAX_FILES_PER_FOLDER, MAX_FOLDERS, ROOT_FOLDER, RagDirectorySnapshot, RagFileInput,
+    build_directory_snapshot, sanitize_relative_path,
+};
 use fw_core::{redact::scrub_for_export, secrets::redact_string};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +30,7 @@ pub const RAG_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Summary of a RAG index returned by `GET /v1/rag/contents`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(remote = "Self")]
 pub struct RagContentsReport {
     pub available: bool,
     pub index_path: Option<String>,
@@ -55,7 +60,69 @@ pub struct RagContentsReport {
     pub stats_stale: bool,
 }
 
+/// Adds the derived `directory` tree to every serialized report.
+impl Serialize for RagContentsReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(flatten, serialize_with = "RagContentsReport::serialize")]
+            report: &'a RagContentsReport,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            directory: Option<RagDirectorySnapshot>,
+        }
+        let directory = self.directory();
+        Wire { report: self, directory }.serialize(serializer)
+    }
+}
+
 impl RagContentsReport {
+    /// Folder view of `files`, or `None` when no index is readable. A disclosure policy
+    /// clears `index_path`, and its hidden files must not be inferable from folder counts.
+    fn directory(&self) -> Option<RagDirectorySnapshot> {
+        if !self.available || self.index_path.is_none() {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        let mut folders: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        // True once some indexed file is not shown, which makes the totals unknown.
+        let mut partial = self.files_truncated;
+        for file in &self.files {
+            let clean = file["path"].as_str().and_then(|raw| sanitize_relative_path(raw).ok());
+            let Some(path) = clean.filter(|path| seen.insert(path.clone())) else {
+                partial = true;
+                continue;
+            };
+            let folder = path.rsplit_once('/').map_or(ROOT_FOLDER, |(dir, _)| dir);
+            if folders.len() == MAX_FOLDERS && !folders.contains_key(folder) {
+                partial = true;
+                continue;
+            }
+            let (listed, cut) = folders.entry(folder.to_owned()).or_default();
+            if *listed == MAX_FILES_PER_FOLDER {
+                *cut = true;
+                continue;
+            }
+            *listed += 1;
+            inputs.push((path, file["chunks"].as_u64()));
+        }
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(path, chunks)| RagFileInput { path, chunks: *chunks })
+            .collect();
+        let mut tree = build_directory_snapshot(&inputs).ok()?;
+        for folder in &mut tree.folders {
+            if partial || folders.get(&folder.path).is_some_and(|(_, cut)| *cut) {
+                (folder.file_count, folder.chunk_count) = (None, None);
+                (tree.total_files, tree.total_chunks) = (None, None);
+            }
+        }
+        if partial {
+            (tree.total_files, tree.total_chunks) = (None, None);
+        }
+        Some(tree)
+    }
+
     pub fn unavailable() -> Self {
         Self {
             available: false,
@@ -379,3 +446,60 @@ fn sibling_docs_path(path: &Path) -> Result<Option<PathBuf>, ()> {
 }
 
 include!("rag/backend.rs");
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn report(files: &[(&str, Value)]) -> RagContentsReport {
+        let entry = |(path, chunks): &(&str, Value)| json!({"path": path, "chunks": chunks});
+        RagContentsReport {
+            available: true,
+            index_path: Some("symbols.sqlite3".into()),
+            files: files.iter().map(entry).collect(),
+            ..RagContentsReport::unavailable()
+        }
+    }
+
+    #[test]
+    fn directory_counts_every_file_and_keeps_unknown_chunks_unknown() {
+        let files = [("src/lib.rs", json!(4)), ("src\\main.rs", json!(3)), ("README.md", json!(1))];
+        let whole = json!(report(&files));
+        assert_eq!(whole["files"].as_array().unwrap().len(), 3, "existing fields stay");
+        let tree = &whole["directory"];
+        assert_eq!((&tree["total_files"], &tree["total_chunks"]), (&json!(3), &json!(8)));
+        assert_eq!(tree["folders"][0]["path"], "src");
+        assert_eq!(tree["folders"][0]["files"][1], json!({"name": "main.rs", "chunks": 3}));
+
+        let unknown = json!(report(&[("src/lib.rs", Value::Null)]));
+        assert!(unknown["directory"]["folders"][0]["chunk_count"].is_null());
+        assert_eq!(unknown["directory"]["total_files"], 1);
+    }
+
+    #[test]
+    fn directory_omits_unsafe_paths_and_admits_missing_files() {
+        let unsafe_paths = ["../../etc/passwd", "C:/Users/me/a.rs", "/etc/shadow", "cfg/.env"];
+        let mut files = vec![("src/lib.rs", json!(4))];
+        files.extend(unsafe_paths.map(|path| (path, json!(1))));
+        let tree = json!(report(&files))["directory"].take();
+        assert!(!tree.to_string().contains("etc") && !tree.to_string().contains(".env"), "{tree}");
+        assert_eq!(tree["folders"].as_array().unwrap().len(), 1);
+        assert!(tree["total_files"].is_null() && tree["folders"][0]["file_count"].is_null());
+
+        // A crowded folder is cut at the listing limit without claiming a full count.
+        let names: Vec<_> = (0..20).map(|n| format!("big/f{n:02}.rs")).collect();
+        let crowded: Vec<_> = names.iter().map(|name| (name.as_str(), json!(1))).collect();
+        let tree = json!(report(&crowded))["directory"].take();
+        assert_eq!(tree["folders"][0]["files"].as_array().unwrap().len(), MAX_FILES_PER_FOLDER);
+        assert!(tree["folders"][0]["file_count"].is_null() && tree["total_files"].is_null());
+    }
+
+    #[test]
+    fn directory_is_absent_when_the_report_is_restricted_or_unavailable() {
+        let mut restricted = report(&[("src/lib.rs", json!(4))]);
+        restricted.index_path = None;
+        assert!(json!(restricted).get("directory").is_none());
+        assert!(json!(RagContentsReport::unavailable()).get("directory").is_none());
+    }
+}

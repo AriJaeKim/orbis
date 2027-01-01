@@ -184,6 +184,21 @@ impl PrWatcher {
         }))
     }
 
+    /// Advice for the failed-run logs in a [`Self::ci_logs`] body. `None` without any log text or
+    /// when the advice itself fails, so it never fails the log request.
+    pub fn ci_logs_heal_advice(&self, id: &str, body: &Value) -> Option<Value> {
+        let logs: Vec<&str> = body["runs"]
+            .as_array()?
+            .iter()
+            .filter_map(|run| run["log"].as_str())
+            .collect();
+        let raw_log = logs.join("\n");
+        if raw_log.trim().is_empty() {
+            return None;
+        }
+        self.ci_heal_advise(id, &raw_log).ok()
+    }
+
     /// Access the restart-safe CI heal budget store owned by this watcher.
     pub fn ci_heal_budget(&self) -> &BudgetStore {
         &self.ci_heal_budget

@@ -6,8 +6,8 @@
 //! request expires (1h on subscriptions, 5m on API keys); compacting after that
 //! pays a full uncached read.
 //!
-//! Pure decision logic over plain records: callers supply epoch milliseconds
-//! and pre-reduced flags, so the module does no I/O and reads no clock.
+//! The decision is pure logic over plain records: callers supply epoch milliseconds
+//! and pre-reduced flags. [`projected_window`] fills those records from T3's store.
 #![forbid(unsafe_code)]
 
 /// Claude Code's idle compaction defaults to 200K and will not go below 100K.
@@ -195,6 +195,183 @@ pub fn idle_compaction_window(
         start_ms: end_ms - LEAD_MS,
         end_ms,
     })
+}
+
+/// T3 tables that must all exist before a window is reported. A check that cannot run
+/// must not read as "nothing pending".
+const TABLES: [&str; 8] = [
+    "threads", "runs", "messages", "provider_threads", "provider_turns", "runtime_requests",
+    "context_transfers", "subagents",
+];
+/// Newest runs and usages to read. Only cancelled runs that never started are skipped over.
+const RECENT_ROWS: usize = 32;
+
+fn epoch_ms(value: Option<String>) -> Option<i64> {
+    let time = chrono::DateTime::parse_from_rfc3339(value?.trim()).ok()?;
+    Some(time.timestamp_millis())
+}
+
+/// The idle compaction window of one thread in T3's store, if it has one now.
+pub(crate) fn projected_window(
+    db: &rusqlite::Connection,
+    thread_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<Option<IdleCompactionWindow>> {
+    for table in TABLES {
+        if !db.table_exists(None, format!("orchestration_v2_projection_{table}").as_str())? {
+            return Ok(None);
+        }
+    }
+    let records = read_records(db, thread_id)?;
+    Ok(records.and_then(|records| idle_compaction_window(&records, now_ms)))
+}
+
+fn read_records(
+    db: &rusqlite::Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<IdleCompactionRecords>> {
+    use rusqlite::{OptionalExtension, params};
+    let thread = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.providerInstanceId'), active_provider_thread_id,
+                deleted_at IS NOT NULL, archived_at IS NOT NULL,
+                json_extract(payload_json,'$.settledAt') IS NOT NULL,
+                json_extract(payload_json,'$.settledOverride'),
+                json_extract(payload_json,'$.snoozedUntil'),
+                json_extract(payload_json,'$.lineage.parentThreadId') IS NULL
+             FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+            [thread_id],
+            |row| {
+                let settled_override = match row.get::<_, Option<String>>(5)?.as_deref() {
+                    Some("settled") => Some(SettledOverride::Settled),
+                    Some("unsettled") => Some(SettledOverride::Unsettled),
+                    _ => None,
+                };
+                Ok(IdleThread {
+                    id: thread_id.to_owned(),
+                    provider_instance_id: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    active_provider_thread_id: row.get(1)?,
+                    deleted: row.get(2)?,
+                    archived: row.get(3)?,
+                    settled: row.get::<_, bool>(4)?
+                        && settled_override != Some(SettledOverride::Unsettled),
+                    settled_override,
+                    snoozed_until_ms: epoch_ms(row.get(6)?),
+                    listed_lineage: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(thread) = thread else {
+        return Ok(None);
+    };
+    let Some(active) = thread.active_provider_thread_id.clone() else {
+        return Ok(None);
+    };
+    let runs = db
+        .prepare(
+            "SELECT run_id, ordinal, status, json_extract(payload_json,'$.startedAt') IS NOT NULL,
+                completed_at IS NOT NULL, provider_instance_id, provider_thread_id,
+                json_extract(payload_json,'$.userMessageId')
+             FROM orchestration_v2_projection_runs WHERE thread_id=?1
+             ORDER BY ordinal DESC LIMIT ?2",
+        )?
+        .query_map(params![thread_id, RECENT_ROWS as i64], |row| {
+            Ok(IdleRun {
+                id: row.get(0)?,
+                ordinal: u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+                status: match row.get::<_, String>(2)?.as_str() {
+                    "completed" => RunStatus::Completed,
+                    "cancelled" => RunStatus::Cancelled,
+                    "failed" => RunStatus::Failed,
+                    "queued" => RunStatus::Queued,
+                    _ => RunStatus::Running,
+                },
+                started: row.get(3)?,
+                completed: row.get(4)?,
+                provider_instance_id: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                provider_thread_id: row.get(6)?,
+                user_message_id: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut messages = Vec::new();
+    for run in &runs {
+        messages.extend(
+            db.query_row(
+                "SELECT coalesce(json_extract(payload_json,'$.text'),'')
+                 FROM orchestration_v2_projection_messages WHERE message_id=?1 AND thread_id=?2",
+                [&run.user_message_id, thread_id],
+                |row| Ok(IdleMessage { id: run.user_message_id.clone(), text: row.get(0)? }),
+            )
+            .optional()?,
+        );
+    }
+    let provider = db
+        .query_row(
+            "SELECT driver, provider_instance_id,
+                coalesce(json_array_length(payload_json,'$.pendingBackgroundTasks'),0) > 0
+             FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id=?1",
+            [&active],
+            |row| {
+                let provider_thread = IdleProviderThread {
+                    id: active.clone(),
+                    driver: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    provider_instance_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                };
+                Ok((provider_thread, row.get::<_, bool>(2)?))
+            },
+        )
+        .optional()?;
+    let Some((provider_thread, background_tasks)) = provider else {
+        return Ok(None);
+    };
+    let token_usages = db
+        .prepare(
+            "SELECT json_extract(payload_json,'$.tokenUsage.usedTokens'),
+                json_extract(payload_json,'$.tokenUsage.updatedAt'),
+                json_extract(payload_json,'$.tokenUsage.promptCacheExpiresAt')
+             FROM orchestration_v2_projection_provider_turns
+             WHERE provider_thread_id=?1 AND json_extract(payload_json,'$.tokenUsage') IS NOT NULL
+             ORDER BY ordinal DESC LIMIT ?2",
+        )?
+        .query_map(params![active, RECENT_ROWS as i64], |row| {
+            let used: Option<i64> = row.get(0)?;
+            Ok((used, epoch_ms(row.get(1)?), epoch_ms(row.get(2)?)))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|(used, updated_at_ms, prompt_cache_expires_at_ms)| {
+            Some(IdleTokenUsage {
+                provider_thread_id: active.clone(),
+                used_tokens: u64::try_from(used?).ok()?,
+                updated_at_ms: updated_at_ms?,
+                prompt_cache_expires_at_ms,
+            })
+        })
+        .collect();
+    let pending = |sql: &str| db.query_row(sql, [thread_id], |row| row.get::<_, bool>(0));
+    Ok(Some(IdleCompactionRecords {
+        runs,
+        messages,
+        provider_threads: vec![provider_thread],
+        token_usages,
+        has_pending_runtime_request: pending(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+             WHERE thread_id=?1 AND status='pending' AND resolved_at IS NULL)",
+        )?,
+        has_pending_merge_back: pending(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_context_transfers
+             WHERE target_thread_id=?1 AND type='merge_back'
+               AND status NOT IN ('consumed','failed','superseded'))",
+        )?,
+        has_pending_background_work: background_tasks
+            || pending(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents
+                 WHERE thread_id=?1 AND completed_at IS NULL)",
+            )?,
+        thread,
+    }))
 }
 
 #[cfg(test)]

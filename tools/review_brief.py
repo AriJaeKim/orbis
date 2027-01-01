@@ -180,9 +180,10 @@ def recommend_effort(
     max_changed_lines: int = DELTA_RECHECK_MAX_CHANGED_LINES,
 ) -> EffortRecommendation:
     """Choose recommended review effort; mirrors fw-daemon review_process.rs."""
+    prev_head_sha = (prev_head_sha or "").strip()
     if not prev_head_sha:
         return EffortRecommendation(DEFAULT_EFFORT, False, "initial_review")
-    if prev_head_sha == head_sha:
+    if prev_head_sha == head_sha.strip():
         return EffortRecommendation(DELTA_RECHECK_EFFORT, True, "unchanged_head")
     if not prev_head_is_ancestor:
         return EffortRecommendation(DEFAULT_EFFORT, False, "non_linear_history")

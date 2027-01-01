@@ -10,6 +10,7 @@ use crate::{
         resolve_skill_dir_for_state_dir,
     },
     schedules::{SCHEDULES_FILE_NAME, ScheduleStore},
+    service::{boot_readiness::LinuxBootReadiness, linux_boot_readiness},
     storage::regular_exists_no_follow,
     toggles::ToggleStore,
     tailscale::{SystemTailscaleProbe, TailscaleProbe, TailscaleProbeError, collect_status},
@@ -22,6 +23,7 @@ use fw_meters::resource_monitor::ProcessSampler;
 use serde_json::{Map, Value, json};
 use std::{
     fs::File,
+    io,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -53,7 +55,18 @@ pub fn run(state_dir: &Path) -> DoctorRun {
         hints.extend(fw_dir.and_then(|fw_dir| rag_state_dir_hint(state_dir, &fw_dir)));
     }
     add_hints(&mut run, &hints);
+    if cfg!(target_os = "linux") {
+        add_boot_readiness(&mut run, linux_boot_readiness(state_dir));
+    }
     run
+}
+
+/// Boot readiness never changes `ok`. An unregistered service has none; a registration that
+/// cannot be read is reported as unknown.
+fn add_boot_readiness(run: &mut DoctorRun, probe: io::Result<Option<LinuxBootReadiness>>) {
+    if let Some(readiness) = probe.unwrap_or_else(|_| Some(LinuxBootReadiness::unknown())) {
+        run.json["boot_readiness"] = json!(readiness);
+    }
 }
 
 /// Hints never change `ok` or the check counts.
@@ -240,6 +253,30 @@ mod tests {
         assert!(run.table.contains("missing"));
         // Read-only: probing an empty state directory creates nothing.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn boot_readiness_is_additive_and_omitted_without_a_registration() {
+        let dir = TempDir::new("fw-doctor-boot");
+        let base = run_with(dir.path(), None, &OFFLINE);
+        let with = |probe| {
+            let mut run = DoctorRun { json: base.json.clone(), table: base.table.clone() };
+            add_boot_readiness(&mut run, probe);
+            assert_eq!((&run.json["ok"], &run.table), (&base.json["ok"], &base.table));
+            run.json
+        };
+        assert_eq!(with(Ok(None)), base.json);
+        let ready = LinuxBootReadiness {
+            boot_ready: Some(true),
+            logout_survives: Some(true),
+            unit_enabled: Some(true),
+            linger: Some(true),
+            reason: crate::service::boot_readiness::Reason::Ready,
+        };
+        assert_eq!(with(Ok(Some(ready)))["boot_readiness"]["reason"], "ready");
+        let unreadable = with(Err(io::Error::other("unreadable registration")));
+        assert_eq!(unreadable["boot_readiness"]["reason"], "unknown");
+        assert_eq!(unreadable["boot_readiness"]["boot_ready"], Value::Null);
     }
 
     #[test]

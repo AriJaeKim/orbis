@@ -1,6 +1,7 @@
 //! Child pipe handling for [`StdCliPromptRunner`]: prompt delivery and output capture.
 
 use super::*;
+use fw_meters::pty_query_responder::PtyQueryResponder;
 
 pub(super) fn write_input(
     stdin: Option<impl Write + Send + 'static>,
@@ -61,6 +62,35 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
+/// Passes output through unchanged and answers the terminal queries found in it.
+/// Without a reply sink it only reads, because a one-shot prompt closes stdin.
+pub(super) struct TerminalQueryReader<R> {
+    inner: R,
+    responder: PtyQueryResponder,
+    replies: Option<Box<dyn Write + Send>>,
+}
+
+impl<R: Read> TerminalQueryReader<R> {
+    pub(super) fn new(inner: R, replies: Option<Box<dyn Write + Send>>) -> Self {
+        Self { inner, responder: PtyQueryResponder::new(), replies }
+    }
+}
+
+impl<R: Read> Read for TerminalQueryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let reply = self.responder.scan(&buf[..n]);
+        if !reply.is_empty()
+            && let Some(sink) = &mut self.replies
+            && sink.write_all(&reply).and_then(|()| sink.flush()).is_err()
+        {
+            // The child closed its input. Its output is still good.
+            self.replies = None;
+        }
+        Ok(n)
+    }
+}
+
 // Backpressure the child instead of dropping trace lines (including replay
 // blockers). The detached pump unblocks when timeout/cancellation drops rx.
 pub(super) const STDOUT_QUEUE: usize = 16;
@@ -76,7 +106,7 @@ pub(super) fn pump_stdout_pipe(
     let mut send_line = |line: &[u8]| { let _ = tx.send(StdoutMsg::Line(line.to_vec())); };
     let on_line: Option<&mut LineSink<'_>> = streaming.then_some(&mut send_line as &mut LineSink<'_>);
     let msg = match read_and_stream_stdout(
-        reader, max_out, stream_json, on_line, || { let _ = tx.send(StdoutMsg::Repetition); }, started, activity,
+        TerminalQueryReader::new(reader, None), max_out, stream_json, on_line, || { let _ = tx.send(StdoutMsg::Repetition); }, started, activity,
     ) {
         Ok(capture) => StdoutMsg::Done(capture),
         Err(capture) => StdoutMsg::ReadError(capture),

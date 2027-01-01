@@ -77,6 +77,53 @@ fn burn_status(
     crate::dispatch_eval::pre_reset_burn_status(&status, providers, now)
 }
 
+/// Fleet energy from this snapshot's own readings. A meter that is missing, stale or
+/// invalid adds no band, and a reading nobody took stays null instead of zero.
+fn pulse(
+    status: &Value,
+    burn: &Value,
+    active_prompts: Option<usize>,
+    now: DateTime<Utc>,
+) -> Value {
+    use crate::dispatch_eval::{MeterReading, ProviderKind, read_cloud_meter};
+    use fw_core::pulse_spectrum::{PulseBandObservation, PulseSpectrumTelemetry, pulse_spectrum};
+    const CLOUD: [(ProviderKind, &str); 3] = [
+        (ProviderKind::Claude, "Claude"),
+        (ProviderKind::Codex, "Codex"),
+        (ProviderKind::Antigravity, "Antigravity"),
+    ];
+    let burning = |id: &str| burn["providers"][id]["pre_reset_burn_active"].as_bool();
+    let mut observations = Vec::new();
+    for (kind, label) in CLOUD {
+        let MeterReading::Known { session, weekly, .. } = read_cloud_meter(status, kind, now)
+        else {
+            continue;
+        };
+        let id = kind.as_str();
+        // The fullest window is the one that limits work.
+        let pct = session.into_iter().chain(weekly).map(|window| window.pct).reduce(f64::max);
+        observations.push(PulseBandObservation {
+            provider_id: id,
+            id,
+            label,
+            intensity: pct.map(|pct| (pct / 100.0).clamp(0.0, 1.0)),
+            firing: burning(id) == Some(true),
+        });
+    }
+    // Share of the providers with a known burn state that are burning now.
+    let states: Vec<bool> = observations.iter().filter_map(|band| burning(band.id)).collect();
+    let burn_intensity = (!states.is_empty())
+        .then(|| states.iter().filter(|on| **on).count() as f64 / states.len() as f64);
+    json!(pulse_spectrum(PulseSpectrumTelemetry {
+        total_providers: CLOUD.len(),
+        active_agents: active_prompts,
+        // The daemon has no cache-hit reading for this window.
+        cache_hit_pct: None,
+        burn_intensity,
+        observations: &observations,
+    }))
+}
+
 impl LiveInputs<'_> {
     pub(super) fn fingerprint(&self) -> LiveSnapshotFingerprint {
         let toggle_dir = self.toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
@@ -415,6 +462,10 @@ impl LiveInputs<'_> {
             );
         }
         payload.insert("toggles".into(), toggles_val);
+        payload.insert(
+            "pulse_spectrum".into(),
+            pulse(status, &pre_reset_burn, active_prompts, now),
+        );
         payload.insert("pre_reset_burn".into(), pre_reset_burn);
         payload.insert("burn_goal_status".into(), burn_goal_status);
         payload.insert("rag".into(), rag);

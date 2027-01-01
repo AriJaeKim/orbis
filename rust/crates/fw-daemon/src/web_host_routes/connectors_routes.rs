@@ -222,6 +222,74 @@ fn strip_and_extract_events(
     Some((base_doc, events_map))
 }
 
+/// Opt-in list of external thread folders. The file is absent unless a person creates it.
+const THREAD_CONNECTORS_FILE: &str = "thread-connectors.json";
+const MAX_THREAD_CONNECTORS_BYTES: usize = 64 * 1024;
+
+/// Scrubbed threads from the enabled folders, and whether every enabled folder was read.
+/// The whole list is refused when any entry could write to its source or skip redaction.
+pub(crate) fn external_threads(
+    dir: &Path,
+    limit: usize,
+) -> io::Result<(Vec<fw_core::thread_connectors::ExternalThread>, bool)> {
+    use fw_core::thread_connectors::*;
+    let path = dir.join(THREAD_CONNECTORS_FILE);
+    if !regular_exists_no_follow(&path)? {
+        return Ok((Vec::new(), true));
+    }
+    let raw = crate::storage::read(&path, MAX_THREAD_CONNECTORS_BYTES)?;
+    let configs: Vec<ThreadConnectorConfig> = serde_json::from_slice(&raw)?;
+    if configs.len() > MAX_CONNECTORS {
+        return Err(invalid("too many thread connectors"));
+    }
+    let builtin = default_builtin_connector_configs();
+    let mut ids = std::collections::BTreeSet::new();
+    for config in &configs {
+        config.validate().map_err(|_| invalid("invalid thread connector"))?;
+        let preset = builtin.iter().find(|preset| preset.id == config.id);
+        if !config.read_only
+            || !config.redact_on_ingest
+            || !ids.insert(&config.id)
+            || preset.is_some_and(|preset| preset.adapter != config.adapter)
+        {
+            return Err(invalid("invalid thread connector"));
+        }
+    }
+    let mut registry = ThreadConnectorRegistry::new();
+    let mut complete = true;
+    for config in configs.into_iter().filter(|config| config.enabled) {
+        // Only local folders are supported. A network path could stall every request.
+        let folder = config.source_dir.as_deref().map(Path::new).is_some_and(|dir| {
+            dir.is_absolute()
+                && !dir.to_string_lossy().replace('\\', "/").starts_with("//")
+                && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+                && std::fs::read_dir(dir).is_ok()
+        });
+        if config.adapter != ThreadConnectorAdapter::JsonlDir || !folder {
+            complete = false;
+            continue;
+        }
+        JsonlThreadConnector::new(config)
+            .and_then(|connector| registry.register(Box::new(connector)))
+            .map_err(|_| invalid("invalid thread connector"))?;
+    }
+    let mut threads = registry.collect_enabled_threads(limit);
+    for config in registry.configs() {
+        // The reader stops at the limit, so a full page may have left threads out.
+        complete &= threads.iter().filter(|t| t.connector_id == config.id).count() < limit;
+    }
+    // Other programs write these files. A thread without a real time cannot be ordered.
+    threads.retain_mut(|thread| {
+        let parsed = chrono::DateTime::parse_from_rfc3339(&thread.updated_at);
+        if let Ok(time) = &parsed {
+            thread.updated_at = time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        }
+        complete &= parsed.is_ok();
+        parsed.is_ok()
+    });
+    Ok((threads, complete))
+}
+
 pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
     let path = dir.join(LIST.file);
     // An absent base has no opt-ins. Avoid creating a lock in an empty state directory.
@@ -370,15 +438,47 @@ pub(super) fn test(dir: &Path, id: &str) -> Response {
     } else {
         "Credential unavailable or not configured."
     };
-    json_response(
-        200,
-        &json!({"schema_version":SCHEMA_VERSION,"id":id,"ok":configured,"detail":detail}),
-    )
+    let mut receipt =
+        json!({"schema_version":SCHEMA_VERSION,"id":id,"ok":configured,"detail":detail});
+    if id == "builtin-jira" || entry.is_some_and(|c| c["providerId"] == "jira") {
+        receipt["adf_format"] = adf_format_check();
+    }
+    json_response(200, &receipt)
+}
+
+/// Checks locally that the Markdown sent to Jira survives its document format.
+/// It reports on this build, so it never changes the credential result in `ok`.
+fn adf_format_check() -> Value {
+    use fw_core::jira_adf::{MAX_NESTING_DEPTH, adf_to_markdown, markdown_to_adf};
+    const SAMPLE: &str = "# Orbis\n\n**bold** and `code`\n\n- one\n- two";
+    let doc = markdown_to_adf(SAMPLE);
+    let ok = doc["type"] == "doc"
+        && doc["version"] == 1
+        && markdown_to_adf(&adf_to_markdown(&doc)) == doc
+        && adf_to_markdown(&doc).contains("**bold**");
+    json!({"ok": ok, "max_nesting_depth": MAX_NESTING_DEPTH})
 }
 
 #[cfg(test)]
 mod endpoint_tests {
-    use super::endpoint_url;
+    use super::{endpoint_url, test};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn jira_connector_test_verifies_adf_markdown_roundtrip() {
+        let dir = crate::storage::tests::temp_root("jira-adf-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |id: &str| {
+            let response = test(&dir, id);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        let receipt = check("builtin-jira");
+        assert_eq!(receipt["adf_format"], json!({"ok": true, "max_nesting_depth": 32}));
+        // The format check is not evidence of a working credential.
+        assert_eq!(receipt["ok"], false);
+        assert!(check("builtin-slack").get("adf_format").is_none());
+    }
 
     #[test]
     fn endpoints_follow_the_shared_egress_policy() {

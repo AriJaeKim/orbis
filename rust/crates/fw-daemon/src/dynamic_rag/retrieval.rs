@@ -1,4 +1,5 @@
 use super::RagEngineKind;
+use fw_core::rag_mrl_funnel::search_with_funnel;
 use std::path::Path;
 use std::{sync::Arc, time::Duration};
 
@@ -95,9 +96,7 @@ impl CompactQuery {
         if self.index.len() != self.rows.len() {
             return Vec::new();
         }
-        let mut hits: Vec<_> = self
-            .index
-            .search(&self.embedding, limit)
+        let mut hits: Vec<_> = search_with_funnel(&self.index, &self.embedding, limit)
             .unwrap_or_default()
             .into_iter()
             .map(|result| {

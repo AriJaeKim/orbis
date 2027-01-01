@@ -427,3 +427,50 @@ fn trace_context_cold_launch_replaces_stale_environment() {
         assert_eq!(current().as_ref(), Some(worker.context()));
     }
 }
+
+#[test]
+fn headless_stream_replies_to_terminal_capability_queries() {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>, bool);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.1 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    /// One byte per read, so every query is split across reads.
+    struct Dribble(&'static [u8]);
+    impl Read for Dribble {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let take = self.0.len().min(1);
+            self.0.read(&mut buf[..take])
+        }
+    }
+    const OUTPUT: &[u8] = b"hi\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b]10;?\x07\x1b]11;?\x07 done\n";
+    let read_all = |sink: Option<Sink>| {
+        let replies = sink.map(|sink| Box::new(sink) as Box<dyn Write + Send>);
+        let mut out = Vec::new();
+        pipes::TerminalQueryReader::new(Dribble(OUTPUT), replies).read_to_end(&mut out).unwrap();
+        assert_eq!(out, OUTPUT, "output passes through unchanged");
+    };
+    let sink = Sink::default();
+    read_all(Some(sink.clone()));
+    let sent = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    for reply in ["\x1b[1;1R", "\x1b[0n", "\x1b[?1;2c", "\x1b[>0;0;0c", "\x1b]10;rgb:", "\x1b]11;rgb:"] {
+        assert!(sent.contains(reply), "{reply:?} missing from {sent:?}");
+    }
+    // A closed or absent reply sink never costs the prompt its output.
+    read_all(Some(Sink(Arc::default(), true)));
+    read_all(None);
+
+    let (tx, rx) = pipes::stdout_channel();
+    let activity = std::sync::atomic::AtomicU64::new(0);
+    pump_stdout_pipe(Dribble(OUTPUT), 4096, false, false, Instant::now(), &activity, &tx);
+    assert!(matches!(rx.try_recv(), Ok(StdoutMsg::Done(_))));
+}

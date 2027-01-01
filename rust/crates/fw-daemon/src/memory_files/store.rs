@@ -330,15 +330,46 @@ pub(crate) fn respond_memory_list(head: &Head<'_>, store: Option<&MemoryFileStor
         return error(503, "memory_files_unavailable");
     };
     match store.list() {
-        Ok(files) => json_response(
-            200,
-            &json!({
+        Ok(files) => {
+            let mut body = json!({
                 "schema_version": SCHEMA_VERSION,
                 "memory_files": files,
-            }),
-        ),
+            });
+            if let Some(curated) = curated_memory_metadata(&store.root) {
+                body["curated_memory"] = curated;
+            }
+            json_response(200, &body)
+        }
         Err(err) => map_error(err),
     }
+}
+
+/// Presence and revision of the curated `MEMORY.md` and `USER.md`, never their text.
+/// `None` when neither exists. An unsafe or unreadable file reports no revision at all.
+fn curated_memory_metadata(root: &Path) -> Option<serde_json::Value> {
+    use fw_core::curated_memory::{CuratedMemorySnapshot, Section};
+    let sections = [("memory", Section::Memory), ("user", Section::User)];
+    if !sections
+        .iter()
+        .any(|(_, section)| root.join(section.filename()).symlink_metadata().is_ok())
+    {
+        return None;
+    }
+    let Ok(snapshot) = CuratedMemorySnapshot::load(root) else {
+        return Some(json!({ "available": false }));
+    };
+    let mut out = json!({ "available": true });
+    for (key, section) in sections {
+        let revision = snapshot.revision(section).map(|digest| {
+            use std::fmt::Write as _;
+            digest.iter().fold(String::with_capacity(64), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+        });
+        out[key] = json!({ "present": revision.is_some(), "revision": revision });
+    }
+    Some(out)
 }
 
 /// Handle `GET` / `HEAD` / `PUT` `/v1/memory-files/<slot_key>`.

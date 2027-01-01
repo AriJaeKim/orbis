@@ -673,6 +673,9 @@ impl StdCliPromptRunner {
                 (program, is_agy_json), status, &err_bytes, &out_bytes, complete,
             ) {
                 cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&err_bytes, &out_bytes), Some(&error));
+                if let Some((dir, key)) = self.codex_api_dir.as_deref().zip(api_key.as_ref()) {
+                    crate::codex_api::report_run_failure(dir, key, &err_bytes, &out_bytes);
+                }
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",

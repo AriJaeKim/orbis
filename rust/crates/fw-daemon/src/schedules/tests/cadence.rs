@@ -342,3 +342,40 @@ fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
     assert_eq!(fired[0].schedule_id, created.id);
     assert_eq!(store.scan_count.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn daily_cron_matches_fw_core_scheduler_utc_occurrence_and_skip() {
+    use super::super::cron::{compute_next_run_ms, daily_job};
+    use fw_core::scheduler::{
+        DailyOccurrenceState, SkipNextOutcome, evaluate_due_with_skip, request_skip_next,
+    };
+    let start = rfc3339_ms("2026-02-28T23:59:59.999Z");
+    for expression in ["0 0 * * *", "59 23 * * *", "05 09 * * *", "30 12 * * *"] {
+        let cadence = ScheduleCadence::Cron { expression: expression.into() };
+        let parsed = ParsedCron::parse(expression).unwrap();
+        assert!(daily_job(expression).is_some());
+        let first = parsed.next_after_ms(start).unwrap();
+        // Before, one millisecond early, exactly on, and just after an occurrence.
+        for after in [start, first - 1, first, first + 1, first + 999, -1, 0, -86_400_000] {
+            assert_eq!(
+                compute_next_run_ms(&cadence, after).unwrap(),
+                parsed.next_after_ms(after).unwrap(),
+                "{expression} after {after}"
+            );
+        }
+    }
+    for other in ["*/5 9 * * *", "0 9 * * 1", "0 9 1 * *", "0 9,10 * * *", "0 9 * *"] {
+        assert!(daily_job(other).is_none(), "{other}");
+    }
+
+    // A skip shelves one occurrence and leaves the next day's alone.
+    let job = daily_job("30 12 * * *").unwrap();
+    let today = rfc3339_ms("2026-03-01T12:30:00Z");
+    let secs = |ms: i64| u64::try_from(ms / 1000).unwrap();
+    let mut state = DailyOccurrenceState::default();
+    assert_eq!(request_skip_next(&mut state, 1, today), SkipNextOutcome::Skipped);
+    assert!(!evaluate_due_with_skip(&job, 1, secs(today), &mut state));
+    let tomorrow = today + 86_400_000;
+    assert!(evaluate_due_with_skip(&job, 1, secs(tomorrow), &mut state));
+    assert_eq!(request_skip_next(&mut state, 1, tomorrow), SkipNextOutcome::AlreadyClaimed);
+}

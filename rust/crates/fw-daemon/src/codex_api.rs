@@ -13,9 +13,17 @@ use fw_core::{
     secret_references::ResolvedSecret,
 };
 use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
+use fw_meters::{Provider, credential_pool::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, path::Path, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
 const STORE: &str = "codex-api.private";
@@ -30,6 +38,66 @@ const DEFAULT_ENV: &str = "CODEX_API_KEY";
 const OPENAI_ENV: &str = "OPENAI_API_KEY";
 
 type Profiles = BTreeMap<String, Profile>;
+
+/// Key health per state folder, in memory only. The pool keeps digests, never keys.
+static POOLS: LazyLock<Mutex<BTreeMap<PathBuf, CredentialPool>>> = LazyLock::new(Mutex::default);
+
+fn with_pool<T>(dir: &Path, run: impl FnOnce(&mut CredentialPool) -> T) -> T {
+    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    run(pools
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| CredentialPool::new(Provider::Codex)))
+}
+
+fn epoch_s() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default()
+}
+
+/// How long a rate-limited key rests. The CLI does not pass on the provider's reset time.
+const RATE_LIMIT_REST_S: u64 = 60;
+
+/// Rest the key of a failed run when the provider refused it. Only the CLI's own error
+/// reports count, never reply text. A single run keeps its error: the next one rotates.
+pub(crate) fn report_run_failure(dir: &Path, used: &ResolvedSecret, stderr: &[u8], stdout: &[u8]) {
+    let mut report = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let stdout = String::from_utf8_lossy(stdout);
+    for line in stdout.lines().filter(|line| {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|event| matches!(event["type"].as_str(), Some("error" | "turn.failed")))
+    }) {
+        report.push('\n');
+        report.push_str(&line.to_ascii_lowercase());
+    }
+    let says = |markers: &[&str]| markers.iter().any(|marker| report.contains(marker));
+    if says(&["invalid_api_key", "incorrect api key"]) {
+        rest_key(dir, used, None);
+    } else if says(&["429 too many requests", "rate limit", "rate_limit", "insufficient_quota"]) {
+        rest_key(dir, used, Some(epoch_s().saturating_add(RATE_LIMIT_REST_S)));
+    }
+}
+
+/// Rest every profile that holds this key until the given time, or until the key is
+/// replaced. A key that was already replaced is left alone.
+fn rest_key(dir: &Path, used: &ResolvedSecret, until_epoch_s: Option<u64>) {
+    for (id, profile) in load(dir).unwrap_or_default() {
+        let Some(key) = profile.key(&CodexEnvSecretLookup) else {
+            continue;
+        };
+        if key.expose() != used.expose() {
+            continue;
+        }
+        let (model, now) = (profile.pool_model(), epoch_s());
+        with_pool(dir, |pool| {
+            let entry = pool.register(&id, key.expose().as_bytes());
+            match until_epoch_s {
+                Some(until) => {
+                    pool.cooldown(&entry, model, now, until, CooldownReason::RateLimited)
+                }
+                None => pool.mark_dead(&entry, DeadReason::Invalid),
+            }
+        });
+    }
+}
 
 // No Debug on persisted records or submitted bodies.
 #[derive(Deserialize, Serialize)]
@@ -192,6 +260,55 @@ impl Profile {
         view
     }
 
+    fn pool_model(&self) -> &str {
+        self.model.as_deref().unwrap_or_default()
+    }
+
+    /// This profile's key, or while that key is resting, the key of the first healthy
+    /// profile with the same endpoint and model. The caller has already pinned both, and
+    /// a key must never reach an endpoint it was not saved for. With no healthy peer the
+    /// requested profile is used and the provider decides.
+    fn healthy_key(
+        &self,
+        dir: &Path,
+        id: &str,
+        key: ResolvedSecret,
+    ) -> Result<(String, ResolvedSecret), &'static str> {
+        let now = epoch_s();
+        let check = |id: &str, key: &ResolvedSecret| {
+            let bytes = key.expose().as_bytes();
+            with_pool(dir, |pool| {
+                let entry = pool.register(id, bytes);
+                let healthy = pool.health(&entry, self.pool_model(), now) == Some(Health::Healthy);
+                (entry, healthy)
+            })
+        };
+        let (mut entry, healthy) = check(id, &key);
+        let mut chosen = (id.to_owned(), key);
+        if !healthy {
+            let peers = load(dir).unwrap_or_default().into_iter().filter(|(peer, profile)| {
+                peer != id
+                    && profile.enabled
+                    && profile.base_url == self.base_url
+                    && profile.model == self.model
+            });
+            for (peer, profile) in peers {
+                let Some(key) = profile.key(&CodexEnvSecretLookup) else {
+                    continue;
+                };
+                let (peer_entry, healthy) = check(&peer, &key);
+                if healthy {
+                    (entry, chosen) = (peer_entry, (peer, key));
+                    break;
+                }
+            }
+        }
+        if entry.id() != chosen.0 || !entry.matches_auth(chosen.1.expose().as_bytes()) {
+            return Err("codex_api_key_mismatch");
+        }
+        Ok(chosen)
+    }
+
     pub(crate) fn configure(
         &self,
         dir: &Path,
@@ -208,6 +325,7 @@ impl Profile {
         if codex_api_id(id) != Some(id) {
             return Err("invalid_profile");
         }
+        let (id, key) = self.healthy_key(dir, id, key)?;
         let home = dir.join("codex-api-home").join(id);
         ensure_private_home(&home).map_err(|_| "codex_api_home_unavailable")?;
         cmd.env("CODEX_HOME", home)
@@ -484,6 +602,57 @@ mod tests {
                     & 0o077,
                 0
             );
+        }
+    }
+
+    #[test]
+    fn credential_pool_rotates_past_rate_limited_profile_and_verifies_auth_digest() {
+        let dir = storage::tests::temp_root("codex-api-pool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let add = |id: &str, url: &str, key: &str| {
+            let body = json!({"id":id, "create":true, "enabled":true, "base_url":url,
+                "api_key_env":DEFAULT_ENV, "api_key":key});
+            assert_eq!(save(&dir, body.to_string().as_bytes()).status, 200, "{id}");
+        };
+        // Sorted first, but it points elsewhere and must never be picked.
+        add("codex_api_aa", "https://example.org/v1", "synthetic-other-endpoint");
+        add("codex_api_bb", CODEX_API_URL, "synthetic-key-bb");
+        add("codex_api_cc", CODEX_API_URL, "synthetic-key-cc");
+        let run = || {
+            let mut cmd = Command::new("codex");
+            let requested = profile(&dir, "codex_api_bb").unwrap();
+            let key = requested.configure(&dir, "codex_api_bb", &mut cmd).unwrap();
+            let env = |name: &str| {
+                let value = cmd.get_envs().find(|(k, _)| *k == name).unwrap().1.unwrap();
+                value.to_str().unwrap().to_owned()
+            };
+            assert_eq!(env(DEFAULT_ENV), key.expose());
+            assert_eq!(env("OPENAI_BASE_URL"), CODEX_API_URL);
+            let home = env("CODEX_HOME");
+            (Path::new(&home).file_name().unwrap().to_str().unwrap().to_owned(), key)
+        };
+        let (id, bb) = run();
+        assert_eq!((id.as_str(), bb.expose()), ("codex_api_bb", "synthetic-key-bb"));
+
+        // A reply that mentions a limit, or another failure, changes nothing.
+        let reply = br#"{"type":"item.completed","text":"429 Too Many Requests"}"#;
+        report_run_failure(&dir, &bb, b"request timed out", reply);
+        rest_key(&dir, &bb, Some(1));
+        assert_eq!(run().0, "codex_api_bb");
+        // The provider's refusal moves the next run to the peer.
+        let refused = br#"{"type":"turn.failed","error":{"message":"429 Too Many Requests"}}"#;
+        report_run_failure(&dir, &bb, b"", refused);
+        let (id, cc) = run();
+        assert_eq!((id.as_str(), cc.expose()), ("codex_api_cc", "synthetic-key-cc"));
+        // With no healthy peer the requested profile is used, never the other endpoint.
+        report_run_failure(&dir, &cc, b"Incorrect API key provided", b"");
+        assert_eq!(run().0, "codex_api_bb");
+
+        let mut pool = CredentialPool::new(Provider::Codex);
+        let entry = pool.register("codex_api_bb", bb.expose().as_bytes());
+        assert!(entry.matches_auth(b"synthetic-key-bb") && !entry.matches_auth(b"replaced"));
+        for shown in [format!("{entry:?} {entry}"), format!("{pool:?} {pool}")] {
+            assert!(!shown.contains("synthetic"), "{shown}");
         }
     }
 }

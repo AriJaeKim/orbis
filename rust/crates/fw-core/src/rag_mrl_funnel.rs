@@ -25,6 +25,53 @@ pub const DEFAULT_MRL_OVERSAMPLE_FACTOR: usize = 8;
 /// Bytes per quantized `i8` level in the contiguous prefix arena.
 const PREFIX_CODE_BYTES: u64 = size_of::<i8>() as u64;
 
+/// Whether an index is wide and long enough for the prefix screen to cost less than a full scan.
+pub fn funnel_applies(index: &QuantizedIndex, top_k: usize) -> bool {
+    index.dimensions() > DEFAULT_MRL_PREFIX_DIMS
+        && index.len() > top_k.saturating_mul(DEFAULT_MRL_OVERSAMPLE_FACTOR)
+}
+
+/// Top `top_k` rows for `query`, screened on the leading dimensions when [`funnel_applies`]
+/// and by a full scan otherwise. Returned scores are always full-width cosine scores.
+pub fn search_with_funnel(
+    index: &QuantizedIndex,
+    query: &QuantizedVector,
+    top_k: usize,
+) -> Result<Vec<SearchHit>, RagCompactError> {
+    if !funnel_applies(index, top_k) {
+        return index.search(query, top_k);
+    }
+    MrlPrefixFunnel::from_index(index, DEFAULT_MRL_PREFIX_DIMS)?.search(
+        index,
+        query,
+        top_k,
+        DEFAULT_MRL_OVERSAMPLE_FACTOR,
+    )
+}
+
+/// Whether an embedding model id names a family trained so that 64 leading dimensions rank well.
+/// Unknown ids answer `false`: cutting other embeddings short loses true matches.
+pub fn model_supports_prefixes(model_id: &str) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    // The first nomic release was trained at full width only.
+    let nomic = id.contains("nomic-embed-text") && !id.ends_with("nomic-embed-text-v1");
+    nomic || id.contains("text-embedding-3-") || id.contains("qwen3-embedding")
+}
+
+/// [`search_with_funnel`] for vectors of a model that supports it, a full scan for any other.
+pub fn search_for_model(
+    index: &QuantizedIndex,
+    query: &QuantizedVector,
+    top_k: usize,
+    model_id: &str,
+) -> Result<Vec<SearchHit>, RagCompactError> {
+    if model_supports_prefixes(model_id) {
+        search_with_funnel(index, query, top_k)
+    } else {
+        index.search(query, top_k)
+    }
+}
+
 /// Contiguous Stage-1 prefix-slice sidecar for [`QuantizedIndex`].
 ///
 /// Stores the leading `prefix_dims` `i8` levels of every row in a single flat arena and binds to
@@ -444,6 +491,27 @@ mod tests {
             );
             assert!((approx[0].score - exact[0].score).abs() < 1e-6);
             assert_eq!(funnel.byte_size(), rows as u64 * prefix_dims as u64);
+        }
+    }
+
+    #[test]
+    fn only_prefix_trained_models_use_the_funnel() {
+        for id in [
+            "nomic-ai/nomic-embed-text-v1.5",
+            "nomic-embed-text:latest",
+            "text-embedding-3-small",
+            "Qwen/Qwen3-Embedding-0.6B",
+        ] {
+            assert!(model_supports_prefixes(id), "{id}");
+        }
+        for id in [
+            "",
+            "model",
+            "BAAI/bge-small-en-v1.5",
+            "nomic-ai/nomic-embed-text-v1",
+            "text-embedding-ada-002",
+        ] {
+            assert!(!model_supports_prefixes(id), "{id}");
         }
     }
 

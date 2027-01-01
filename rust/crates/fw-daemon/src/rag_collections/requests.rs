@@ -353,7 +353,10 @@ fn search<'a>(
                 if Instant::now() >= deadline {
                     return Err("scan_limit");
                 }
-                for hit in index.search(&query, top_k).map_err(|_| UNAVAILABLE)? {
+                // The scope is the embedding model id; only some models can be screened by prefix.
+                let hits = fw_core::rag_mrl_funnel::search_for_model(&index, &query, top_k, scope)
+                    .map_err(|_| UNAVAILABLE)?;
+                for hit in hits {
                     let end = digest_ends[hit.row];
                     let start = hit.row.checked_sub(1).map_or(0, |prev| digest_ends[prev]);
                     best.offer(&entry.key, &digests[start..end], hit.score);
@@ -486,4 +489,38 @@ pub(crate) fn put_for_test(
         AUTO_SHARD_VECTOR_CAP,
     )
     .unwrap();
+}
+
+#[cfg(test)]
+mod funnel_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_screen_runs_only_for_models_trained_for_it() {
+        let root = crate::storage::tests::temp_root("rag-prefix-screen");
+        let row = |prefix: f32, tail: f32| [[prefix; 64], [tail; 64]].concat();
+        let finds_tail_match = |model: &str| {
+            for n in 0..30 {
+                let (digest, vector) = match n {
+                    0 => ("tail-only".to_owned(), row(0.0, 1.0)),
+                    1 => ("best".to_owned(), row(1.0, 1.0)),
+                    _ => (format!("filler-{n:02}"), row(1.0, -0.5)),
+                };
+                put_for_test(&root, Some("orbis"), "docs", model, &digest, &vector);
+            }
+            let selection = ShardSelection {
+                project: Some("orbis"),
+                cross_project: false,
+                domains: &[Domain::Docs],
+            };
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let hits =
+                search_sharded_until(&root, selection, model, &row(1.0, 1.0), 3, deadline).unwrap();
+            assert_eq!((hits.len(), hits[0].digest.as_str()), (3, "best"));
+            hits.iter().any(|hit| hit.digest == "tail-only")
+        };
+        assert!(finds_tail_match("BAAI/bge-small-en-v1.5"), "full scan");
+        assert!(!finds_tail_match("nomic-embed-text-v1.5"), "prefix screen");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

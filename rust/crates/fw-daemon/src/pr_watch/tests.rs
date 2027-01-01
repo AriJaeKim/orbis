@@ -448,6 +448,12 @@ fn ci_logs_fetch_failed_runs_and_redact_secrets() {
     assert!(!log.contains("MIIabc"), "private key must be redacted: {log}");
     assert_eq!(runs[0]["truncated"], true);
     assert_eq!(runs[1]["error"], "gh_failed");
+    let advice = watcher.ci_logs_heal_advice(&id, &logs).unwrap();
+    assert_eq!(advice["id"], id.as_str());
+    assert_eq!(advice["classification"]["class"], "unknown");
+    assert!(advice["limits"].is_object(), "{advice}");
+    assert!(!advice.to_string().contains("step failed"), "advice carries no log text: {advice}");
+    assert!(watcher.ci_logs_heal_advice("pr_nope", &logs).is_none());
     let compact = diagnostic_view(logs);
     assert_eq!(compact["runs"][1]["error"], "gh_failed");
     assert!(!compact.to_string().contains("MIIabc"));
@@ -471,6 +477,7 @@ fn ci_logs_fall_back_to_pr_checks_without_failed_runs() {
     let logs = watcher.ci_logs(&id, None, Some(10)).unwrap();
     assert_eq!(logs["source"], "pr_checks");
     assert!(logs["checks"].as_str().unwrap().contains("pending"));
+    assert!(watcher.ci_logs_heal_advice(&id, &logs).is_none(), "no failed-run log to classify");
     let compact = diagnostic_view(logs);
     assert_eq!(compact["source"], "pr_checks");
     assert_eq!(compact["action"], "inspect_checks");

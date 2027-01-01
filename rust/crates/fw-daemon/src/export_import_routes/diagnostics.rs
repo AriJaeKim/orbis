@@ -235,9 +235,16 @@ pub(crate) fn respond_diagnostics_export(
     manifest_text.push('\n');
     members.insert("manifest.json".to_owned(), manifest_text.into_bytes());
 
-    let Ok(zip_bytes) = build_deterministic_zip(&members, DIAGNOSTICS_MAX_ZIP_BYTES) else {
-        return error(413, "export_too_large");
-    };
+    // Same archive format as the CLI. A bundle too large to store uncompressed is deflated.
+    let mut zip_bytes = Vec::new();
+    if fw_core::diagnostics::write_stored_zip(&mut zip_bytes, &members).is_err()
+        || zip_bytes.len() > DIAGNOSTICS_MAX_ZIP_BYTES
+    {
+        let Ok(deflated) = build_deterministic_zip(&members, DIAGNOSTICS_MAX_ZIP_BYTES) else {
+            return error(413, "export_too_large");
+        };
+        zip_bytes = deflated;
+    }
     let sha256_hex = hex::encode(Sha256::digest(&zip_bytes));
     let zip_base64 = base64_encode(&zip_bytes);
 

@@ -152,3 +152,41 @@ fn rejects_oversized_content_and_redirected_roots() {
     let bad_store = MemoryFileStore::new(&fixture.link);
     assert!(bad_store.save(&slot, "nope", None, true, 1).is_err());
 }
+
+#[test]
+fn list_exposes_redacted_curated_memory_snapshot_revisions() {
+    let root = temp_root("fw-mem-curated");
+    let store = MemoryFileStore::new(root.clone());
+    let list = || {
+        let raw = b"GET /v1/memory-files HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let head = crate::http::parse_head(raw).unwrap();
+        let response = respond_memory_list(&head, Some(&store));
+        assert_eq!(response.status, 200);
+        String::from_utf8(response.body).unwrap()
+    };
+    std::fs::create_dir_all(store.root()).unwrap();
+    assert!(!list().contains("curated_memory"), "absent files add no field");
+
+    let text = "- deploy notes\n- api_key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n";
+    std::fs::write(store.root().join("MEMORY.md"), text).unwrap();
+    let body = list();
+    assert!(!body.contains("deploy notes") && !body.contains("sk-ant"), "{body}");
+    let curated = serde_json::from_str::<serde_json::Value>(&body).unwrap()["curated_memory"].take();
+    assert_eq!(
+        curated,
+        serde_json::json!({
+            "available": true,
+            "memory": {
+                "present": true,
+                "revision": fw_core::skills_guard::ledger::sha256_hex(text.as_bytes()),
+            },
+            "user": { "present": false, "revision": null },
+        })
+    );
+
+    // One bad file withholds both revisions; the slot list still answers.
+    std::fs::write(store.root().join("USER.md"), [0xff, 0xfe]).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&list()).unwrap();
+    assert_eq!(parsed["curated_memory"], serde_json::json!({ "available": false }));
+    assert!(parsed["memory_files"].is_array());
+}
