@@ -343,8 +343,8 @@ impl Pinned {
         Ok(Self { paths, parent, state })
     }
 
-    /// The path must still name the pinned directory. Windows keeps every ancestor open, so
-    /// only the last component can change. Unix handles allow that, so walk the path again.
+    /// The path must still name the pinned directory. On Windows the open handles block a
+    /// rename of it or any ancestor. Unix handles allow that, so walk the path again.
     fn verify(&self) -> io::Result<()> {
         self.parent.verify_subdir(&self.paths.dir_name, &self.state)?;
         #[cfg(unix)]

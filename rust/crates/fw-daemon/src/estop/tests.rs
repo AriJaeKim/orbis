@@ -786,13 +786,18 @@ fn estop_pin_confirms_only_a_sentinel_on_disk_at_the_current_path() {
     assert!(!pin.holds_sentinel());
     assert!(pin.status().active && pin.status().corrupt);
 
-    // A pin whose directory was replaced confirms nothing. The write follows the path.
+    // Windows refuses to replace a pinned directory. Elsewhere a pin whose directory was
+    // replaced confirms nothing, and the write follows the path.
     let moved = tmp.path().join("daemon-old");
-    fs::rename(&dir, &moved).unwrap();
-    fs::create_dir(&dir).unwrap();
-    assert!(pin.verify().is_err() && !pin.holds_sentinel());
+    let replaced = fs::rename(&dir, &moved).is_ok();
+    assert_eq!(replaced, cfg!(unix));
+    if replaced {
+        fs::create_dir(&dir).unwrap();
+        assert!(pin.verify().is_err() && !pin.holds_sentinel());
+    }
     engage_locked(&dir, Some("again".into()), Utc::now(), true, "local_api", Some(&pin)).unwrap();
-    assert!(!pin.holds_sentinel() && !moved.join(NAME).exists());
+    assert_eq!(pin.holds_sentinel(), !replaced);
+    assert!(!moved.join(NAME).exists());
     assert_eq!(status(&dir).reason.as_deref(), Some("again"));
     drop(pin);
     clear(&dir).unwrap();
