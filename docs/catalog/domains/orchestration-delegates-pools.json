@@ -39,7 +39,7 @@
           "handleSseEvent"
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/dispatch.rs",
           "res.estop_response("
         ],
         [
@@ -359,7 +359,7 @@
           "peer_verify::guard("
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/dispatch.rs",
           "peer_verify::guard("
         ],
         [
@@ -403,7 +403,7 @@
           "onboarding_routes::respond("
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/dispatch.rs",
           "serve_onboarding_verify("
         ],
         [

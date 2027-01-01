@@ -11,7 +11,7 @@ FUNCTION_CACHE_SIZE = 96
 @lru_cache(maxsize=FUNCTION_CACHE_SIZE)
 def fn(source, name):
     """Restrict evidence to a named production function, ending at its own indentation."""
-    m = re.search(rf"(?ms)^([ \t]*)(?:pub(?:\(\w+\))? )?(?:(?:async|const) )?(?:fn|function) {name}"
+    m = re.search(rf"(?ms)^([ \t]*)(?:pub(?:\((?:in )?[\w:]+\))? )?(?:(?:async|const) )?(?:fn|function) {name}"
                   r"(?:<[^>\n]+>)?\s*\(.*?^\1}", source)
     return " ".join(m[0].split()) if m else ""
 
@@ -29,9 +29,9 @@ def http_bundle(daemon):
 
 
 def authenticated(http, key, resource, method, handler):
-    """Follow the exact route through method checks, mandatory auth and dispatch."""
-    tag = "Resource::" + resource
-    route = fn(http, "resource")
+    """Follow the exact route (lookup entry and the helpers it calls) through method, auth and dispatch."""
+    tag, entry = "Resource::" + resource, fn(http, "resource")
+    route = " ".join([entry, *(fn(http, name) for name in re.findall(r"\b(\w+)\(path\)", entry))])
     method_arm = re.search(rf'{tag}\b[^=]*=> (matches!\(method, [^)]+\)|method == "\w+")', fn(http, "method_allowed"))
     pre = fn(http, "preflight_head")
     exempt = fn(http, "is_auth_exempt")
