@@ -1,6 +1,6 @@
 use super::*;
 use crate::failover_leases::{Reservation, ReservationError};
-use crate::slot_refill_publisher::live::{burn, peer::Phase};
+use crate::slot_refill_publisher::live::{burn, jobs::RefillContext, peer::Phase};
 use crate::runner::{PermissionMode, PermissionModeExt, ServiceError, SessionService, StartDelegateRequest};
 use crate::threads::{DelegateState, NewThread, ThreadPatch};
 
@@ -75,7 +75,10 @@ pub(crate) fn refill_prompt(id: &str, repo: &str, branch: &str, title: &str, not
 
 impl Ledger {
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test wrapper that forwards the separate refill inputs"
+    )]
     pub(crate) fn refill(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
@@ -90,7 +93,10 @@ impl Ledger {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test wrapper that forwards the separate refill inputs"
+    )]
     pub(crate) fn refill_checked(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
@@ -107,7 +113,10 @@ impl Ledger {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test wrapper that forwards the separate refill inputs"
+    )]
     pub(crate) fn refill_planned(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
@@ -121,25 +130,20 @@ impl Ledger {
         peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
         approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
-        self.refill_guarded(checks, id, admit, svc, provider, (model, effort), revision,
-            failover, peer, approve_prompt, || Ok(()))
+        let context = RefillContext { svc, provider, model, effort, revision, failover, peer };
+        self.refill_guarded(checks, id, admit, context, approve_prompt, || Ok(()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn refill_guarded(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
         mut admit: impl FnMut(usize, Option<&crate::toggles::ToggleState>) -> std::result::Result<(), &'static str>,
-        svc: &SessionService,
-        provider: &str,
-        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
-        revision: &str,
-        failover: Option<&crate::workload_balancer::WorkloadBalancer>,
-        peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
+        context: RefillContext<'_>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
         check_meters: impl Fn() -> std::result::Result<(), &'static str>,
     ) -> Result<&'static str> {
+        let RefillContext { svc, provider, model, effort, revision, failover, peer } = context;
         // Resolve the session directory before dialing. A writer can hold the
         // store mutex longer than the peer's header deadline. Re-read ESTOP itself
         // at each gate so a stop during replication or TLS still prevents submission.

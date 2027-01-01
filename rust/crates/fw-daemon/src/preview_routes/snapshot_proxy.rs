@@ -634,7 +634,6 @@ fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn forward_http_exchange(
     client: &mut TcpStream,
     upstream: &mut TcpStream,

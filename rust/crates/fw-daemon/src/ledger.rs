@@ -56,6 +56,7 @@ struct Fingerprint {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads the change time through Win32")]
 fn change_time(file: &std::fs::File, _: &std::fs::Metadata) -> Option<i128> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{

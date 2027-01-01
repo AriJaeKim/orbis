@@ -119,7 +119,10 @@ fn place_delegate(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or request field"
+)]
 fn place_admitted_delegate(
     mut input: CreateDelegateBody,
     svc: &SessionService,

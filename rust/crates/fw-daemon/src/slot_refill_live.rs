@@ -115,7 +115,7 @@ fn open_backlog(dir: &Path) -> Option<Option<Connection>> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "separate tick inputs")]
 fn backlog(
     dir: &Path,
     t: &ToggleState,
@@ -318,7 +318,7 @@ fn pacing_modes(status: &Value, config: &Value, t: &ToggleState) -> Value {
     modes
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "separate tick inputs")]
 fn local(
     dir: &Path,
     t: &ToggleState,
@@ -522,8 +522,10 @@ pub(crate) fn tick(
     // Peer selection, demand and admission must use the same priority order.
     candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
     let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
-    let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
-        &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers, runtime.meters.planning_clock());
+    let mut batch = burn::prepare(burn::PlanContext { dir, controller: &mut runtime.controller, t: &t, config: &config, policy: &policy, status,
+        providers: &runtime.providers, snapshot: &snapshot, candidates: &candidates, sessions, active,
+        additional_hosts: &hosts, pending: &runtime.peers, clock: runtime.meters.planning_clock(),
+    });
     let all_candidates = candidates;
     let mut budget = routes.budget.take();
     let mut candidates: Vec<_> = all_candidates.iter().filter(|c| batch.permits(c)).cloned().collect();
@@ -650,12 +652,10 @@ pub(crate) fn tick(
                                     (runtime.sample_heavy)()?.checked_add(svc.active_write_count()?)
                                 })
                             },
-                            svc,
-                            &candidate.provider,
-                            (&route.model, batch.effort(&candidate.provider, route.effort)),
-                            &route.revision,
-                            runtime.failover.as_deref(),
-                            peer::Launch::new(&batch, candidate, runtime, status).as_ref().map(|p| p as &dyn peer::PeerLaunch),
+                            jobs::RefillContext { svc, provider: &candidate.provider, model: &route.model,
+                                effort: batch.effort(&candidate.provider, route.effort), revision: &route.revision,
+                                failover: runtime.failover.as_deref(),
+                                peer: peer::Launch::new(&batch, candidate, runtime, status).as_ref().map(|p| p as _) },
                             |prompt, settings| {
                                 approvals += 1;
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {

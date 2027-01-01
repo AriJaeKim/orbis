@@ -509,23 +509,26 @@ impl Batch {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare(
-    dir: &Path,
-    controller: &mut Controller,
-    t: &ToggleState,
-    config: &Value,
-    policy: &SlotRefillPolicy,
-    status: &Value,
-    providers: &Value,
-    snapshot: &SlotSnapshot,
-    candidates: &[RefillCandidate],
-    sessions: Option<&SessionService>,
-    active: Option<usize>,
-    additional_hosts: &BTreeMap<String, Vec<Host>>,
-    pending: &peer::Pending,
-    clock: PollClock,
-) -> Batch {
+/// The settings, readings and candidates that one refill tick plans with.
+pub(super) struct PlanContext<'a> {
+    pub dir: &'a Path,
+    pub controller: &'a mut Controller,
+    pub t: &'a ToggleState,
+    pub config: &'a Value,
+    pub policy: &'a SlotRefillPolicy,
+    pub status: &'a Value,
+    pub providers: &'a Value,
+    pub snapshot: &'a SlotSnapshot,
+    pub candidates: &'a [RefillCandidate],
+    pub sessions: Option<&'a SessionService>,
+    pub active: Option<usize>,
+    pub additional_hosts: &'a BTreeMap<String, Vec<Host>>,
+    pub pending: &'a peer::Pending,
+    pub clock: PollClock,
+}
+
+pub(super) fn prepare(context: PlanContext<'_>) -> Batch {
+    let PlanContext { dir, controller, t, config, policy, status, providers, snapshot, candidates, sessions, active, additional_hosts, pending, clock } = context;
     let now = Utc::now();
     let modes = pacing_modes(status, config, t);
     let mut occupancy = sessions.and_then(|svc| workers(dir, svc));

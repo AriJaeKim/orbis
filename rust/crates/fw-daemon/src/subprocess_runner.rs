@@ -139,7 +139,10 @@ pub(crate) mod tests {
     include!("subprocess_runner/tests.rs");
 
     // Intentionally spawns an unwaited grandchild to verify process-tree kill and bounded pipe drain.
-    #[allow(clippy::zombie_processes)]
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the runner under test must kill this unwaited grandchild"
+    )]
     pub(super) fn spawn_grandchild_sleeper(ready_file: &str) {
         let exe = env::current_exe().expect("current test exe");
         let mut cmd = Command::new(exe);

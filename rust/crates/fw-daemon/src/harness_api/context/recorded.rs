@@ -49,7 +49,10 @@ pub(crate) fn recorded_ml_context(
 }
 
 /// Apply the same policy to recorded web prompts before appending the current user turn.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prompt routes outside this module pass each history input separately"
+)]
 pub(crate) fn recorded_history(
     store: &ThreadStore,
     thread: &ThreadRecord,

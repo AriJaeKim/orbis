@@ -524,6 +524,7 @@ fn capture_current_env() -> BTreeMap<String, String> {
 /// # Safety
 /// Must only be called during single-threaded startup before spawning background
 /// daemon threads (required by Rust 2024's `std::env::set_var` safety contract).
+#[allow(unsafe_code, reason = "changes the environment before any thread starts")]
 fn apply_env_patch_single_threaded(patch: &BTreeMap<String, String>) {
     for (key, value) in patch {
         // SAFETY: Called from `main` before any daemon worker threads are spawned.

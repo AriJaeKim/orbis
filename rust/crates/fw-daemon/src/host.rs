@@ -303,6 +303,7 @@ pub fn disk_snapshot_from_bytes(total_bytes: u64, free_bytes: u64) -> Option<Dis
 
 /// Reads total/free/used disk capacity on the volume holding `dir`, or `None` when unavailable.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads free space through GetDiskFreeSpaceExW")]
 pub fn sample_disk(dir: &std::path::Path) -> Option<DiskSnapshot> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -331,6 +332,7 @@ pub fn sample_disk(dir: &std::path::Path) -> Option<DiskSnapshot> {
 
 /// Reads total/free/used disk capacity on the volume holding `dir`, or `None` when unavailable.
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "reads free space through statvfs")]
 pub fn sample_disk(dir: &std::path::Path) -> Option<DiskSnapshot> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -345,11 +347,23 @@ pub fn sample_disk(dir: &std::path::Path) -> Option<DiskSnapshot> {
     }
     // SAFETY: `statvfs` succeeded, so `stat` is initialized.
     let stat = unsafe { stat.assume_init() };
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ across Unix targets"
+    )]
     let frsize = stat.f_frsize as u64;
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ across Unix targets"
+    )]
     let total_bytes = (stat.f_blocks as u64).checked_mul(frsize)?;
-    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ across Unix targets"
+    )]
     let free_bytes = (stat.f_bavail as u64).checked_mul(frsize)?;
     disk_snapshot_from_bytes(total_bytes, free_bytes)
 }
@@ -375,6 +389,7 @@ mod platform {
         (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
     }
 
+    #[allow(unsafe_code, reason = "reads memory totals through Win32")]
     pub(super) fn sample() -> Option<MemorySnapshot> {
         // SAFETY: MEMORYSTATUSEX is plain data; all-zero is a valid value before the call.
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -386,6 +401,7 @@ mod platform {
         snapshot_from_bytes(status.ullTotalPhys, status.ullAvailPhys)
     }
 
+    #[allow(unsafe_code, reason = "reads commit totals through Win32")]
     pub(super) fn sample_commit() -> Option<CommitSnapshot> {
         // SAFETY: MEMORYSTATUSEX is plain data; all-zero is a valid value before the call.
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -398,10 +414,13 @@ mod platform {
         commit_snapshot_from_bytes(status.ullTotalPageFile, used)
     }
 
+    #[allow(unsafe_code, reason = "reads CPU times through GetSystemTimes")]
     pub(super) fn sample_cpu_times() -> Option<CpuTimes> {
         // SAFETY: FILETIME is plain data; all-zero is valid before GetSystemTimes writes it.
         let mut idle: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: as above, all-zero is a valid FILETIME.
         let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        // SAFETY: as above, all-zero is a valid FILETIME.
         let mut user: FILETIME = unsafe { std::mem::zeroed() };
         // SAFETY: all three pointers refer to live stack FILETIME structs.
         if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
@@ -416,6 +435,7 @@ mod platform {
         })
     }
 
+    #[allow(unsafe_code, reason = "reads uptime through GetTickCount64")]
     pub(super) fn sample_uptime_s() -> Option<u64> {
         // SAFETY: GetTickCount64 takes no arguments and returns monotonic ms since boot.
         Some(unsafe { GetTickCount64() } / 1000)

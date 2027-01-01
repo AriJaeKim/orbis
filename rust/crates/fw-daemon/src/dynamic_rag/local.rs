@@ -451,7 +451,7 @@ pub(super) struct WorkerSlot(Arc<AtomicUsize>);
 impl WorkerSlot {
     pub(super) fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, VectorFallbackReason> {
         use std::sync::atomic::Ordering::Relaxed;
-        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        #[allow(deprecated, reason = "try_update is newer than the daemon's Rust 1.89 minimum")]
         active
             .fetch_update(Relaxed, Relaxed, |n| {
                 (n < MAX_WORKERS_PER_STAGE).then_some(n + 1)

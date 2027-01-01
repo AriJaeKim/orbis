@@ -214,7 +214,10 @@ impl AccountWatchDrainer {
 
     /// Spawn one background worker thread to drain a claimed thread while holding the
     /// caller's console prompt slot guards.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the worker takes ownership of each guard and store"
+    )]
     pub(crate) fn spawn_claimed<G: Send + 'static>(
         self: &Arc<Self>,
         thread_id: String,

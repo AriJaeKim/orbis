@@ -165,7 +165,7 @@ impl LocalApiTransport for SystemTailscaleProbe {
                 PENDING.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        #[allow(deprecated, reason = "try_update is newer than the daemon's Rust 1.89 minimum")]
         PENDING
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 4).then_some(n + 1)

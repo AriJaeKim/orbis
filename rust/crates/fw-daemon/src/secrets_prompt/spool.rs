@@ -13,7 +13,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "checks pipe and file ownership through Windows security calls")]
 mod windows;
 
 fn denied() -> io::Error {
@@ -21,7 +21,7 @@ fn denied() -> io::Error {
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "reads the effective user ID through libc")]
 fn uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }

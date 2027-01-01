@@ -18,6 +18,17 @@ use fw_core::slot_refill::ProviderGateDecision;
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 
+/// The failed job and the live gates that one repair draft is checked against.
+struct RepairContext<'a> {
+    head_sha: &'a str,
+    raw_log: &'a str,
+    job_name: &'a str,
+    pacing: ProviderGateDecision,
+    /// The repository's live open PR count (`None` fails closed).
+    open_pr_count: Option<usize>,
+    now: DateTime<Utc>,
+}
+
 /// Budget key of one Actions run. A rerun keeps its run id, so a repeat on the same head
 /// SHA finds the spent slot.
 fn run_job(run: u64) -> String {
@@ -150,12 +161,14 @@ impl PrWatcher {
         let log = self.gh.run_log_failed(&pr, run, DEFAULT_LOG_BYTES)?;
         let outcome = self.draft_repair_at(
             &pr,
-            &view.head_sha,
-            &log.text,
-            &run_job(run),
-            pacing,
-            open_pr_count,
-            now,
+            RepairContext {
+                head_sha: &view.head_sha,
+                raw_log: &log.text,
+                job_name: &run_job(run),
+                pacing,
+                open_pr_count,
+                now,
+            },
         )?;
         let in_flight = RepairDenialReason::BudgetDenied { reason: DenialReason::AttemptInFlight };
         if outcome == (RepairDraftOutcome::Denied { denial: in_flight }) {
@@ -228,20 +241,18 @@ impl PrWatcher {
             .map(|s| s.head_sha.as_str())
             .filter(|sha| !sha.is_empty())
             .ok_or(PrWatchError::new(409, "missing_head_sha"))?;
-        self.draft_repair_at(&watch.pr, head_sha, raw_log, job_name, pacing, open_pr_count, now)
+        self.draft_repair_at(
+            &watch.pr,
+            RepairContext { head_sha, raw_log, job_name, pacing, open_pr_count, now },
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draft_repair_at(
         &self,
         pr: &PrRef,
-        head_sha: &str,
-        raw_log: &str,
-        job_name: &str,
-        pacing: ProviderGateDecision,
-        open_pr_count: Option<usize>,
-        now: DateTime<Utc>,
+        context: RepairContext<'_>,
     ) -> Result<RepairDraftOutcome, PrWatchError> {
+        let RepairContext { head_sha, raw_log, job_name, pacing, open_pr_count, now } = context;
         let toggle_state = match &self.toggles {
             Some(store) => Some(
                 store

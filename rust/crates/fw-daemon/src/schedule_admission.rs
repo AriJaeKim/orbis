@@ -241,7 +241,10 @@ pub(in crate::web_host_routes) fn step_down_auto(
 /// Apply the ladder to a route whose provider is fixed. `None` means the ladder holds that
 /// provider, or that an `escalated` route's model does not offer the lower effort it needs.
 /// `model_pinned` keeps the model, and `critical` work keeps model and effort.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input to the admission decision"
+)]
 pub(in crate::web_host_routes) fn step_down_route(
     route: dispatch_eval::FallbackRoute,
     model_pinned: bool,
@@ -314,7 +317,10 @@ fn discovery_model_retired(kind: ProviderKind, id: &str, base: &str) -> bool {
 
 /// A scheduled target is already chosen. A different model's eligibility says
 /// nothing about this pin, even when it uses the same quota meter.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input to the admission decision"
+)]
 pub(super) fn check_cloud_pin(
     snap: &Snapshot<'_>,
     kind: ProviderKind,
@@ -368,7 +374,10 @@ pub(super) fn check_cloud_pin(
     dispatch_eval::check_cloud_quota(snap.providers, kind, &reading, worker_status)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input to the admission decision"
+)]
 pub(crate) fn admit_pin(
     snap: &Snapshot<'_>,
     name: &str,
@@ -478,7 +487,10 @@ pub(crate) fn admit_pin(
     Ok(model)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input to the admission decision"
+)]
 pub(in crate::web_host_routes) fn auto_cli(
     status: &Value,
     providers: &Value,

@@ -71,6 +71,16 @@ pub(crate) struct ModelCatalogCache {
     ttl: Duration,
 }
 
+/// The request body and optional stores that one catalog response uses.
+pub(crate) struct ProbeContext<'a> {
+    pub(crate) refresh: bool,
+    pub(crate) body: &'a [u8],
+    pub(crate) models: Option<&'a crate::model_registry::ModelRegistry>,
+    pub(crate) drift: Option<&'a crate::model_drift::ModelDriftStore>,
+    pub(crate) events: Option<&'a crate::sse::EventBus>,
+    pub(crate) now: DateTime<Utc>,
+}
+
 impl ModelCatalogCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
@@ -121,7 +131,10 @@ impl ModelCatalogCache {
         entry.version = entry.version.wrapping_add(1);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the refresh thread takes ownership of each optional store"
+    )]
     fn spawn_refresh<P>(
         &self,
         key: CatalogCacheKey,
@@ -188,22 +201,17 @@ impl ModelCatalogCache {
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn respond_with_probes<P>(
         &self,
         key: CatalogCacheKey,
         cold_probe: &P,
         refresh_probe: P,
-        refresh: bool,
-        body: &[u8],
-        models: Option<&crate::model_registry::ModelRegistry>,
-        drift: Option<&crate::model_drift::ModelDriftStore>,
-        events: Option<&crate::sse::EventBus>,
-        now: DateTime<Utc>,
+        context: ProbeContext<'_>,
     ) -> Response
     where
         P: ModelCatalogProbe + Send + 'static,
     {
+        let ProbeContext { refresh, body, models, drift, events, now } = context;
         if refresh {
             let (refresh_seq, commit_lock) = self.begin_explicit_refresh(&key);
             let outcome = match collect_discovery(
@@ -441,12 +449,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             bg_probe.clone(),
-            false,
-            b"",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(cold.status, 200);
         assert_eq!(sync_runtime_probes.load(Ordering::SeqCst), 0);
@@ -478,12 +481,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             bg_probe,
-            false,
-            b"",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(warm.status, 200);
         assert_eq!(sync_runtime_probes.load(Ordering::SeqCst), 0);
@@ -514,12 +512,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             refreshed_probe.clone(),
-            true,
-            b"{}",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: true, body: b"{}", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(refreshed.status, 200);
         assert_eq!(bg_runtime_probes.load(Ordering::SeqCst), 8);
@@ -537,12 +530,7 @@ mod cache_tests {
             key,
             &cold_probe,
             refreshed_probe,
-            false,
-            b"",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(post_refresh_warm.status, 200);
         assert_eq!(bg_runtime_probes.load(Ordering::SeqCst), 8);
@@ -581,12 +569,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             panicking_probe,
-            false,
-            b"",
-            None,
-            None,
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: None, drift: None, events: None, now: Utc::now() },
         );
         assert_eq!(resp.status, 200);
 
@@ -616,12 +599,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             recovery_probe,
-            false,
-            b"",
-            None,
-            None,
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: None, drift: None, events: None, now: Utc::now() },
         );
         assert_eq!(resp2.status, 200);
 
@@ -708,12 +686,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             stale_bg_probe,
-            false,
-            b"",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(cold.status, 200);
         started_rx
@@ -730,12 +703,7 @@ mod cache_tests {
             key.clone(),
             &cold_probe,
             newer_probe,
-            true,
-            b"{}",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: true, body: b"{}", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         assert_eq!(refreshed.status, 200);
 
@@ -774,12 +742,7 @@ mod cache_tests {
                 release: Mutex::new(None),
                 model_id: "gpt-unused".into(),
             },
-            false,
-            b"",
-            Some(&registry),
-            Some(&drift),
-            None,
-            Utc::now(),
+            ProbeContext { refresh: false, body: b"", models: Some(&registry), drift: Some(&drift), events: None, now: Utc::now() },
         );
         let warm_body: Value = serde_json::from_slice(&warm.body).unwrap();
         assert_eq!(

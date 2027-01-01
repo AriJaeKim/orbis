@@ -36,6 +36,7 @@ fn ret(value: u32) -> sock_filter {
     op(BPF_RET | BPF_K, value, 0, 0)
 }
 
+#[allow(unsafe_code, reason = "installs the seccomp filter through prctl")]
 pub(in crate::golden) fn install(probe: bool) -> bool {
     if !cfg!(all(target_pointer_width = "64", target_endian = "little")) {
         return false;
@@ -113,6 +114,7 @@ pub(in crate::golden) fn install(probe: bool) -> bool {
     }
 }
 
+#[allow(unsafe_code, reason = "makes a raw syscall the filter must deny")]
 pub(super) fn challenge() -> bool {
     fn denied(rc: c_long) -> bool {
         rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(EPERM)

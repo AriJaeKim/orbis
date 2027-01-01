@@ -431,7 +431,10 @@ fn apply_as(
 /// Ladder answer for one route the caller already chose, at its provider's current reading.
 /// `rule` says whether the model is pinned. High `risk` keeps the effort and the model.
 /// `escalated` refuses the route when its model does not offer the ladder's lower effort.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input to the routing decision"
+)]
 pub(crate) fn apply_to_route(
     route: FallbackRoute,
     escalated: bool,

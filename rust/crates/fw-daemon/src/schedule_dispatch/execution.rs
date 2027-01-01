@@ -99,7 +99,10 @@ impl ScheduleRoutes {
         Ok(assigned)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input to one scheduled run"
+    )]
     pub(crate) fn dispatch(
         &self,
         run: &DueScheduleRun,

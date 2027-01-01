@@ -201,6 +201,7 @@ pub(crate) struct FileIdentity {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads the file identity through Win32")]
 pub(crate) fn file_identity(file: &File, _meta: &fs::Metadata) -> Option<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{

@@ -32,6 +32,16 @@ pub(crate) type LaunchReservation<'a> = &'a mut dyn FnMut() -> Result<(), Servic
 /// after the write succeeds.
 type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, LaunchReservation<'a>, &'a mut bool);
 
+/// The lineage, batch and checks that apply while one run is saved.
+struct PersistContext<'a, 'r, 'p> {
+    lineage: Option<DelegateLineage>,
+    batch: Option<&'a DelegateBatch>,
+    refill_admission: Option<RefillAdmission<'r>>,
+    prompt_approval: Option<(&'a str, PromptApproval<'r>)>,
+    pre_persist: Option<PrePersistCheck<'p>>,
+    now: DateTime<Utc>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RefillFailure {
     pub error: ServiceError,
@@ -114,17 +124,19 @@ impl SessionService {
 
     /// Persists the run with its verified lineage in one write, before any
     /// worker starts, so a worker never observes default lineage.
-    #[allow(clippy::too_many_arguments)]
     fn persist_delegate(
         &self,
         mut input: NewDelegate,
-        lineage: Option<DelegateLineage>,
-        batch: Option<&DelegateBatch>,
-        refill_admission: Option<RefillAdmission<'_>>,
-        prompt_approval: Option<(&str, PromptApproval<'_>)>,
-        pre_persist: Option<PrePersistCheck<'_>>,
-        now: DateTime<Utc>,
+        context: PersistContext<'_, '_, '_>,
     ) -> Result<DelegateRun, ServiceError> {
+        let PersistContext {
+            lineage,
+            batch,
+            refill_admission,
+            prompt_approval,
+            mut pre_persist,
+            now,
+        } = context;
         let store = self
             .store
             .lock()
@@ -134,7 +146,6 @@ impl SessionService {
         }
         // Both local and subprocess delegates pass here. Count Starting as occupied
         // under the same lock as creation, across parents and independent of fan-out.
-        let mut pre_persist = pre_persist;
         let persist = |input| {
             store.create_delegate_checked(input, lineage, now, |provider| {
                 if let Some(check) = pre_persist.as_mut() {
@@ -181,7 +192,10 @@ impl SessionService {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate optional launch input"
+    )]
     pub(crate) fn create_loopback_delegate(
         &self,
         mut input: NewDelegate,
@@ -260,7 +274,14 @@ impl SessionService {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signals = self.loopback_cancels.clone();
         let mut pending = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, None, None, now)?;
+        let run = self.persist_delegate(input, PersistContext {
+            lineage,
+            batch: batch.as_ref(),
+            refill_admission: None,
+            prompt_approval: None,
+            pre_persist: None,
+            now,
+        })?;
         pending.insert(run.id.clone(), cancelled.clone());
         drop(pending);
         let sink = self.coordinated_sink();
@@ -412,7 +433,6 @@ impl SessionService {
             .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_delegate(
         &self,
         mut input: StartDelegateRequest,
@@ -447,7 +467,10 @@ impl SessionService {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate optional launch input"
+    )]
     pub(crate) fn create_prepared_delegate(
         &self,
         input: StartDelegateRequest,

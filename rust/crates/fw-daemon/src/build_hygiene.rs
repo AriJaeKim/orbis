@@ -276,7 +276,10 @@ fn execute(
     .map(|(value, _)| value)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tests inject the clock and stop check next to the real sweep inputs"
+)]
 fn execute_with(
     dir: &Path,
     cfg: &Config,

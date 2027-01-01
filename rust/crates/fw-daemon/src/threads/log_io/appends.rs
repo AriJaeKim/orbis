@@ -100,7 +100,7 @@ impl ThreadStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "each argument is one field of the saved message")]
     pub(super) fn append_message_locked(
         &self,
         thread_id: &str,

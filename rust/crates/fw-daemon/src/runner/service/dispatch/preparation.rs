@@ -1,5 +1,8 @@
 impl SessionService {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the checkpoint relaunch passes each launch input separately"
+    )]
     pub(super) fn create_prepared_delegate_checked(
         &self,
         mut input: StartDelegateRequest,
@@ -101,12 +104,14 @@ impl SessionService {
                 model: input.model,
                 worktree: input.worktree,
             },
-            lineage,
-            batch.as_ref(),
-            admission,
-            approve_prompt.map(|f| (input.prompt.as_str(), f)),
-            pre_persist,
-            now,
+            PersistContext {
+                lineage,
+                batch: batch.as_ref(),
+                refill_admission: admission,
+                prompt_approval: approve_prompt.map(|f| (input.prompt.as_str(), f)),
+                pre_persist,
+                now,
+            },
         );
         let created = match created {
             Ok(created) => created,

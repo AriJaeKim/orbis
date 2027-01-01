@@ -134,8 +134,8 @@ pub fn evaluate(runner: &impl ProbeRunner, unit: &str, uid: &str) -> LinuxBootRe
 }
 
 /// Spawns `program` with null stdin/stderr, waits at most `timeout`, kills it on expiry.
-#[cfg(any(unix, test))]
-pub fn run_bounded(
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn run_bounded(
     program: &str,
     args: &[&str],
     timeout: Duration,
@@ -189,6 +189,7 @@ impl ProbeRunner for LiveRunner {
 }
 
 /// Live read-only probe for the registered unit; unknown on any other platform.
+#[allow(unsafe_code, reason = "reads the effective user ID through libc")]
 pub fn probe_live(unit: &str) -> LinuxBootReadiness {
     #[cfg(target_os = "linux")]
     {

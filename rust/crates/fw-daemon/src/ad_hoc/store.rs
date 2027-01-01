@@ -183,7 +183,10 @@ impl AdHocStore {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one field of the finished run record"
+    )]
     fn finalize_record(
         &self,
         id: &str,
@@ -243,7 +246,6 @@ impl AdHocStore {
     }
 
     /// Validate input, persist a `running` detached record, and spawn a background worker thread.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_detached(
         &self,
         req: AdHocCreateRequest,

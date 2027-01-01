@@ -53,6 +53,7 @@ fn confined_case(input: &mut File, output: &mut File) -> Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "prepares the disposable child through libc and rlimits")]
 pub fn child() -> ExitCode {
     let probe = match std::env::args().nth(1).as_deref() {
         Some(PROBE) => true,
@@ -61,6 +62,8 @@ pub fn child() -> ExitCode {
     };
     // Initialize lazy hash seeds and serialization before losing getrandom.
     let _ = canonical::parse(br#"{"ready":true}"#, MAX_CASE_BYTES);
+    // SAFETY: _exit takes an integer and has no preconditions. It ends this disposable child
+    // without unwinding or running exit handlers.
     std::panic::set_hook(Box::new(|_| unsafe { libc::_exit(libc::EXIT_FAILURE) }));
     // SAFETY: this is a single-threaded disposable binary; only the inherited
     // input, output and dedicated control pipe survive bootstrap.
@@ -95,6 +98,7 @@ pub fn child() -> ExitCode {
 }
 
 // A sealed, measured image prevents a path replacement between hash and exec.
+#[allow(unsafe_code, reason = "creates and seals a memfd through libc")]
 fn pin(image: &[u8]) -> io::Result<File> {
     // SAFETY: memfd_create returns a new descriptor or -1.
     let fd = unsafe {
@@ -107,15 +111,19 @@ fn pin(image: &[u8]) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: fd is a new, nonnegative memfd descriptor that nothing else owns, so File closes
+    // it exactly once.
     let mut file = unsafe { File::from_raw_fd(fd as i32) };
     file.write_all(image)?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: file owns the live descriptor and F_ADD_SEALS takes an integer, not a pointer.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(file)
 }
 
+#[allow(unsafe_code, reason = "changes descriptor flags through fcntl")]
 fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     // SAFETY: descriptor belongs to a live pipe; only the parent end is changed.
     if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
@@ -136,6 +144,7 @@ fn drain(pipe: &mut impl Read, buffer: &mut Vec<u8>, limit: usize) -> Result<boo
     }
 }
 
+#[allow(unsafe_code, reason = "wires the control pipe before exec through libc")]
 pub fn invoke(
     install: &Install,
     req: Option<&Request<'_>>,

@@ -1,16 +1,18 @@
 use super::{CommitSnapshot, CpuTimes, MemorySnapshot, snapshot_from_bytes};
 use std::sync::OnceLock;
 
+#[allow(unsafe_code, reason = "reads the mach host port")]
 fn host() -> libc::mach_port_t {
     // Each mach_host_self call acquires a send right. Share one for the process lifetime.
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     // libc deprecated its binding in favor of a separate crate. Keep the
     // existing binding for this single call to the system API.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "libc deprecated this binding in favor of a separate crate")]
     // SAFETY: mach_host_self takes no arguments.
     *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
 }
 
+#[allow(unsafe_code, reason = "reads memory counters through mach and sysctl")]
 pub(super) fn sample() -> Option<MemorySnapshot> {
     let mut total = 0u64;
     let mut len = size_of_val(&total);
@@ -60,6 +62,7 @@ pub(super) fn sample_commit() -> Option<CommitSnapshot> {
     None
 }
 
+#[allow(unsafe_code, reason = "reads CPU ticks through mach")]
 pub(super) fn sample_cpu_times() -> Option<CpuTimes> {
     let mut ticks = [0u32; libc::CPU_STATE_MAX as usize];
     let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
@@ -81,6 +84,7 @@ pub(super) fn sample_cpu_times() -> Option<CpuTimes> {
     })
 }
 
+#[allow(unsafe_code, reason = "reads the monotonic clock through clock_gettime")]
 pub(super) fn sample_uptime_s() -> Option<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,

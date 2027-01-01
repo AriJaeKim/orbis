@@ -22,6 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 
+#[allow(unsafe_code, reason = "reads the drive type through Win32")]
 pub(crate) fn drive_type(path: &Path) -> u32 {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return 0;
@@ -40,6 +41,7 @@ pub(crate) fn drive_type(path: &Path) -> u32 {
 /// A DELETE-capable handle selects the source even if a pathname changes.
 /// SetFileInformationByHandle takes a variable-length FILE_RENAME_INFO.
 /// Use the Win32 layout with inline UTF-16 storage and no replacement flag.
+#[allow(unsafe_code, reason = "renames by handle through Win32")]
 pub(crate) fn rename_directory(file: &File, destination: &Path) -> io::Result<()> {
     #[repr(C)]
     struct Rename {
@@ -91,6 +93,7 @@ fn is_disposition_ex_unsupported(err: &io::Error) -> bool {
     )
 }
 
+#[allow(unsafe_code, reason = "marks a handle for deletion through Win32")]
 fn set_disposition_ex(file: &File, flags: u32) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO_EX { Flags: flags };
     // SAFETY: `file` owns the handle for the duration of this synchronous call, and `info`
@@ -112,6 +115,7 @@ fn set_disposition_ex(file: &File, flags: u32) -> io::Result<()> {
 /// Mark an open handle for deletion using POSIX delete semantics (`FileDispositionInfoEx`)
 /// so readonly files and files with open `FILE_SHARE_DELETE` handles unlink immediately
 /// without leaving `STATUS_DELETE_PENDING` ghosts, with safe fallback on older filesystems.
+#[allow(unsafe_code, reason = "marks a handle for deletion through Win32")]
 pub(crate) fn mark_for_deletion(file: &File) -> io::Result<()> {
     let full_flags = FILE_DISPOSITION_FLAG_DELETE
         | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
@@ -148,6 +152,7 @@ pub(crate) fn mark_for_deletion(file: &File) -> io::Result<()> {
 
 struct FindHandle(HANDLE);
 impl Drop for FindHandle {
+    #[allow(unsafe_code, reason = "closes the owned find handle")]
     fn drop(&mut self) {
         // SAFETY: `self.0` is a valid search handle returned by `FindFirstFileExW`.
         unsafe {
@@ -177,6 +182,7 @@ pub(crate) enum ReparseScanFailure {
 /// Unlink a Windows reparse point (junction or symlink) without following its target.
 /// Opens the link itself via `FILE_FLAG_OPEN_REPARSE_POINT`, verifies the open handle is a
 /// reparse point, and marks only the link entry for POSIX deletion.
+#[allow(unsafe_code, reason = "opens the link itself through CreateFileW")]
 pub(crate) fn unlink_reparse_point(path: &Path) -> io::Result<()> {
     use std::os::windows::io::FromRawHandle;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -212,6 +218,7 @@ pub(crate) fn unlink_reparse_point(path: &Path) -> io::Result<()> {
 /// so `FILE_ATTRIBUTE_REPARSE_POINT` is inspected directly from kernel directory enumeration
 /// with zero per-file `CreateFileW` / `GetFileAttributesExW` syscalls.
 /// Returns `Ok(true)` if the entire tree was scanned, or `Ok(false)` if `sync_budget` was hit.
+#[allow(unsafe_code, reason = "lists directories through FindFirstFileExW")]
 pub(crate) fn verify_tree_no_reparse_win32(
     root: &Path,
     max_entries: usize,

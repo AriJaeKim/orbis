@@ -242,7 +242,10 @@ fn fuse_stage_rrf(
 }
 
 /// Apply active `ExternalHttp`, `BinaryCompact1Bit`, or `HybridBgeSmall` retrieval in `DynamicRagStage`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or query field"
+)]
 pub(crate) fn stage_retrieve_engine(
     cfg: &crate::modular_choices::RagEngineConfig,
     state_dir: &Path,

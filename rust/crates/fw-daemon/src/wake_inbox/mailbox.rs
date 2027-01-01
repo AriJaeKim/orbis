@@ -542,7 +542,10 @@ impl WakeInbox {
     }
 
     /// Persist a scrubbed `refused` receipt (never carries ML content and never wakes recipient).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one field of the refused message"
+    )]
     pub fn record_refused_message(
         &self,
         from: &str,

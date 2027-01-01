@@ -58,6 +58,7 @@ pub(crate) fn open_regular(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
+#[allow(unsafe_code, reason = "opens relative to a held directory through openat")]
 fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
     let name = component(name)?;
     // SAFETY: both arguments live through openat; a successful fd is newly owned.
@@ -123,6 +124,7 @@ fn mount(file: &File) -> io::Result<u64> {
 }
 
 #[cfg(target_vendor = "apple")]
+#[allow(unsafe_code, reason = "reads the mount identity through libc")]
 fn mount(file: &File) -> io::Result<Vec<libc::c_char>> {
     let mut stat = std::mem::MaybeUninit::uninit();
     // SAFETY: the descriptor is live and fstatfs initializes the buffer on success.
@@ -159,6 +161,7 @@ pub(crate) fn rename_exclusive(_: &File, _: &OsStr, _: &OsStr) -> io::Result<()>
 
 // Never overwrite a replacement, including when rolling a raced rename back.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[allow(unsafe_code, reason = "renames without replacing through libc")]
 pub(crate) fn rename_exclusive(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
     let from = component(from)?;
     let to = component(to)?;
@@ -178,6 +181,7 @@ pub(crate) fn rename_exclusive(parent: &File, from: &OsStr, to: &OsStr) -> io::R
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "removes relative to a held directory through unlinkat")]
 pub(crate) fn unlink(parent: &File, name: &OsStr, pinned: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let name = component(name)?;
@@ -203,6 +207,7 @@ pub(crate) enum EntryKind {
     Symlink,
 }
 
+#[allow(unsafe_code, reason = "removes relative to a held directory through unlinkat")]
 pub(crate) fn unlink_symlink(parent: &File, name: &OsStr) -> io::Result<()> {
     let name = component(name)?;
     if stat_child(parent, &name)?.st_mode & libc::S_IFMT != libc::S_IFLNK {
@@ -215,6 +220,7 @@ pub(crate) fn unlink_symlink(parent: &File, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "reads metadata through fstatat")]
 fn stat_child(parent: &File, name: &CStr) -> io::Result<libc::stat> {
     let mut stat = std::mem::MaybeUninit::uninit();
     // SAFETY: both arguments live through fstatat, which initializes stat on success.
@@ -235,6 +241,7 @@ fn stat_child(parent: &File, name: &CStr) -> io::Result<libc::stat> {
 
 struct Stream(*mut libc::DIR);
 impl Drop for Stream {
+    #[allow(unsafe_code, reason = "closes the owned directory stream")]
     fn drop(&mut self) {
         // SAFETY: Stream exclusively owns a successful fdopendir result.
         unsafe {
@@ -243,6 +250,7 @@ impl Drop for Stream {
     }
 }
 // Finish reading and close DIR before the caller mutates this directory.
+#[allow(unsafe_code, reason = "reads directory entries through readdir")]
 pub(crate) fn entries<E: From<io::Error>>(
     dir: &File,
     mut charge: impl FnMut() -> Result<(), E>,
@@ -280,6 +288,7 @@ pub(crate) fn entries<E: From<io::Error>>(
     }
 }
 
+#[allow(unsafe_code, reason = "reads directory entries through readdir")]
 pub(crate) fn graveyard_entries<E: From<io::Error>>(
     dir: &File,
     mut charge: impl FnMut() -> Result<(), E>,

@@ -1,4 +1,7 @@
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one field of the outgoing adapter request"
+)]
 fn build_adapter_request(
     adapter: ExternalRagAdapter,
     base_path: &str,

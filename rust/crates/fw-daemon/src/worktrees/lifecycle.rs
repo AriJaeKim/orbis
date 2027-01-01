@@ -220,7 +220,10 @@ pub fn create_worktree(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate path, limit or switch for one checkout"
+)]
 pub(super) fn create_worktree_with_timeout(
     repo_path: &Path,
     worktree_root: &Path,
@@ -276,7 +279,10 @@ pub(super) fn with_lifecycle_workspace<R>(
     mutate()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate path, limit or switch for one checkout"
+)]
 fn create_worktree_locked(
     canonical_repo: &Path,
     canonical_root: &Path,
