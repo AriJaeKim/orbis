@@ -52,7 +52,7 @@ impl Source {
 }
 
 pub struct SecretKeyVault<'a> {
-    #[cfg_attr(all(windows, not(test)), allow(dead_code))]
+    #[cfg_attr(all(windows, not(test)), allow(dead_code, reason = "DPAPI needs no key file on Windows"))]
     state_dir: &'a Path,
 }
 
@@ -179,7 +179,7 @@ fn seal(
 
 struct Envelope<'a> {
     source: Source,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only DPAPI envelopes carry a protected key"))]
     protected: &'a [u8],
     header: &'a [u8],
     nonce: [u8; NONCE_LEN],
@@ -253,7 +253,7 @@ mod master_key {
     /// 32 raw bytes, or 64 hex digits with an optional trailing newline.
     fn read(path: &Path) -> io::Result<DataKey> {
         // The permissions come from the opened file, so the path cannot be swapped in between.
-        #[cfg_attr(not(unix), allow(unused_variables))]
+        #[cfg_attr(not(unix), allow(unused_variables, reason = "the owner-only mode check exists only on Unix"))]
         let (bytes, permissions) = storage::read_with_permissions(path, FILE_LIMIT_BYTES)?;
         let bytes = Zeroizing::new(bytes);
         #[cfg(unix)]

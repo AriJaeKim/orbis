@@ -84,11 +84,6 @@ impl SchedulerStatus {
     pub fn unavailable() -> Self {
         Self::without_tick(SchedulerMode::Disabled)
     }
-
-    /// Whether enabled work can run right now (executing, even if the last tick erred).
-    pub fn can_run(&self) -> bool {
-        self.executes
-    }
 }
 
 impl ScheduleAccess {

@@ -1,7 +1,7 @@
 /// Dispatch from an owning HTTP buffer after preflight. Wipe headers and
 /// body even on malformed input, authorization failure or early return.
 /// The legacy borrowed Head interface cannot clear its caller's allocation.
-#[allow(dead_code)] // HTTP connection integration.
+#[cfg(test)]
 pub(crate) fn with_secret_head(
     raw: &mut Vec<u8>,
     respond: impl FnOnce(&Head<'_>) -> Response,
@@ -29,7 +29,6 @@ fn machine_headers(head: &Head<'_>) -> bool {
         })
 }
 
-#[allow(dead_code)] // HTTP connection integration, before request or consume.
 pub(crate) fn authorize_requester(
     head: &Head<'_>,
     token: Option<&crate::bearer::BearerToken>,
@@ -307,10 +306,6 @@ fn check_action(head: &Head<'_>, id: &str) -> Result<(), Response> {
     Ok(())
 }
 
-pub(crate) fn respond_submit(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    respond_submit_guarded(head, id, store, &|| true)
-}
-
 pub(crate) fn respond_submit_guarded(
     head: &Head<'_>,
     id: &str,
@@ -400,10 +395,6 @@ fn submit_with_writer(
         &json!({"schema_version": SCHEMA_VERSION, "ok": true,
         "status": "submitted", "request_id": id, "delivery": delivery}),
     )
-}
-
-pub(crate) fn respond_cancel(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    respond_cancel_guarded(head, id, store, &|| true)
 }
 
 pub(crate) fn respond_cancel_guarded(

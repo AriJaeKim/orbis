@@ -73,7 +73,7 @@ fn map_adhoc_error(err: AdHocError) -> Response {
 }
 
 /// Handle `GET` / `HEAD` / `POST /v1/adhoc`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "each argument is a separate optional store or policy dependency")]
 pub(crate) fn respond_adhoc_collection(
     head: &Head<'_>,
     snap: &Snapshot<'_>,
@@ -187,30 +187,7 @@ pub(crate) fn respond_adhoc_item(
     }
 }
 
-/// Convenience helper for `POST /v1/prompt` when `ad_hoc: true` is set.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_adhoc_from_prompt(
-    store: Option<&AdHocStore>,
-    req: AdHocCreateRequest,
-    snap: &Snapshot<'_>,
-    web_host: Option<&WebHostConfig>,
-    auto_policy: Option<&AutoPolicyStore>,
-    provider_eval: Option<&ProviderEvalStore>,
-    now: DateTime<Utc>,
-) -> Response {
-    spawn_adhoc_tracked(
-        &mut false,
-        store,
-        req,
-        snap,
-        web_host,
-        auto_policy,
-        provider_eval,
-        now,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "each argument is a separate optional store or policy dependency")]
 pub(crate) fn spawn_adhoc_tracked(
     mutated: &mut bool,
     store: Option<&AdHocStore>,

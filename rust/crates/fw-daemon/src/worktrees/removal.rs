@@ -213,11 +213,11 @@ impl Record {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one private constructor shared by every record variant")]
     fn build(
         admin: &Path, original: &Path, hidden: &Path, before: &Directory,
         contents: Option<Inventory>, skip_record: bool, admin_verified: bool,
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows pins the admin handle"))]
         mut pinned_admin: Option<&mut PinnedAdmin>,
     ) -> Result<Self, WorktreeError> {
         if !admin_verified {

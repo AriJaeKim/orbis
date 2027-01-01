@@ -845,9 +845,6 @@ where
     }
 }
 
-#[allow(dead_code)]
-fn _path_ref_check(_p: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

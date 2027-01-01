@@ -76,8 +76,6 @@ pub const PREVIEW_FETCH_PATH: &str = "/v1/preview/fetch";
 pub const PREVIEW_HTML_VALIDATE_PATH: &str = "/v1/preview/html/validate";
 /// Upper bound on JSON request bodies for URL previews.
 pub const MAX_PREVIEW_BODY_BYTES: usize = 8 * 1024;
-/// Maximum accepted preview URL length in bytes.
-pub const MAX_PREVIEW_URL_LEN: usize = browser_url_policy::MAX_URL_LEN;
 /// Maximum concurrent headless screenshot/snapshot/fetch operations allowed by the HTTP server.
 pub const MAX_CONCURRENT_PREVIEW_OPS: usize = 2;
 /// Optional environment override pointing to a Chromium-family browser executable.
@@ -277,13 +275,6 @@ pub(crate) fn respond_html_validate(query: Option<&str>, body: &[u8]) -> Respons
 /// refuses cloud metadata, link-local, secret-bearing, non-http(s), port-0, and malformed URLs.
 pub fn validate_preview_url(raw: &str) -> Result<String, &'static str> {
     browser_url_policy::parse_preview_url(raw)
-        .map(|url| url.to_string())
-        .map_err(|block| block.code())
-}
-
-/// Validate and canonicalize a strictly public URL through [`crate::browser_url_policy::parse_public_url`].
-pub fn validate_public_url(raw: &str) -> Result<String, &'static str> {
-    browser_url_policy::parse_public_url(raw)
         .map(|url| url.to_string())
         .map_err(|block| block.code())
 }

@@ -107,7 +107,7 @@ fn another_sources_thread_leaves_a_forgotten_receipt_in_place() {
 // The record and checkpoint as `origin/dev` reads them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
 struct LegacyRecord {
     checkpoint: LegacyCheckpoint,
     standby: String,
@@ -124,7 +124,7 @@ struct LegacyRecord {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
 struct LegacyCheckpoint {
     source_node: String,
     source_thread_id: String,

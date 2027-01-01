@@ -81,7 +81,7 @@ pub(crate) fn valid_sha(value: &str) -> bool {
 }
 
 // Receipt consumers can use this when evaluating a full-review claim.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only tests evaluate full-review claims today"))]
 pub(crate) fn receipt_supports_full_review_claim(
     receipt: &ReviewReceipt,
     expected_repo_id: &str,
@@ -105,7 +105,7 @@ impl ReviewReceipts {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests inject an emitter; production emits through the global one"))]
     pub(crate) fn with_analytics(mut self, emitter: AnalyticsEmitter) -> Self {
         self.analytics = Some(emitter);
         self
@@ -202,7 +202,8 @@ impl ReviewReceipts {
 
     /// Record a blind-review verdict (`ACCEPT` / `REVISE`) for an existing receipt and emit a
     /// non-blocking fail-open analytics fact without blocking callers.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests record verdicts today"))]
+    #[allow(clippy::too_many_arguments, reason = "each argument is one analytics fact field")]
     pub(crate) fn record_verdict(
         &self,
         review_id: &str,

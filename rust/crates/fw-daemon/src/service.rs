@@ -61,7 +61,7 @@ fn control(dir: &Path) -> io::Result<crate::storage::FileLock> {
 }
 
 fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "only Windows sets creation flags")]
     let mut c = fw_core::child_env::command(exe, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
@@ -253,7 +253,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
             "service registration is unavailable on this platform",
         ));
     }
-    #[allow(unreachable_code)]
+    #[allow(unreachable_code, reason = "unsupported platforms return above")]
     atomic(
         &dir.join("service.json"),
         &serde_json::to_vec(&json!({"name":id}))?,
@@ -288,7 +288,7 @@ fn launch(
     staging: bool,
 ) -> io::Result<Option<ExitReceiver>> {
     verify_dir_no_reparse(dir)?;
-    #[allow(unused_variables)]
+    #[allow(unused_variables, reason = "unsupported platforms have no service manager")]
     if !detached && let Some(id) = registration(dir)? {
         #[cfg(windows)]
         {
@@ -309,7 +309,7 @@ fn launch(
         return Err(io::ErrorKind::Unsupported.into());
         #[cfg(target_os = "macos")]
         launchd::start(&id)?;
-        #[allow(unreachable_code)]
+        #[allow(unreachable_code, reason = "unsupported platforms return above")]
         return Ok(None);
     }
     #[cfg(windows)]
@@ -476,7 +476,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    #[allow(unused_variables)]
+    #[allow(unused_variables, reason = "unsupported platforms have no service manager")]
     if let Some(id) = registration(dir)? {
         #[cfg(windows)]
         checked(scheduler()?.args(["/Change", "/TN", &id, "/Disable"]))?;
