@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
-use crate::runtime::{init_ort_runtime, local_path, verified_file};
-use fw_core::daemon_fs as storage;
+use crate::idle::Idle;
+use crate::runtime::{artifact, init_ort_runtime, local_path, optional_sha256_env};
 use ort::{session::Session, value::Tensor};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 
-use crate::idle::Idle;
 const MAX_POSITIONS: usize = 8192; // ModernBERT maximum position embeddings
+/// Maximum UTF-8 bytes of formatted labels + prompt accepted before tokenization
+/// so direct callers cannot trigger unbounded tokenizer work.
+const MAX_CLASSIFICATION_INPUT_BYTES: usize = 64 * 1024;
 const MAX_MODEL_BYTES: usize = 1024 * 1024 * 1024; // single-file base fp32 export
 const MAX_TOKENIZER_BYTES: usize = 32 * 1024 * 1024;
+const DECISION_MODEL_SHA256_ENV: &str = "FW_DECISION_MODEL_SHA256";
+const DECISION_TOKENIZER_SHA256_ENV: &str = "FW_DECISION_TOKENIZER_SHA256";
 const LABEL: &str = "<<LABEL>>";
 const SEP: &str = "<<SEP>>";
 
@@ -37,7 +40,7 @@ struct Model {
 enum Scorer {
     Ort(Idle<Session>),
     /// Stands in for ONNX Runtime only, so tests run every other step.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     Fixture(fn(&[u32]) -> Vec<f32>),
 }
 
@@ -45,7 +48,7 @@ impl Scorer {
     fn logits(&self, ids: &[u32], mask: &[u32]) -> Option<Vec<f32>> {
         let session = match self {
             Self::Ort(session) => session,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Fixture(score) => return Some(score(ids)),
         };
         let tensor = |data: &[u32]| {
@@ -68,22 +71,21 @@ impl Scorer {
     }
 }
 
-// Check the original spelling before joining or probing anything. On Windows
-pub(crate) fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>> {
-    let bytes = storage::read(verified_file(path)?, limit).ok()?;
-    if pin.is_some_and(|expected| Sha256::digest(&bytes)[..] != expected) {
-        return None;
-    }
-    Some(bytes)
-}
-
 impl OnnxGliClassClassifier {
     /// Opt in with FW_DECISION_MODEL_DIR and ORT_DYLIB_PATH at daemon startup.
+    /// Optional SHA-256 pins may be supplied via FW_DECISION_MODEL_SHA256 and
+    /// FW_DECISION_TOKENIZER_SHA256; malformed pins fail closed.
     pub fn configured() -> Self {
-        match std::env::var_os("FW_DECISION_MODEL_DIR").filter(|d| !d.is_empty()) {
-            Some(dir) => Self::load(Path::new(&dir), None, None),
-            None => Self(Err("model_not_configured")),
-        }
+        let Some(dir) = std::env::var_os("FW_DECISION_MODEL_DIR").filter(|d| !d.is_empty()) else {
+            return Self(Err("model_not_configured"));
+        };
+        let (Ok(model_pin), Ok(tokenizer_pin)) = (
+            optional_sha256_env(DECISION_MODEL_SHA256_ENV),
+            optional_sha256_env(DECISION_TOKENIZER_SHA256_ENV),
+        ) else {
+            return Self(Err("model_or_runtime_unavailable"));
+        };
+        Self::load(Path::new(&dir), model_pin, tokenizer_pin)
     }
 
     pub fn load(
@@ -126,8 +128,7 @@ impl Model {
         )?;
         let mut tokenizer = Tokenizer::from_bytes(json).ok()?;
         tokenizer.with_truncation(None).ok()?.with_padding(None);
-        let runtime = verified_file(&runtime)?;
-        init_ort_runtime(runtime)?;
+        init_ort_runtime(&runtime)?;
         let session = Idle::model(root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
         Some(Self {
             tokenizer,
@@ -195,9 +196,24 @@ fn parse_margin(raw: &str) -> Option<f64> {
     raw.parse().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
+fn classification_input_bytes(prompt: &str, labels: &[String]) -> Option<usize> {
+    let mut total = SEP.len().checked_add(prompt.len())?;
+    if total > MAX_CLASSIFICATION_INPUT_BYTES {
+        return None;
+    }
+    for label in labels {
+        total = total.checked_add(LABEL.len())?.checked_add(label.len())?;
+        if total > MAX_CLASSIFICATION_INPUT_BYTES {
+            return None;
+        }
+    }
+    Some(total)
+}
+
 impl Model {
     fn logits(&self, prompt: &str, labels: &[String]) -> Option<Vec<f32>> {
-        let mut text = String::new();
+        let total_bytes = classification_input_bytes(prompt, labels)?;
+        let mut text = String::with_capacity(total_bytes);
         for label in labels {
             text.push_str(LABEL);
             text.push_str(label);
@@ -245,31 +261,5 @@ pub(crate) fn best(logits: &[f32]) -> Option<(usize, f64)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn margin_uses_runner_up_and_full_softmax() {
-        let check = |scores: &[f32], minimum| {
-            let (i, p) = best(scores).unwrap();
-            check_margin(scores, i, p, minimum)
-        };
-        assert_eq!(check(&[0., 0.], 0.), Ok(()));
-        assert_eq!(
-            check(&[0., 0.], DEFAULT_MIN_MARGIN_PROBABILITY),
-            Err("low_margin")
-        );
-        assert_eq!(check(&[0., 0.4, 0.], 0.15), Err("low_margin"));
-        assert_eq!(check(&[0., 0.4], 0.15), Ok(()));
-        assert_eq!(check(&[2., 0.], 0.8), Err("low_margin"));
-        assert_eq!(check(&[2.], 1.), Ok(()));
-    }
-
-    #[test]
-    fn only_probability_margins_are_valid() {
-        for invalid in ["", "NaN", "inf", "-0.1", "1.1"] {
-            assert_eq!(parse_margin(invalid), None);
-        }
-        assert_eq!(parse_margin("0.25"), Some(0.25));
-    }
-}
+#[path = "gliclass_tests.rs"]
+mod tests;

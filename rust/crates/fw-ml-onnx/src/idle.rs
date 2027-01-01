@@ -1,7 +1,7 @@
 //! A timer owns only a weak reference. Inference and eviction serialize on
 //! the same lock, so a session can never disappear under a borrowed output.
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -10,6 +10,12 @@ const ONNX_IDLE_UNLOAD_SECS: u64 = 120;
 struct Loaded<T> {
     value: T,
     used: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TryWithError {
+    Busy,
+    Unavailable,
 }
 
 pub(crate) struct Idle<T> {
@@ -40,6 +46,26 @@ impl<T: Send + 'static> Idle<T> {
 
     pub(crate) fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut slot = self.slot.lock().ok()?;
+        self.run_locked(&mut slot, run)
+    }
+
+    /// Non-blocking variant of [`Self::with`] that fails fast with
+    /// [`TryWithError::Busy`] when the session mutex is already held.
+    pub(crate) fn try_with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Result<R, TryWithError> {
+        let mut slot = match self.slot.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(TryWithError::Busy),
+            Err(TryLockError::Poisoned(_)) => return Err(TryWithError::Unavailable),
+        };
+        self.run_locked(&mut slot, run)
+            .ok_or(TryWithError::Unavailable)
+    }
+
+    fn run_locked<R>(
+        &self,
+        slot: &mut MutexGuard<'_, Option<Loaded<T>>>,
+        run: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
         if slot.is_none() {
             let value =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(&self.load)).ok()??;
@@ -62,7 +88,7 @@ impl<T: Send + 'static> Idle<T> {
                     }
                 })
                 .ok()?;
-            *slot = Some(Loaded {
+            **slot = Some(Loaded {
                 value,
                 used: Instant::now(),
             });
@@ -71,6 +97,20 @@ impl<T: Send + 'static> Idle<T> {
         let result = run(&mut current.value);
         current.used = Instant::now();
         Some(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        timeout: Duration,
+        load: impl Fn() -> Option<T> + Send + Sync + 'static,
+    ) -> Option<Self> {
+        Self::new(timeout, load)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lock_held_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.slot.lock().unwrap();
+        f()
     }
 }
 
@@ -86,7 +126,7 @@ impl Idle<ort::session::Session> {
         // unpinned installations. Re-check path safety on every cold load.
         let expected = std::sync::OnceLock::new();
         Self::new(Duration::from_secs(ONNX_IDLE_UNLOAD_SECS), move || {
-            let bytes = crate::gliclass::artifact(&path, limit, None)?;
+            let bytes = crate::runtime::artifact(&path, limit, None)?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             if *expected.get_or_init(|| pin.unwrap_or(digest)) != digest {
                 return None;

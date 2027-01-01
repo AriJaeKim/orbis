@@ -1,5 +1,5 @@
 use super::*;
-use crate::gliclass::{artifact, best};
+use crate::gliclass::best;
 use fw_core::daemon_fs::tests::RedirectFixture;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -51,7 +51,7 @@ fn canonical_drive_must_also_be_local() {
     }
     assert_eq!(
         windows_local_file(path, resolve, |_| Some(r"\\?\C:\models\model.onnx".into())),
-        Some(path)
+        Some(PathBuf::from(r"\\?\C:\models\model.onnx"))
     );
 }
 
@@ -90,8 +90,42 @@ fn runtime_library_rejects_redirects() {
     let f = RedirectFixture::new("gli-runtime");
     let file = f.target.join("onnxruntime.dll");
     fs::write(&file, b"fixture").unwrap();
-    assert_eq!(verified_file(&file), Some(file.as_path()));
+    let canonical = file.canonicalize().unwrap();
+    assert_eq!(verified_file(&file), Some(canonical.clone()));
     assert!(verified_file(&f.link.join("onnxruntime.dll")).is_none());
+
+    let pin: [u8; 32] = Sha256::digest(b"fixture").into();
+    assert_eq!(prepare_ort_runtime(&file, None), Some(canonical.clone()));
+    assert_eq!(prepare_ort_runtime(&file, Some(pin)), Some(canonical));
+    assert!(prepare_ort_runtime(&file, Some([0; 32])).is_none());
+    assert!(prepare_ort_runtime(&f.link.join("onnxruntime.dll"), Some(pin)).is_none());
+}
+
+#[test]
+fn sha256_pin_parsing_accepts_valid_hex_and_fails_closed_on_invalid() {
+    let digest: [u8; 32] = Sha256::digest(b"orbis-pin").into();
+    let lower = hex::encode(digest);
+    let upper = lower.to_ascii_uppercase();
+    assert_eq!(parse_sha256_hex(&lower), Some(digest));
+    assert_eq!(parse_sha256_hex(&upper), Some(digest));
+    assert_eq!(parse_sha256_hex(&format!("  {lower}\n")), Some(digest));
+    for invalid in [
+        "",
+        "   ",
+        &lower[..63],
+        &format!("{lower}0"),
+        &format!("0x{lower}"),
+        &"g".repeat(64),
+    ] {
+        assert_eq!(parse_sha256_hex(invalid), None, "{invalid}");
+    }
+    assert_eq!(
+        parse_optional_sha256_var(Err(std::env::VarError::NotPresent)),
+        Ok(None)
+    );
+    assert_eq!(parse_optional_sha256_var(Ok(lower)), Ok(Some(digest)));
+    assert_eq!(parse_optional_sha256_var(Ok(String::new())), Err(()));
+    assert_eq!(parse_optional_sha256_var(Ok("not-a-sha".into())), Err(()));
 }
 
 #[test]
