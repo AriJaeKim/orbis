@@ -1,7 +1,8 @@
 //! Authenticated whole-list skill preferences, fail-closed guard scanning, and discovery.
 use super::{Head, Path, Response, SCHEMA_VERSION, error, json_response};
 use crate::shared_skills::{
-    PutError, catalog, load, load_for_put, parse_for_put, save, verify_before_save,
+    PutError, catalog, load, load_for_put, parse_for_put, save, skill_index_summary,
+    verify_before_save,
 };
 use serde_json::json;
 use std::{path::PathBuf, sync::Mutex};
@@ -87,13 +88,15 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head, dirs: &[PathBuf]) -> Resp
             Err(_) => return unavailable(),
         }
     };
+    let isolate = crate::toggles::ml_isolation_enabled(dir);
     json_response(
         200,
         &json!({
             "schema_version": SCHEMA_VERSION,
             "ok": true,
             "configured": settings.is_some(),
-            "catalog": catalog(dirs, settings.as_ref(), crate::toggles::ml_isolation_enabled(dir)),
+            "catalog": catalog(dirs, settings.as_ref(), isolate),
+            "index": skill_index_summary(dirs, settings.as_ref()),
             "instructions": settings.as_ref().and_then(|s| s.instructions.as_ref()).cloned().unwrap_or_default(),
             "provenance": settings.as_ref().and_then(|s| s.provenance.as_ref()).cloned().unwrap_or_default(),
             "skills": settings.map(|s| s.skills).unwrap_or_default(),

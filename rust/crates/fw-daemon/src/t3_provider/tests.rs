@@ -692,6 +692,8 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(agy_staged.contains("active-srv"));
     assert!(!agy_staged.contains("paused-srv"));
     assert!(agy_guard.path().join(".gemini/skills/release/SKILL.md").is_file());
-    assert!(agy_guard.path().join(".gemini/config/skills/release/SKILL.md").is_file());
+    assert!(agy_guard.path().join(".gemini/skills/SKILL_INDEX.md").is_file());
+    assert!(!agy_guard.path().join(".gemini/config/skills/release/SKILL.md").exists());
+    assert!(!agy_guard.path().join(".agents/skills/release/SKILL.md").exists());
     drop(agy_guard);
 }

@@ -108,49 +108,54 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
         assert_eq!(skill["providers"].as_array().unwrap().contains(&json!("Claude")), phase == "off");
         let guard = PrivateHome::create(home, "claude").unwrap();
         stage(home, &state, "claude", guard.path()).unwrap();
-        assert_eq!(guard.path().join(".claude/skills/notes/SKILL.md").exists(), phase == "off");
+        assert_eq!(
+            guard.path().join("skills/notes/SKILL.md").exists(),
+            phase == "off"
+        );
+        assert!(!guard.path().join(".claude/skills").exists());
+        assert!(!guard.path().join(".agents/skills").exists());
     }
-    for (provider, native) in [
-        ("codex", ".codex/skills"),
-        ("gemini", ".gemini/config/skills"),
-        ("claude", ".claude/skills"),
+    for (provider, canonical, suppressed) in [
+        ("codex", "skills", [".agents/skills", ".codex/skills"]),
+        ("gemini", ".gemini/skills", [".agents/skills", ".gemini/config/skills"]),
+        ("claude", "skills", [".agents/skills", ".claude/skills"]),
     ] {
         let guard = PrivateHome::create(home, provider).unwrap();
         stage(home, &state, provider, guard.path()).unwrap();
-        let mut paths = vec![native, ".agents/skills"];
-        if provider == "gemini" {
-            paths.push(".gemini/skills");
-        } else {
-            paths.push("skills");
+        for shadow in suppressed {
+            assert!(
+                !guard.path().join(shadow).exists(),
+                "{provider} must not stage duplicate root {shadow}"
+            );
         }
-        for path in paths {
-            let base = guard.path().join(path);
-            assert!(
-                fs::read_to_string(base.join("release/SKILL.md"))
-                    .unwrap()
-                    .contains("Preferred")
+        let base = guard.path().join(canonical);
+        assert!(base.join(SKILL_INDEX_FILE).is_file());
+        assert!(fs::read(base.join(SKILL_INDEX_FILE)).unwrap().len() <= GLOBAL_INDEX_MAX_BYTES);
+        assert!(
+            fs::read_to_string(base.join("release/SKILL.md"))
+                .unwrap()
+                .contains("Preferred")
+        );
+        assert!(
+            fs::read_to_string(base.join("mine/SKILL.md"))
+                .unwrap()
+                .contains("Compare releases")
+        );
+        assert!(base.join("custom-root/SKILL.md").exists());
+        assert!(base.join("helper/scripts/check.py").exists());
+        assert!(base.join("helper/scripts/__init__.py").exists());
+        assert!(base.join("helper/scripts/_util.PY").exists());
+        assert!(base.join("helper/guide.MD").exists());
+        assert!(!base.join("helper/.hidden.PY").exists());
+        for name in ["paused", "unlisted", "helper/.env", "helper/auth.json"] {
+            assert!(!base.join(name).exists());
+        }
+        for name in ["notes", "model-routing", "review", "search"] {
+            assert_eq!(
+                base.join(name).exists(),
+                provider != "claude",
+                "{provider} {canonical} {name}"
             );
-            assert!(
-                fs::read_to_string(base.join("mine/SKILL.md"))
-                    .unwrap()
-                    .contains("Compare releases")
-            );
-            assert!(base.join("custom-root/SKILL.md").exists());
-            assert!(base.join("helper/scripts/check.py").exists());
-            assert!(base.join("helper/scripts/__init__.py").exists());
-            assert!(base.join("helper/scripts/_util.PY").exists());
-            assert!(base.join("helper/guide.MD").exists());
-            assert!(!base.join("helper/.hidden.PY").exists());
-            for name in ["paused", "unlisted", "helper/.env", "helper/auth.json"] {
-                assert!(!base.join(name).exists());
-            }
-            for name in ["notes", "model-routing", "review", "search"] {
-                assert_eq!(
-                    base.join(name).exists(),
-                    provider != "claude",
-                    "{provider} {path} {name}"
-                );
-            }
         }
     }
 }
@@ -286,7 +291,7 @@ fn verify_before_save_blocks_malicious_skills_and_records_provenance_digests() {
     assert!(
         pre_guard
             .path()
-            .join(".agents/skills/good/SKILL.md")
+            .join("skills/good/SKILL.md")
             .is_file()
     );
     drop(pre_guard);
@@ -302,7 +307,7 @@ fn verify_before_save_blocks_malicious_skills_and_records_provenance_digests() {
     assert!(
         !post_guard
             .path()
-            .join(".agents/skills/good/SKILL.md")
+            .join("skills/good/SKILL.md")
             .exists()
     );
 
@@ -378,10 +383,10 @@ fn saved_custom_skills_are_quarantined_individually() {
     assert!(
         private
             .path()
-            .join(".agents/skills/good/SKILL.md")
+            .join("skills/good/SKILL.md")
             .is_file()
     );
-    assert!(!private.path().join(".agents/skills/bad").exists());
+    assert!(!private.path().join("skills/bad").exists());
     let mut next = load(&path).unwrap().unwrap();
     verify_before_save(&[], &mut next, Some(&settings)).unwrap();
     let ledger = next.provenance.unwrap();
@@ -438,7 +443,7 @@ fn invalid_frontmatter_skill_does_not_shadow_valid_skill_with_same_name() {
     let guard = PrivateHome::create(home, "codex").unwrap();
     stage(home, &state, "codex", guard.path()).unwrap();
     assert!(
-        fs::read_to_string(guard.path().join(".agents/skills/docs/SKILL.md"))
+        fs::read_to_string(guard.path().join("skills/docs/SKILL.md"))
             .unwrap()
             .contains("Read docs.")
     );
@@ -465,12 +470,12 @@ fn non_stageable_companion_with_space_is_skipped_consistently() {
 
     let guard = PrivateHome::create(home, "codex").unwrap();
     stage(home, &state, "codex", guard.path()).unwrap();
-    assert!(guard.path().join(".agents/skills/guide/SKILL.md").is_file());
-    assert!(guard.path().join(".agents/skills/guide/notes.md").is_file());
+    assert!(guard.path().join("skills/guide/SKILL.md").is_file());
+    assert!(guard.path().join("skills/guide/notes.md").is_file());
     assert!(
         !guard
             .path()
-            .join(".agents/skills/guide/quick start.md")
+            .join("skills/guide/quick start.md")
             .exists()
     );
 }

@@ -5,7 +5,7 @@ use crate::{
 };
 use fw_core::json::{Limits, parse_strict};
 use fw_core::skills_guard::{
-    MAX_SCAN_BYTES, ProvenanceStatus, SkillGuardReport, SkillGuardVerdict, SkillProvenanceLedger,
+    ProvenanceStatus, SkillGuardReport, SkillGuardVerdict, SkillProvenanceLedger,
     SkillTrustTier, is_safe_skill_name, scan_skill, scan_skill_directory_with_files,
 };
 use fw_core::threat_patterns::{evaluate_verdict, rules as threat_rules};
@@ -20,12 +20,20 @@ use std::{
 };
 
 mod bundle;
+mod index;
+#[cfg(test)]
+mod index_tests;
 mod provenance;
 #[cfg(test)]
 mod removed_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use index::GLOBAL_INDEX_MAX_BYTES;
+pub(crate) use index::{
+    RenderedSkillIndex, SKILL_INDEX_FILE, SkillIndexProfile, canonical_root,
+};
 pub(crate) use provenance::SKILLS_PROVENANCE_FILE;
 use provenance::{RemovedExternal, SkillsProvenanceFile};
 
@@ -315,100 +323,8 @@ fn custom_document_checked(
     Ok((doc.into_bytes(), report))
 }
 
+use bundle::find_installed_skill_folders;
 const MAX_SKILL_ROOT_ENTRIES: usize = workspace::MAX_SKILL_DIR_SCAN_ENTRIES;
-
-/// Walk configured skill roots directly without `workspace::discover` pre-dropping
-/// blocked, oversized, malformed, or symlinked skill folders. Valid `SKILL.md`
-/// folders take precedence over empty/unusable folders in earlier roots so
-/// save-time screening matches discovery, while broken folders with no valid
-/// counterpart remain indexed fail-closed.
-fn find_installed_skill_folders(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
-    let mut folders: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
-    let record_valid =
-        |map: &mut BTreeMap<String, (bool, PathBuf)>, key: String, path: PathBuf| match map
-            .get_mut(&key)
-        {
-            Some((true, _)) => {}
-            Some(entry) => *entry = (true, path),
-            None => {
-                map.insert(key, (true, path));
-            }
-        };
-    for dir in dirs {
-        if dir.as_os_str().is_empty()
-            || dir
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            continue;
-        }
-        let Ok(dir) = std::path::absolute(dir) else {
-            continue;
-        };
-        if storage::verify_local_path(&dir, false).is_err()
-            || storage::verify_dir_no_reparse(&dir).is_err()
-        {
-            continue;
-        }
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let Ok(mut entries) = read_dir
-            .take(MAX_SKILL_ROOT_ENTRIES + 1)
-            .collect::<io::Result<Vec<_>>>()
-        else {
-            continue;
-        };
-        if entries.len() > MAX_SKILL_ROOT_ENTRIES {
-            continue;
-        }
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let sub_dir = entry.path();
-            let folder_name = entry
-                .file_name()
-                .to_str()
-                .filter(|s| safe_name(s))
-                .map(|s| s.to_ascii_lowercase());
-            let Ok(meta) = std::fs::symlink_metadata(&sub_dir) else {
-                continue;
-            };
-            if storage::is_reparse_or_symlink(&meta) {
-                if let Some(name) = folder_name {
-                    folders.entry(name).or_insert((false, sub_dir));
-                }
-                continue;
-            }
-            if !meta.is_dir() {
-                continue;
-            }
-            let skill_md = sub_dir.join("SKILL.md");
-            if matches!(storage::regular_exists_no_follow(&skill_md), Ok(true)) {
-                match crate::t3_provider::open_source(&skill_md)
-                    .and_then(|file| storage::read_bounded(file, MAX_SCAN_BYTES))
-                {
-                    Ok(bytes) => {
-                        if let Some((name, _, _)) = workspace::validated_skill_metadata(
-                            &bytes,
-                            entry.file_name().as_os_str(),
-                        ) && safe_name(&name)
-                        {
-                            record_valid(&mut folders, name.to_ascii_lowercase(), sub_dir.clone());
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(name) = folder_name {
-                            folders.entry(name).or_insert((false, sub_dir));
-                        }
-                    }
-                }
-            } else if let Some(name) = folder_name {
-                folders.entry(name).or_insert((false, sub_dir));
-            }
-        }
-    }
-    folders.into_iter().map(|(k, (_, v))| (k, v)).collect()
-}
 
 fn oversized_skill_md_report(
     mut report: SkillGuardReport,
@@ -571,6 +487,7 @@ struct Entry {
     description: String,
     source: &'static str,
     root: &'static str,
+    repo_scope: Option<String>,
     enabled: bool,
     trust_tier: SkillTrustTier,
     guard: SkillGuardReport,
@@ -578,14 +495,39 @@ struct Entry {
 }
 
 fn entries(dirs: &[PathBuf], settings: Option<&Settings>) -> Vec<Entry> {
+    entries_with_repo(dirs, settings, None)
+}
+
+fn entries_with_repo(
+    dirs: &[PathBuf],
+    settings: Option<&Settings>,
+    repo_root: Option<&Path>,
+) -> Vec<Entry> {
+    let repo_dir = repo_root.and_then(index::repo_skills_dir);
+    let repo_slug = repo_root.and_then(index::repo_slug_from_path);
+    let mut scan_dirs = Vec::with_capacity(dirs.len() + usize::from(repo_dir.is_some()));
+    if let Some(dir) = &repo_dir {
+        scan_dirs.push(dir.clone());
+    }
+    for dir in dirs {
+        if !scan_dirs.contains(dir) {
+            scan_dirs.push(dir.clone());
+        }
+    }
     let mut result = BTreeMap::new();
     let mut budget = bundle::Budget::default();
-    for InstalledSkill { item, folder } in workspace::discover(dirs) {
+    for InstalledSkill { item, folder } in workspace::discover(&scan_dirs) {
         let Some(name) = item["name"].as_str().filter(|s| safe_name(s)) else {
             continue;
         };
         let name = name.to_ascii_lowercase();
-        let (source, root) = origin(folder.parent().unwrap());
+        let parent = folder.parent().unwrap();
+        let is_repo_local = repo_dir.as_deref().is_some_and(|rd| rd == parent);
+        let (source, root) = if is_repo_local {
+            ("Repo", ".agents/skills")
+        } else {
+            origin(parent)
+        };
         let preference =
             settings.and_then(|s| s.skills.iter().find(|p| p.name.eq_ignore_ascii_case(&name)));
         if preference.is_some_and(|p| {
@@ -610,17 +552,24 @@ fn entries(dirs: &[PathBuf], settings: Option<&Settings>) -> Vec<Entry> {
                     && provenance_ok
             })
             .and_then(|p| budget.installed_from_files(p, &folder, &scanned.files));
+        let description = item["desc"].as_str().unwrap_or_default().to_owned();
+        let repo_scope = if is_repo_local {
+            repo_slug.clone()
+        } else {
+            index::extract_repo_scope(&description)
+        };
         result.insert(
             name.clone(),
             Entry {
                 name,
                 source,
                 root,
+                repo_scope,
                 enabled,
                 trust_tier: tier,
                 guard,
                 data,
-                description: item["desc"].as_str().unwrap_or_default().to_owned(),
+                description,
             },
         );
     }
@@ -644,12 +593,14 @@ fn entries(dirs: &[PathBuf], settings: Option<&Settings>) -> Vec<Entry> {
             let data = (skill.enabled && provenance_ok)
                 .then(|| budget.custom(skill, bytes))
                 .flatten();
+            let repo_scope = index::extract_repo_scope(&skill.trigger_description);
             result.insert(
                 name.clone(),
                 Entry {
                     name,
                     source: "Custom",
                     root: "Orbis",
+                    repo_scope,
                     enabled: skill.enabled,
                     trust_tier: tier,
                     guard,
@@ -690,35 +641,80 @@ pub(crate) fn catalog(dirs: &[PathBuf], settings: Option<&Settings>, isolate: bo
         .collect()
 }
 
+pub(crate) fn skill_index_summary(dirs: &[PathBuf], settings: Option<&Settings>) -> Value {
+    let items: Vec<index::SkillIndexItem> = entries(dirs, settings)
+        .into_iter()
+        .filter(|e| e.enabled && e.data.is_some())
+        .map(|e| index::item_from_skill(&e.name, &e.description, e.repo_scope.as_deref()))
+        .collect();
+    let global = index::render_index(&items, ".agents/skills", SkillIndexProfile::Global, None, 2);
+    let worker = index::render_index(&items, ".agents/skills", SkillIndexProfile::Worker, None, 2);
+    json!({
+        "global": global.to_json(),
+        "worker": worker.to_json(),
+    })
+}
+
 pub(crate) fn stage(home: &Path, state: &Path, provider: &str, root: &Path) -> io::Result<()> {
-    let destinations: &[&str] = match provider {
-        "codex" => &[".agents/skills", ".codex/skills", "skills"],
-        "claude" => &[".agents/skills", ".claude/skills", "skills"],
-        "gemini" | "agy" => &[".agents/skills", ".gemini/skills", ".gemini/config/skills"],
-        _ => return Err(storage::invalid("unknown skill target")),
+    stage_scoped(home, state, provider, root, None, SkillIndexProfile::Global).map(|_| ())
+}
+
+pub(crate) fn stage_scoped(
+    home: &Path,
+    state: &Path,
+    provider: &str,
+    root: &Path,
+    repo_root: Option<&Path>,
+    profile: SkillIndexProfile,
+) -> io::Result<Option<RenderedSkillIndex>> {
+    let Some(canonical) = canonical_root(provider) else {
+        return Err(storage::invalid("unknown skill target"));
     };
     let Some(settings) = load(&state.join("skills.json"))? else {
-        return Ok(());
+        return Ok(None);
     };
     if !settings.skills.iter().any(|s| s.enabled) {
-        return Ok(());
+        return Ok(None);
     }
     let local = runtime::resolve_skill_dir_for_state_dir(state).unwrap_or_default();
     let dirs = runtime::paths::default_skills_dirs_from_home(Some(home), &local);
     let isolate = crate::toggles::ml_isolation_enabled(state);
-    for entry in entries(&dirs, Some(&settings)) {
+    let repo_slug = repo_root.and_then(index::repo_slug_from_path);
+    let mut staged_items = Vec::new();
+    for entry in entries_with_repo(&dirs, Some(&settings), repo_root) {
         let Some(bundle) = entry.data else { continue };
         if !entry.enabled || (isolate && provider == "claude" && bundle.ml) {
             continue;
         }
-        for destination in destinations {
-            let base = root.join(destination).join(&entry.name);
-            for (relative, bytes) in &bundle.files {
-                let path = base.join(relative);
-                storage::ensure_dir_no_reparse(path.parent().unwrap())?;
-                storage::atomic_private_local(&path, bytes)?;
-            }
+        if let (Some(scope), Some(target)) = (&entry.repo_scope, &repo_slug)
+            && scope != target
+        {
+            continue;
         }
+        let base = root.join(canonical).join(&entry.name);
+        for (relative, bytes) in &bundle.files {
+            let path = base.join(relative);
+            storage::ensure_dir_no_reparse(path.parent().unwrap())?;
+            storage::atomic_private_local(&path, bytes)?;
+        }
+        staged_items.push(index::item_from_skill(
+            &entry.name,
+            &entry.description,
+            entry.repo_scope.as_deref(),
+        ));
     }
-    Ok(())
+    if staged_items.is_empty() {
+        return Ok(None);
+    }
+    let rendered = index::render_index(
+        &staged_items,
+        canonical,
+        profile,
+        repo_slug.as_deref(),
+        index::duplicate_roots_suppressed(provider),
+    );
+    let index_path = root.join(canonical).join(SKILL_INDEX_FILE);
+    storage::ensure_dir_no_reparse(index_path.parent().unwrap())?;
+    storage::atomic_private_local(&index_path, rendered.markdown.as_bytes())?;
+    Ok(Some(rendered))
 }

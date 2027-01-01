@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod sync;
+mod tier0;
+#[cfg(test)]
+mod tier0_tests;
 
 use crate::storage::{self, atomic_private_local, lock, regular_exists_no_follow};
 use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
@@ -62,6 +65,8 @@ fn read_rules(path: &Path) -> io::Result<Rules> {
 
 fn state(fw_dir: &Path, rules: &Rules, sync: Option<SyncRun>) -> Response {
     let harnesses = harness_status(fw_dir, rules, sync.as_ref());
+    let tiered = tier0::split_rules(&rules.content);
+    let preservation = tier0::verify_tier0_preservation(&rules.content, &tiered);
     let result = sync.map(|run| {
         let verified = harnesses.iter().all(|h| h.status == "in_sync");
         let error = run
@@ -78,6 +83,7 @@ fn state(fw_dir: &Path, rules: &Rules, sync: Option<SyncRun>) -> Response {
             "sha256": rules.sha256,
             "bytes": rules.content.len(),
             "max_bytes": MAX_RULES_BYTES,
+            "tiers": tiered.summary_json(&preservation),
             "harnesses": harnesses,
             "sync": result,
         }),

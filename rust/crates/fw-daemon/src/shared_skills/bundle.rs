@@ -17,6 +17,94 @@ pub(super) struct Bundle {
     pub files: Vec<(PathBuf, Vec<u8>)>,
 }
 
+pub(super) fn find_installed_skill_folders(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+    let mut folders: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
+    let record_valid =
+        |map: &mut BTreeMap<String, (bool, PathBuf)>, key: String, path: PathBuf| match map
+            .get_mut(&key)
+        {
+            Some((true, _)) => {}
+            Some(entry) => *entry = (true, path),
+            None => {
+                map.insert(key, (true, path));
+            }
+        };
+    for dir in dirs {
+        if dir.as_os_str().is_empty()
+            || dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let Ok(dir) = std::path::absolute(dir) else {
+            continue;
+        };
+        if storage::verify_local_path(&dir, false).is_err()
+            || storage::verify_dir_no_reparse(&dir).is_err()
+        {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let Ok(mut entries) = read_dir
+            .take(MAX_SKILL_ROOT_ENTRIES + 1)
+            .collect::<io::Result<Vec<_>>>()
+        else {
+            continue;
+        };
+        if entries.len() > MAX_SKILL_ROOT_ENTRIES {
+            continue;
+        }
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let sub_dir = entry.path();
+            let folder_name = entry
+                .file_name()
+                .to_str()
+                .filter(|s| safe_name(s))
+                .map(|s| s.to_ascii_lowercase());
+            let Ok(meta) = std::fs::symlink_metadata(&sub_dir) else {
+                continue;
+            };
+            if storage::is_reparse_or_symlink(&meta) {
+                if let Some(name) = folder_name {
+                    folders.entry(name).or_insert((false, sub_dir));
+                }
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let skill_md = sub_dir.join("SKILL.md");
+            if matches!(storage::regular_exists_no_follow(&skill_md), Ok(true)) {
+                match crate::t3_provider::open_source(&skill_md)
+                    .and_then(|file| storage::read_bounded(file, MAX_SCAN_BYTES))
+                {
+                    Ok(bytes) => {
+                        if let Some((name, _, _)) = workspace::validated_skill_metadata(
+                            &bytes,
+                            entry.file_name().as_os_str(),
+                        ) && safe_name(&name)
+                        {
+                            record_valid(&mut folders, name.to_ascii_lowercase(), sub_dir.clone());
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(name) = folder_name {
+                            folders.entry(name).or_insert((false, sub_dir));
+                        }
+                    }
+                }
+            } else if let Some(name) = folder_name {
+                folders.entry(name).or_insert((false, sub_dir));
+            }
+        }
+    }
+    folders.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
 pub(super) fn is_blocked_companion_name(rel_str: &str) -> bool {
     if rel_str == "SKILL.md" {
         return false;
