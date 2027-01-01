@@ -7,7 +7,6 @@ import { readScheduledTasksSnapshot, type ScheduledTaskStatus } from "./schedule
 export type Cadence = { kind: "interval"; interval_secs: number } | { kind: "cron"; expression: string };
 /// How a run is delivered: posted to a console thread, handed to a delegate agent, or sent straight to a provider.
 export type ScheduleRoute = "console" | "delegate" | "direct";
-export const SCHEDULE_ROUTES: readonly ScheduleRoute[] = ["console", "delegate", "direct"];
 export const COMPUTE_PHASES = ["observe", "dedup", "audit", "triage", "build"] as const;
 export const AUTHOR_PROVIDERS = ["claude", "codex", "antigravity", "bonsai"] as const;
 export const MAX_STALL_COUNT = 0xffffffff;

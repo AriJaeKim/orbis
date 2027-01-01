@@ -2,7 +2,7 @@ import { V1_ROUTES } from "./generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
-import { MCP_SERVER_NAME_PATTERN, resolveMcpServerKey } from "./components/agent-brain/mcpServerKey";
+import { resolveMcpServerKey } from "./components/agent-brain/mcpServerKey";
 import type { McpServerEntry, McpStatusById } from "./components/agent-brain/agentBrainState";
 import type { OrbitNode, OrbitRoute } from "./components/orbit/types";
 import type { StorageSweeperTelemetry, SweeperCandidate, TokenEfficiencyTelemetry } from "./components/pro-power/types";
@@ -60,8 +60,6 @@ function requiredCount(value: unknown, what: string): number {
 
 /// The harness configs an MCP draft is written to. Antigravity is read-only here.
 export const MCP_APPLY_TARGETS = ["claude", "codex"] as const;
-/// The daemon's server-name rule.
-export const MCP_NAME_PATTERN = MCP_SERVER_NAME_PATTERN;
 
 interface McpInventory {
   complete: boolean;

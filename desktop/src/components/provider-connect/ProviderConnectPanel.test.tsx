@@ -311,7 +311,7 @@ describe("ProviderConnectPanel", () => {
     expect(panel.markup()).toContain('data-status="connected"');
   });
 
-  it("expires live observations automatically and clears its timer on unmount", async () => {
+  it("delegates observation expiry ticks to the leaf ProviderStatusPill instead of scheduling a root timer", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(nowMs);
     const panel = mountPanel();
@@ -321,11 +321,8 @@ describe("ProviderConnectPanel", () => {
     });
 
     expect(panel.markup()).toContain('data-status="connected"');
-    expect(vi.getTimerCount()).toBe(1);
-
-    await act(() => vi.advanceTimersByTime(1_000));
-    expect(panel.markup()).not.toContain('data-status="connected"');
-    expect(panel.markup().match(/data-status="unknown"/g)).toHaveLength(7);
+    // Root panel must not run its own 1s interval; see ProviderStatusPill.test.tsx for live expiry & visibility tests.
+    expect(vi.getTimerCount()).toBe(0);
 
     await panel.unmount();
     expect(vi.getTimerCount()).toBe(0);

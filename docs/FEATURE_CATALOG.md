@@ -482,7 +482,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
 | components/project-create | `NewProjectModal` |
 | components/project-visualizer | `ProjectVisualizerPanel` |
-| components/provider-connect | `ProviderConnectPanel`, `ProviderDefaults`, `renderAdvancedPanel` |
+| components/provider-connect | `ProviderConnectPanel`, `ProviderDefaults`, `ProviderStatusPill`, `renderAdvancedPanel` |
 | components/provider-pacing | `ProviderPacingAndInstallPanel` |
 | components/rag-directory | `RagDirectoryPanel`, `RagDirectoryRows` |
 | components/rag-trace | `RagTraceCard` |

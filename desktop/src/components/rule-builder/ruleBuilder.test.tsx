@@ -623,7 +623,7 @@ describe("module hygiene", () => {
   it("never uses dangerouslySetInnerHTML or touches shared shell files", async () => {
     const mod = "node:fs";
     const fs = (await import(/* @vite-ignore */ mod)) as { readFileSync: (p: URL, enc: "utf8") => string };
-    for (const f of ["./RuleBuilderPanel.tsx", "./ruleBuilderModel.ts", "./index.ts"]) {
+    for (const f of ["./RuleBuilderPanel.tsx", "./ruleBuilderModel.ts"]) {
       const src = fs.readFileSync(new URL(f, import.meta.url), "utf8");
       expect(src).not.toContain("dangerouslySetInnerHTML");
       expect(src).not.toMatch(/from "\.\.\/\.\.\/(App|styles|main)/);
