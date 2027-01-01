@@ -124,7 +124,7 @@ mod tests {
                     args["model"] = json!(model);
                     assert!(check(&args).unwrap_err().contains("explicit model ID"));
                 }
-                args["model"] = json!("gemini-4-neon");
+                args["model"] = json!("gemini-4-carbon");
                 assert!(check(&args).is_ok());
             }
         }

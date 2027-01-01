@@ -638,7 +638,14 @@ fn load_pools(config: &Value) -> (BTreeMap<String, PoolSpec>, Vec<String>) {
 }
 
 mod evaluation;
-pub use evaluation::handle_call;
+
+pub fn handle_call(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+    now: f64,
+) -> Result<ToolOutput, BadArguments> {
+    evaluation::handle_call(skill_dir, args, now)
+}
 
 #[test]
 fn empty_config_uses_shared_worker_tiers() {
