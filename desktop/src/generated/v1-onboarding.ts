@@ -21,6 +21,7 @@ export type BinaryDiagnostic = {
   exists?: boolean | null;
   name: string;
   path?: string | null;
+  running_commit_sha?: string | null;
   running_from_path?: boolean | null;
   sha256?: string | null;
 };

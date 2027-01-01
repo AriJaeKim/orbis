@@ -1,12 +1,9 @@
 use super::{Result, UNAVAILABLE, canonical::*, limits::*};
+use crate::binary_frame::{FRAME, MAX_BINARY_BYTES, frame_markers};
 use crate::storage;
 use fw_core::signing::{EMBEDDED_UPDATE_KEY, verify_ed25519};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
-
-const FRAME_BYTES: usize = env!("ORBIS_GOLDEN_FRAME").len();
-#[used]
-static FRAME: [u8; FRAME_BYTES] = *env!("ORBIS_GOLDEN_FRAME").as_bytes().first_chunk().unwrap();
 
 pub fn retain() {
     std::hint::black_box(&FRAME);
@@ -16,7 +13,6 @@ const SIDECAR: &str = "golden-artifacts.json";
 const DAEMON: &str = "fw-daemon";
 const CLI: &str = "fw-golden";
 const WORKER: &str = "fw-golden-worker";
-pub(crate) const MAX_BINARY_BYTES: usize = 512 << 20;
 const SIGNATURE_HEX_LEN: usize = 128;
 const TARGET: &str = env!("ORBIS_BUILD_TARGET");
 const COMMIT: &str = env!("ORBIS_BUILD_COMMIT");
@@ -106,15 +102,6 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     #[cfg(not(unix))]
     let _ = permissions;
     Ok(bytes)
-}
-
-// Derive both markers at runtime. Extra marker literals in the executable
-// would invalidate the release verifier's uniqueness check.
-pub(crate) fn frame_markers() -> (&'static [u8], &'static [u8]) {
-    let frame = std::hint::black_box(&FRAME[..]);
-    let start = frame.iter().position(|&b| b == b'{').expect("build frame");
-    let end = frame.iter().rposition(|&b| b == b'}').expect("build frame");
-    (&frame[..start], &frame[end + 1..])
 }
 
 fn binary(dir: &Path, bin: &str, signed: Option<&Signed>) -> Result<Vec<u8>> {

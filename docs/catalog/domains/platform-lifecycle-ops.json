@@ -175,7 +175,7 @@
     {
       "id": "binary-diagnostics",
       "status": "Live & Wired",
-      "summary": "**GET /v1/diagnostics/binaries** · {status}. Run `fleet-watch ops diagnostics-binaries` to inspect the daemon and its three sibling executables over the authenticated local API. Each row reports the path, presence, SHA-256, embedded commit, clean flag and whether the daemon can confirm the running path. Unknown observations are null. `all_match` requires four matching clean commits. Supply `ORBIS_BUILD_COMMIT` and `ORBIS_BUILD_CLEAN=1` for a verified clean build.",
+      "summary": "**GET /v1/diagnostics/binaries** · {status}. Run `fleet-watch ops diagnostics-binaries` to inspect the daemon and its three sibling executables over the authenticated local API. Each row reports the path, presence, SHA-256, embedded commit, and clean flag. The daemon row also reports the running commit and whether its path and clean build frame match the installed daemon. Unknown observations are null. `all_match` requires four matching clean commits. Supply `ORBIS_BUILD_COMMIT` and `ORBIS_BUILD_CLEAN=1` for a verified clean build.",
       "title": "Binary diagnostics",
       "wiring_checks": [
         [

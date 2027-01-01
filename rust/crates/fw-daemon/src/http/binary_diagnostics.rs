@@ -1,51 +1,20 @@
 //! Read-only diagnostics for the four co-installed executables.
 use super::{Response, json_response};
-use crate::{golden, storage};
+use crate::binary_frame::{
+    MAX_BINARY_BYTES, MAX_PAYLOAD, Stamp, frame_markers, parse, running_stamp,
+};
+use crate::storage;
 use fw_contract::binary_diagnostics::{BinaryDiagnostic, BinaryDiagnostics};
 use memchr::memmem;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{env, fs::OpenOptions, io::Read, path::Path};
 
 const NAMES: [&str; 4] = ["fw-daemon", "fw-mcp", "fleet-watch", "fw-hook-shim"];
 const CHUNK: usize = 64 * 1024;
-const MAX_PAYLOAD: usize = 1024;
-
-#[derive(Deserialize, Serialize)]
-struct Stamp {
-    clean: bool,
-    commit_sha: Option<String>,
-    protocol: u32,
-    target: String,
-}
-
-fn parse(payload: &[u8]) -> Option<Stamp> {
-    let stamp: Stamp = serde_json::from_slice(payload).ok()?;
-    let valid_commit = match &stamp.commit_sha {
-        Some(sha) => {
-            stamp.clean
-                && sha.len() == 40
-                && sha
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        }
-        None => !stamp.clean,
-    };
-    (valid_commit
-        && stamp.protocol == 1
-        && !stamp.target.is_empty()
-        && stamp
-            .target
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        && serde_json::to_vec(&stamp).ok()? == payload)
-        .then_some(stamp)
-}
-
 // Hash and inspect one open file in a single bounded pass. Defer starts in
 // the trailing window until the entire frame could have arrived.
 fn inspect(mut input: impl Read, size: usize) -> Option<(String, Option<Stamp>)> {
-    let (start, end) = golden::frame_markers();
+    let (start, end) = frame_markers();
     let overlap = start.len() + MAX_PAYLOAD + end.len();
     let mut buffer = vec![0; CHUNK + overlap];
     let mut hash = Sha256::new();
@@ -92,7 +61,7 @@ fn inspect(mut input: impl Read, size: usize) -> Option<(String, Option<Stamp>)>
     (total == size).then(|| (hex::encode(hash.finalize()), stamp))
 }
 
-fn observe(name: &str, current: Option<&Path>) -> BinaryDiagnostic {
+fn observe(name: &str, current: Option<&Path>, running: Option<&Stamp>) -> BinaryDiagnostic {
     let mut row = BinaryDiagnostic {
         name: name.to_owned(),
         path: None,
@@ -100,14 +69,12 @@ fn observe(name: &str, current: Option<&Path>) -> BinaryDiagnostic {
         sha256: None,
         commit_sha: None,
         clean: None,
+        running_commit_sha: running.and_then(|stamp| stamp.commit_sha.clone()),
         running_from_path: None,
     };
     let Some(current) = current else { return row };
     let path = current.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
     row.path = path.to_str().map(str::to_owned);
-    if name == NAMES[0] {
-        row.running_from_path = Some(current == path);
-    }
     row.exists = storage::regular_exists_no_follow(&path).ok();
     if row.exists != Some(true) {
         return row;
@@ -115,11 +82,14 @@ fn observe(name: &str, current: Option<&Path>) -> BinaryDiagnostic {
     let Ok((file, meta)) = storage::regular(&path, OpenOptions::new().read(true)) else {
         return row;
     };
-    if meta.len() <= golden::MAX_BINARY_BYTES as u64
+    if meta.len() <= MAX_BINARY_BYTES as u64
         && let Some((digest, stamp)) = inspect(file, meta.len() as usize)
     {
         row.sha256 = Some(digest);
         if let Some(stamp) = stamp {
+            if let Some(live) = running.filter(|live| live.clean && stamp.clean) {
+                row.running_from_path = Some(current == path && live == &stamp);
+            }
             row.commit_sha = stamp.commit_sha;
             row.clean = Some(stamp.clean);
         }
@@ -127,8 +97,8 @@ fn observe(name: &str, current: Option<&Path>) -> BinaryDiagnostic {
     row
 }
 
-fn report(current: Option<&Path>) -> BinaryDiagnostics {
-    let binaries = NAMES.map(|name| observe(name, current));
+fn report(current: Option<&Path>, running: Option<&Stamp>) -> BinaryDiagnostics {
+    let binaries = NAMES.map(|name| observe(name, current, running.filter(|_| name == NAMES[0])));
     let all_match = binaries[0].commit_sha.is_some()
         && binaries
             .iter()
@@ -141,7 +111,7 @@ fn report(current: Option<&Path>) -> BinaryDiagnostics {
 }
 
 pub(super) fn respond() -> Response {
-    let report = report(env::current_exe().ok().as_deref());
+    let report = report(env::current_exe().ok().as_deref(), running_stamp().as_ref());
     json_response(200, &serde_json::json!(report))
 }
 
@@ -150,16 +120,62 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn frame(sha: Option<&str>) -> Vec<u8> {
-        let (start, end) = golden::frame_markers();
-        let payload = serde_json::to_vec(&Stamp {
+    fn stamp(sha: Option<&str>) -> Stamp {
+        Stamp {
             clean: sha.is_some(),
             commit_sha: sha.map(str::to_owned),
             protocol: 1,
             target: "x86_64-unknown-linux-gnu".into(),
-        })
-        .unwrap();
+        }
+    }
+
+    fn frame(sha: Option<&str>) -> Vec<u8> {
+        let (start, end) = frame_markers();
+        let payload = serde_json::to_vec(&stamp(sha)).unwrap();
         [start, &payload, end].concat()
+    }
+
+    #[test]
+    fn replaced_daemon_keeps_running_identity() {
+        let temp = storage::tests::TempDir::new("binary-replaced");
+        let path = temp
+            .path()
+            .join(format!("fw-daemon{}", env::consts::EXE_SUFFIX));
+        let compiled = running_stamp().unwrap();
+        let commit = env!("ORBIS_BUILD_COMMIT");
+        assert_eq!(
+            compiled.commit_sha.as_deref(),
+            (!commit.is_empty()).then_some(commit)
+        );
+        // Local test builds are normally unstamped. Supply a clean fixture in that case.
+        let live = if compiled.clean {
+            compiled
+        } else {
+            stamp(Some(&"a".repeat(40)))
+        };
+        let replacement = if live.commit_sha.as_deref() == Some(&"b".repeat(40)) {
+            "c"
+        } else {
+            "b"
+        }
+        .repeat(40);
+        let read = |stamp: &Stamp| observe(NAMES[0], Some(&path), Some(stamp));
+        let (start, end) = frame_markers();
+        let original = serde_json::to_vec(&live).unwrap();
+        fs::write(&path, [start, &original, end].concat()).unwrap();
+        assert_eq!(read(&live).running_from_path, Some(true));
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::write(&path, frame(Some(&replacement))).unwrap();
+        let row = read(&live);
+        assert_eq!(row.running_from_path, Some(false));
+        assert_eq!(row.running_commit_sha, live.commit_sha);
+        assert_eq!(row.commit_sha.as_ref(), Some(&replacement));
+        assert_eq!(read(&stamp(None)).running_from_path, None);
+        let mut other_target = stamp(Some(&replacement));
+        other_target.target = "other-target".into();
+        assert_eq!(read(&other_target).running_from_path, Some(false));
+        fs::write(&path, frame(None)).unwrap();
+        assert_eq!(read(&live).running_from_path, None);
     }
 
     #[test]
@@ -169,7 +185,8 @@ mod tests {
             temp.path()
                 .join(format!("{name}{}", env::consts::EXE_SUFFIX))
         });
-        let read = || report(Some(&paths[0]));
+        let live = stamp(Some(&"a".repeat(40)));
+        let read = || report(Some(&paths[0]), Some(&live));
         let missing = read();
         assert!(!missing.all_match);
         assert!(missing.binaries.iter().all(|row| row.exists == Some(false)
@@ -177,7 +194,7 @@ mod tests {
             && row.clean.is_none()
             && row.commit_sha.is_none()));
         assert!(
-            report(None)
+            report(None, Some(&live))
                 .binaries
                 .iter()
                 .all(|b| b.path.is_none() && b.exists.is_none() && b.running_from_path.is_none())
@@ -213,7 +230,7 @@ mod tests {
     #[test]
     fn binaries_reject_incomplete_or_ambiguous_identity_but_keep_hash() {
         let valid = frame(Some(&"f".repeat(40)));
-        let (start, end) = golden::frame_markers();
+        let (start, end) = frame_markers();
         for image in [
             b"legacy".to_vec(),
             frame(Some("bad")),

@@ -18,6 +18,9 @@ pub struct BinaryDiagnostic {
     pub sha256: Option<String>,
     pub commit_sha: Option<String>,
     pub clean: Option<bool>,
-    /// Whether this path is the running executable, when directly observable.
+    /// Compiled commit of the running daemon. Null for siblings or unstamped builds.
+    pub running_commit_sha: Option<String>,
+    /// Whether the daemon path and clean build frame match the running daemon.
+    /// Null for siblings or when either identity is unknown.
     pub running_from_path: Option<bool>,
 }
