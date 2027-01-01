@@ -245,8 +245,8 @@ pub fn evaluate_burn_goal(
             } else {
                 raw_pct
             };
-            let effective_target = goal.target_pct.clamp(1.0, 100.0);
-            if limit_reached || current_pct >= effective_target || current_pct >= 100.0 {
+            let effective_target = goal.target_pct.clamp(1.0, HARD_CAP_PCT);
+            if limit_reached || current_pct >= effective_target {
                 return BurnGoalStatus {
                     active: false,
                     status: BurnGoalState::Met,
@@ -313,12 +313,11 @@ pub fn evaluate_burn_goal(
             } else {
                 weekly.pct
             };
-            let cap_pct = goal.target_pct.clamp(1.0, 100.0);
-            let effective_target = even_pace.min(cap_pct).min(100.0);
+            let cap_pct = goal.target_pct.clamp(1.0, HARD_CAP_PCT);
+            let effective_target = even_pace.min(cap_pct);
             if limit_reached
                 || current_pct >= effective_target
-                || current_pct >= 100.0
-                || session.is_some_and(|s| s.pct >= cap_pct || s.pct >= 100.0)
+                || session.is_some_and(|s| s.pct >= cap_pct)
             {
                 return BurnGoalStatus {
                     active: false,
@@ -330,7 +329,7 @@ pub fn evaluate_burn_goal(
                 };
             }
             let rate = rem_secs.filter(|&s| s > 0).and_then(|s| {
-                let r = (cap_pct - current_pct).max(0.0) / (s as f64 / 3600.0);
+                let r = (effective_target - current_pct).max(0.0) / (s as f64 / 3600.0);
                 r.is_finite().then(|| round_2(r))
             });
             BurnGoalStatus {
@@ -557,6 +556,6 @@ pub(crate) fn active_goal_target_cap(
                 goal_target_burn_allowed(&t) && provider_matches(t.provider(), provider)
             }) && evaluate_burn_goal(key, goal, status, providers, now).active
         })
-        .map(|(_, goal)| goal.target_pct.clamp(1.0, 100.0))
+        .map(|(_, goal)| goal.target_pct.clamp(1.0, HARD_CAP_PCT))
         .reduce(f64::min)
 }

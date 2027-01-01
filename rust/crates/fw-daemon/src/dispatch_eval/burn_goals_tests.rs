@@ -131,7 +131,7 @@ fn burn_goal_to_on_pace_tracks_even_pace_and_disengages_when_caught_up() {
     assert_eq!(behind.even_pace_pct, Some(50.0));
     assert_eq!(behind.current_pct, Some(30.0));
     assert_eq!(behind.remaining_secs, Some(302_400));
-    assert!(behind.required_pct_per_hour.is_some_and(|r| r > 0.0));
+    assert_eq!(behind.required_pct_per_hour, Some(0.24));
 
     // Once weekly usage reaches even_pace_pct (50.0%), auto-disengages as Met.
     snap["meters"]["gemini"]["secondary"]["pct"] = json!(50.0);
@@ -379,4 +379,27 @@ fn burn_goal_on_disallowed_model_never_triggers_burn() {
         ),
         fw_core::pacing_concurrency::StreamConcurrency::Parallel
     );
+}
+
+#[test]
+fn burn_targets_stop_at_the_global_ceiling_without_hiding_meter_values() {
+    let t = now();
+    let future = (t + chrono::Duration::hours(1)).to_rfc3339();
+    let goal = deadline_goal(true, &future, 100.);
+    let mut snap = healthy_meters(10., 94., 10.);
+    let report = |s: &Value| evaluate_burn_goal("codex", &goal, s, &json!({}), t);
+    assert_eq!(report(&snap).required_pct_per_hour, Some(1.));
+    snap["meters"]["codex"]["five_hour"]["pct"] = json!(95.);
+    assert_eq!(report(&snap).status, BurnGoalState::Met);
+    assert_eq!(report(&snap).current_pct, Some(95.));
+    snap["meters"]["codex"]["weekly"]["elapsed_pct"] = json!(98.);
+    assert!(!evaluate_burn_goal("codex", &on_pace_goal(true, 100.), &snap, &json!({}), t).active);
+    let request = req(TaskKind::Implementation, RiskLevel::Medium);
+    let decide = || evaluate_at(&request, &snap, &json!({}), None, t);
+    let decision = decide();
+    assert_eq!(decision, decide());
+    let row = decision.considered_providers.iter().find(|r| r.provider == ProviderKind::Codex).unwrap();
+    assert_eq!((row.eligible, row.session_pct, row.reason.as_str()), (false, Some(95.), "hard_cap"));
+    assert_ne!(decision.provider, Some(ProviderKind::Codex));
+    assert!(decision.eligible_fallbacks.iter().all(|r| r.provider != ProviderKind::Codex));
 }

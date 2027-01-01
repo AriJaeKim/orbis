@@ -157,6 +157,7 @@ pub(super) fn reading(
 #[derive(Default)]
 pub(super) struct Controller {
     history: BTreeMap<String, AccountHistory>,
+    ceilings: BTreeMap<String, crate::slot_refill_concurrency::AdaptiveCeiling>,
     spent: BTreeMap<String, DateTime<Utc>>,
 }
 
@@ -346,6 +347,7 @@ pub(super) struct Batch {
     pub local_alternatives: Plans,
     pub controlled: std::collections::BTreeSet<String>,
     pub heavy: usize,
+    remaining: BTreeMap<String, usize>,
     // Keep the tick's actual admission for telemetry, independently of
     // the mutable budget used to authorize the next claim.
     admitted: Plans,
@@ -413,6 +415,9 @@ impl Batch {
     }
 
     pub fn permits(&self, c: &RefillCandidate) -> bool {
+        if self.remaining.get(routing::canonical_burn_provider(&c.provider)) == Some(&0) {
+            return false;
+        }
         if c.is_heavy_local && self.heavy >= MAX_HEAVY {
             return false;
         }
@@ -436,6 +441,7 @@ impl Batch {
     pub fn available(&self, candidates: &[RefillCandidate]) -> usize {
         let mut seen = std::collections::BTreeSet::new();
         let mut builds = self.heavy;
+        let mut remaining = self.remaining.clone();
         candidates
             .iter()
             .filter(|c| {
@@ -444,6 +450,12 @@ impl Batch {
                 }
                 if self.controlled.contains(&c.provider) && !seen.insert(&c.provider) {
                     return false;
+                }
+                if let Some(left) = remaining.get_mut(routing::canonical_burn_provider(&c.provider)) {
+                    if *left == 0 {
+                        return false;
+                    }
+                    *left -= 1;
                 }
                 if c.is_heavy_local {
                     builds += 1;
@@ -481,6 +493,9 @@ impl Batch {
     }
 
     pub fn consume(&mut self, c: &RefillCandidate, controller: &mut Controller) {
+        if let Some(left) = self.remaining.get_mut(routing::canonical_burn_provider(&c.provider)) {
+            *left = left.saturating_sub(1);
+        }
         if c.is_heavy_local {
             self.heavy += 1;
         }
@@ -548,6 +563,14 @@ pub(super) fn prepare(
     };
     for kind in CLOUD {
         let key = kind.as_str();
+        let used = occupancy.as_ref().and_then(|(all, _)| {
+            (all.values().map(|v| v.active).sum::<usize>() == active? && !pending.dirty(key))
+                .then(|| all.get(key).map_or(0, |work| work.active))
+        });
+        let ceiling = controller.ceilings.entry(key.into()).or_default().observe(status, kind, used, now);
+        if let Some(limit) = ceiling {
+            batch.remaining.insert(key.into(), used.map_or(0, |n| limit.saturating_sub(n)));
+        }
         let controlled = burn_active(status, &modes, providers, t, kind, now);
         if controlled {
             batch.controlled.insert(key.into());
@@ -558,21 +581,15 @@ pub(super) fn prepare(
             }
             let r = reading(status, providers, &modes, t, kind, now)?;
             let meter = eval::cloud_meter(status, kind)?;
-            let identity = json!([
-                meter["account_id"],
-                meter["account"],
-                meter["plan_type"],
-                meter["limit_id"]
-            ]);
+            let identity = crate::slot_refill_concurrency::account_identity(meter);
             let account = controller.history.entry(key.into()).or_default();
             account.select(identity);
             let (all, _) = occupancy.as_ref()?;
             let idle = Work::default();
             let work = all.get(key).unwrap_or(&idle);
-            let matched = all.values().map(|v| v.active).sum::<usize>() == active?;
             let shared = pending.dirty(key);
             let previous = account.history.observed_at();
-            let worker_hours = if matched && !shared { work.hours(previous, r.observed_at) } else { None };
+            let worker_hours = if used.is_some() { work.hours(previous, r.observed_at) } else { None };
             let tasks: Vec<_> = candidates
                 .iter()
                 .filter(|c| c.provider == key)
@@ -603,7 +620,7 @@ pub(super) fn prepare(
             let inputs = Demand {
                 active: work.active,
                 tasks: &tasks,
-                stream_capacity: streams,
+                stream_capacity: streams.min(ceiling.unwrap_or(usize::MAX)),
                 hosts: &hosts,
                 worker_hours,
             };
@@ -764,22 +781,5 @@ impl Batch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delegate_scan_releases_session_store_before_visiting_files() {
-        let root = crate::storage::tests::TempDir::new("burn-store");
-        let store = crate::threads::ThreadStore::open(root.path()).unwrap();
-        std::fs::write(root.path().join("sessions/delegates/.fw-test.tmp"), b"").unwrap();
-        let svc = SessionService::without_runner(store);
-        let mut visited = false;
-        let complete = scan_workers(&svc, || {
-            visited = true;
-            assert!(svc.thread_store().try_lock().is_ok());
-            true
-        }, |_| true);
-        assert!(visited);
-        assert_eq!(complete, Some(true));
-    }
-}
+#[path = "slot_refill_burn_controller_tests.rs"]
+mod tests;

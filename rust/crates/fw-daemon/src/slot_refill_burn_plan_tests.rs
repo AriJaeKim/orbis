@@ -546,3 +546,30 @@ fn slot_refill_model_specific_burn_goal_restricts_models_and_blocks_disallowed_m
     assert!(!streams.parallel.contains("codex"), "disallowed model goal must not activate parallel burn");
     assert!(!streams.burn_eligible.contains("codex"), "disallowed model goal must not mark provider burn-eligible");
 }
+
+#[test]
+fn slot_refill_refusal_limits_the_next_healthy_batch_and_replay() {
+    // A fixed pool targets one worker and would mask the adaptive ceiling.
+    let (dir, svc, runner, mut rt) = setup_env(
+        4,
+        json!([{"project_id":"orbis","refill_mode":"always"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    let at = Utc::now() - Duration::seconds(10);
+    let mut status = json!({
+        "provider_pacing_modes":{"codex":"normal"},
+        "meters":{"codex":meter_at_weekly_pct(at, 15., 4, "weekly")}
+    });
+    status["meters"]["codex"]["limit_reached"] = json!("rate_limit_reached");
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    status["meters"]["codex"]["limit_reached"] = json!(false);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(1));
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 1);
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    status["meters"]["codex"]["as_of"] = json!(at + Duration::seconds(2));
+    let recovered = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(recovered["launched"], 1, "{recovered}");
+    assert_eq!(runner.recorded_runs().len(), 2);
+}

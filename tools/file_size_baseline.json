@@ -456,12 +456,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/colab_pacing.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/dispatch_eval.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2801,
-      "lineage_id": "rust/crates/fw-daemon/src/dispatch_eval.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/feature_requests.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1793,
@@ -472,12 +466,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1212,
       "lineage_id": "rust/crates/fw-daemon/src/html_render_safety.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/pace.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2260,
-      "lineage_id": "rust/crates/fw-daemon/src/pace.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/rag_sqlite.rs": {
@@ -629,6 +617,7 @@
     "rust/crates/fw-daemon/src/custom_scripts.rs": "rust/crates/fw-daemon/src/custom_scripts.rs",
     "rust/crates/fw-daemon/src/design_docs.rs": "rust/crates/fw-daemon/src/design_docs.rs",
     "rust/crates/fw-daemon/src/device_routes.rs": "rust/crates/fw-daemon/src/device_routes.rs",
+    "rust/crates/fw-daemon/src/dispatch_eval.rs": "rust/crates/fw-daemon/src/dispatch_eval.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
     "rust/crates/fw-daemon/src/export_import_routes.rs": "rust/crates/fw-daemon/src/export_import_routes.rs",
@@ -644,6 +633,7 @@
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
     "rust/crates/fw-daemon/src/native_harness.rs": "rust/crates/fw-daemon/src/native_harness.rs",
+    "rust/crates/fw-daemon/src/pace.rs": "rust/crates/fw-daemon/src/pace.rs",
     "rust/crates/fw-daemon/src/phone_pwa.rs": "rust/crates/fw-daemon/src/phone_pwa.rs",
     "rust/crates/fw-daemon/src/pr_watch.rs": "rust/crates/fw-daemon/src/pr_watch.rs",
     "rust/crates/fw-daemon/src/preview_routes.rs": "rust/crates/fw-daemon/src/preview_routes.rs",

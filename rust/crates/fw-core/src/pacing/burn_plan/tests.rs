@@ -312,3 +312,41 @@ fn worker_ceiling_survives_higher_provider_and_operator_caps() {
     let p = plan(r);
     assert_eq!((p.state, p.new_admissions), (State::Hold, 0));
 }
+
+#[test]
+fn pacing_four_hour_decay_weights_attributed_rates_and_conversion_together() {
+    let mut r = reading();
+    let mut history = History::default();
+    let start = r.observed_at;
+    let end = start + Duration::minutes(295);
+    let mut sample = |minutes, weekly, short| {
+        r.observed_at = start + Duration::minutes(minutes);
+        r.weekly.used_pct = weekly;
+        r.five_hour = ShortWindow::Active {
+            window: Window { reset_at: end, used_pct: short, ..r.weekly },
+            reserve_pct: 0.,
+            k: None,
+        };
+        history.plan(r.observed_at, r, demand(&[host()], 1))
+    };
+    assert_eq!(sample(0, 10., 5.).observed_pct_per_worker_hr, None);
+    assert_eq!(sample(10, 12., 9.).observed_pct_per_worker_hr, Some(2.));
+    let p = sample(250, 16., 21.);
+    assert_eq!(p.observed_pct_per_worker_hr, Some(5. / 1.5));
+    // Weighted short/weekly ratio = (4/2 + 12) / (2/2 + 4).
+    assert_eq!(p.five_hour_rate_limit, Some(58. / (2.8 * 0.75)));
+    assert_eq!(sample(250, 16., 21.), p);
+}
+
+#[test]
+fn pacing_velocity_integrates_small_errors_and_recovers_from_saturation() {
+    let mut pi = Velocity::default();
+    assert_eq!(pi.update(0.06, 1., true, true), 0);
+    assert_eq!(pi.update(0.06, 1., true, true), 1);
+    for _ in 0..50 {
+        assert_eq!(pi.update(1., 1., true, true), 1);
+    }
+    assert_eq!(pi.update(-0.3, 0.1, true, true), -1);
+    assert_eq!(pi.update(1., 1., false, true), 0);
+    assert_eq!(pi.update(0.01, 0.01, true, true), 0);
+}

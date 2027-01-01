@@ -167,3 +167,82 @@ pub(crate) fn stream_concurrency(
         StreamConcurrency::Normal
     }
 }
+
+pub(crate) fn account_identity(meter: &Value) -> Value {
+    serde_json::json!([
+        meter["account_id"], meter["account"], meter["plan_type"], meter["limit_id"]
+    ])
+}
+
+/// Per-provider AIMD for automatic refill. A live rate-limit refusal cuts
+/// actual concurrency in half. Probe one stream higher only after a distinct
+/// healthy sample at the reduced ceiling. Idle ticks never earn credit.
+#[derive(Default)]
+pub(crate) struct AdaptiveCeiling {
+    account: Value,
+    last: Option<f64>,
+    limit: Option<usize>,
+}
+
+impl AdaptiveCeiling {
+    pub(crate) fn observe(
+        &mut self,
+        status: &Value,
+        kind: crate::dispatch_eval::ProviderKind,
+        active: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Option<usize> {
+        use crate::dispatch_eval::{self as eval, MeterReading};
+        let Some(meter) = eval::cloud_meter(status, kind) else { return self.limit };
+        let Some(at) = eval::meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.)
+            else { return self.limit };
+        let reading = eval::read_cloud_meter(status, kind, now);
+        let MeterReading::Known { limit_reached, .. } = &reading else { return self.limit };
+        if eval::is_demo_object(status) || self.last.is_some_and(|last| at <= last) {
+            return self.limit;
+        }
+        let account = account_identity(meter);
+        if self.account != account {
+            self.account = account;
+            self.limit = None;
+        }
+        self.last = Some(at);
+        if *limit_reached {
+            // Unknown occupancy permits only a single recovery probe.
+            let used = active.unwrap_or(1).min(self.limit.unwrap_or(usize::MAX));
+            self.limit = Some((used / 2).max(1));
+        } else if let (Some(used), Some(limit)) = (active, self.limit)
+            && used == limit
+            && eval::check_cloud_quota(&Value::Null, kind, &reading, Some(status)).is_ok()
+        {
+            self.limit = Some(limit.saturating_add(1));
+        }
+        self.limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch_eval::ProviderKind;
+    use serde_json::json;
+
+    #[test]
+    fn refusal_halves_once_and_only_saturated_fresh_success_recovers() {
+        let now = Utc::now();
+        let mut ceiling = AdaptiveCeiling::default();
+        let mut poll = |age: i64, active, refused: bool, stale: bool, account: &str| {
+            let meter = json!({"ok":true, "as_of":now.timestamp() - age, "account_id":account,
+                "stale":stale, "limit_reached":refused, "five_hour":{"pct":10.}, "weekly":{"pct":20.}});
+            ceiling.observe(&json!({"meters":{"codex":meter}}), ProviderKind::Codex, active, now)
+        };
+        assert_eq!(poll(10, Some(8), true, true, "a"), None);
+        assert_eq!(poll(9, Some(8), true, false, "a"), Some(4));
+        assert_eq!(poll(9, Some(4), true, false, "a"), Some(4));
+        assert_eq!(poll(8, Some(4), true, false, "a"), Some(2));
+        assert_eq!(poll(7, Some(1), false, false, "a"), Some(2));
+        assert_eq!(poll(6, None, false, false, "a"), Some(2));
+        assert_eq!(poll(5, Some(2), false, false, "a"), Some(3));
+        assert_eq!(poll(4, Some(3), false, false, "b"), None);
+    }
+}

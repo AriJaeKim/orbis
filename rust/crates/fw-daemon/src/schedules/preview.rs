@@ -89,7 +89,7 @@ fn project_saved_fires(
     now_ms: i64,
 ) -> (Vec<i64>, Option<String>) {
     let mut fires = Vec::with_capacity(count);
-    if record.status != ScheduleStatus::Active {
+    if record.status != ScheduleStatus::Active || incidents::probing(record) {
         return (fires, None);
     }
     let Some(mut scheduled_for_ms) = record.next_run_at_ms else {
