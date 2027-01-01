@@ -768,3 +768,55 @@ fn estop_check_fails_closed_when_an_ancestor_is_replaced_during_the_check() {
     assert_eq!(blocked.unwrap(), swapped);
     assert_eq!(active(&dir), swapped);
 }
+
+#[test]
+fn estop_pin_confirms_only_a_sentinel_on_disk_at_the_current_path() {
+    let tmp = storage::tests::TempDir::new("estop-pin");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pin = Pinned::open(&dir).unwrap();
+    assert!(!pin.status().active && !pin.holds_sentinel());
+
+    engage_locked(&dir, Some("halt".into()), Utc::now(), true, "local_api", Some(&pin)).unwrap();
+    assert!(pin.holds_sentinel());
+    assert_eq!(pin.status().reason.as_deref(), Some("halt"));
+    // The pause in memory and the latch still block work, but neither confirms the write.
+    fs::remove_file(dir.join(NAME)).unwrap();
+    assert!(active(&dir));
+    assert!(!pin.holds_sentinel());
+    assert!(pin.status().active && pin.status().corrupt);
+
+    // Windows refuses to replace a pinned directory. Elsewhere a pin whose directory was
+    // replaced confirms nothing, and the write follows the path.
+    let moved = tmp.path().join("daemon-old");
+    let replaced = fs::rename(&dir, &moved).is_ok();
+    assert_eq!(replaced, cfg!(unix));
+    if replaced {
+        fs::create_dir(&dir).unwrap();
+        assert!(pin.verify().is_err() && !pin.holds_sentinel());
+    }
+    engage_locked(&dir, Some("again".into()), Utc::now(), true, "local_api", Some(&pin)).unwrap();
+    assert_eq!(pin.holds_sentinel(), !replaced);
+    assert!(!moved.join(NAME).exists());
+    assert_eq!(status(&dir).reason.as_deref(), Some("again"));
+    drop(pin);
+    clear(&dir).unwrap();
+    assert!(!active(&dir));
+}
+
+#[cfg(unix)]
+#[test]
+fn estop_pin_notices_a_replaced_ancestor() {
+    let tmp = storage::tests::TempDir::new("estop-pin-ancestor");
+    let ancestor = tmp.path().join("home");
+    let dir = ancestor.join("state").join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    let pin = Pinned::open(&dir).unwrap();
+    engage_locked(&dir, None, Utc::now(), true, "local_api", Some(&pin)).unwrap();
+    assert!(pin.holds_sentinel());
+    fs::rename(&ancestor, tmp.path().join("home-old")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    assert!(pin.verify().is_err() && !pin.holds_sentinel());
+    engage_locked(&dir, None, Utc::now(), true, "local_api", Some(&pin)).unwrap();
+    assert!(dir.join(NAME).is_file());
+}
