@@ -445,7 +445,7 @@ pub(crate) fn tick(
     let active_settings = settings(dir).filter(|(_, p, _)| p.enabled);
     let has_outstanding = runtime.peers.len() > 0
         || crate::execution_journal::has_outstanding_work(dir, !runtime.journal_migrated)?
-        || (sessions.is_some() && crate::backlog::has_refill_claims(dir)?);
+        || (sessions.is_some() && crate::backlog::has_refill_work(dir)?);
     if active_settings.is_none() && !has_outstanding {
         runtime.journal_migrated = true; clear(dir)?; return Ok(Outcome::Cleared);
     }

@@ -194,3 +194,26 @@ fn ancestor_replacement_with_redirect_or_new_dir_fails_closed_or_rescans() {
     drop(scan);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(windows)]
+#[test]
+fn root_replaced_during_scan_returns_no_events_and_keeps_no_cache() {
+    let base = temp_root("fw-tokens-watch-post-scan");
+    let root = base.join("projects");
+    fs::create_dir_all(root.join("proj-a")).unwrap();
+    let file = root.join("proj-a").join("s1.jsonl");
+    fs::write(&file, row("m1", "2026-12-04T22:00:01Z", 100)).unwrap();
+
+    let mut scan = Scanner::new(root.clone());
+    // Cold, then with a warm cache and unchanged files: neither may return events.
+    for _ in 0..2 {
+        scan.fail_next_root_check = true;
+        scan.fail_next_watch_poll = true;
+        assert!(scan.load(T0).is_err());
+        assert!(scan.watch.is_none() && scan.events.is_none() && scan.files.is_empty());
+        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
+    }
+
+    drop(scan);
+    let _ = fs::remove_dir_all(&base);
+}

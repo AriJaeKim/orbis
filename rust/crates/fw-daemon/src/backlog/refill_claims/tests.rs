@@ -294,9 +294,27 @@ fn orphaned_refill_claims_preserve_active_delegates_and_block_unknown_outcomes()
             f.delegate();
         }
         f.ledger.0.execute("DELETE FROM refill_claims", []).unwrap();
+        assert!(has_refill_work(f.store.state_dir()).unwrap());
         reconcile_refills(&f.store).unwrap();
         assert_eq!(f.status(), if active { "in_progress" } else { "blocked" });
+        assert_eq!(has_refill_work(f.store.state_dir()).unwrap(), active);
     }
+}
+
+#[test]
+fn refill_work_probe_ignores_manual_rows_and_ledgers_without_a_claim_table() {
+    let f = Fixture::claim();
+    let dir = f.store.state_dir();
+    assert!(has_refill_work(dir).unwrap());
+    // An operator edit takes the row over, so recovery has nothing left to do.
+    f.ledger.0.execute_batch(
+        "DELETE FROM refill_claims; UPDATE backlog_items SET updated_at='operator'",
+    ).unwrap();
+    assert!(!has_refill_work(dir).unwrap());
+
+    f.ledger.0.execute_batch("DROP TABLE refill_launching; DROP TABLE refill_claims").unwrap();
+    assert!(!has_refill_work(dir).unwrap());
+    assert!(!reconcile_refills(&f.store).unwrap().interrupted);
 }
 
 #[test]

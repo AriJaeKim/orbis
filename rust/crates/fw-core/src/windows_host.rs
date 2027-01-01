@@ -300,7 +300,7 @@ mod process_stats {
         pub cpu_ticks_100ns: u64,
         /// Resident working set size in bytes.
         pub resident_bytes: u64,
-        /// True while the process exit code is `STILL_ACTIVE`.
+        /// True while the process has no exit time and its exit code is `STILL_ACTIVE`.
         pub alive: bool,
     }
 
@@ -384,7 +384,8 @@ mod process_stats {
                 start_time_ms,
                 cpu_ticks_100ns,
                 resident_bytes: counters.working_set_size as u64,
-                alive: exit_code == STILL_ACTIVE,
+                // A process can also exit with code 259, but only an exited one has an exit time.
+                alive: to_ticks(exited) == 0 && exit_code == STILL_ACTIVE,
             })
         }
     }
@@ -658,6 +659,18 @@ mod tests {
         let second = handle.query().unwrap();
         assert_eq!(second.start_time_ms, first.start_time_ms);
         assert!(second.cpu_ticks_100ns >= first.cpu_ticks_100ns);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_handle_reports_an_exit_code_of_still_active_as_dead() {
+        let mut child = std::process::Command::new(system_tool("cmd.exe").unwrap())
+            .args(["/d", "/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let handle = ProcessHandle::open(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(!handle.query().unwrap().alive);
     }
 
     #[cfg(not(windows))]

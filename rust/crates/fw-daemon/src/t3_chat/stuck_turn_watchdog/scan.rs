@@ -26,6 +26,7 @@ pub(super) struct DbWalStamp {
 
 pub(super) fn db_wal_stamp(userdata: &Path) -> Option<DbWalStamp> {
     use std::io::Read;
+    let now = std::time::SystemTime::now();
     let journal = userdata.join("statev2.sqlite-journal");
     if !matches!(crate::storage::regular_exists_no_follow(&journal), Ok(false)) {
         return None;
@@ -48,6 +49,12 @@ pub(super) fn db_wal_stamp(userdata: &Path) -> Option<DbWalStamp> {
         }
         Err(_) => return None,
     };
+    // Without a WAL index only the main file shows a commit, and one inside the same
+    // file-system tick leaves its stamp unchanged. Do not open the file to read the change
+    // counter: on Unix, closing it would drop this process's SQLite locks.
+    if shm_hdr.is_none() && !main.settled(now) {
+        return None;
+    }
     Some(DbWalStamp { main, wal, shm_hdr })
 }
 
@@ -60,6 +67,7 @@ pub(super) fn collect_candidates(
     collect_candidates_counted(db, daemon_dir, cursor).0
 }
 
+/// Candidates and the number of queued rows seen. A failed scan never reports zero rows.
 pub(super) fn collect_candidates_counted(
     db: &Connection,
     daemon_dir: &Path,
@@ -91,7 +99,13 @@ pub(super) fn collect_candidates_counted(
     let mut candidates = Vec::new();
     let mut last = None;
     let mut scanned = 0usize;
-    while let Ok(Some(row)) = rows.next() {
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            // An unfinished scan never proves that the queue is empty.
+            Err(_) => return (candidates, scanned.max(1)),
+        };
         // The lookahead row belongs to the next page. On exhaustion wrap
         // to the oldest queued restore, including previously busy threads.
         if scanned as i64 == MAX_QUEUED_ROWS_PER_SCAN || candidates.len() == MAX_CANDIDATE_THREADS_PER_TICK {

@@ -230,6 +230,12 @@ impl DispatchCheck {
 }
 
 fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
+    check_with_hook(dir, prepared, || {})
+}
+
+fn check_with_hook(
+    dir: &Path, prepared: Option<&PauseSlot>, before_probe: impl FnOnce(),
+) -> io::Result<bool> {
     let paths = resolve_siblings_path(dir)?;
     let dir = paths.absolute.as_path();
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
@@ -252,10 +258,16 @@ fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
         }
         current = Some(pinned);
     }
+    before_probe();
+    // Unix handles do not stop an ancestor from being replaced, so walk the absolute
+    // path once more: the directory just probed must still be the one it names.
     match state_vdir.regular_exists(NAME) {
         Ok(false)
             if matches!(parent_vdir.estop_latch_present(&paths.latch_name), Ok(false))
-                && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok() =>
+                && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok()
+                && VerifiedDir::strict(dir)
+                    .and_then(|fresh| Ok(fresh.dir_id()? == state_vdir.dir_id()?))
+                    .unwrap_or(false) =>
         {
             *paused = None;
             Ok(false)
@@ -577,10 +589,10 @@ impl Poller {
                 if let Some((parent_watch, state_watch)) = &mut self.watches {
                     match (parent_watch.poll_changed(), state_watch.poll_changed()) {
                         (Ok(false), Ok(false)) => return,
-                        (Ok(_), Ok(_)) => {}
-                        _ => {
-                            self.watches = None;
-                        }
+                        (Ok(false), Ok(true)) => {}
+                        // A watch follows its directory, not the path. After any change in
+                        // the parent, the state directory may be a different one.
+                        _ => self.watches = None,
                     }
                 }
                 if self.watches.is_none()

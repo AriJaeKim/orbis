@@ -718,3 +718,53 @@ fn estop_poller_wakes_on_external_sentinel_latch_and_coexists_with_engage_clear(
     assert!(!*bus.last_estop.lock().unwrap());
     drop(poller);
 }
+
+#[test]
+fn estop_poller_follows_a_renamed_and_recreated_state_dir() {
+    let tmp = storage::tests::TempDir::new("estop-poller-swap");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let bus = crate::sse::EventBus::new();
+    let mut poller = Poller::new(&dir);
+    poller.poll(&bus);
+    poller.poll(&bus);
+
+    fs::rename(&dir, tmp.path().join("daemon-old")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    // The state watch alone must see the new directory. A file created there can also
+    // touch the parent, which would hide a watch still bound to the old directory.
+    #[cfg(windows)]
+    {
+        let (_, state_watch) = poller.watches.as_mut().unwrap();
+        fs::write(dir.join("probe"), b"").unwrap();
+        assert!(state_watch.poll_changed().unwrap());
+    }
+
+    fs::write(dir.join(NAME), b"{}").unwrap();
+    poller.poll(&bus);
+    assert!(*bus.last_estop.lock().unwrap());
+}
+
+#[test]
+fn estop_check_fails_closed_when_an_ancestor_is_replaced_during_the_check() {
+    let tmp = storage::tests::TempDir::new("estop-ancestor-swap");
+    let ancestor = tmp.path().join("home");
+    let dir = ancestor.join("state").join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(!active(&dir));
+
+    let mut swapped = false;
+    let blocked = check_with_hook(&dir, None, || {
+        swapped = fs::rename(&ancestor, tmp.path().join("home-old")).is_ok();
+        if swapped {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(NAME), b"{}").unwrap();
+        }
+    });
+    // Windows refuses the rename while the check holds its ancestors open.
+    assert_eq!(swapped, cfg!(unix));
+    assert_eq!(blocked.unwrap(), swapped);
+    assert_eq!(active(&dir), swapped);
+}

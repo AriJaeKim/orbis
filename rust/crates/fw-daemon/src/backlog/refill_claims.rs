@@ -87,21 +87,36 @@ pub(crate) struct Recovery {
     pub interrupted: bool,
 }
 
-pub(crate) fn has_refill_claims(dir: &Path) -> io::Result<bool> {
+/// Whether [`reconcile_refills`] has anything to do: a durable claim, or an automatic
+/// claim whose row is gone (see [`reconcile_orphans`]). Read-only, so idle ticks stay cheap.
+pub(crate) fn has_refill_work(dir: &Path) -> io::Result<bool> {
     let conn = match Ledger::open_readonly(dir, 50) {
         Ok(conn) => conn,
         Err(Error::Missing) => return Ok(false),
         Err(_) => return Err(io::Error::other("refill ledger unavailable")),
     };
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims)", [], |row| {
-        row.get::<_, bool>(0)
-    })
+    let probe = |sql| conn.query_row(sql, [], |row| row.get::<_, bool>(0));
+    // A ledger from before this table has no claims. The next writable open adds it.
+    (|| {
+        Ok::<_, rusqlite::Error>(
+            probe(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type='table' AND name='refill_claims')",
+            )? && probe(
+                "SELECT EXISTS(SELECT 1 FROM refill_claims)
+                 OR EXISTS(SELECT 1 FROM backlog_items b WHERE status='in_progress'
+                    AND terminal_receipt_json IS NULL
+                    AND EXISTS(SELECT 1 FROM backlog_events e WHERE e.item_id=b.id
+                        AND e.at=b.updated_at AND e.event_kind='auto_refill_claimed'))",
+            )?,
+        )
+    })()
     .map_err(|_| io::Error::other("refill claim probe failed"))
 }
 
 pub(crate) fn reconcile_refills(store: &ThreadStore) -> io::Result<Recovery> {
     let dir = store.state_dir();
-    if !has_refill_claims(dir)? {
+    if !has_refill_work(dir)? {
         return Ok(Recovery::default());
     }
     Ledger::open(dir)

@@ -490,6 +490,8 @@ pub(crate) struct Scanner {
     full_scans: usize,
     #[cfg(test)]
     fail_next_watch_poll: bool,
+    #[cfg(all(test, windows))]
+    fail_next_root_check: bool,
 }
 
 impl Scanner {
@@ -504,6 +506,8 @@ impl Scanner {
             full_scans: 0,
             #[cfg(test)]
             fail_next_watch_poll: false,
+            #[cfg(all(test, windows))]
+            fail_next_root_check: false,
         }
     }
 
@@ -528,23 +532,15 @@ impl Scanner {
         let since = UNIX_EPOCH
             .checked_add(Duration::try_from_secs_f64(cutoff.max(0.0)).map_err(|e| e.to_string())?)
             .ok_or("transcript cutoff out of range")?;
-        let root_vdir = fw_core::storage::VerifiedDir::strict(&self.root).map_err(|e| {
-            #[cfg(windows)]
-            {
+        // The closure releases `VerifiedDir`'s non-delete-sharing handles before a directory
+        // change watch is armed, so `FindFirstChangeNotificationW` never hits a sharing violation.
+        #[cfg(windows)]
+        let (root_id, chain_ids) = fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
+            .map_err(|e| {
                 self.watch = None;
-            }
-            format!("transcripts unavailable: {e}")
-        })?;
-        #[cfg(windows)]
-        let root_id = root_vdir.dir_id().map_err(|e| {
-            self.watch = None;
-            format!("transcripts unavailable: {e}")
-        })?;
-        #[cfg(windows)]
-        let chain_ids = root_vdir.chain_ids().to_vec();
-        // Release `VerifiedDir`'s non-delete-sharing handle before arming a Windows
-        // directory change watch so `FindFirstChangeNotificationW` never hits a sharing violation.
-        drop(root_vdir);
+                format!("transcripts unavailable: {e}")
+            })?;
         #[cfg(windows)]
         {
             if let Some(ref mut ws) = self.watch {
@@ -625,10 +621,18 @@ impl Scanner {
         let root_unchanged = fw_core::storage::VerifiedDir::strict(&self.root)
             .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
             .unwrap_or(false);
+        #[cfg(all(test, windows))]
+        let root_unchanged = root_unchanged && !std::mem::take(&mut self.fail_next_root_check);
         #[cfg(windows)]
         if !root_unchanged {
+            // These files may belong to another tree. `events` is already taken, so dropping
+            // the parsed files leaves nothing for the next load to reuse.
             self.watch = None;
-        } else if let Some(ws) = armed_watch {
+            self.files.clear();
+            return Err("transcripts unavailable: folder replaced during scan".to_owned());
+        }
+        #[cfg(windows)]
+        if let Some(ws) = armed_watch {
             self.watch = Some(ws);
         }
         if !changed && previous.is_empty()
