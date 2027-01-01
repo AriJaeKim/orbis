@@ -102,32 +102,32 @@ in `fw-daemon` and `fw-http-proto`. Dynamically selected codes are outside this 
 | 400 | `peer_id_only_for_init`, `peer_id_required`, `peer_request_id_required`, `peer_required` |
 | 400 | `permission_mode_unsupported_for_ad_hoc`, `portable_prompt_required`, `private_https_peer_required`, `profile_limit` |
 | 400 | `protected_context_too_large`, `query_not_supported`, `query_too_long`, `reenter_key_for_new_endpoint` |
-| 400 | `reserved_project_field`, `reserved_thread_id`, `review_profile_id_mismatch`, `task_packet_requires_worktree_isolation` |
-| 400 | `thread_id_required_for_when_idle`, `too_many_attachments`, `too_many_providers`, `too_many_touched_paths` |
-| 400 | `transfer_encoding_not_allowed`, `unexpected_body`, `unexpected_path_param`, `unexpected_query` |
-| 400 | `unexpected_query_parameter`, `unknown_loop_id`, `unknown_parent_run`, `unknown_provider` |
-| 400 | `unknown_query_param`, `unknown_query_parameter`, `unknown_review_family`, `unknown_t3_thread` |
-| 400 | `unknown_target`, `use_t3_history`, `viewport_height_not_allowed`, `waiver_not_allowed` |
-| 400 | `waiver_not_matched`, `waivers_not_importable`, `wake_query_not_allowed`, `web_ui_asset_mime_mismatch` |
-| 400 | `websocket_upgrade_required`, `worktree_required` |
+| 400 | `reserved_hermes_port`, `reserved_project_field`, `reserved_thread_id`, `review_profile_id_mismatch` |
+| 400 | `task_packet_requires_worktree_isolation`, `thread_id_required_for_when_idle`, `too_many_attachments`, `too_many_providers` |
+| 400 | `too_many_touched_paths`, `transfer_encoding_not_allowed`, `unexpected_body`, `unexpected_path_param` |
+| 400 | `unexpected_query`, `unexpected_query_parameter`, `unknown_loop_id`, `unknown_parent_run` |
+| 400 | `unknown_provider`, `unknown_query_param`, `unknown_query_parameter`, `unknown_review_family` |
+| 400 | `unknown_t3_thread`, `unknown_target`, `use_t3_history`, `viewport_height_not_allowed` |
+| 400 | `waiver_not_allowed`, `waiver_not_matched`, `waivers_not_importable`, `wake_query_not_allowed` |
+| 400 | `web_ui_asset_mime_mismatch`, `websocket_upgrade_required`, `worktree_required` |
 | 401 | `peer_login_required`, `unauthorized` |
 | 403 | `bearer_required`, `blocked_file`, `blocked_path`, `cors_origin_not_paired` |
 | 403 | `demo_read_only`, `device_key_required`, `device_scope`, `file_policy_blocked` |
-| 403 | `forbidden_path`, `force_requires_main`, `harness_disabled`, `local_bearer_required` |
-| 403 | `local_session_required`, `loopback_only`, `managed_setting_locked`, `managed_updates_disabled` |
-| 403 | `media_denied`, `metadata_disabled`, `operator_required`, `origin_mismatch` |
-| 403 | `owner_enrollment_required`, `owner_session_required`, `pairing_origin_mismatch`, `pairing_scope` |
-| 403 | `peer_estop_denied`, `peer_handoff_not_permitted`, `peer_identity_missing`, `peer_launch_denied` |
-| 403 | `peer_login_denied`, `peer_model_not_allowed`, `peer_project_not_shared`, `peer_projects_disabled` |
-| 403 | `peer_provider_not_allowed`, `peer_relay_denied`, `peer_result_forbidden`, `peer_sender_mismatch` |
-| 403 | `peer_session_required`, `peer_signature_missing`, `peer_task_not_permitted`, `peer_thread_denied` |
-| 403 | `poll_forbidden`, `project_provider_not_assigned`, `runtime_mode_ceiling`, `runtime_mode_ceiling_exceeded` |
-| 403 | `schedule_sharing_disabled`, `secret_claim_denied`, `secret_request_denied`, `self_verification_forbidden` |
-| 403 | `send_forbidden`, `sender_spoofing_forbidden`, `service_sharing_disabled`, `symlink_blocked` |
-| 403 | `t3_runtime_restricted`, `tool_output_forbidden`, `unknown_sender_identity`, `unlinked_peer` |
-| 403 | `unreadable_file`, `unsupported_sync_command`, `untrusted_connection`, `unverified_peer_source` |
-| 403 | `uploads_forbidden`, `verified_link_required`, `web_ui_asset_forbidden`, `web_ui_forbidden` |
-| 403 | `workspace_denied`, `write_not_negotiated` |
+| 403 | `forbidden_path`, `force_requires_main`, `harness_disabled`, `hermes_disabled` |
+| 403 | `local_bearer_required`, `local_session_required`, `loopback_only`, `managed_setting_locked` |
+| 403 | `managed_updates_disabled`, `media_denied`, `metadata_disabled`, `operator_required` |
+| 403 | `origin_mismatch`, `owner_enrollment_required`, `owner_session_required`, `pairing_origin_mismatch` |
+| 403 | `pairing_scope`, `peer_estop_denied`, `peer_handoff_not_permitted`, `peer_identity_missing` |
+| 403 | `peer_launch_denied`, `peer_login_denied`, `peer_model_not_allowed`, `peer_project_not_shared` |
+| 403 | `peer_projects_disabled`, `peer_provider_not_allowed`, `peer_relay_denied`, `peer_result_forbidden` |
+| 403 | `peer_sender_mismatch`, `peer_session_required`, `peer_signature_missing`, `peer_task_not_permitted` |
+| 403 | `peer_thread_denied`, `poll_forbidden`, `project_provider_not_assigned`, `runtime_mode_ceiling` |
+| 403 | `runtime_mode_ceiling_exceeded`, `schedule_sharing_disabled`, `secret_claim_denied`, `secret_request_denied` |
+| 403 | `self_verification_forbidden`, `send_forbidden`, `sender_spoofing_forbidden`, `service_sharing_disabled` |
+| 403 | `symlink_blocked`, `t3_runtime_restricted`, `tool_output_forbidden`, `unknown_sender_identity` |
+| 403 | `unlinked_peer`, `unreadable_file`, `unsupported_sync_command`, `untrusted_connection` |
+| 403 | `unverified_peer_source`, `uploads_forbidden`, `verified_link_required`, `web_ui_asset_forbidden` |
+| 403 | `web_ui_forbidden`, `webhook_verification_failed`, `workspace_denied`, `write_not_negotiated` |
 | 404 | `agent_rules_missing`, `apk_manifest_not_found`, `apk_not_found`, `approval_not_found` |
 | 404 | `attachment_not_found`, `backlog_not_found`, `backup_not_found`, `connector_not_found` |
 | 404 | `core_not_found`, `delivery_not_found`, `dependency_not_found`, `document_not_found` |
@@ -313,6 +313,7 @@ and names passed to child processes. Values are never read.
 | `ORBIS_BUILD_COMMIT` | `fw-daemon/src/golden/provenance.rs` |
 | `ORBIS_BUILD_TARGET` | `fw-daemon/src/golden/provenance.rs`, `fw-daemon/src/golden/receipt.rs` |
 | `ORBIS_CARGO_TARGET_POOL` | `fw-daemon/src/worktrees/lifecycle.rs` |
+| `ORBIS_CATALOG_WEBHOOK_SECRET` | `fw-daemon/src/webhooks/mod.rs` |
 | `ORBIS_GITHUB_REPO` | `fw-daemon/src/live_routes/prs.rs` |
 | `ORBIS_GOLDEN_FRAME` | `fw-daemon/src/golden/provenance.rs` |
 | `ORBIS_HOST_CPU_CEILINGS` | `fw-core/src/pacing/burn_plan.rs` |

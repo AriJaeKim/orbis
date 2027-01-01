@@ -25,6 +25,10 @@ export type ClientHealth = {
   scope: Scope;
   status: Health;
 };
+export type DoctorAuditChain = {
+  estop: string;
+  operator: string;
+};
 export type DoctorCli = {
   id: string;
   label: string;
@@ -45,6 +49,7 @@ export type DoctorResource = {
   used_percent?: number | null;
 };
 export type DoctorResponse = {
+  audit_chain: DoctorAuditChain;
   daemon: DoctorDaemon;
   disk: DoctorResource;
   memory: DoctorResource;

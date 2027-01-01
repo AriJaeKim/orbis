@@ -81,8 +81,8 @@ import type {
   SessionResponse
 } from "./v1-onboarding";
 export type {
-  AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
-  DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
+  AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorAuditChain, DoctorCli,
+  DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
   EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
   EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
   Finding, Health, HealthReport, HealthResponse, HookRepairRequest, Issue, LoginRequest, PaceModel,
