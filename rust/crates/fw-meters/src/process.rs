@@ -527,8 +527,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, windows))]
 #[allow(unsafe_code, reason = "tests inspect real processes and jobs through Win32")]
+#[cfg(all(test, windows))]
 mod windows_job_tests {
     use std::ffi::c_void;
     use std::path::PathBuf;
@@ -788,8 +788,8 @@ mod windows_job_tests {
     }
 }
 
-#[cfg(all(test, unix))]
 #[allow(unsafe_code, reason = "tests inspect real sessions and process groups through libc")]
+#[cfg(all(test, unix))]
 mod unix_pgid_tests {
     use std::process::{Command, Stdio};
 
