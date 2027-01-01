@@ -5,10 +5,14 @@ use super::command_context::short_value;
 use super::wrappers::{takes_next_word, wrapper_tail};
 use super::{redirects, wrapper_options::wrapper_options};
 use regex::Regex;
+use std::sync::LazyLock;
 
 const MAX_BYTES: usize = 64 * 1024;
 /// Placeholders times argument bytes. Past this the command is only reported as unknown.
 const MAX_FALLBACK_WORK: usize = 1 << 20;
+/// The opening of a numbered placeholder, such as `{2` or `{-1`.
+static NUMBERED_PLACEHOLDER: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\{-?\d+").ok());
 
 /// The word that `-I`, `-i`, or `--replace` of `xargs` or `parallel` puts in place of `{}`. BSD
 /// `xargs` also has `-J`. The last option counts.
@@ -261,7 +265,7 @@ pub(super) fn input_command(args: &[String], input: &str) -> Option<String> {
         return Some(format!("$parallel {input}"));
     }
     // Columns are not split, so every numbered position may be any part of the input.
-    let whole = Regex::new(r"\{-?\d+").ok()?.replace_all(&template, "{");
+    let whole = NUMBERED_PLACEHOLDER.as_ref()?.replace_all(&template, "{");
     let commands = lines.iter().map(|line| fill(&whole, &pattern, &[line]));
     Some(commands.collect::<Vec<_>>().join("\n"))
 }
