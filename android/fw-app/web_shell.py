@@ -205,6 +205,16 @@ def build_shell(web_dir: Path) -> dict[str, bytes]:
     if not files:
         raise ValueError(f"No dashboard assets in {root}")
     index = _read(web_dir / "index.html")
+    # Match web_ui/boot.rs before versioning and hashing the packed document.
+    if b'data-fw-boot="now"' in index:
+        index = re.sub(rb"(?m)^ +(?=<)", b"", index)
+        link = b'<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">'
+        css = files.get("assets/bundles/boot.css")
+        if css is not None and b"</style" not in css.lower() and link in index:
+            css.decode("utf-8")  # Never generate invalid UTF-8 in the page.
+            styled = index.replace(link, b'<style id="fwBootStyle">' + css + b"</style>", 1)
+            if len(styled) <= MAX_FILE_BYTES:
+                index = styled
     versioned = add_versions(index.decode("utf-8"), versions).encode("utf-8")
     # The daemon serves the page without versions when they would pass its size limit.
     if len(versioned) <= MAX_FILE_BYTES:

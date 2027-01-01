@@ -1,3 +1,22 @@
+  function buildLiveProviders(data) {
+    normalizeLiveMeters(data);
+    if (!window.__fwColabPacingFetching && (!window.__fwColabPacingCache || (Date.now() - (window.__fwColabPacingAt || 0)) > 25000)) {
+        window.__fwColabPacingFetching = true;
+        fetch("/v1/colab/pacing").then((r) => (r.ok ? r.json() : null)).then((j) => {
+          window.__fwColabPacingCache = window.FWModelPanel.pacing(j?.colab || j);
+          if (window.__fwColabPacingCache) {
+              window.__fwColabPacingAt = Date.now();
+              if (window.liveData && typeof buildLiveProviders === "function") {
+                try {
+                  window.liveData.providers.colab = window.__fwColabPacingCache;
+                  state.providers = buildLiveProviders(window.liveData);
+                  if (typeof renderOverviewProviders === "function") renderOverviewProviders();
+                  if (typeof renderCustomizeProviders === "function") renderCustomizeProviders();
+                } catch (_) {}
+              }
+          }
+        }).catch(() => { window.__fwColabPacingCache = null; }).finally(() => { window.__fwColabPacingFetching = false; });
+      }
       /* fw-colab-controls:begin */
       if (!window.__fwColabControlsInit) {
         window.__fwColabControlsInit = true; window.__fwColabRuntime = window.__fwColabRuntime || { status: "unknown", gpu_tier: null, busy: false };

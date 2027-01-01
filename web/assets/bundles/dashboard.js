@@ -15,8 +15,13 @@
 //#part dashboard/13-apply-mode.js
 //#part dashboard/14-apply-theme-palette-vars.js
 //#part dashboard/15-synthesize-vibe-theme.js
+//#part dashboard/16-companion.js
+//#part boot/reviews.js
 //#part dashboard/16-render-companion-widget.js
+//#part boot/quick.js
 //#part dashboard/17-render-overview-status.js
+//#part boot/cockpit.js
+//#part dashboard/17-home.js
 //#part dashboard/18-render-pipeline.js
 //#part dashboard/19-render-fleet.js
 //#part dashboard/20-fleet-infra-decorate.js
@@ -51,6 +56,7 @@
 //#part dashboard/49-minimized-storage-key.js
 //#part dashboard/50-load-minimized-state.js
 //#part dashboard/51-sync-swimlane-group-toggle-ui.js
+//#part boot/meters.js
 //#part dashboard/52-live-data.js
 //#part dashboard/53-build-live-inbox.js
 //#part dashboard/54-build-live-machines.js

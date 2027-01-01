@@ -6,7 +6,7 @@ import vm from "node:vm";
 import { dashboardPage, scriptBlocks } from "./support/web_page.cjs";
 
 const require = createRequire(import.meta.url);
-const { createCoalescer, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
+const { createCoalescer, install, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
 const routesModule = await import("../web/assets/generated/v1-routes.js");
 shareRoutes(routesModule.V1_ROUTES);
 const read = path => fs.readFileSync(new URL("../web/" + path, import.meta.url), "utf8");
@@ -368,4 +368,16 @@ test("a lazy stylesheet loads once, and a failed load can be tried again", async
   assert.equal(styles().length, 1);
   await assert.rejects(window.fwLoadStyle("missing"), /No lazy stylesheet missing/);
   window.close();
+});
+
+test("install after window load ends boot replay after the settle interval", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const win = new EventTarget();
+  win.document = Object.assign(new EventTarget(), { readyState: "complete", baseURI: BASE });
+  let calls = 0;
+  win.fetch = async () => new Response(String(++calls));
+  install(win);
+  t.mock.timers.tick(3001);
+  assert.equal(await (await win.fetch("/v1/live")).text(), "1");
+  assert.equal(await (await win.fetch("/v1/live")).text(), "2");
 });

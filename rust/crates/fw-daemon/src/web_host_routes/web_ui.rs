@@ -2,6 +2,8 @@
 
 use super::*;
 
+const DEMO_MARKER: &[u8] = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+
 pub(super) fn clear_web_ui_index_cache(cfg: &WebHostConfig) {
     let mut guard = cfg
         .index_cache
@@ -24,6 +26,8 @@ fn cached_index(
         && entry.demo_mode == cfg.demo_mode
         && entry.path == path
         && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
+        // Compaction can make the cached body smaller than the marked source.
+        && (!cfg.demo_mode || len.saturating_add(DEMO_MARKER.len() as u64) <= cfg.max_web_ui_bytes as u64)
         && entry.mtime == mtime
         && entry.len == len
         && AssetStamp::all_current(&entry.asset_stamps)
@@ -142,7 +146,7 @@ fn prepare_web_ui_index(
         let Some(start) = raw.windows(5).position(|w| w.eq_ignore_ascii_case(b"<html")) else {
             return Err(error(500, "web_ui_missing_html"));
         };
-        let marker = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+        let marker = DEMO_MARKER;
         if raw.len().saturating_add(marker.len()) > max_bytes {
             return Err(error(503, "web_ui_too_large"));
         }
@@ -164,7 +168,8 @@ fn prepare_web_ui_index(
         raw.splice(insert_at..insert_at, panel.iter().copied());
     }
 
-    let asset_stamps = asset_versions::add_versions(cfg, &mut raw);
+    let mut asset_stamps = boot::compile(cfg, &mut raw);
+    asset_stamps.extend(asset_versions::add_versions(cfg, &mut raw));
     let tag = etag(&raw);
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
     let entry = Arc::new(CachedWebUiIndex {
@@ -254,13 +259,7 @@ pub(super) fn serve_web_ui_index_response(
         Some((bytes.as_slice(), tag, Some(coding)))
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
-    const WEB_UI_CSP: &str = concat!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; ",
-        "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-src 'self'; font-src 'self' data:; ",
-        "connect-src 'self' https://*:*/v1/health http://localhost:*/v1/health ",
-        "http://127.0.0.1:*/v1/health; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    );
-    let csp = WEB_UI_CSP;
+    let csp = boot::CSP;
     let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {
         let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(
@@ -468,6 +467,7 @@ pub fn respond_web_ui_asset(
 
 mod asset_cache;
 mod asset_versions;
+mod boot;
 mod bundles;
 mod embedded_assets;
 mod embedded_bundles;
@@ -542,6 +542,9 @@ pub(crate) fn respond_web_ui_asset_conditional(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
+    if rel_path == "preview-frame.html" && cfg.has_web_ui() {
+        return boot::preview_frame();
+    }
     if rel_path == manifest::MANIFEST_ASSET {
         return manifest::respond(query, cfg, accept_encoding, if_none_match);
     }
@@ -695,7 +698,9 @@ mod embedded_tests {
         let page = std::str::from_utf8(&normal.raw_bytes).unwrap();
         let unversioned: String = page.split("?v=").enumerate()
             .map(|(i, part)| if i == 0 { part } else { &part[16..] }).collect();
-        assert!(unversioned.as_bytes() == embedded_assets::EMBEDDED_WEB_UI_INDEX);
+        let mut expected = embedded_assets::EMBEDDED_WEB_UI_INDEX.to_vec();
+        boot::compile(&cfg, &mut expected);
+        assert!(unversioned.as_bytes() == expected);
         cfg.demo_mode = true;
         let demo = load_embedded_index(&cfg).unwrap();
         assert_ne!(normal.etag, demo.etag);

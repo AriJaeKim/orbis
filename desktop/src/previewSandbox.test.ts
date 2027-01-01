@@ -120,6 +120,8 @@ describe("loadSandboxedVisual", () => {
     expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
     expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
 
+    const show = vi.fn<(frame: HTMLIFrameElement, srcdoc: string) => void>();
+    vi.stubGlobal("fwHtmlPreview", { buildSandboxedSrcdoc: sandbox.buildSandboxedSrcdoc, show });
     const fetchMock = vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ ok: false, message: "refused" }) }));
     vi.stubGlobal("fetch", fetchMock);
     await sandbox.loadSandboxedVisual(card);
@@ -127,12 +129,14 @@ describe("loadSandboxedVisual", () => {
       method: "POST", credentials: "same-origin", body: sandbox.preparePreviewHtmlForValidation(raw),
     }));
     expect(iframe.hasAttribute("srcdoc")).toBe(false);
+    expect(show).not.toHaveBeenCalled();
     expect(card.querySelector(".fw-visual-status")?.textContent).toBe("refused");
 
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })));
     await sandbox.loadSandboxedVisual(card);
-    expect(iframe.srcdoc).toBe(sandbox.buildSandboxedSrcdoc(raw));
-    expectLockedDown(parse(iframe.srcdoc));
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledWith(iframe, sandbox.buildSandboxedSrcdoc(sandbox.preparePreviewHtmlForValidation(raw)));
+    expectLockedDown(parse(show.mock.calls[0][1]));
   });
 });
 

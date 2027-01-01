@@ -10,7 +10,8 @@ const syncMod = require("../web/assets/ui_theme_sync.js");
 const read = (path) => readFileSync(join(__dirname, "..", path), "utf8").replace(/\r\n/g, "\n");
 const webCss = read("web/assets/styles/material3-expressive.css");
 const desktopCss = read("desktop/src/components/glass-theme/materialTokens.css");
-const html = require("./support/web_page.cjs").dashboardPage();
+const { bundle, dashboardPage } = require("./support/web_page.cjs");
+const html = dashboardPage();
 const picker = read("web/assets/bundles/dashboard/46-target-btn.js");
 
 const ROOT = ':root[data-design-theme="material"]';
@@ -121,7 +122,7 @@ describe("Material 3 Web selection", () => {
   it("offers the option, loads the stylesheet and restores it before first paint", () => {
     assert.match(html, /data-design-theme-pick="material"/);
     assert.match(html, /href="assets\/styles\/material3-expressive\.css"/);
-    assert.match(html, /dt === "glass" \|\| dt === "material"/);
+    assert.match(bundle("boot-appearance.js"), /dt === "glass" \|\| dt === "material"/);
     assert.match(picker, /DESIGN_THEMES = \["gallery", "instrument", "glass", "material"\]/);
     assert.match(picker, /setAttribute\("data-interface-style", th\)/);
   });

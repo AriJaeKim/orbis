@@ -101,7 +101,16 @@ function verifyClassic(scripts, edges) {
 }
 
 test("dashboard scripts resolve once and classic globals are available in browser order", t => {
-  const { classic, modules } = loadScripts(rawPage());
+  const page = rawPage();
+  // The parser runs the entry before the dashboard can activate its templates.
+  const shells = /<template data-fw-runtime>([\s\S]*?)<\/template>/g;
+  const boot = loadScripts(page.replace(shells, ""));
+  const runtime = loadScripts([...page.matchAll(shells)].map(m => m[1]).join("\n"));
+  const classic = [...boot.classic, ...runtime.classic];
+  const modules = [...boot.modules, ...runtime.modules];
+  const names = [...classic, ...modules].map(s => s.name);
+  assert.equal(new Set(names).size, names.length, "duplicate across boot and runtime");
+  assert.deepEqual(boot.classic.map(s => s.name), ["assets/bundles/boot-appearance.js"]);
   t.diagnostic("Classic scripts: " + classic.length + ", modules: " + modules.length);
   verifyClassic(classic, contracts);
 });

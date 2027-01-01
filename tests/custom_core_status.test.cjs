@@ -15,7 +15,7 @@ function between(start, end, from = 0) {
 }
 
 test("custom core: the probe path is one the page's own CSP allows", () => {
-  const csp = fs.readFileSync("rust/crates/fw-daemon/src/web_host_routes/web_ui.rs", "utf8");
+  const csp = fs.readFileSync("rust/crates/fw-daemon/src/web_host_routes/web_ui/boot.rs", "utf8");
   assert.match(csp, /http:\/\/127\.0\.0\.1:\*\/v1\/health;/);
   assert.match(html, /\+ V1_ROUTES\.getHealth, \{\s*cache: "no-store"/);
 });

@@ -1,0 +1,55 @@
+/* Only the real header, navigation and Now cockpit are interactive before activation. */
+html[data-fw-boot] {
+  color-scheme: dark;
+  --bg: #090d14; --bg-card: #131a25; --bg-raised: #192333;
+  --ink: #f2f5fc; --ink-2: #c0ccde; --ink-3: #a4b2c8; --line: #2b384b;
+  --accent: #8cc4ff; --ok: #82dfb2; --warn: #ffd38a; --danger: #ff979f;
+  color: var(--ink); background: var(--bg);
+}
+html[data-fw-boot][data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6fa; --bg-card: white; --bg-raised: #edf1f7;
+  --ink: #142037; --ink-2: #394b66; --ink-3: #52627a; --line: #cad3df;
+  --accent: #1856b4; --ok: #07623c; --warn: #945200; --danger: #b52639;
+}
+html[data-fw-boot][data-theme="high-contrast"] {
+  --bg: black; --bg-card: black; --bg-raised: black; --line: white;
+  --ink: white; --ink-2: white; --ink-3: white; --accent: yellow;
+}
+html[data-fw-boot][data-theme-id="xreal-hud"] {
+  --bg: black; --bg-card: #040406; --bg-raised: #08090c;
+  --accent: #57f4ef; --ink: #f6fbfc; --ink-2: #dae5e7; --ink-3: #c6d2d4;
+}
+html[data-fw-boot] body {
+  margin: auto; padding: max(16px, env(safe-area-inset-top)) 4vw 80px;
+  max-width: 1240px; color: var(--ink); background: var(--bg);
+  font: 14px/1.45 system-ui, sans-serif;
+}
+html[data-fw-boot] body > :not(.app-header,.app-main,.bottom-nav,#fwAuthLoginOverlay),
+html[data-fw-boot] .app-main > :not(#tab-home),
+html[data-fw-boot] .fw-hc-shell > :not(.fw-hc-head,.fw-hc-root),
+html[data-fw-boot] :is(.bottom-nav,#inboxUnreadBadge,.fw-hc-head-meta [data-system-route]) { display: none; }
+html[data-fw-boot] :is(.header-inner,.brand,.desktop-nav,.header-controls) {
+  display: flex; align-items: center; gap: 8px;
+}
+html[data-fw-boot] .header-inner { justify-content: space-between; margin-bottom: 24px; }
+html[data-fw-boot] .brand img { width: 28px; vertical-align: middle; }
+html[data-fw-boot] .brand-name { font-weight: 650; font-size: 18px; }
+html[data-fw-boot] button {
+  cursor: pointer; color: var(--ink); background: var(--bg-card);
+  font: inherit; min-height: 40px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 10px;
+}
+html[data-fw-boot] button:is(:hover,:focus-visible,.is-active) { border-color: var(--accent); color: var(--accent); }
+html[data-fw-boot] .fw-hc-shell { display: grid; }
+html[data-fw-boot] h1 { margin: 0; font-size: 26px; }
+html[data-fw-boot] .panel { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-card); }
+html[data-fw-boot][aria-busy] :is(.desktop-nav,.bottom-nav,.app-main) { pointer-events: none; opacity: .6; }
+@media (max-width: 800px) {
+  html[data-fw-boot] .header-inner .desktop-nav, html[data-fw-boot] .brand-name { display: none; }
+  html[data-fw-boot] body > nav.bottom-nav {
+    display: flex; position: fixed; inset: auto 0 0; padding: 8px 2vw max(8px, env(safe-area-inset-bottom));
+    background: var(--bg); gap: 4px; z-index: 2;
+  }
+  html[data-fw-boot] .bottom-tab { flex: 1; padding-inline: 4px; }
+  html[data-fw-boot] .bottom-tab svg { display: none; }
+}

@@ -176,8 +176,15 @@ class PreviewContainment(unittest.TestCase):
         self.assertNotRegex(web + card, r"allow-(same-origin|top-navigation|popups|forms)")
 
     def test_host_frame_sources(self):
-        host = source("rust/crates/fw-daemon/src/web_host_routes/web_ui.rs")
-        policy = host.split("const WEB_UI_CSP:", 1)[1].split(");", 1)[0]
+        host = source("rust/crates/fw-daemon/src/web_host_routes/web_ui/boot.rs")
+        policy = host.split("const CSP:", 1)[1].split(");", 1)[0]
+        self.assertNotIn("unsafe-inline", policy.split("script-src ", 1)[1].split(";", 1)[0])
+        self.assertIn("script-src-attr 'none'", policy)
+        preview = source("rust/crates/fw-daemon/src/preview_routes/html_prepare.rs")
+        directives = preview.split("const CSP:", 1)[1].split(");", 1)[0]
+        self.assertEqual("".join(re.findall(r'"([^"]*)"', directives)), CSP)
+        self.assertIn("crate::preview_routes::html_prepare::CSP", host)
+        self.assertIn("sandbox allow-scripts; frame-ancestors 'self'", host)
         tauri = json.loads(source("desktop/src-tauri/tauri.conf.json"))
         for csp in (policy, tauri["app"]["security"]["csp"]):
             self.assertEqual(re.findall(r"frame-src\s+([^;]+)", csp), ["'self'"])

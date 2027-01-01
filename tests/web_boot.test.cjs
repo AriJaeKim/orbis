@@ -1,0 +1,118 @@
+"use strict";
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+const { rawPage, bundle } = require("./support/web_page.cjs");
+
+function open(t, prefs, setup) {
+  const dom = new JSDOM(rawPage(), { runScripts: "outside-only", url: "https://orbis.test/" });
+  t.after(() => dom.window.close());
+  const win = dom.window;
+  win.localStorage.setItem("fw_live_prefs", JSON.stringify(prefs));
+  const doc = win.document;
+  assert.deepEqual([...doc.scripts].filter(s => s.src).map(s => [s.src, s.defer]), [
+    ["https://orbis.test/assets/bundles/boot-appearance.js", true],
+  ]);
+  setup?.(win);
+  win.eval(bundle("boot-appearance.js").replace('import("/assets/generated/v1-routes.js")', "window.routes"));
+  return win;
+}
+
+test("the same live Now controls boot in each theme without opening another surface", t => {
+  for (const [theme, themeId] of [["dark", "obsidian"], ["light", "alabaster"],
+    ["high-contrast", "high-contrast"], ["dark", "xreal-hud"]]) {
+    const doc = open(t, { theme, themeId }).document;
+    assert.equal(doc.documentElement.dataset.theme, theme);
+    assert.equal(doc.documentElement.dataset.themeId, themeId);
+    assert.equal(doc.querySelectorAll("button[data-home-nav]").length, 9);
+    assert.ok(doc.getElementById("fwBootDetails"));
+    assert.equal(doc.querySelectorAll("script[src]").length, 1);
+    assert.match(doc.getElementById("homeCockpit").textContent, /Unknown/);
+  }
+});
+
+test("first interaction activates every runtime dependency once and replays the destination", async t => {
+  const win = open(t, { tab: "home" });
+  const doc = win.document;
+  const original = [...doc.querySelectorAll("template[data-fw-runtime]")]
+    .flatMap(tag => [...tag.content.children]);
+  const groups = [[], [], [], []];
+  for (const tag of original) {
+    assert.ok(["LINK", "SCRIPT"].includes(tag.tagName));
+    const group = tag.href ? 0 : tag.type === "module" ? 3 : tag.defer ? 2 : 1;
+    groups[group].push(tag);
+  }
+  const loaded = [], actions = [];
+  win.fwHomeCockpit = { navigate: id => actions.push(id) };
+  win.HTMLTemplateElement.prototype.before = function (tag) {
+    if (tag.tagName === "SCRIPT") assert.equal(tag.async, false);
+    loaded.push(tag);
+    queueMicrotask(() => tag.onload());
+  };
+  const first = doc.querySelector('[data-home-nav="settings"]');
+  first.click();
+  first.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const spec = tag => [tag.getAttribute("src") || tag.getAttribute("href"), tag.id, tag.type, {...tag.dataset}];
+  assert.deepEqual(loaded.map(spec), groups.flat().map(spec));
+  assert.deepEqual(actions, ["settings"]);
+  assert.equal(doc.querySelectorAll("template[data-fw-runtime]").length, 0);
+  assert.equal(doc.documentElement.hasAttribute("data-fw-boot"), false);
+});
+
+test("Now hydrates native meters before idle activation, even with provider config", async t => {
+  const requests = [], timers = [];
+  const win = open(t, {}, w => {
+    Object.defineProperty(w.document, "hidden", { value: false });
+    w.routes = { V1_ROUTES: { getLive: "/v1/live", getStatus: "/v1/status" } };
+    w.setTimeout = (callback, ms) => timers.push({ callback, ms });
+    const epoch = Math.floor(w.Date.now() / 1000);
+    w.Date.now = () => epoch * 1000;
+    w.fetch = async path => {
+      requests.push(path);
+      return { ok: true, json: async () => path === "/v1/status" ? { estop: { active: false } } : {
+        providers: { claude: { name: "Claude" } },
+        status: { meters: {
+          claude: { ok: true, five_hour: { pct: 42, resets_at_epoch: epoch + 7200 } },
+          codex: { ok: true, primary: { pct: 61, window_min: 10080, resets_at_epoch: epoch + 90000 } },
+          gemini: { ok: true, primary: { pct: 0 } },
+        } },
+      } };
+    };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ["/v1/live", "/v1/status"]);
+  const text = win.document.getElementById("homeCockpit").textContent;
+  for (const value of ["5h 42%", "7d 61%", "5h 0%", "2h 0m", "1d 1h"]) assert.ok(text.includes(value), value);
+  assert.equal(win.document.querySelectorAll("script[src]").length, 1);
+  const loaded = [];
+  win.HTMLTemplateElement.prototype.before = tag => { loaded.push(tag.src); tag.onload(); };
+  timers.find(timer => timer.ms === 1500).callback();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(loaded.some(src => src?.endsWith("/assets/bundles/dashboard.js")));
+  assert.equal(win.document.documentElement.hasAttribute("data-fw-boot"), false);
+});
+
+test("optional asset failure still restores the dashboard and replays navigation", async t => {
+  const win = open(t, {});
+  const warnings = [], actions = [];
+  win.console.warn = error => warnings.push(error.message);
+  win.fwHomeCockpit = { navigate: id => actions.push(id) };
+  win.document.getElementById("fwBootStyle").remove();
+  let failed = false, moduleLoaded = false;
+  win.HTMLTemplateElement.prototype.before = tag => {
+    if (!failed && tag.src?.endsWith("/assets/connect_guide.js")) {
+      failed = true;
+      tag.onerror();
+    } else {
+      if (tag.type === "module") moduleLoaded = true;
+      tag.onload();
+    }
+  };
+  win.document.querySelector('[data-home-nav="settings"]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warnings.length, 1);
+  assert.equal(moduleLoaded, true);
+  assert.deepEqual(actions, ["settings"]);
+  assert.equal(win.document.documentElement.hasAttribute("aria-busy"), false);
+});
