@@ -472,6 +472,23 @@ public final class WebShellTest {
         denied(slow.intercept(plain, page(plain + "/")));
         never.countDown();
 
+        // A non-200 HEAD must still fail closed when the concurrent manifest transport failed.
+        CountDownLatch manifestLost = new CountDownLatch(1);
+        WebShell mixed = new WebShell(apk, apk, (method, url, headers) -> {
+            if ("GET".equals(method)) {
+                manifestLost.countDown();
+                throw new IOException("VPN dropped during manifest fetch");
+            }
+            try {
+                manifestLost.await(SYNC_MS, TimeUnit.MILLISECONDS);
+                Thread.sleep(20);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+            return reply(404, "");
+        }, SYNC_MS);
+        denied(mixed.intercept(plain, page(plain + "/")));
+
         // A server that answered, such as one without a manifest, still loads through WebView.
         World older = new World(SYNC_MS);
         older.serve(plain, PAGE, assets());

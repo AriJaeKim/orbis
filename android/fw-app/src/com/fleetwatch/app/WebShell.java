@@ -331,7 +331,10 @@ final class WebShell {
         });
         try {
             Reply head = page.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-            if (head.status != HttpURLConnection.HTTP_OK) return null;
+            if (head.status != HttpURLConnection.HTTP_OK) {
+                if (lost.get()) throw new Unanswered();
+                return null;
+            }
             Manifest served = listed.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
             // A server upgraded between the two answers would mix old assets into a new page.
             String tag = '"' + served.indexSha256.substring(0, ETAG_HEX_LENGTH) + '"';
