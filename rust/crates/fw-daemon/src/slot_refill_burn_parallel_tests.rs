@@ -156,11 +156,11 @@ fn alias_burn_patch_does_not_raise_canonical_hard_cap() {
             }}})
         };
         assert_eq!(
-            pacing_gate_with_toggles(&status(84.0), &modes, Some(&state), canonical),
+            pacing_gate_with_toggles(&status(94.9), &modes, Some(&state), canonical),
             ProviderGateDecision::Allow
         );
         assert_eq!(
-            pacing_gate_with_toggles(&status(85.0), &modes, Some(&state), canonical),
+            pacing_gate_with_toggles(&status(95.0), &modes, Some(&state), canonical),
             ProviderGateDecision::Hold
         );
     }

@@ -67,9 +67,10 @@ impl CatchUpLatch {
     }
 }
 
-/// The strictest saved settings across aliases apply to both refill and routing.
+/// Saved (5h, weekly) worker caps shared by refill and routing. The strictest explicit cap across
+/// aliases applies, up to [`HARD_CAP_PCT`]. With none saved, the cap is [`WORKER_CAP_PCT`].
 pub(crate) fn pacing_caps(toggles: Option<&ToggleState>, provider: &str) -> Option<(f64, f64)> {
-    let mut cap = WORKER_CAP_PCT;
+    let mut explicit_cap: Option<f64> = None;
     let mut reserve: f64 = 0.0;
     if let Some(t) = toggles {
         for name in std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied())
@@ -78,10 +79,14 @@ pub(crate) fn pacing_caps(toggles: Option<&ToggleState>, provider: &str) -> Opti
                 continue;
             };
             pacing.validate().ok()?;
-            cap = cap.min(pacing.hard_cap_pct.unwrap_or(WORKER_CAP_PCT));
+            if let Some(saved_cap) = pacing.hard_cap_pct {
+                let bounded = saved_cap.min(HARD_CAP_PCT);
+                explicit_cap = Some(explicit_cap.map_or(bounded, |cur| cur.min(bounded)));
+            }
             reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
         }
     }
+    let cap = explicit_cap.unwrap_or(WORKER_CAP_PCT);
     Some(((100.0 - reserve).min(cap), cap))
 }
 

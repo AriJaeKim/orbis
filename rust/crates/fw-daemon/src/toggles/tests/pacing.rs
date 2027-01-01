@@ -531,7 +531,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     };
 
     // 1. Overview turns on Burn for claude (sets provider_pacing + legacy burn_mode alias)
-    //    with a 99% hard_cap_pct. Neither raises the 85% worker cap.
+    //    with a 99% hard_cap_pct. The saved cap applies up to the 95% global cap.
     post(
         "/v1/toggles",
         &json!({
@@ -542,7 +542,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     let (toggles, modes) = load_effective();
     assert!(toggles.providers["claude"].burn_mode);
     assert!(burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
-    for (used, expected) in [(84.9, ProviderGateDecision::Allow), (85.0, ProviderGateDecision::Hold)] {
+    for (used, expected) in [(94.9, ProviderGateDecision::Allow), (95.0, ProviderGateDecision::Hold)] {
         assert_eq!(
             pacing_gate_with_toggles(&over_pace_status(used), &modes, Some(&toggles), "claude"),
             expected
@@ -562,7 +562,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     );
 
     // 2. Switch to never_hold_auto via /v1/providers/pacing-mode: burn_mode clears,
-    //    85% cap is restored, and over-pace runs Serial.
+    //    the saved cap stays, and over-pace runs Serial.
     post(
         "/v1/providers/pacing-mode",
         &json!({"provider_id": "anthropic", "mode": "never_hold_auto"}),
@@ -572,11 +572,11 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
     assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
     assert_eq!(
-        pacing_gate_with_toggles(&over_pace_status(84.0), &modes, Some(&toggles), "claude"),
+        pacing_gate_with_toggles(&over_pace_status(94.9), &modes, Some(&toggles), "claude"),
         ProviderGateDecision::Allow
     );
     assert_eq!(
-        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        pacing_gate_with_toggles(&over_pace_status(95.0), &modes, Some(&toggles), "claude"),
         ProviderGateDecision::Hold
     );
     assert_eq!(
@@ -593,7 +593,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     );
 
     // 3. Re-enable Overview burn, then switch to normal via /v1/providers/pacing-mode:
-    //    burn_mode clears and 85% cap + Normal concurrency are restored.
+    //    burn_mode clears, the saved cap stays and Normal concurrency is restored.
     post(
         "/v1/toggles",
         &json!({
@@ -611,7 +611,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
     assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
     assert_eq!(
-        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        pacing_gate_with_toggles(&over_pace_status(95.0), &modes, Some(&toggles), "claude"),
         ProviderGateDecision::Hold
     );
     assert_eq!(
