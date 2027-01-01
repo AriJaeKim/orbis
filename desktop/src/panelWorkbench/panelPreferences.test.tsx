@@ -25,6 +25,7 @@ afterEach(() => {
   writeView(loadGuardrails, null);
 });
 
+const memoryFilePrefix = `${V1_ROUTES.getMemoryFiles}/`;
 const skill = { id: "skill-a", trustTier: "untrusted_external", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
 const skillsReply = { schema_version: 1, ok: true, configured: true, skills: [skill] };
 const airGap = { name: "Offline Air-Gap Mode" };
@@ -39,7 +40,7 @@ async function openSkills() {
 function skillFetch() {
   const skills = vi.fn<typeof fetch>();
   vi.spyOn(globalThis, "fetch").mockImplementation((path, init) =>
-    String(path).startsWith("/v1/memory-files/") ? Promise.reject(new Error("unrelated feed")) : skills(path, init));
+    String(path).startsWith(memoryFilePrefix) ? Promise.reject(new Error("unrelated feed")) : skills(path, init));
   return skills;
 }
 
@@ -47,7 +48,7 @@ describe("Agent brain agent files", () => {
   it("shows live daemon memory and does not write it back unedited", async () => {
     const methods: (string | undefined)[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (path, init) => {
-      const [, slot_key] = String(path).split("/v1/memory-files/");
+      const [, slot_key] = String(path).split(memoryFilePrefix);
       if (!slot_key) throw new Error("unrelated feed");
       methods.push(init?.method);
       return Response.json({ schema_version: 1, memory_file: { slot_key, exists: true, content: "Live host memory", sha256: "a".repeat(64) } });
