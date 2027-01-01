@@ -118,11 +118,10 @@ impl Feed {
         })
     }
 
-    fn snapshot(&mut self, out: &mut impl Write, caller: &Caller) -> io::Result<()> {
+    fn retained_status(&self) -> Value {
         // Recover the latest reading through the fence, including after lag
         // eviction. Ignore incremental/truncated markers as snapshot bases.
-        let mut status = self
-            .bus
+        self.bus
             .replay_since(0)
             .into_iter()
             .rev()
@@ -134,15 +133,16 @@ impl Feed {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| self.initial.clone());
+            .unwrap_or_else(|| self.initial.clone())
+    }
+
+    fn snapshot(&mut self, out: &mut impl Write, caller: &Caller) -> io::Result<()> {
         let mut theme = Value::Null;
-        if let Some(current) = caller
+        let mut status = caller
             .dir
             .as_deref()
             .and_then(crate::runtime::load_live_status)
-        {
-            status = sanitize(&current);
-        }
+            .map_or_else(|| self.retained_status(), |current| sanitize(&current));
         // Retained readings are never a source of authority or owner requests.
         // Only the current local stop state may enter a replacement snapshot.
         if let Some(fields) = status.as_object_mut() {
@@ -257,6 +257,19 @@ impl Feed {
         packet(out, obp::ENTITY_DELTA, domain, event)?;
         self.hello.cursor = event.id;
         Ok(())
+    }
+
+    pub(super) fn wait_readable(
+        &self,
+        stream: &HttpStream,
+        ready: bool,
+        shutdown: &AtomicBool,
+        wait: Duration,
+    ) -> io::Result<bool> {
+        let wake = Arc::new(crate::socket_wake::SocketWake::new()?);
+        let armed = self.subscription.arm_socket(&wake, ready, shutdown);
+        // Check the socket even with a backlog so commands cannot starve.
+        stream.wait_readable(&wake, if armed { wait } else { Duration::ZERO })
     }
 
     pub(super) fn poll(

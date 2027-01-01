@@ -125,6 +125,7 @@ impl EventBus {
         state.replay.push(Arc::clone(&broadcast), reading);
         state.subscribers.retain(|_, sub| {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+            q.wake_socket();
             // A stale reading must never replace a fresher pending snapshot.
             let key = reading
                 .filter(|at| q.last_reading.is_none_or(|last| *at >= last))
@@ -283,6 +284,7 @@ impl EventBus {
         for (_, sub) in state.subscribers.drain() {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
             q.closed = true;
+            q.wake_socket();
             sub.condvar.notify_all();
         }
     }
@@ -303,7 +305,8 @@ impl EventBus {
     pub(crate) fn notify_all(&self) {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         for sub in state.subscribers.values() {
-            let _q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+            q.wake_socket();
             sub.condvar.notify_all();
         }
     }
@@ -367,6 +370,25 @@ impl EventSubscription {
         }
         self.reset_frame_emitted = true;
         self.stream_reset_reason
+    }
+
+    /// Arm under the publisher lock so a delivery cannot slip between the queue
+    /// check and the socket wait. Keep pre-HELLO events queued until negotiation.
+    pub(crate) fn arm_socket(
+        &self,
+        wake: &Arc<crate::socket_wake::SocketWake>,
+        ready: bool,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown.load(Ordering::Acquire)
+            || (ready
+                && (state.closed || !state.replay.is_empty() || state.queue.usage().items > 0))
+        {
+            return false;
+        }
+        state.socket_wake = Some(Arc::clone(wake));
+        true
     }
 
     /// Non-blocking poll for the next event or terminal state.

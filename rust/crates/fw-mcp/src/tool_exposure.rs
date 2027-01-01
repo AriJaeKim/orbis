@@ -148,18 +148,39 @@ pub struct SearchableTool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOutcome {
     pub tools: Vec<ListedTool>,
+    pub omitted_count: usize,
+    /// A full schema was requested but at least one returned match was downgraded.
+    pub schema_omitted: bool,
     /// True when the session's tool list grew and `tools/list_changed` should be announced.
     pub list_changed: bool,
 }
 
-/// Count the escaped text payload plus the optional structured copy.
-fn payload_bytes(tools: &[Value], dual: bool) -> usize {
-    serde_json::to_string(&json!({ "tools": tools }))
-        .and_then(|inner| {
-            let escaped = serde_json::to_string(&inner)?;
-            Ok(escaped.len() + if dual { inner.len() } else { 0 })
-        })
-        .unwrap_or(usize::MAX)
+/// Budget for the escaped text and optional structured copy, excluding the envelope.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchBudget {
+    pub dual: bool,
+    pub bytes: usize,
+}
+
+impl SearchBudget {
+    fn cost(self, value: &Value) -> usize {
+        let inner = value.to_string();
+        // The outer quotes belong to the frame, not to each array element.
+        let raw = if self.dual { inner.len() } else { 0 };
+        Value::String(inner).to_string().len() - 2 + raw
+    }
+}
+
+impl SearchOutcome {
+    pub(crate) fn payload(&self) -> Value {
+        let mut payload = search_metadata(self.omitted_count, self.schema_omitted);
+        payload["tools"] = Value::Array(self.tools.iter().map(ListedTool::to_json).collect());
+        payload
+    }
+}
+
+fn search_metadata(omitted: usize, downgraded: bool) -> Value {
+    json!({"tools": [], "omitted_count": omitted, "schema_omitted": downgraded})
 }
 
 /// Per-session loaded-tool state plus search.
@@ -199,7 +220,17 @@ impl ToolExposure {
         mode: ToolExposureMode,
         tools: &[SearchableTool],
     ) -> SearchOutcome {
-        self.search_with_detail(session, query, mode, tools, None, false)
+        self.search_with_detail(
+            session,
+            query,
+            mode,
+            tools,
+            None,
+            SearchBudget {
+                dual: false,
+                bytes: MAX_PROXY_SCHEMA_BYTES,
+            },
+        )
     }
 
     pub(crate) fn search_with_detail(
@@ -209,26 +240,21 @@ impl ToolExposure {
         mode: ToolExposureMode,
         tools: &[SearchableTool],
         detail: Option<&str>,
-        dual: bool,
+        budget: SearchBudget,
     ) -> SearchOutcome {
         let proxy = mode == ToolExposureMode::DeferredProxy;
-        let ranked = rank_tools(tools, query, proxy);
+        let (ranked, total) = rank_tools(tools, query, proxy);
         let exact = ranked.first().is_some_and(|tool| tool.name.eq_ignore_ascii_case(query.trim()));
         let full = detail.map_or(proxy && exact, |value| value == "full");
-        let tools = budgeted(ranked.into_iter(), full, dual);
-        if proxy || mode == ToolExposureMode::Eager {
-            return SearchOutcome {
-                tools,
-                list_changed: false,
-            };
+        let mut outcome = budgeted(&ranked, total, full, budget);
+        if !proxy && mode != ToolExposureMode::Eager && !outcome.tools.is_empty() {
+            outcome.list_changed = outcome
+                .tools
+                .iter()
+                .any(|tool| !self.is_listed(session, &tool.name, mode));
+            self.load(session, outcome.tools.iter().map(|tool| tool.name.clone()));
         }
-        let list_changed = tools
-            .iter()
-            .any(|tool| !self.is_listed(session, &tool.name, mode));
-        if !tools.is_empty() {
-            self.load(session, tools.iter().map(|tool| tool.name.clone()));
-        }
-        SearchOutcome { tools, list_changed }
+        outcome
     }
 
     /// Whether `tool` is visible to `session` in `mode`.
@@ -266,49 +292,62 @@ fn signature(tool: &SearchableTool) -> ListedTool {
 }
 
 /// Prefer requested schemas, then signatures, preserving rank order.
-fn budgeted<'a>(
-    found: impl Iterator<Item = &'a SearchableTool>,
+fn budgeted(
+    found: &[&SearchableTool],
+    total: usize,
     include_schema: bool,
-    dual: bool,
-) -> Vec<ListedTool> {
-    let mut results: Vec<ListedTool> = Vec::new();
-    let mut rendered: Vec<Value> = Vec::new();
-    for tool in found {
+    budget: SearchBudget,
+) -> SearchOutcome {
+    // Reserve the largest possible count and boolean before selecting matches.
+    let mut bytes = budget.cost(&search_metadata(total, false));
+    let limit = budget.bytes.min(MAX_PROXY_SCHEMA_BYTES);
+    let mut results = Vec::new();
+    for &tool in found {
         let full = include_schema.then(|| ListedTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
             input_schema: Some(tool.input_schema.clone()),
             signature: None,
         });
-        let mut fitted = false;
-        for candidate in full.into_iter().chain(std::iter::once_with(|| signature(tool))) {
-            rendered.push(candidate.to_json());
-            if payload_bytes(&rendered, dual) <= MAX_PROXY_SCHEMA_BYTES {
-                results.push(candidate);
-                fitted = true;
-                break;
+        let fallback = || ListedTool {
+            name: tool.name.clone(),
+            description: format!(
+                "{}{TRUNCATION_NOTE}",
+                tool.description
+                    .chars()
+                    .take(TRUNCATED_DESCRIPTION_CHARS)
+                    .collect::<String>()
+            ),
+            input_schema: None,
+            signature: None,
+        };
+        let separator = usize::from(!results.is_empty()) * (1 + usize::from(budget.dual));
+        let mut candidates = full
+            .into_iter()
+            .chain(std::iter::once_with(|| signature(tool)))
+            .chain(std::iter::once_with(fallback).take(usize::from(results.is_empty())));
+        let Some(candidate) = candidates.find(|candidate| {
+            let next = bytes + separator + budget.cost(&candidate.to_json());
+            if next > limit {
+                return false;
             }
-            rendered.pop();
+            bytes = next;
+            true
+        }) else {
+            break;
+        };
+        let truncated = candidate.input_schema.is_none() && candidate.signature.is_none();
+        results.push(candidate);
+        if truncated {
+            break;
         }
-        if fitted {
-            continue;
-        }
-        if results.is_empty() {
-            let truncated: String = tool
-                .description
-                .chars()
-                .take(TRUNCATED_DESCRIPTION_CHARS)
-                .collect();
-            results.push(ListedTool {
-                name: tool.name.clone(),
-                description: format!("{truncated}{TRUNCATION_NOTE}"),
-                input_schema: None,
-                signature: None,
-            });
-        }
-        break;
     }
-    results
+    SearchOutcome {
+        omitted_count: total - results.len(),
+        schema_omitted: include_schema && results.iter().any(|tool| tool.input_schema.is_none()),
+        tools: results,
+        list_changed: false,
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +542,8 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "widget", ToolExposureMode::Deferred, &tools);
         assert_eq!(out.tools.len(), MAX_RESULTS);
+        assert_eq!(out.payload()["omitted_count"], 5);
+        assert_eq!(out.payload()["schema_omitted"], false);
     }
 
     #[test]
@@ -534,10 +575,24 @@ mod tests {
             .collect();
         let mut exposure = ToolExposure::new();
         let out = exposure.search_with_detail(
-            "s", "big", ToolExposureMode::DeferredProxy, &tools, Some("full"), false,
+            "s",
+            "big",
+            ToolExposureMode::DeferredProxy,
+            &tools,
+            Some("full"),
+            SearchBudget {
+                dual: false,
+                bytes: MAX_PROXY_SCHEMA_BYTES,
+            },
         );
         let rendered: Vec<Value> = out.tools.iter().map(ListedTool::to_json).collect();
-        assert!(payload_bytes(&rendered, false) <= MAX_PROXY_SCHEMA_BYTES);
+        assert!(out.payload()["schema_omitted"].as_bool().unwrap());
+        assert!(
+            serde_json::to_string(&out.payload().to_string())
+                .unwrap()
+                .len()
+                <= MAX_PROXY_SCHEMA_BYTES
+        );
         // Verify even heavily quoted schemas stay under the 10 KB inline JSON-RPC frame cap.
         let inner = serde_json::to_string(&json!({ "tools": rendered })).unwrap();
         let wrapped = serde_json::to_string(&json!({
@@ -642,7 +697,7 @@ mod tests {
             input_schema: json!({"type": "object"}),
             enabled: true,
         });
-        let ranked = rank_tools(&tools, "send a notification", false);
+        let (ranked, _) = rank_tools(&tools, "send a notification", false);
         assert_eq!(ranked.first().map(|t| t.name.as_str()), Some("notify_client"));
 
         let repo_tools = vec![
@@ -659,7 +714,7 @@ mod tests {
                 enabled: true,
             },
         ];
-        let ranked_repo = rank_tools(&repo_tools, "list files in repo", false);
+        let (ranked_repo, _) = rank_tools(&repo_tools, "list files in repo", false);
         assert_eq!(ranked_repo.first().map(|t| t.name.as_str()), Some("fs_read"));
     }
 }

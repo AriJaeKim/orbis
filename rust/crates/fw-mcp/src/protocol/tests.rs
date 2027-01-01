@@ -230,3 +230,76 @@ fn text_only_budget_fits_a_payload_that_dual_output_must_cut() {
         }
     }
 }
+
+#[test]
+fn discovery_accounts_for_escaped_ids_and_reports_omissions_in_both_outputs() {
+    for dual in [false, true] {
+        let mut config = ServerConfig::new(PathBuf::new());
+        config.compact.dual_output = dual;
+        let mut server = McpServer::new(config);
+        for n in 0..14 {
+            server.register_test_tool(
+                json!({"name":format!("quasar_{n}"), "description":"quoted\"\\\n".repeat(500),
+                    "inputSchema":{"type":"object","properties":{}}}),
+                echo_args_handler,
+            );
+        }
+        let response = server
+            .handle_value(json!({
+                "jsonrpc":"2.0", "id":"\"".repeat(4000), "method":"tools/call",
+                "params":{"name":"tool_search","arguments":{"query":"quasar","detail":"full"}}
+            }))
+            .unwrap();
+        encode_frame(&response, INLINE_TOOL_FRAME_BYTES).unwrap();
+        let result = &response["result"];
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let tools = payload["tools"].as_array().unwrap();
+        assert!(!tools.is_empty() && tools.len() <= 10);
+        assert_eq!(payload["omitted_count"], 14 - tools.len());
+        assert_eq!(payload["schema_omitted"], true);
+        assert!(tools[0].get("inputSchema").is_none());
+        if dual {
+            assert_eq!(result["structuredContent"], payload);
+        }
+    }
+}
+
+#[test]
+fn deferred_pages_fit_the_wire_budget_and_resume_at_the_first_omitted_tool() {
+    let mut config = ServerConfig::new(PathBuf::new());
+    config.exposure_mode = ToolExposureMode::Deferred;
+    let mut server = McpServer::new(config);
+    let mut expected = Vec::new();
+    for n in 0..12 {
+        let name = format!("nebula_{n}");
+        server.register_test_tool(
+            json!({"name":name, "description":"quoted\"\\\n".repeat(180),
+                "inputSchema":{"type":"object","properties":{}}}),
+            echo_args_handler,
+        );
+        let args = json!({"query":name});
+        server.search_tools(json!(1), args.as_object().unwrap());
+        expected.push(name);
+    }
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut count = 0;
+    loop {
+        let page = server.deferred_tool_page(json!("\"".repeat(500)), cursor.as_ref());
+        encode_frame(&page, INLINE_TOOL_FRAME_BYTES).unwrap();
+        let entries = page["result"]["tools"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        count += entries.len();
+        seen.extend(
+            entries
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .filter(|name| name.starts_with("nebula_")),
+        );
+        cursor = page["result"].get("nextCursor").cloned();
+        let Some(next) = &cursor else { break };
+        assert_eq!(next, &json!(count.to_string()));
+    }
+    assert_eq!(seen, expected);
+}

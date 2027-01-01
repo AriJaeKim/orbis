@@ -276,8 +276,8 @@ impl NativeHarnessRunner {
             ..ChatTransportRequest::new(endpoint, body_json, authorization_bearer)
         };
 
-        if hermes.is_some_and(|policy| !policy.admit(request.target.model())) {
-            return Err(NativeHarnessError::TransportIo("Hermes dispatch denied".into()));
+        if let Some(policy) = hermes {
+            policy.admit(request.target.model())?;
         }
         if cancelled() {
             return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));

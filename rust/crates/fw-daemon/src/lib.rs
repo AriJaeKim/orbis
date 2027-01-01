@@ -170,6 +170,7 @@ pub mod shell_env;
 mod slot_refill_concurrency;
 mod slot_refill_publisher;
 mod sqlite_pool;
+mod socket_wake;
 pub mod sse;
 pub mod standalone_cutover_route;
 mod storage;

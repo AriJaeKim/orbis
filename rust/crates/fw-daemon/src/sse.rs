@@ -179,6 +179,15 @@ struct SubscriberQueue {
     last_reading: Option<DateTime<FixedOffset>>,
     closed: bool,
     lagged: bool,
+    socket_wake: Option<Arc<crate::socket_wake::SocketWake>>,
+}
+
+impl SubscriberQueue {
+    fn wake_socket(&mut self) {
+        if let Some(wake) = self.socket_wake.take() {
+            wake.signal();
+        }
+    }
 }
 
 struct SubscriberInner {
@@ -195,6 +204,7 @@ impl SubscriberInner {
                 last_reading: None,
                 closed: false,
                 lagged: false,
+                socket_wake: None,
             }),
             condvar: Condvar::new(),
         }

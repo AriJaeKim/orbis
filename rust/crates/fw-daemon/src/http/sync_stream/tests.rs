@@ -120,6 +120,48 @@ fn command(key: &str, revision: u64) -> Vec<u8> {
 }
 
 #[test]
+fn idle_wait_sleeps_until_deadline_or_socket_or_publication() {
+    let bus = EventBus::new();
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &Value::Null,
+    };
+    let feed = Feed::subscribe(&bus, &snap, [0; 32]).unwrap();
+    let shutdown = AtomicBool::new(false);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let stream = HttpStream::from(listener.accept().unwrap().0);
+    let start = Instant::now();
+    let wait = next_wait(start, start, None, None);
+    assert!(wait > Duration::from_secs(19) && wait <= WS_PING_INTERVAL);
+    assert!(
+        !feed
+            .wait_readable(&stream, true, &shutdown, Duration::from_millis(180))
+            .unwrap()
+    );
+    assert!(start.elapsed() >= Duration::from_millis(150));
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            bus.publish(LiveEvent::heartbeat_now());
+        });
+        let start = Instant::now();
+        assert!(
+            !feed
+                .wait_readable(&stream, true, &shutdown, Duration::from_secs(3))
+                .unwrap()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+    peer.write_all(&[1]).unwrap();
+    assert!(
+        feed.wait_readable(&stream, false, &shutdown, Duration::from_secs(1))
+            .unwrap()
+    );
+}
+
+#[test]
 fn sync_stream_reconnect_revocation_and_replay_100_cycles() {
     let dir = crate::storage::tests::temp_root("obp-cycles");
     let store = UiThemeStore::new(&dir);

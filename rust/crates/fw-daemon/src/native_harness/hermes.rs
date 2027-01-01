@@ -1,5 +1,6 @@
 //! Optional, text-only subordinate. Every request goes through Orbis admission,
 //! including requests arriving directly at the native harness API.
+use super::NativeHarnessError;
 use crate::slot_refill_publisher::live::pacing_gate_with_toggles;
 use fw_core::slot_refill::ProviderGateDecision;
 use serde_json::{Value, json};
@@ -20,22 +21,26 @@ impl Policy {
         }
     }
 
-    pub(super) fn admit(&self, model: &str) -> bool {
+    pub(super) fn admit(&self, model: &str) -> Result<(), NativeHarnessError> {
+        let denied = NativeHarnessError::Denied { pacing: false };
         let Some(status) = crate::runtime::load_live_status(&self.dir) else {
-            return false;
+            return Err(denied);
         };
         let Ok(toggles) = crate::toggles::ToggleStore::new(&self.dir).load() else {
-            return false;
+            return Err(denied);
         };
+        if pacing_gate_with_toggles(&status, &status, Some(&toggles), "hermes")
+            != ProviderGateDecision::Allow
+        {
+            return Err(NativeHarnessError::Denied { pacing: true });
+        }
         if !crate::web_host_routes::schedule_runner::admission::available(
             &status,
             &self.providers,
             "hermes",
             false,
-        ) || pacing_gate_with_toggles(&status, &status, Some(&toggles), "hermes")
-            != ProviderGateDecision::Allow
-        {
-            return false;
+        ) {
+            return Err(denied);
         }
         // Evaluate the same delegation hook with a fixed worker identity. Neither
         // prompt text nor caller-supplied titles can grant a pacing exemption.
@@ -43,8 +48,12 @@ impl Policy {
             "tool_name":"mcp__t3_code_direct__delegate_task",
             "tool_input":{"title":"Hermes","target":{"driverKind":"hermes","model":model}}
         });
-        fw_hooks::dispatch_gate_hook::decide(&event, &self.skill, None, None).is_none()
-            && !crate::estop::active(&self.dir)
+        if fw_hooks::dispatch_gate_hook::decide(&event, &self.skill, None, None).is_some()
+            || crate::estop::active(&self.dir)
+        {
+            return Err(denied);
+        }
+        Ok(())
     }
 }
 
@@ -157,7 +166,12 @@ mod tests {
         };
         let (url, server) = spawn_one_shot_server(success());
         let service = make(&url);
-        let send = || service.handle(&request("hermes")).status;
+        let assert_denied = |status| {
+            let response = service.handle(&request("hermes"));
+            assert_eq!(response.status, status);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"], json!({"code":"hermes_admission_denied"}));
+        };
         let pace = |mode| {
             fs::write(
                 dir.join("status.json"),
@@ -165,17 +179,17 @@ mod tests {
             )
             .unwrap()
         };
-        assert_ne!(send(), 200);
+        assert_denied(403);
         pace("hold");
-        assert_ne!(send(), 200);
+        assert_denied(429);
         pace("normal");
         fs::write(root.join("config.json"),r#"{"dispatch_gate":{"enabled":true,"enforce":true,"pools":{"worker":{"agents":["Hermes"],"meters":["openai/weekly"]}}}}"#).unwrap();
-        assert_ne!(send(), 200);
+        assert_denied(403);
         fs::write(root.join("config.json"), "{}").unwrap();
         crate::estop::engage(&dir, None, chrono::Utc::now()).unwrap();
-        assert_ne!(send(), 200);
+        assert_denied(403);
         crate::estop::clear(&dir).unwrap();
-        assert_eq!(send(), 200);
+        assert_eq!(service.handle(&request("hermes")).status, 200);
         server.join().unwrap();
         let (url,server) = spawn_one_shot_server(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\n\r\n".to_vec());
         let response = make(&url).handle(&request("hermes"));

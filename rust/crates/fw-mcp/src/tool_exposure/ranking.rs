@@ -156,11 +156,11 @@ pub(super) fn rank_tools<'a>(
     tools: &'a [SearchableTool],
     query: &str,
     proxy: bool,
-) -> Vec<&'a SearchableTool> {
+) -> (Vec<&'a SearchableTool>, usize) {
     let query = query.to_ascii_lowercase();
     let mut identifiers: Vec<_> = identifiers(&query).collect();
     if identifiers.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     if proxy && identifiers.iter().any(|term| REMINDER_TERMS.contains(term)) {
         identifiers.push(SCHEDULE_TOOL);
@@ -185,12 +185,12 @@ pub(super) fn rank_tools<'a>(
         .filter(|tool| tool.enabled && tool.name != TOOL_SEARCH && tool.name != TOOL_CALL);
     if proxy {
         if let Some(exact) = eligible.clone().find(|tool| tool.name == query.trim()) {
-            return vec![exact];
+            return (vec![exact], 1);
         }
     }
     let documents: Vec<_> = eligible.map(SearchDocument::new).collect();
     if documents.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let count = documents.len();
     let average_length = documents
@@ -222,14 +222,20 @@ pub(super) fn rank_tools<'a>(
             (name_match != NameMatch::None || score > 0.0).then_some((doc.tool, name_match, score))
         })
         .collect();
-    matches.sort_by(|a, b| {
+    let total = matches.len();
+    let order = |a: &(&SearchableTool, NameMatch, f64), b: &(&SearchableTool, NameMatch, f64)| {
         b.1.cmp(&a.1)
             .then_with(|| b.2.total_cmp(&a.2))
             .then_with(|| a.0.name.cmp(&b.0.name))
-    });
-    matches
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(tool, _, _)| tool)
-        .collect()
+    };
+    // Only the top matches are rendered. Keep the full count for omitted_count.
+    if total > MAX_RESULTS {
+        matches.select_nth_unstable_by(MAX_RESULTS, order);
+        matches.truncate(MAX_RESULTS);
+    }
+    matches.sort_by(order);
+    (
+        matches.into_iter().map(|(tool, _, _)| tool).collect(),
+        total,
+    )
 }

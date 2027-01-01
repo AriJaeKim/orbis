@@ -407,6 +407,25 @@ impl HttpStream {
             response_headers: self.response_headers.clone(),
         })
     }
+    pub(crate) fn wait_readable(
+        &self,
+        wake: &crate::socket_wake::SocketWake,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        // A complete frame may already be in either plaintext buffer. Never hold
+        // the TLS mutex across the socket wait or consume bytes here.
+        if let Some(tls) = &self.tls {
+            let mut guard = tls.lock().unwrap();
+            if !guard.buffer().is_empty()
+                || !matches!(guard.get_mut().conn.reader().into_first_chunk(),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            {
+                return Ok(true);
+            }
+        }
+        wake.wait_readable(&self.transport.socket, timeout)
+    }
+
     pub(crate) fn peek(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &self.tls {
             None => self.transport.receive(|socket| socket.peek(out)),
