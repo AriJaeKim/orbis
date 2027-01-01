@@ -343,6 +343,18 @@ class AndroidTests(unittest.TestCase):
                 for tail in ("", "unknown format\n", header + other, f"{indent}Next section:\n" + other):
                     self.assertIsNone(apk.alarm_count(header + tail, "org.app"))
 
+    def test_multiline_alarm_stats(self):
+        for indent in ("", "  "):
+            header = f"{indent}Alarm Stats:\n"
+            other = f"{indent}u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
+            for prefix in ("", "*ACTIVE* "):
+                with self.subTest(indent=indent, prefix=prefix):
+                    app = f"{indent}{prefix}u0a15:org.app:\n{indent}  +1s running, 4 wakeups: 6 alarms\n"
+                    self.assertEqual(apk.alarm_count(header + app, "org.app"), 4)
+                    self.assertEqual(apk.alarm_count(header + other + app, "org.app"), 4)
+                    self.assertEqual(apk.alarm_count(header + app + other, "org.other"), 7)
+                    self.assertIsNone(apk.alarm_count(header + app + app, "org.app"))
+
     def test_aosp_wakeups(self):
         alarms = "Alarm Stats:\n  u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
         app = "  u0a15:org.app +10ms running, 1 wakeups: 2 alarms\n"
