@@ -23,6 +23,8 @@ jobs:
       python: ${{ steps.paths.outputs.python }}
       ci: ${{ steps.paths.outputs.ci }}
       macos: ${{ steps.paths.outputs.macos }}
+      mobile: ${{ steps.paths.outputs.mobile }}
+      android: ${{ steps.paths.outputs.android }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
@@ -35,7 +37,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          rust=false desktop_frontend=false desktop_tauri=false web=false python=false ci=false macos=false
+          rust=false desktop_frontend=false desktop_tauri=false web=false python=false ci=false macos=false mobile=false android=false
           # Compare the tested merge tree to its first parent. Treat renames as
           # delete + add, and run everything for unknown paths or uncertain bases.
           paths="$RUNNER_TEMP/changed-paths"
@@ -54,6 +56,8 @@ jobs:
                 tests/support/*) rust=true; python=true ;;
                 tools/*.py) desktop_tauri=true; python=true ;;
                 tests/*.py) python=true ;;
+                mobile/*) mobile=true ;;
+                android/*) android=true ;;
                 .github/*) ci=true ;;
                 *) ci=true ;;
               esac
@@ -78,6 +82,8 @@ jobs:
             echo "python=$python"
             echo "ci=$ci"
             echo "macos=$macos"
+            echo "mobile=$mobile"
+            echo "android=$android"
           } >> "$GITHUB_OUTPUT"
 
   smoke:
@@ -239,6 +245,121 @@ jobs:
             cargo test "${args[@]}"
           fi
 
+  # Linux clippy cannot see code behind cfg(windows).
+  rust-windows-clippy:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true') }}
+    name: Rust clippy (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          cache-on-failure: true
+          workspaces: rust -> target
+      - name: Run cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
+  mobile:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.mobile == 'true') }}
+    name: Mobile typecheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install mobile dependencies
+        run: npm --prefix mobile ci
+      - name: Typecheck the mobile app
+        run: npm --prefix mobile run typecheck
+      - name: Run mobile tests
+        run: npm --prefix mobile test
+
+  android:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.android == 'true' || needs.changes.outputs.web == 'true') }}
+    name: Android unsigned APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c  # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Ensure Android SDK platform 35 and build-tools 35.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          { yes || true; } | "$sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null
+          "$sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" "platforms;android-35" "build-tools;35.0.0"
+      - name: Build the unsigned APK
+        run: python -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned
+
+  # Read-only policy lint of the PR diff. Violations are advisory while the
+  # baseline still has known debt. A broken linter or base commit fails the job.
+  quality:
+    if: github.event_name == 'pull_request'
+    name: Quality (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c  # v6.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install ESLint
+        run: npm --prefix desktop ci
+      - name: Lint the pull request diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The first parent of the tested merge commit is its exact base.
+          base="$(git rev-parse HEAD^1)"
+          broken=0
+          lint() {
+            local code=0
+            "$@" --base-sha "$base" --head HEAD --jsonl || code=$?
+            if [[ "$code" == 1 ]]; then
+              echo "::warning::$* reported policy violations (advisory)"
+            elif [[ "$code" != 0 ]]; then
+              echo "::error::$* could not run (exit $code)"
+              broken=1
+            fi
+          }
+          lint python tools/ai_lint/cli.py
+          lint node tools/lint_sources.mjs
+          exit "$broken"
+
   desktop:
     needs: changes
     # Frontend parity tests read web assets and Tauri config. The host links fw-cli.
@@ -252,6 +373,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
         with:
@@ -270,9 +393,14 @@ jobs:
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm ci
+      - name: Typecheck the desktop frontend
+        run: npm --prefix desktop run typecheck
       - name: Run desktop frontend tests
         working-directory: desktop
         run: npm test
+      - name: Run desktop host clippy
+        if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       - name: Run desktop host tests
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.desktop_tauri == 'true' }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
