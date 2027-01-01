@@ -1,6 +1,6 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::dispatch_eval::usage::catch_up_burn_active;
+use crate::dispatch_eval::{HARD_CAP_PCT, usage::catch_up_burn_active};
 use crate::slot_refill_concurrency::{burn_deadline, burn_requests_parallel};
 use fw_core::maximize_usage::GlidePathPosture;
 use std::collections::BTreeSet;
@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 #[path = "slot_refill_pacing/step_down.rs"]
 pub(crate) mod step_down;
 
-/// No worker path exceeds this, including Burn. A saved cap can only lower it.
+/// Burn-plan cap and step-down hold bound. Burn never raises it.
+/// The refill gate uses the saved cap instead, up to [`HARD_CAP_PCT`].
 pub(crate) const WORKER_HARD_CAP_PCT: f64 = crate::dispatch_eval::WORKER_CAP_PCT;
 
 /// Returns true when a provider may admit `RefillMode::BurnUntilOnPace` work.
@@ -252,9 +253,10 @@ fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_se
             "primary" | "secondary" if window["window_min"].as_f64() == Some(300.0) => five_h_cap,
             _ => hard_cap,
         };
-        if !fw_core::quant_risk::headroom_pct(window["pct"].as_f64(), cap)
-            .is_some_and(|remaining| remaining > 0.0)
-        {
+        let percent = 0.0..=100.0;
+        if !window["pct"].as_f64().is_some_and(|used| {
+            percent.contains(&used) && percent.contains(&cap) && used < cap.min(HARD_CAP_PCT)
+        }) {
             return false;
         }
         observed = true;
@@ -381,11 +383,43 @@ mod catch_up_burn_tests {
             let meter = serde_json::json!({"weekly":{"pct":pct}});
             meter_within_caps(&meter, 100.0, 100.0, 1_000_000.0)
         };
-        assert!(within(Value::from(84.9)));
-        assert!(!within(Value::from(85.0)));
+        assert!(within(Value::from(94.9)));
+        for pct in [95.0, 100.1, -0.1] {
+            assert!(!within(Value::from(pct)), "{pct}");
+        }
         assert!(!within(Value::Null));
+        let low = serde_json::json!({"weekly":{"pct":1.0}});
+        for cap in [f64::NAN, -1.0, 100.1] {
+            assert!(!meter_within_caps(&low, cap, 85.0, 1_000_000.0), "{cap}");
+        }
         let short = serde_json::json!({"five_hour":{"pct":75.0}});
         assert!(!meter_within_caps(&short, 85.0, 75.0, 1_000_000.0));
+    }
+
+    #[test]
+    fn pacing_gate_honors_explicit_cap_and_defaults_to_worker_cap() {
+        use ProviderGateDecision::{Allow, Hold};
+        let gate = |cap: Option<f64>, used: f64, window: &str| {
+            let mut t = ToggleState::default();
+            t.provider_pacing.entry("codex".into()).or_default().hard_cap_pct = cap;
+            let mut meter = serde_json::json!({
+                "ok": true, "stale": false,
+                "five_hour": {"pct": 10.0}, "weekly": {"pct": 10.0},
+            });
+            meter[window]["pct"] = used.into();
+            let status = serde_json::json!({"meters": {"codex": meter.clone(), "claude": meter}});
+            ["codex", "claude"]
+                .map(|p| pacing_gate_with_toggles(&status, &Value::Null, Some(&t), p))
+        };
+        for window in ["five_hour", "weekly"] {
+            // Claude has no saved cap, so the cap saved for Codex never moves it.
+            assert_eq!(gate(Some(95.0), 84.9, window), [Allow, Allow], "{window}");
+            assert_eq!(gate(Some(95.0), 88.0, window), [Allow, Hold], "{window}");
+            assert_eq!(gate(Some(95.0), 95.0, window), [Hold, Hold], "{window}");
+            assert_eq!(gate(None, 84.9, window), [Allow, Allow], "{window}");
+            assert_eq!(gate(None, 85.0, window), [Hold, Hold], "{window}");
+            assert_eq!(gate(Some(f64::NAN), 10.0, window), [Hold, Allow], "{window}");
+        }
     }
 
     #[test]

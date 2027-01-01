@@ -82,6 +82,88 @@ fn pre_reset_burn_rejects_contradictory_age_and_impossible_companion_window() {
     assert!(!worker_capped(&status, &json!({}), "claude", at));
 }
 
+/// `(name, hard_cap_pct, reserve_5h_pct)` for each saved pacing entry.
+type SavedPacing<'a> = (&'a str, Option<f64>, Option<f64>);
+
+fn saved_pacing(entries: &[SavedPacing<'_>]) -> ToggleState {
+    let mut t = ToggleState::default();
+    for &(name, hard_cap_pct, reserve_5h_pct) in entries {
+        let saved = t.provider_pacing.entry(name.into()).or_default();
+        saved.hard_cap_pct = hard_cap_pct;
+        saved.reserve_5h_pct = reserve_5h_pct;
+    }
+    t
+}
+
+#[test]
+fn pacing_caps_use_strictest_explicit_alias_and_isolate_providers() {
+    let caps = |entries: &[SavedPacing<'_>], provider| {
+        usage::pacing_caps(Some(&saved_pacing(entries)), provider)
+    };
+    let default = Some((WORKER_CAP_PCT, WORKER_CAP_PCT));
+    assert_eq!(usage::pacing_caps(None, "gemini"), default);
+    for provider in ["gemini", "antigravity", "agy"] {
+        for (entries, expected) in [
+            (&[("gemini", None, None)][..], default),
+            (&[("gemini", Some(60.0), None)], Some((60.0, 60.0))),
+            (&[("gemini", Some(99.0), None)], Some((HARD_CAP_PCT, HARD_CAP_PCT))),
+            (&[("gemini", Some(95.0), None), ("antigravity", None, Some(10.0))], Some((90.0, 95.0))),
+            (&[("gemini", Some(95.0), None), ("antigravity", Some(89.0), None)], Some((89.0, 89.0))),
+            (&[("gemini", Some(95.0), None), ("agy", Some(f64::NAN), None)], None),
+        ] {
+            assert_eq!(caps(entries, provider), expected, "{provider}: {entries:?}");
+        }
+    }
+    for (cap, codex) in [(95.0, Some((95.0, 95.0))), (f64::NAN, None)] {
+        let entries = [("codex", Some(cap), None)];
+        assert_eq!(caps(&entries, "codex"), codex);
+        assert_eq!(caps(&entries, "claude"), default);
+        assert_eq!(caps(&entries, "gemini"), default);
+    }
+}
+
+#[test]
+fn dispatch_honors_saved_cap_and_defaults_to_worker_cap() {
+    // Only Claude has headroom to spare, so the decision turns on its cap alone.
+    let held = |t: &ToggleState, providers: &Value, window: &str, pct: f64| {
+        let mut status = healthy_meters(10., 99., 99.);
+        status["meters"]["claude"][window]["pct"] = json!(pct);
+        usage::overlay_pacing_caps(status.as_object_mut().unwrap(), t);
+        let capped = worker_capped(&status, providers, "claude", now());
+        let request = super::tests::req(TaskKind::Implementation, RiskLevel::Medium);
+        let decision = evaluate_at(&request, &status, providers, None, now());
+        assert_eq!(decision.provider != Some(ProviderKind::Claude), capped, "{window} {pct}: {decision:?}");
+        capped
+    };
+    let none = json!({});
+    let unset = saved_pacing(&[("claude", None, None)]);
+    let saved = saved_pacing(&[("claude", Some(95.0), None)]);
+    let invalid = saved_pacing(&[("claude", Some(f64::NAN), None)]);
+    let other = saved_pacing(&[("codex", Some(95.0), None)]);
+    let registry = json!({"claude":{"caps":{"five_hour_pct":90, "weekly_pct":90}}});
+    for window in ["five_hour", "seven_day"] {
+        for (t, providers, pct, expected) in [
+            (&saved, &none, 88.0, false),
+            (&saved, &none, 94.9, false),
+            (&saved, &none, 95.0, true),
+            (&unset, &none, 84.9, false),
+            (&unset, &none, 85.0, true),
+            (&other, &none, 85.0, true),
+            (&invalid, &none, 10.0, true),
+            (&saved, &registry, 89.9, false),
+            (&saved, &registry, 90.0, true),
+        ] {
+            assert_eq!(held(t, providers, window, pct), expected, "{window} {pct}");
+        }
+    }
+    // A reserve on a sibling alias lowers the 5h cap only.
+    let reserve = saved_pacing(&[("claude", Some(95.0), None), ("anthropic", None, Some(10.0))]);
+    assert!(!held(&reserve, &none, "five_hour", 88.0));
+    assert!(held(&reserve, &none, "five_hour", 90.0));
+    assert!(!held(&reserve, &none, "seven_day", 94.9));
+    assert!(held(&reserve, &none, "seven_day", 95.0));
+}
+
 #[test]
 fn worker_capped_respects_lower_provider_caps_per_window() {
     for (window, cap) in [("five_hour", "five_hour_pct"), ("seven_day", "weekly_pct")] {

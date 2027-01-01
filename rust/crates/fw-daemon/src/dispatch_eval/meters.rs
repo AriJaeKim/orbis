@@ -541,10 +541,11 @@ pub(crate) fn fresh_limit_reached(
         && cloud_meter(status, provider).is_some_and(limit_reached_flag)
 }
 
-/// The lowest of the worker cap, the registry caps and the `saved` 5h and weekly caps.
+/// The lowest of the global cap, the registry caps and the `saved` 5h and weekly caps.
+/// `saved` is already the worker cap when the operator saved none.
 pub(super) fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> (f64, f64) {
     let (session, weekly) = provider_caps(providers, provider);
-    let effective = |cap: Option<f64>, saved: f64| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT).min(saved);
+    let effective = |cap: Option<f64>, saved: f64| cap.unwrap_or(HARD_CAP_PCT).min(HARD_CAP_PCT).min(saved);
     (effective(session, saved.0), effective(weekly, saved.1))
 }
 
