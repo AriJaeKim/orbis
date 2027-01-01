@@ -89,7 +89,7 @@ fn an_older_run_that_fails_late_only_adds_to_the_count() {
     assert_eq!((newest.run_number, newest.failure_count), (3, 1));
 
     let late = record(0, NOW_MS + 50, Failed, "error: timed out");
-    assert_eq!(late, ScheduleIncident { failure_count: 2, ..newest.clone() });
+    assert_eq!(late, ScheduleIncident { failure_count: 2, ..newest });
     // Had the run number gone back to 1, this older success would count as a recovery.
     assert_eq!(record(1, NOW_MS + 200, Succeeded, "ok"), late);
 }

@@ -35,7 +35,7 @@ fn cli_history_formatting_bounds_turns_and_injects_into_all_cli_runners() {
         effort: None,
         project: None,
         attachments: Vec::new(),
-        history: history.clone(),
+        history,
         prompt_id: None,
         permission_mode: None,
         agy_mode: Default::default(),
@@ -71,7 +71,7 @@ fn cli_history_formatting_bounds_turns_and_injects_into_all_cli_runners() {
     let agy_req = ResolvedPromptRequest {
         provider: "antigravity".into(),
         model: Some("gemini-4-neon".into()),
-        ..base_req.clone()
+        ..base_req
     };
     let (agy_args, _) = build_agy_command_args(&agy_req, Duration::from_secs(60)).unwrap();
     assert!(agy_args.contains(&format!("--print={expected_prompt}")));

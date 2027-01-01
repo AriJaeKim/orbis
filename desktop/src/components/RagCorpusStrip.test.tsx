@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RagCorpusStrip } from "./RagCorpusStrip";
-import { RagDirectoryPanel } from "./rag-directory";
+import { RagDirectoryPanel } from "./rag-directory/RagDirectoryPanel";
 
 afterEach(() => {
   cleanup();

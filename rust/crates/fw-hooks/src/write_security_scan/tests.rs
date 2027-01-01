@@ -507,7 +507,7 @@ fn run_with_reader_denies_not_scanned_fallbacks_when_bloom_required() {
     )
     .unwrap();
     let cli = GuardCli {
-        config: cfg_path.clone(),
+        config: cfg_path,
         module: MODULE_NAME.to_owned(),
     };
     let mut env_req = HashMap::new();

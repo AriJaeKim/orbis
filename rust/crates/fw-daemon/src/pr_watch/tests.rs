@@ -437,7 +437,7 @@ fn ci_logs_fetch_failed_runs_and_redact_secrets() {
             truncated: true,
         }),
     );
-    let (watcher, _) = watcher(gh.clone());
+    let (watcher, _) = watcher(gh);
     let id = watcher.watch(URL, None, now()).unwrap()["id"].as_str().unwrap().to_owned();
     let logs = watcher.ci_logs(&id, None, None).unwrap();
     assert_eq!(logs["source"], "run_log_failed");

@@ -344,7 +344,7 @@ fn payload_context_clamp_bounds_max_tokens_and_fails_closed_when_exhausted() {
 
     // 28_000 bytes -> 7_000 content tokens + 4 framing = 7_004 estimated tokens.
     let large_msg = "a".repeat(28_000);
-    let mut req = NativeChatRequest::new(target.clone(), vec![ChatMessage::user(large_msg)]);
+    let mut req = NativeChatRequest::new(target, vec![ChatMessage::user(large_msg)]);
     assert_eq!(estimate_chat_messages_tokens(&req.messages), 7_004);
 
     // With max_tokens: None, payload omits max_tokens unchanged.

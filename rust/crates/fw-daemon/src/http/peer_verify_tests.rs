@@ -478,7 +478,7 @@ fn peer_require_closes_remote_and_forwarded_bearer_bypass() {
         (status, body["error"]["code"].as_str().unwrap_or_default().to_owned())
     };
     assert_eq!(
-        serve_direct("100.64.0.9:54321", local_req.clone()),
+        serve_direct("100.64.0.9:54321", local_req),
         (403, "peer_signature_missing".into())
     );
     // Signed direct non-loopback Bearer succeeds in Require mode.

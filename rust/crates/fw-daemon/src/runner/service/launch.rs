@@ -84,7 +84,7 @@ impl Launch {
                 .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
             let current = store.get_delegate(&created.id)?;
             if current.state == DelegateState::Starting && handle.state != DelegateState::Starting {
-                store.transition_delegate(&created.id, handle.state, handle.summary.clone(), now)?
+                store.transition_delegate(&created.id, handle.state, handle.summary, now)?
             } else {
                 current
             }

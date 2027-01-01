@@ -98,3 +98,6 @@ path = "tests/pq_tls.rs"
 [[test]]
 name = "daemon"
 path = "tests/daemon.rs"
+
+[lints]
+workspace = true

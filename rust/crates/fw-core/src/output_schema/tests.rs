@@ -120,7 +120,7 @@ fn errors_are_bounded_and_never_repeat_the_reply() {
     }
     let long = "k".repeat(MAX_PATH_KEY_BYTES);
     let nested = (0..8).fold(json!(1), |inner, _| json!({ long.clone(): inner }));
-    let rule = json!({"properties":{ long.clone(): {"$ref":"#"} },"type":"object"});
+    let rule = json!({"properties":{ long: {"$ref":"#"} },"type":"object"});
     let found = errors(rule, nested);
     assert!(found[0].len() <= MAX_VALIDATION_ERROR_BYTES && found[0].ends_with("must be object"));
 }

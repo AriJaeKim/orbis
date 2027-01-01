@@ -63,8 +63,8 @@ fn healthy_mock_status_and_serve_json_parses_and_redacts() {
     let serve_json = json!({
         "TCP": {
             https_port: { "HTTPS": true },
-            serve_port.clone(): { "HTTPS": true },
-            tcp_port.clone(): { "TCPForward": tcp_forward }
+            serve_port: { "HTTPS": true },
+            tcp_port: { "TCPForward": tcp_forward }
         },
         "Web": {
             serve_host_port: {

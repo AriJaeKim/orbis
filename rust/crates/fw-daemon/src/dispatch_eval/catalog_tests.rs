@@ -55,7 +55,7 @@ fn offload_after_chain_respects_admission() {
         .allowed
     );
     assert!(!run(Some("gemini-4-blocked"), &task, &capped, &empty).allowed);
-    let mut ml = task.clone();
+    let mut ml = task;
     ml.touches_ml = Some(true);
     assert!(!run(Some("gemini-4-hydrogen"), &ml, &capped, &empty).allowed);
     let high = req(TaskKind::Implementation, RiskLevel::High);

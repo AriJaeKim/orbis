@@ -72,7 +72,7 @@ fn resume_invalidates_idle_tls_and_fences_late_returns_without_checkpoint_poll()
     let mut previous = std::time::SystemTime::now() - Duration::from_secs(60);
     pool.heartbeat(&mut previous);
     assert!(started.elapsed() <= Duration::from_secs(3));
-    pool.put_if_current(rpc.key.clone(), client, before);
+    pool.put_if_current(rpc.key, client, before);
     assert_eq!(pool.len(), 0);
     assert_ne!(pool.generation(), before);
 }

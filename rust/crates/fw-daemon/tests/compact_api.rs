@@ -176,7 +176,7 @@ fn etag_then_if_none_match_hit_and_miss() {
 #[test]
 fn etag_changes_when_heartbeat_changes() {
     let n = Arc::new(AtomicU64::new(0));
-    let c = n.clone();
+    let c = n;
     let d = Daemon::start(Duration::from_millis(40), move || {
         let mut s = snapshot();
         s["session_pct"] = json!(c.fetch_add(1, Ordering::Relaxed) as f64);

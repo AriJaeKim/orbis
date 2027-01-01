@@ -528,7 +528,7 @@ fn long_pending_stop_takes_priority_over_a_coach_running_first() {
     assert!(context(&submit).contains("ESTOP"));
     assert!(startup.len() + submit.len() + 205 <= fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES);
     if context(&submit) != notice {
-        let mut next = event.clone();
+        let mut next = event;
         next["prompt"] = json!("next");
         assert_eq!(context(&usage(&tmp, &next)), notice);
     }

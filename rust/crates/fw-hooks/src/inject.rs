@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(dedup(&lines, None, 11., 60.).0, lines);
         assert_eq!(dedup(&lines, Some(&saved), 11., 0.).0, lines);
         assert_eq!(dedup(&lines, Some(&saved), 70., 60.).0, lines);
-        let mut changed = lines.clone();
+        let mut changed = lines;
         changed[0] = "replacement".into();
         assert_eq!(dedup(&changed, Some(&saved), 11., 60.).0, ["replacement"]);
     }

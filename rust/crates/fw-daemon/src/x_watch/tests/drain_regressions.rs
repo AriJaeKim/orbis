@@ -527,7 +527,7 @@ fn drain_skips_busy_head_of_line_thread_and_claims_idle_thread_next_tick() {
     );
 
     let exec = RecordingExecutor::always_ok();
-    let ctx = healthy_context(&store, &inbox, exec.clone());
+    let ctx = healthy_context(&store, &inbox, exec);
     let drainer = AccountWatchDrainer::new();
     let t0 = Instant::now();
 

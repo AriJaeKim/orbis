@@ -284,7 +284,7 @@ fn target_symlink_or_reparse_point_is_rejected() {
     let _guard = match std::os::windows::fs::symlink_file(&target, &path) {
         Ok(()) => None,
         Err(e) if e.raw_os_error() == Some(1314) => Some(storage::tests::RedirectGuard::new(
-            path.clone(),
+            path,
             outside.path(),
         )),
         Err(e) => panic!("{e}"),

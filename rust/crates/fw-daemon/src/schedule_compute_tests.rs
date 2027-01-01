@@ -468,7 +468,7 @@ mod schedule_compute_tests {
         let corrupt_root = crate::storage::tests::TempDir::new("schedule-compute-ml-corrupt");
         fs::write(corrupt_root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
         let d_corrupt = dispatcher(exec.clone())
-            .with_cloud_fallback_snapshot(claude_only_snapshot.clone())
+            .with_cloud_fallback_snapshot(claude_only_snapshot)
             .with_toggle_store(ToggleStore::new(corrupt_root.path()));
         crate::http::LoopbackServer::bind(0, Some(token))
             .unwrap()

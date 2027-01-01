@@ -235,7 +235,7 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
     std::fs::write(&collab_path, collab_text).unwrap();
 
     let services = LiveServices::new()
-        .with_worktree_roots(vec![wt_root.clone()])
+        .with_worktree_roots(vec![wt_root])
         .with_collab_md_path(&collab_path);
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {

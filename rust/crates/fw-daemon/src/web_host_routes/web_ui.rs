@@ -735,8 +735,8 @@ mod embedded_tests {
         }
         let spa = respond_web_ui_spa_fallback_with_token(Some(&cfg), None, None, None, false);
         assert_eq!(spa.status, 404);
-        // A clone sharing the warm cache must still enforce its own limit after marking.
-        let small = cfg.clone().with_max_web_ui_bytes(embedded_assets::EMBEDDED_WEB_UI_INDEX.len());
+        // The warm cache must still enforce a lower limit after marking.
+        let small = cfg.with_max_web_ui_bytes(embedded_assets::EMBEDDED_WEB_UI_INDEX.len());
         assert_eq!(respond_web_ui_index(None, Some(&small)).status, 503);
     }
 
@@ -783,7 +783,7 @@ mod embedded_tests {
         }
         let css = "styles/projects-overhaul.css";
         assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
-        let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);
+        let tiny = single_file.with_max_web_ui_asset_bytes(1);
         assert_eq!(respond_web_ui_asset(css, None, Some(&tiny), None, None).status, 503);
         let dir = crate::storage::tests::temp_root("fw-embedded-css");
         let styles = dir.join(WEB_UI_ASSETS_SUBDIR).join("styles");

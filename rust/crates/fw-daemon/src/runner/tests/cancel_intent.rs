@@ -50,7 +50,7 @@ fn intent_is_on_disk_before_the_runner_is_signalled() {
 fn peer_records_intent_and_the_owner_honors_it_on_its_next_pass() {
     let root = temp_root("cancel-intent-peer");
     let owner_runner = Arc::new(StubAgentRunner::new());
-    let owner = SessionService::new(ThreadStore::open(&root).unwrap(), owner_runner.clone());
+    let owner = SessionService::new(ThreadStore::open(&root).unwrap(), owner_runner);
     let peer = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
     parent_thread(&owner, "parent");
     owner.create_delegate(delegate_request("child", "parent"), Utc::now()).unwrap();

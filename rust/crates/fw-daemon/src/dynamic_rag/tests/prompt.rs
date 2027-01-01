@@ -163,7 +163,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
         json!({"id":"fleet-watch","name":"Demo","rules":[{"enabled":true,"text":"Keep scope"}]});
     std::fs::write(adhoc_dir.join("projects.json"), json!([row]).to_string()).unwrap();
     web_host.frozen_context = Some(crate::frozen_context::Store::new(
-        crate::project_rules::Source(adhoc_dir.clone(), Default::default()),
+        crate::project_rules::Source(adhoc_dir, Default::default()),
     ));
     let rec = adhoc_store
         .spawn_detached(

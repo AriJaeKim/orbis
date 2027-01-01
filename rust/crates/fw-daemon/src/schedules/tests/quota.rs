@@ -137,7 +137,7 @@ fn backlog_route_fires_even_when_its_provider_quota_is_exhausted() {
     let store = ScheduleStore::in_memory();
     let now_ms = 1_800_000_000_000;
     let cadence = ScheduleCadence::Interval { interval_secs: 600 };
-    let mut request = sample_req(cadence.clone());
+    let mut request = sample_req(cadence);
     request.target_thread_id = None;
     request.provider = Some("auto".into());
     request.route = RunRoute::Backlog;

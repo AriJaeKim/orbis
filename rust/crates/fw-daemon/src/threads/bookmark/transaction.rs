@@ -175,7 +175,7 @@ impl ThreadStore {
         self.edit_profile_locked(key, now, |p| {
             if let Some(sha) = staged {
                 p.runtime.last_bookmark = Some(now);
-                p.runtime.last_bookmark_sha = Some(sha.to_owned());
+                p.runtime.last_bookmark_sha = Some(sha);
                 p.runtime.last_bookmark_warning = None;
             }
             if let Some(sha) = digest {

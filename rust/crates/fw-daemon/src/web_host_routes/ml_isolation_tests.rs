@@ -556,7 +556,7 @@ fn ml_flagged_thread_allows_gemini_helium_and_honors_disabled_isolation_toggle()
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let mut cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::new(Mutex::new(store)))
-        .with_prompt_executor(exec.clone());
+        .with_prompt_executor(exec);
     cfg.task_routing_toggles = Some(toggles.clone());
     let snap = Snapshot {
         status: &json!({}),

@@ -47,7 +47,7 @@ fn native_lead_follows_only_committed_appointments_and_preserves_history() {
     let dir = temp.path();
     let store = ThreadStore::open(dir).unwrap();
     let original = chat(&store, None);
-    let svc = SessionService::new(store.clone(), Arc::new(StubAgentRunner::new()));
+    let svc = SessionService::new(store, Arc::new(StubAgentRunner::new()));
     let projects = json!([{"id":"demo","name":"Demo","providers":["gemini"]}]);
     save(&dir.join("projects.json"), &projects).unwrap();
     // Simulate a failure between validation and the outer project commit.

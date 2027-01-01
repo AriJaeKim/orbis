@@ -84,7 +84,7 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
     }).to_string()).unwrap();
     let deny_cfg = WebHostConfig::new()
         .with_managed_policy_path(deny_policy)
-        .with_prompt_threads(store.clone())
+        .with_prompt_threads(store)
         .with_prompt_executor(exec.clone());
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
@@ -263,7 +263,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
     let toggle_path = root.join("toggles.json");
     fs::write(&toggle_path, b"{corrupt").unwrap();
     let mut corrupt_cfg = WebHostConfig::new()
-        .with_prompt_threads(store.clone())
+        .with_prompt_threads(store)
         .with_prompt_executor(exec.clone());
     corrupt_cfg.task_routing_toggles = Some(ToggleStore::new(&root));
     let resp = route_with_web_host(
@@ -287,7 +287,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
     for capped_status in [
         quota_status_with_meters(10.0, 10.0, 20.0, 15.0, 90.0, 90.0, json!({})),
         {
-            let mut s = base_status.clone();
+            let mut s = base_status;
             s["meters"]["antigravity"]["limit_reached"] = json!(true);
             s
         },

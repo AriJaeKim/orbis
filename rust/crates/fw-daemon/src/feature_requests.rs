@@ -1060,7 +1060,7 @@ impl FeatureRequestDispatcher {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let entry = st
                     .backoff_by_id
-                    .entry(claimed.id.clone())
+                    .entry(claimed.id)
                     .or_insert(RetryBackoffState {
                         attempts: 0,
                         next_retry_at_ms: now_ms,
@@ -1580,7 +1580,7 @@ mod tests {
         let dir = temp_root("fw-fr-dispatch-deps");
         let store = Arc::new(FeatureRequestStore::new(&dir));
         let sink = Arc::new(MockDispatchSink::new("thr"));
-        let dispatcher = FeatureRequestDispatcher::new(Arc::clone(&store), None, sink.clone());
+        let dispatcher = FeatureRequestDispatcher::new(Arc::clone(&store), None, sink);
 
         let dep_a = store
             .create(

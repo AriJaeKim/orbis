@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(event.cost_usd, None);
         assert_eq!(event.elapsed_secs, None);
 
-        let mut with_zero_cost = event.clone();
+        let mut with_zero_cost = event;
         with_zero_cost.cost_usd = Some(0.0);
         assert_eq!(validate_turn_event(&with_zero_cost), Ok(()));
     }

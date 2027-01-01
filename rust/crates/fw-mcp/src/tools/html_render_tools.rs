@@ -90,7 +90,7 @@ pub fn descriptors() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": props.clone()
+                "properties": props
             }
         }),
         json!({

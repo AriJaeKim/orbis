@@ -248,7 +248,7 @@ impl AgentRunner for StubAgentRunner {
                 request.run_id.clone(),
                 StubEntry {
                     write: request.permission_mode != super::PermissionMode::ReadOnly,
-                    record: record.clone(),
+                    record,
                     sink: sink.clone(),
                 },
             );

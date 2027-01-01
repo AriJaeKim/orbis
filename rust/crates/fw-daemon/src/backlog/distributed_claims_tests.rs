@@ -39,18 +39,17 @@ fn kinds(db: &Ledger, id: &str) -> Vec<String> {
 /// Every contender has its own connection, as separate processes would.
 fn race(dir: &TempDir, contenders: usize, op: Op, id: Option<&str>, extra: Value) -> Vec<Reply> {
     let gate = Arc::new(Barrier::new(contenders));
-    let threads: Vec<_> = (0..contenders)
-        .map(|n| {
-            let (gate, mut db) = (gate.clone(), Ledger::open(dir.path()).unwrap());
-            let id = id.map(str::to_owned);
-            let mut request = by(&format!("pc-{n}"));
-            request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            std::thread::spawn(move || {
-                gate.wait();
-                execute(&mut db, op, id.as_deref(), request, Caller::Local, &Utc::now).unwrap()
-            })
-        })
-        .collect();
+    let mut threads = Vec::with_capacity(contenders);
+    for n in 0..contenders {
+        let (gate, mut db) = (gate.clone(), Ledger::open(dir.path()).unwrap());
+        let id = id.map(str::to_owned);
+        let mut request = by(&format!("pc-{n}"));
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        threads.push(std::thread::spawn(move || {
+            gate.wait();
+            execute(&mut db, op, id.as_deref(), request, Caller::Local, &Utc::now).unwrap()
+        }));
+    }
     threads.into_iter().map(|t| t.join().unwrap()).collect()
 }
 fn assert_one_winner(replies: &[Reply]) {

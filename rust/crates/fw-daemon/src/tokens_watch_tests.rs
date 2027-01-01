@@ -27,7 +27,7 @@ fn unchanged_root_uses_cached_fast_path_and_detects_watcher_failure() {
     let file = root.join("proj-a").join("s1.jsonl");
     fs::write(&file, row("m1", "2026-12-04T22:00:01Z", 100)).unwrap();
 
-    let mut scan = Scanner::new(root.clone());
+    let mut scan = Scanner::new(root);
     assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
     assert_eq!(scan.full_scans, 1);
 
@@ -178,7 +178,7 @@ fn ancestor_replacement_with_redirect_or_new_dir_fails_closed_or_rescans() {
         }
         fs::rename(&ancestor, &moved_ancestor).unwrap();
     }
-    let _redirect = RedirectGuard::new(ancestor.clone(), &moved_ancestor);
+    let _redirect = RedirectGuard::new(ancestor, &moved_ancestor);
     assert!(scan.load(T0).is_err(), "redirected ancestor must fail closed");
     drop(_redirect);
 
@@ -204,7 +204,7 @@ fn root_replaced_during_scan_returns_no_events_and_keeps_no_cache() {
     let file = root.join("proj-a").join("s1.jsonl");
     fs::write(&file, row("m1", "2026-12-04T22:00:01Z", 100)).unwrap();
 
-    let mut scan = Scanner::new(root.clone());
+    let mut scan = Scanner::new(root);
     // Cold, then with a warm cache and unchanged files: neither may return events.
     for _ in 0..2 {
         scan.fail_next_root_check = true;

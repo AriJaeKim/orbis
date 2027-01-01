@@ -102,7 +102,7 @@ fn persistence_round_trips_and_fails_closed_on_corruption() {
     let reopened = ModelDriftStore::new(store.state_dir());
     assert_eq!(reopened.load().unwrap(), before);
 
-    let mut file = before.clone();
+    let mut file = before;
     let tr = Transition {
         from: LoadState::Optimal,
         to: LoadState::Degraded,

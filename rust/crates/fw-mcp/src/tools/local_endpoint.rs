@@ -177,12 +177,15 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let headers: Vec<_> = BufReader::new(&stream)
+                let expected = format!("Authorization: Bearer {}", token.repeat(48));
+                // Read every header before replying.
+                let matches = BufReader::new(&stream)
                     .lines()
                     .map(Result::unwrap)
                     .take_while(|s| !s.is_empty())
-                    .collect();
-                assert!(headers.contains(&format!("Authorization: Bearer {}", token.repeat(48))));
+                    .filter(|s| *s == expected)
+                    .count();
+                assert_eq!(matches, 1);
                 write!(
                     stream,
                     "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\n\r\n{{}}"

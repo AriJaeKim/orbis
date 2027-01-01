@@ -161,7 +161,7 @@ mod desktop_settings_tests {
             send(&dir, "PUT", CONNECTORS, bad, 400);
         }
         // Extra unknown field alongside `events` is still rejected.
-        let mut extra_with_events = events_doc.clone();
+        let mut extra_with_events = events_doc;
         extra_with_events["connectors"][0]["extra"] = json!(true);
         send(&dir, "PUT", CONNECTORS, extra_with_events, 400);
         // Restore baseline 11-field entry for subsequent checks.

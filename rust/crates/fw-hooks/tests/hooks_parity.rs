@@ -475,7 +475,7 @@ fn pacing_and_meter_pace_edge_cases() {
     assert_eq!(dup.level, "unknown");
 
     // 99% -> hold.
-    let mut r_cap = r1.clone();
+    let mut r_cap = r1;
     r_cap.usage_percent = Some(99.0);
     assert_eq!(pacing(&[r_cap], NOW, 360.0, None).level, "hold");
 
@@ -1170,7 +1170,7 @@ fn saved_view_projection_and_hysteresis_end_to_end() {
     assert_eq!(openai_wk.pace.level, "over");
 
     // 1e308 interval_s fails closed (all rows unknown).
-    let mut bad_status = status.clone();
+    let mut bad_status = status;
     bad_status.insert("interval_s".to_owned(), json!(1e308));
     let bad_win = saved_view::project_saved_windows(Some(&claude), Some(&bad_status), NOW);
     assert!(bad_win.iter().all(|w| w.freshness == "unknown"));
@@ -2142,7 +2142,7 @@ fn dispatch_gate_hook_refuses_redirected_daemon_directory() {
             }
         }
     }
-    let _guard = RedirectGuard(daemon.clone());
+    let _guard = RedirectGuard(daemon);
 
     let (s, _) = tg::settings(&serde_json::Map::new());
     dgh::log(skill, &s, "must-not-write-across-redirect");

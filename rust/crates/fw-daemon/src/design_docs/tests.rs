@@ -99,7 +99,7 @@
         assert_eq!(created.design_doc.content, "# v1\n");
         assert_eq!(created.design_doc.bytes, 5);
         assert_eq!(created.design_doc.updated_at_ms, Some(1000));
-        let sha1 = created.design_doc.sha256.clone().unwrap();
+        let sha1 = created.design_doc.sha256.unwrap();
         assert_eq!(sha1.len(), 64);
 
         let fetched = store.get("alpha").unwrap();

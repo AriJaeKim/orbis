@@ -219,7 +219,7 @@ fn interrupted_v3_upgrade_recovers_atomically_on_reopen_without_split_state() {
         };
 
         crate::threads::V3_UPGRADE_FAIL_AT.set(Some(stage));
-        let err = store.set_context_policy(first_v3.clone());
+        let err = store.set_context_policy(first_v3);
         crate::threads::V3_UPGRADE_FAIL_AT.set(None);
         assert!(err.is_err(), "{stage:?} must fail");
         assert!(store.v3_upgrade_journal_path().exists(), "{stage:?}");

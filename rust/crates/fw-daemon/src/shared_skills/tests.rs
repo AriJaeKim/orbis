@@ -459,7 +459,7 @@ fn non_stageable_companion_with_space_is_skipped_consistently() {
     put(&root.join("guide/quick start.md"), "Companion with space.");
     put(&root.join("guide/notes.md"), "Stageable companion.");
 
-    let dirs = [root.clone()];
+    let dirs = [root];
     let mut settings =
         parse_for_put(json!({"skills":[pref("guide")]}).to_string().as_bytes()).unwrap();
     verify_before_save(&dirs, &mut settings, None).unwrap();

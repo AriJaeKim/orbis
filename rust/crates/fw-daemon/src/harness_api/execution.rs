@@ -102,7 +102,7 @@ impl HarnessService {
                 self.publish(LiveEvent::HarnessPromptFinished {
                     request_id: request_id.clone(),
                     target: target.clone(),
-                    model: model.clone(),
+                    model,
                     outcome: "ok".into(),
                     elapsed_ms: ms,
                     upstream_status: None,

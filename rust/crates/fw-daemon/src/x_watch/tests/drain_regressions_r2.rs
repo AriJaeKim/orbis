@@ -222,7 +222,7 @@ fn drain_claim_and_thread_read_failure_maintain_acyclic_lock_order() {
     let d_worker = Arc::clone(&drainer);
     let s_worker = Arc::clone(&store);
     let i_worker = Arc::clone(&inbox);
-    let w_worker = web.clone();
+    let w_worker = web;
     let worker = thread::spawn(move || {
         b_worker.wait();
         for i in 0..40_u64 {

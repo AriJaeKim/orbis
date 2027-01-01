@@ -233,7 +233,7 @@ fn a_rolled_back_clock_still_allocates_above_cancelled_epochs() {
         Delivery::Acked
     }));
     // The clock now reads earlier than the cancelled epoch.
-    let mut next = first.clone();
+    let mut next = first;
     next.checkpoint.epoch = 500;
     assert_eq!(
         deliver_message(peer, Message::Checkpoint(Box::new(next.clone()))),

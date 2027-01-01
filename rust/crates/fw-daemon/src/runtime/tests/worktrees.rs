@@ -138,7 +138,7 @@ fn verify_worker_preserves_heartbeat_status_capacity_and_receipts() {
     let stop = Arc::new(AtomicBool::new(false));
     let handle = {
         let (dir, stop, ticks) = (dir.clone(), Arc::clone(&stop), Arc::clone(&ticks));
-        let verifier = verifier.clone() as Arc<dyn crate::worktrees::VerifyBackend>;
+        let verifier = verifier as Arc<dyn crate::worktrees::VerifyBackend>;
         thread::spawn(move || {
             run_with_options_and_verifier(
                 &dir,

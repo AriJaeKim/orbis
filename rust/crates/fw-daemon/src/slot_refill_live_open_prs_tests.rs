@@ -48,7 +48,7 @@ fn slot_refill_open_prs_cap_fails_closed_on_unavailable_or_truncated_snapshot() 
     let store = crate::auto_policy::AutoPolicyStore::new(&dir);
 
     // 1. No PR snapshot backend configured -> unavailable -> fail closed.
-    let mut rt = SlotRefillRuntime::new(store.clone());
+    let mut rt = SlotRefillRuntime::new(store);
     assert_eq!(
         super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
         Outcome::Published

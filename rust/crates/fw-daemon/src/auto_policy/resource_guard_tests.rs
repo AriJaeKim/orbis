@@ -75,7 +75,7 @@ fn http_classify_missing_model_reports_heuristic_and_preserves_paths() {
     let response = post_classify(&store, payload);
     assert_eq!(response.status, 200);
     let result = body_json(&response);
-    assert_eq!(result, body_json(&post_classify(&store.clone(), payload)));
+    assert_eq!(result, body_json(&post_classify(&store, payload)));
     assert_eq!(result["backend"], "deterministic_heuristic");
     assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
     #[cfg(feature = "onnx-decision")]

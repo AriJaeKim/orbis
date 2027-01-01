@@ -249,7 +249,7 @@ fn antigravity_registration_requires_an_active_named_pack_on_host_or_t3() {
         let expected = if cfg!(windows) { PrecedenceState::Ok } else { PrecedenceState::Blocked };
         assert_eq!(check(json!({"custom":windows})), expected);
         // An unrelated Windows override replaces the shared snapshot command.
-        let mut overridden = command.clone();
+        let mut overridden = command;
         overridden["commandWindows"] = json!("other-tool.exe");
         let expected = if cfg!(windows) { PrecedenceState::Blocked } else { PrecedenceState::Ok };
         assert_eq!(check(json!({"custom":{"Stop":[overridden]}})), expected);

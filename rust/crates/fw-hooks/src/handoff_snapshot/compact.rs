@@ -190,7 +190,7 @@ mod tests {
             },
             ContextSample {
                 partial_tail: true,
-                ..sample.clone()
+                ..sample
             },
         ] {
             assert!(!has_headroom(&unsafe_sample, 200_000));

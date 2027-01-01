@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 from runpy import run_path
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,7 +33,7 @@ if os.name == "nt":
 
 CORE = ("rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node")
 # Python tests invoke Cargo and depend on binaries built by the Rust checks.
-CARGO_GROUP = ("rust", "desktop_rust", "python")
+CARGO_GROUP = ("rust", "desktop_rust", "rust_clippy", "desktop_clippy", "python")
 SUITES = {
     "core": CORE,
     "rust": ("rust",),
@@ -43,7 +44,30 @@ SUITES = {
     "python": ("python",),
     "web": ("web_node",),
     "mobile": ("mobile",),
+    # Opt-in CI jobs outside CORE.
+    "clippy": ("rust_clippy", "desktop_clippy"),
+    "typecheck": ("desktop_typecheck",),
+    "android": ("android",),
+    "quality": ("quality_rules", "quality_sources"),
 }
+NON_TESTS = frozenset({
+    "docs", "desktop_npm_ci", "mobile_npm_ci", "mobile_typecheck", "mobile_android_export",
+    "rust_clippy", "desktop_clippy", "desktop_typecheck", "android", "quality_rules", "quality_sources",
+})
+
+
+def opt_in_commands(python, npm, base):
+    """Match the clippy, typecheck, android and quality commands in .github/workflows/ci.yml."""
+    clippy = ["--locked", "--all-targets", "--", "-D", "warnings"]
+    return {
+        "rust_clippy": ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--workspace", *clippy],
+        "desktop_clippy": ["cargo", "clippy", "--manifest-path", "desktop/src-tauri/Cargo.toml", *clippy],
+        "desktop_typecheck": [npm, "--prefix", "desktop", "run", "typecheck"],
+        "android": [*python, "android/fw-app/build_fw_apk.py", "--unsigned"],
+        # Without --head both tools also cover uncommitted changes.
+        "quality_rules": [*python, "tools/ai_lint/cli.py", "--base-sha", base, "--jsonl"],
+        "quality_sources": [shutil.which("node") or "node", "tools/lint_sources.mjs", "--base-sha", base, "--jsonl"],
+    }
 
 
 def positive_int(value):
@@ -269,8 +293,7 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
         code = 1
     if name in ("web_node", "mobile_test"):
         ran, failed, skipped = node_counts(node_summary)
-    non_tests = {"docs", "desktop_npm_ci", "mobile_npm_ci", "mobile_typecheck", "mobile_android_export"}
-    if failed or (name not in non_tests and ran <= skipped):
+    if failed or (name not in NON_TESTS and ran <= skipped):
         code = code or 1
     result = dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
                   ran=ran, skipped=skipped, failed=failed or int(bool(code)))

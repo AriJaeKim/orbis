@@ -94,7 +94,7 @@ fn post_api_prompt_happy_path_and_denylist_rejection() {
         providers: &providers,
     };
     let executor = Arc::new(StubPromptExecutor::new("hello from rust daemon"));
-    let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
+    let cfg = WebHostConfig::new().with_prompt_executor(executor);
 
     // Happy path with explicit provider and attachments.
     let payload = serde_json::to_vec(&json!({
@@ -490,7 +490,7 @@ fn managed_and_per_model_burn_filter_auto_candidates_before_execution() {
 #[test]
 fn post_api_prompt_auto_routing_skips_capped_and_held_providers_without_blind_fallback() {
     let executor = Arc::new(StubPromptExecutor::new("routed ok"));
-    let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
+    let cfg = WebHostConfig::new().with_prompt_executor(executor);
     let providers = json!({
         "claude": { "enabled": true },
         "codex": { "enabled": true },

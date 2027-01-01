@@ -194,7 +194,7 @@
         std::fs::write(allowed_root.join("api_token.md"), "denied by filename").unwrap();
 
         let cfg = ExportImportConfig {
-            other_roots: vec![allowed_root.clone()],
+            other_roots: vec![allowed_root],
             deny_dirs: vec![denied_dir],
             ..Default::default()
         };

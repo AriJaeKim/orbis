@@ -297,7 +297,7 @@ fn sanitizes_64_char_keys_collision_free_and_round_trips_deterministically() {
             long_b.clone(): { "type": "string" },
             long_c.clone(): { "type": "string" }
         },
-        "required": ["foo.bar", "foo/bar", long_b.clone()]
+        "required": ["foo.bar", "foo/bar", long_b]
     });
 
     let first = sanitize_parameter_schema_with_map(&original);

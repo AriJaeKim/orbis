@@ -54,7 +54,7 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     crate::auth_store::init(&root, "owner", "test").unwrap();
     let policy = RagPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
         status: &status(),
         providers: &providers(),
@@ -166,7 +166,7 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
 #[test]
 fn route_pipeline_peers_and_balance_use_configured_services() {
     let (root, svc, _) = session_harness();
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let telemetry =
         crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0);
     let snap = Snapshot {
@@ -211,7 +211,7 @@ fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
     crate::auth_store::init(&root, "owner", "test").unwrap();
     let policy = RagPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
         status: &status(),
         providers: &providers(),
@@ -292,7 +292,7 @@ fn route_pipeline_peers_list_answers_while_discovery_is_blocked() {
     let mut live = crate::live_routes::LiveServices::default()
         .with_fleet_peers(Arc::new(Blocked(entered, Mutex::new(gate))));
     live.daemon_dir = Some(root.clone());
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
         status: &status(),
         providers: &providers(),

@@ -222,8 +222,8 @@ fn every_supported_applicator_is_unrenamed() {
         ),
         (
             json!({"oneOf": [leaf, {"type": "object"}]}),
-            sent.clone(),
-            real.clone(),
+            sent,
+            real,
         ),
     ];
     for (schema, args, expected) in cases {

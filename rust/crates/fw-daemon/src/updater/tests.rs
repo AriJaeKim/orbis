@@ -322,7 +322,7 @@ fn recover_fails_closed_when_pending_journal_is_redirect_or_dir() {
     // Live and dangling redirect at pending marker fail closed instead of Ok(false).
     let target = f.dir.join("redirect-target");
     fs::create_dir(&target).unwrap();
-    let _guard = RedirectGuard::new(pending.clone(), &target);
+    let _guard = RedirectGuard::new(pending, &target);
     assert!(recover(&f.dir).is_err());
     fs::remove_dir(&target).unwrap();
     assert!(recover(&f.dir).is_err());

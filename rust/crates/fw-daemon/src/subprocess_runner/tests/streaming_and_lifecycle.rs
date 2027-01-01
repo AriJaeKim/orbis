@@ -585,7 +585,7 @@ fn session_service_rejects_freehand_before_persistence() {
     let root = temp_root("fw-subproc-freehand-svc");
     let store = ThreadStore::open(&root).unwrap();
     let stub = Arc::new(crate::runner::StubAgentRunner::new());
-    let svc = SessionService::new(store, stub.clone());
+    let svc = SessionService::new(store, stub);
     let now = Utc::now();
 
     svc.create_thread(

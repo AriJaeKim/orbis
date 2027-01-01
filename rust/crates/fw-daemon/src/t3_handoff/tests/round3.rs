@@ -143,7 +143,7 @@ fn forgetting_a_completed_standby_keeps_the_receipt_and_fences_the_release() {
     let source = TempDir::new("r3-forgotten-source");
     let root = source.path();
     watermark::retire(root, done.checkpoint.epoch).unwrap();
-    let receipt = Message::Checkpoint(Box::new(done.clone()));
+    let receipt = Message::Checkpoint(Box::new(done));
     update(root, |rows| apply(root, rows, A, B, receipt)).unwrap();
     assert!(load(root).unwrap().is_empty());
 }

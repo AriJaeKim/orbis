@@ -222,7 +222,7 @@ mod tuf_tests {
         let key = SigningKey::from_bytes(&[29; 32]);
         manifest.signature = hex::encode(key.sign(&manifest.canonical().unwrap()).to_bytes());
         let mut signed = serde_json::to_value(&manifest).unwrap();
-        signed["signature"] = manifest.signature.clone().into();
+        signed["signature"] = manifest.signature.into();
         fs::write(bundle.join("manifest.json"), signed.to_string()).unwrap();
         let apply = || {
             apply_key(

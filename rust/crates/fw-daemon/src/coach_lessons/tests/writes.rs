@@ -75,7 +75,7 @@ fn propose_and_verify_roundtrip_atomic_redacted_and_cross_actor() {
         &path,
         &ProposeLessonRequest {
             proposer: "agent_beta".to_owned(),
-            claim: p1.lesson.claim.clone(),
+            claim: p1.lesson.claim,
             category: "ENGINEERING".to_owned(),
             title: None,
             op: None,

@@ -30,7 +30,7 @@ fn stub_runner_emits_completion_events_for_parent_thread_wakeup() {
         .create_delegate(
             StartDelegateRequest {
                 id: Some("del-worker-1".into()),
-                parent_thread_id: parent.id.clone(),
+                parent_thread_id: parent.id,
                 provider: "codex".into(),
                 model: "gpt-5.3-codex".into(),
                 prompt: "Implement store".into(),

@@ -248,7 +248,7 @@ fn registration_fails_closed_on_redirect_dangling_link_or_dir() {
 
     let target = root.join("target-dir");
     fs::create_dir(&target).unwrap();
-    let _guard = RedirectGuard::new(receipt.clone(), &target);
+    let _guard = RedirectGuard::new(receipt, &target);
     assert!(registration(&root).is_err());
     fs::remove_dir(&target).unwrap();
     assert!(registration(&root).is_err());

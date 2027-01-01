@@ -121,7 +121,7 @@ mod tests {
         let canonical = Path::new("/h/.claude").join("skills").join("usage-ledger");
         let only_legacy =
             resolve_default_skill_dir(env(&[(HOME_ENV, "/h")]), |p| p == legacy.as_path());
-        assert_eq!(only_legacy, Some(legacy.clone()));
+        assert_eq!(only_legacy, Some(legacy));
         let both = resolve_default_skill_dir(env(&[(HOME_ENV, "/h")]), |_| true);
         assert_eq!(both, Some(canonical));
     }

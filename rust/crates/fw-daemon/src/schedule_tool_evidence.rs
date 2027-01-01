@@ -211,7 +211,7 @@ mod tests {
                 format!(r#"{{"type":"user","message":{{"content":[{content}]}}}}"#),
                 format!(r#"{{"type":"stream_event","event":{start}}}"#),
                 format!(r#"{{"type":"stream_event","event":{{"type":"stream_event","event":{start}}}}}"#),
-                start.clone(),
+                start,
             ] {
                 assert_eq!(count_from_stream(&[&line, FAILED]), None, "{line}");
             }

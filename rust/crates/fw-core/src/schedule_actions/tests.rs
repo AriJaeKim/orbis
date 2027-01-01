@@ -142,7 +142,7 @@ fn stable_identity_and_duplicates_keep_strictest_approval() {
     );
     assert_eq!(content_fingerprint(&second, " tick "), id);
     assert_ne!(content_fingerprint(&first, "other"), id);
-    let mut changed = first.clone();
+    let mut changed = first;
     changed.repo = None;
     assert_ne!(content_fingerprint(&changed, "tick"), id);
     let reply = batch(json!([sample(), sample()])) + &batch(json!([other]));

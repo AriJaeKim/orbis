@@ -495,7 +495,7 @@ fn post_api_prompt_auto_respects_category_tiers_concurrency_limit_and_capability
                 LoopbackPromptEndpoint::new("bonsai", bonsai_url.clone(), DEFAULT_BONSAI_MODEL),
                 LoopbackPromptEndpoint::new(
                     "colab",
-                    colab_url.clone(),
+                    colab_url,
                     DEFAULT_QWEN4_COLAB_T4_MODEL,
                 ),
             ],

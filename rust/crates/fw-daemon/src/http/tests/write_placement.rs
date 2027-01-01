@@ -17,7 +17,7 @@ fn check_concurrent_placements(staggered: bool) {
             .apply_patch(&serde_json::from_value(patch).unwrap(), 123)
             .unwrap();
     }
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     balancer
         .patch_policy(
             serde_json::from_value(json!({

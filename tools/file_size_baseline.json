@@ -154,7 +154,7 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 681,
       "lineage_id": "desktop/src/components/live-chat/LiveChatComposerPanel.tsx",
-      "mode": "advisory"
+      "mode": "strict"
     },
     "desktop/src/components/live-chat/liveChatState.ts": {
       "advisory_until": "2027-03-31",

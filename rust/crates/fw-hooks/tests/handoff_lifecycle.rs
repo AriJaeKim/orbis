@@ -459,9 +459,9 @@ fn soft_stop_ignores_unusable_measurements_and_accepts_host_counts() {
 fn parallel_tool_calls_share_one_nudge() {
     let host = Host::new("nudge-parallel", json!({"soft_stop_nudge": true}));
     let count = std::thread::scope(|scope| {
-        let calls: Vec<_> = (0..6)
-            .map(|_| scope.spawn(|| host.send("PostToolUse", json!({"context_tokens": LIMIT}))))
-            .collect();
+        // Array map starts every call before the first join.
+        let calls = [(); 6]
+            .map(|()| scope.spawn(|| host.send("PostToolUse", json!({"context_tokens": LIMIT}))));
         calls
             .into_iter()
             .filter_map(|call| context(&call.join().unwrap(), "PostToolUse"))

@@ -163,7 +163,9 @@ mod tests {
         let gate = AdmissionGate::default();
         let running = gate.try_enter(WorkKind::Prompt).unwrap();
         gate.close(Duration::from_secs(10));
-        let refused = gate.clone().try_enter(WorkKind::Delegate).unwrap_err();
+        // A clone shares the closed state.
+        let clone = || gate.clone();
+        let refused = clone().try_enter(WorkKind::Delegate).unwrap_err();
         assert!((9_000..=10_000).contains(&refused.remaining_ms));
         assert_eq!(gate.held(WorkKind::Delegate), 0);
         let accepted = gate.enter_accepted(WorkKind::HookTimer);

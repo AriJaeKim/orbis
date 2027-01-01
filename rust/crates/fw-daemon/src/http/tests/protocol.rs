@@ -477,7 +477,7 @@ fn sanitize_strips_hyphenated_camel_case_and_header_keys() {
     // Values carrying raw secrets are redacted wherever they appear.
     let vals = sanitize(&json!({
         "note": format!("key was {leak}"), "list": ["Bearer abc", "plain"],
-        "assign": "OPENAI_API_KEY=abc", leak.clone(): 1,
+        "assign": "OPENAI_API_KEY=abc", leak: 1,
     }));
     assert_eq!(vals["note"], secrets::REDACTED);
     assert_eq!(vals["list"], json!([secrets::REDACTED, "plain"]));

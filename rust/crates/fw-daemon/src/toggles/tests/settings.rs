@@ -385,7 +385,7 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
         "refill_mode":"always"}]);
     assert_eq!(send(refill(full.clone())), 200);
     // The default mode is accepted but not written, so 0.6.0 can still read the settings.
-    let mut stored = full.clone();
+    let mut stored = full;
     stored[0].as_object_mut().unwrap().remove("refill_mode");
     assert_eq!(saved(), stored);
     for bad in [

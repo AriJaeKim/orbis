@@ -82,7 +82,7 @@ fn vendor_three_route_serves_only_pinned_embedded_modules() {
     }
     // No web UI configured: nothing is exposed.
     assert_eq!(send(&WebHostConfig::new(), "GET", "three.module.min.js", "").status, 404);
-    assert_eq!(send(&web_index.clone().with_max_web_ui_asset_bytes(1), "GET", "OrbitControls.js", "").status, 503);
+    assert_eq!(send(&web_index.with_max_web_ui_asset_bytes(1), "GET", "OrbitControls.js", "").status, 503);
 }
 
 #[test]

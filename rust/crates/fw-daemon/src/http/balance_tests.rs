@@ -471,7 +471,7 @@ fn failover_http_lease_requires_peer_scope_and_rejects_replay() {
     let (a, b) = crate::failover_leases::tests::pair();
     b.simulated_refused_link();
     let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
-    server.workload_balancer = Some(b.clone());
+    server.workload_balancer = Some(b);
     server.web_host.core_dir = Some(root.clone());
     server.toggles = Some(ToggleStore::new(&root));
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);

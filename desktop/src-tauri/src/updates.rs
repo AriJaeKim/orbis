@@ -974,7 +974,7 @@ print('{}')
         let manifests = dir.join("manifests");
         std::fs::create_dir_all(&manifests).unwrap();
         let mut args: Vec<OsString> = PYTHON_FLAGS.iter().map(OsString::from).collect();
-        args.extend(["-c".into(), SIGN_PY.into(), scripts.clone().into_os_string(), manifests.clone().into_os_string(), skill.clone().into_os_string()]);
+        args.extend(["-c".into(), SIGN_PY.into(), scripts.into_os_string(), manifests.clone().into_os_string(), skill.clone().into_os_string()]);
         run_json(&py, &args, UPDATE_LIMITS).unwrap();
 
         let check = |name: &str, channel: &str| check_manifest_in(&skill, &manifests.join(name).to_string_lossy(), channel, true).unwrap();
