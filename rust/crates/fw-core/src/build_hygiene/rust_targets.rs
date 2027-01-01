@@ -71,8 +71,14 @@ fn clean(
     let id = original.dir_id()?;
     let _pin = dir.pin_subdir(name, &original)?;
     let inventory = inspect(target, age, true, excluded_dirs, budget)?;
-    // A retirement name alone cannot establish ownership after an interruption.
-    if inventory.cargo_marker.is_none() {
+    let retry = retired(name);
+    let empty_retired = retry
+        && inventory.cargo_marker.is_none()
+        && !inventory.entries.is_empty()
+        && inventory.entries.iter().all(|(_, is_dir)| *is_dir);
+    // A retirement name alone cannot establish ownership after an interruption,
+    // except for an empty directory shell left after final Cargo marker removal.
+    if inventory.cargo_marker.is_none() && !empty_retired {
         return Err(reject("unrecognized Cargo output"));
     }
     worktrees::untracked_target(path, target, excluded_dirs, budget)?;
@@ -80,7 +86,6 @@ fn clean(
         report.record(target, inventory.bytes, true);
         return Ok(());
     }
-    let retry = retired(name);
     let destination = if retry {
         target.to_owned()
     } else {
@@ -99,9 +104,10 @@ fn clean(
     dir.verify_subdir(name, &original)?;
     budget.check()?;
     // Reserve both the second traversal and deletion before moving anything.
-    if budget.left.get() <= inventory.entries.len() * 2 {
-        budget.left.set(0);
-        return Err(reject("sweep budget exhausted"));
+    // Skip an oversized target without zeroing the shared budget so smaller
+    // targets and worktrees later in the sweep can still make progress.
+    if budget.left.get() <= inventory.entries.len().saturating_mul(2) {
+        return Err(reject("target exceeds remaining sweep budget"));
     }
     let count = inventory.entries.len();
     drop(inventory.entries);
@@ -123,10 +129,12 @@ fn clean(
         }
         // Reacquire all Cargo locks, including any created during retirement.
         let second = inspect(&destination, age, true, excluded_dirs, budget)?;
-        if second.entries.len() != count
-            || second.bytes != inventory.bytes
-            || second.cargo_marker.is_none()
-        {
+        let valid_state = if empty_retired {
+            second.cargo_marker.is_none() && second.entries.iter().all(|(_, is_dir)| *is_dir)
+        } else {
+            second.cargo_marker.is_some()
+        };
+        if second.entries.len() != count || second.bytes != inventory.bytes || !valid_state {
             return Err(reject("target changed during retirement"));
         }
         worktrees::untracked_target(path, &destination, excluded_dirs, budget)?;
@@ -164,11 +172,17 @@ fn clean(
             return Err(reject("retired directory replaced"));
         }
         // Keep one proven marker and its ancestors until every other entry
-        // is gone. The final chain is bounded by the inventory depth limit.
-        let marker = locked
-            .cargo_marker
-            .as_ref()
-            .ok_or_else(|| reject("missing Cargo marker"))?;
+        // is gone. Empty retirement shells contain only subdirectories.
+        let marker = if empty_retired {
+            None
+        } else {
+            Some(
+                locked
+                    .cargo_marker
+                    .as_ref()
+                    .ok_or_else(|| reject("missing Cargo marker"))?,
+            )
+        };
         let remove_entry = |(item, is_dir): &(PathBuf, bool)| -> io::Result<()> {
             let _parent = crate::storage::VerifiedDir::strict(item.parent().unwrap())?;
             let meta = fs::symlink_metadata(item)?;
@@ -185,7 +199,7 @@ fn clean(
             if i % 128 == 0 || budget.exhausted() {
                 budget.check()?;
             }
-            if marker.starts_with(&entry.0) {
+            if marker.is_some_and(|m| m.starts_with(&entry.0)) {
                 last.push(entry);
             } else {
                 remove_entry(entry)?;

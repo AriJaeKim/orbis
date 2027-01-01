@@ -616,6 +616,8 @@ fn entry_and_time_budgets_stop_before_retirement() {
         let budget = Budget {
             left: Cell::new(entries),
             deadline: Instant::now() + duration,
+            worktree_remove_reserve: Duration::from_secs(WORKTREE_REMOVE_RESERVE_SECS),
+            worktree_remove_limit: Duration::from_secs(WORKTREE_REMOVE_LIMIT_SECS),
             stopped: &|| false,
         };
         let mut report = BuildHygieneReport::default();

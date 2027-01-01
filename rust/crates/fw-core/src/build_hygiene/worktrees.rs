@@ -49,14 +49,20 @@ fn git(path: &Path) -> Command {
     cmd
 }
 
+const GIT_READ_LIMIT_SECS: u64 = 15;
+
 fn read(budget: &Budget<'_>, path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     budget.check()?;
-    capture(git(path).args(args), budget.deadline)
+    capture(
+        git(path).args(args),
+        budget.deadline,
+        Duration::from_secs(GIT_READ_LIMIT_SECS),
+    )
 }
 
-fn capture(cmd: &mut Command, deadline: Instant) -> io::Result<Vec<u8>> {
+fn capture(cmd: &mut Command, deadline: Instant, max_wait: Duration) -> io::Result<Vec<u8>> {
     use std::{io::Read, sync::mpsc, thread};
-    let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+    let deadline = deadline.min(Instant::now() + max_wait);
     if Instant::now() >= deadline {
         return Err(reject("sweep budget exhausted"));
     }
@@ -258,6 +264,7 @@ fn eligible(
             merged = true;
             break;
         }
+        budget.check()?;
     }
     if !merged {
         return Err(reject("unpushed or unmerged HEAD"));
@@ -305,10 +312,21 @@ pub(super) fn clean_old_worktrees(
 ) -> io::Result<()> {
     let checkout = eligible(path, age, excluded_dirs, budget)?;
     if !report.dry_run {
-        budget.check()?;
+        let ensure_remove_reserve = |report: &mut BuildHygieneReport| -> io::Result<()> {
+            budget.check()?;
+            if budget.remaining() < budget.worktree_remove_reserve {
+                report.budget_exhausted = true;
+                return Err(reject(
+                    "insufficient sweep time remaining for worktree removal",
+                ));
+            }
+            Ok(())
+        };
+        ensure_remove_reserve(report)?;
         if eligible(path, age, excluded_dirs, budget)? != checkout || budget.check().is_err() {
             return Err(reject("changed or stopped"));
         }
+        ensure_remove_reserve(report)?;
         #[cfg(windows)]
         {
             // Git can unlink individual files before discovering a process
@@ -320,10 +338,14 @@ pub(super) fn clean_old_worktrees(
                 return Ok(());
             }
         }
-        budget.check()?;
+        ensure_remove_reserve(report)?;
+        // Once removal starts with sufficient reserve, let git worktree remove
+        // finish under its own dedicated limit instead of killing it mid-flight
+        // on the shared sweep deadline.
         let mut remove = git(&checkout.main);
         remove.args(["worktree", "remove", "--"]).arg(path);
-        if let Err(error) = capture(&mut remove, budget.deadline) {
+        let remove_deadline = Instant::now() + budget.worktree_remove_limit;
+        if let Err(error) = capture(&mut remove, remove_deadline, budget.worktree_remove_limit) {
             if eligible(path, age, excluded_dirs, budget).is_ok_and(|current| current == checkout) {
                 return Err(error);
             }

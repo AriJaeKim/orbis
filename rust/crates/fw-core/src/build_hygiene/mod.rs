@@ -3,6 +3,8 @@ mod config;
 mod rust_targets;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hygiene;
 mod worktrees;
 
 pub use config::Config;
@@ -10,12 +12,36 @@ use config::{check_entry, checked};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
 pub const GIB: u64 = 1 << 30;
+pub const DEFAULT_SWEEP_MAX_ENTRIES: usize = 150_000;
+pub const DEFAULT_SWEEP_MAX_SECS: u64 = 30;
+pub const WORKTREE_REMOVE_RESERVE_SECS: u64 = 15;
+pub const WORKTREE_REMOVE_LIMIT_SECS: u64 = 30;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SweepLimits {
+    pub max_entries: usize,
+    pub max_duration: Duration,
+    pub worktree_remove_reserve: Duration,
+    pub worktree_remove_limit: Duration,
+}
+
+impl Default for SweepLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_SWEEP_MAX_ENTRIES,
+            max_duration: Duration::from_secs(DEFAULT_SWEEP_MAX_SECS),
+            worktree_remove_reserve: Duration::from_secs(WORKTREE_REMOVE_RESERVE_SECS),
+            worktree_remove_limit: Duration::from_secs(WORKTREE_REMOVE_LIMIT_SECS),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +63,7 @@ pub struct BuildHygieneReport {
     pub candidates: Vec<PathBuf>,
     pub skipped: Vec<Skipped>,
     pub partially_removed: Vec<Skipped>,
+    pub child_cursors: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,10 +109,16 @@ fn sibling(path: &Path, purpose: &str) -> io::Result<PathBuf> {
 struct Budget<'a> {
     left: Cell<usize>,
     deadline: Instant,
+    worktree_remove_reserve: Duration,
+    worktree_remove_limit: Duration,
     stopped: &'a dyn Fn() -> bool,
 }
 
 impl Budget<'_> {
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     fn exhausted(&self) -> bool {
         self.left.get() == 0 || Instant::now() >= self.deadline
     }
@@ -204,9 +237,34 @@ pub fn sweep<P>(
     stopped: impl Fn() -> bool,
     reserve: impl Fn(&Path) -> Option<P>,
 ) -> io::Result<BuildHygieneReport> {
+    sweep_with_options(
+        config,
+        scope,
+        dry_run,
+        &BTreeMap::new(),
+        SweepLimits::default(),
+        free,
+        stopped,
+        reserve,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_with_options<P>(
+    config: &Config,
+    scope: Scope,
+    dry_run: bool,
+    cursors: &BTreeMap<String, String>,
+    limits: SweepLimits,
+    free: impl Fn(&Path) -> Option<u64>,
+    stopped: impl Fn() -> bool,
+    reserve: impl Fn(&Path) -> Option<P>,
+) -> io::Result<BuildHygieneReport> {
     let budget = Budget {
-        left: Cell::new(150_000),
-        deadline: Instant::now() + Duration::from_secs(30),
+        left: Cell::new(limits.max_entries),
+        deadline: Instant::now() + limits.max_duration,
+        worktree_remove_reserve: limits.worktree_remove_reserve,
+        worktree_remove_limit: limits.worktree_remove_limit,
         stopped: &stopped,
     };
     #[cfg(not(test))]
@@ -222,11 +280,13 @@ pub fn sweep<P>(
         before_free_bytes: minimum(),
         ..Default::default()
     };
+    let mut next_cursors = cursors.clone();
     'roots: for root in &config.roots {
         if let Err(e) = budget.check() {
             report.skip(root, e);
             break;
         }
+        let root_key = root.to_string_lossy().into_owned();
         let age = if config.under_pressure(free(root)) {
             config.low_disk_target_min_age_minutes
         } else {
@@ -239,18 +299,36 @@ pub fn sweep<P>(
                 continue;
             }
         };
+        let mut children = Vec::new();
         for entry in entries {
             if let Err(e) = budget.charge(1).and_then(|_| budget.check()) {
                 report.skip(root, e);
                 break 'roots;
             }
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(error) => {
-                    report.skip(root, error);
-                    continue;
+            match entry {
+                Ok(entry) => {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    children.push((name, entry.path()));
                 }
-            };
+                Err(error) => report.skip(root, error),
+            }
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        let resume_after = next_cursors.get(&root_key).cloned();
+        let mut last_started: Option<String> = None;
+        let mut completed_root = true;
+        for (name, path) in children {
+            if resume_after
+                .as_deref()
+                .is_some_and(|cursor| name.as_str() <= cursor)
+            {
+                continue;
+            }
+            if let Err(e) = budget.check() {
+                report.skip(root, e);
+                completed_root = false;
+                break;
+            }
             match checked(&path, &config.excluded_dirs) {
                 Ok(meta) if !meta.is_dir() => continue,
                 Err(error) => {
@@ -259,12 +337,25 @@ pub fn sweep<P>(
                 }
                 _ => (),
             }
+            if !dry_run
+                && scope == Scope::Worktrees
+                && budget.remaining() < budget.worktree_remove_reserve
+            {
+                report.budget_exhausted = true;
+                report.skip(
+                    &path,
+                    reject("insufficient sweep time remaining for worktree removal"),
+                );
+                completed_root = false;
+                break;
+            }
             // The permit covers target cleanup too, including the final Git
             // inspection and unregister operation for an all-scope sweep.
             let Some(_permit) = reserve(&path) else {
                 report.skip(&path, reject("worktree reserved"));
                 continue;
             };
+            last_started = Some(name);
             if scope != Scope::Worktrees {
                 rust_targets::clean_old_rust_targets(
                     &path,
@@ -275,6 +366,7 @@ pub fn sweep<P>(
                 );
             }
             if scope != Scope::Targets
+                && !budget.exhausted()
                 && let Err(error) = worktrees::clean_old_worktrees(
                     &path,
                     config.worktree_min_age_minutes,
@@ -285,9 +377,22 @@ pub fn sweep<P>(
             {
                 report.skip(&path, error);
             }
+            if budget.exhausted() || (budget.stopped)() {
+                completed_root = false;
+                break;
+            }
+        }
+        if completed_root {
+            next_cursors.remove(&root_key);
+        } else {
+            if let Some(child) = last_started {
+                next_cursors.insert(root_key, child);
+            }
+            break 'roots;
         }
     }
-    report.budget_exhausted = budget.exhausted();
+    report.budget_exhausted |= budget.exhausted();
+    report.child_cursors = next_cursors;
     report.after_free_bytes = minimum();
     Ok(report)
 }

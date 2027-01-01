@@ -272,20 +272,272 @@ fn exhausted_sweeps_rotate_across_roots_without_advancing_completion() {
         roots: vec!["first".into(), "second".into(), "third".into()],
         ..Default::default()
     };
-    let mut previous = json!({"last_full_sweep": 17});
+    let mut previous = json!({"last_full_sweep": 17, "last_attempt": 17});
     for expected in ["first", "second", "third", "first"] {
         let (rotated, start) = rotated_config(&cfg, &previous);
         assert_eq!(rotated.roots[0], Path::new(expected));
-        let mut exhausted = json!({"budget_exhausted": true});
-        record_progress(&mut exhausted, &previous, start, 3, true, 42);
+        let mut exhausted = json!({"budget_exhausted": true, "child_cursors": {"first": "child-a"}});
+        record_progress(&mut exhausted, &previous, &cfg, start, Scope::All, true, 42);
         assert_eq!(exhausted["last_full_sweep"], 17);
-        let mut preview = json!({"budget_exhausted": false});
-        record_progress(&mut preview, &exhausted, start, 3, false, 43);
+        assert_eq!(exhausted["last_attempt"], 42);
+        assert_eq!(exhausted["child_cursors"]["first"], "child-a");
+        let mut preview = json!({"budget_exhausted": false, "child_cursors": {}});
+        record_progress(&mut preview, &exhausted, &cfg, start, Scope::All, false, 43);
         assert_eq!(preview["next_root"], exhausted["next_root"]);
+        assert_eq!(preview["last_attempt"], 42);
+        assert_eq!(preview["child_cursors"], exhausted["child_cursors"]);
         previous = preview;
     }
-    let mut complete = json!({"budget_exhausted": false});
-    record_progress(&mut complete, &previous, 1, 3, true, 44);
+    let mut complete = json!({"budget_exhausted": false, "child_cursors": {}});
+    record_progress(&mut complete, &previous, &cfg, 1, Scope::All, true, 44);
     assert_eq!(complete["last_full_sweep"], 44);
+    assert_eq!(complete["last_attempt"], 44);
     assert_eq!(complete["next_root"], 0);
+    assert_eq!(complete["child_cursors"], json!({}));
+}
+
+fn create_aged_target_project(pool: &Path, name: &str, extra_files: usize) -> std::path::PathBuf {
+    let project = pool.join(name);
+    let target = project.join("rust/target");
+    fs::create_dir_all(target.join("debug")).unwrap();
+    let mut git = fw_core::child_env::command("git", fw_core::child_env::Child::Tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    assert!(
+        git.current_dir(&project)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(project.join(".gitignore"), "/rust/target/\n").unwrap();
+    fs::write(target.with_file_name("Cargo.toml"), "").unwrap();
+    let lock = target.join("debug/.cargo-lock");
+    fs::write(&lock, "").unwrap();
+    let mut to_age = vec![lock, target.join("debug"), target.clone()];
+    for i in 0..extra_files {
+        let f = target.join(format!("debug/out-{i}"));
+        fs::write(&f, "data").unwrap();
+        to_age.push(f);
+    }
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for path in to_age {
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(path).unwrap().set_modified(old).unwrap();
+    }
+    target
+}
+
+#[test]
+fn single_root_exhausted_sweep_advances_child_cursor_and_respects_attempt_backoff() {
+    let tmp = TempDir::new("hygiene-cursor-backoff");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pool = tmp.path().join("pool");
+    fs::create_dir(&pool).unwrap();
+    let huge = create_aged_target_project(&pool, "aaa-huge", 30);
+    let small = create_aged_target_project(&pool, "zzz-small", 1);
+    send(
+        &dir,
+        "PATCH",
+        "config",
+        json!({
+            "enabled": true,
+            "roots": [pool],
+            "interval_minutes": 60,
+            "target_min_age_minutes": 10,
+            "low_disk_target_min_age_minutes": 10,
+            "min_free_gb": 0
+        }),
+        true,
+        200,
+    );
+    let limits = SweepLimits {
+        max_entries: 20,
+        max_duration: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let activity = Arc::default();
+    let mut low = false;
+    let t0 = 1_700_000_000;
+    let root_key = pool.to_string_lossy().into_owned();
+
+    // First scheduled sweep exhausts on aaa-huge and persists child cursor + last_attempt.
+    tick_at(&dir, &activity, &mut low, t0, limits, || false);
+    let first = last(&dir);
+    assert_eq!(first["budget_exhausted"], true, "{first}");
+    assert_eq!(first["last_attempt"], t0);
+    assert!(first["last_full_sweep"].is_null());
+    assert_eq!(first["child_cursors"][&root_key], "aaa-huge");
+    assert!(huge.exists() && small.exists());
+
+    // 15 seconds later: must NOT re-run because interval_minutes backoff applies to last_attempt.
+    let cfg = load(&dir).unwrap();
+    assert_eq!(due(&cfg, &first, t0 + 15), Some(t0 + 3600));
+    tick_at(&dir, &activity, &mut low, t0 + 15, limits, || false);
+    assert_eq!(last(&dir), first, "backoff should prevent 15s spin re-runs");
+    assert!(small.exists());
+
+    // After interval_minutes elapses: resumes past aaa-huge, cleans zzz-small, completes full sweep.
+    tick_at(&dir, &activity, &mut low, t0 + 3600, limits, || false);
+    let second = last(&dir);
+    assert_eq!(second["budget_exhausted"], false, "{second}");
+    assert_eq!(second["last_full_sweep"], t0 + 3600);
+    assert_eq!(second["last_attempt"], t0 + 3600);
+    assert_eq!(second["child_cursors"], json!({}));
+    assert!(huge.exists());
+    assert!(!small.exists());
+}
+
+#[test]
+fn low_disk_exhausted_targets_sweep_keeps_pressure_unhandled_and_advances_cursor() {
+    let tmp = TempDir::new("hygiene-lowdisk-cursor");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pool = tmp.path().join("pool");
+    fs::create_dir(&pool).unwrap();
+    let huge = create_aged_target_project(&pool, "aaa-huge", 30);
+    let small = create_aged_target_project(&pool, "zzz-small", 1);
+    send(
+        &dir,
+        "PATCH",
+        "config",
+        json!({
+            "enabled": true,
+            "roots": [pool],
+            "interval_minutes": 60,
+            "target_min_age_minutes": 10,
+            "low_disk_target_min_age_minutes": 10,
+            "min_free_gb": 10000000
+        }),
+        true,
+        200,
+    );
+    let t0 = 1_700_000_000;
+    // Seed a recent full sweep so scheduled Scope::All is not due yet.
+    save(
+        &dir,
+        REPORT,
+        &json!({
+            "finished_at": t0,
+            "last_full_sweep": t0,
+            "last_attempt": t0,
+            "next_root": 0,
+            "child_cursors": {}
+        }),
+    )
+    .unwrap();
+    let limits = SweepLimits {
+        max_entries: 20,
+        max_duration: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let activity = Arc::default();
+    let mut low = false;
+    let root_key = pool.to_string_lossy().into_owned();
+
+    // First low-disk Scope::Targets sweep exhausts on aaa-huge: was_low must stay false and cursor must advance.
+    tick_at(&dir, &activity, &mut low, t0 + 10, limits, || false);
+    let first = last(&dir);
+    assert_eq!(first["reason"], "low_disk", "{first}");
+    assert_eq!(first["budget_exhausted"], true);
+    assert_eq!(first["child_cursors"][&root_key], "aaa-huge");
+    assert_eq!(first["last_full_sweep"], t0);
+    assert!(!low, "exhausted low-disk sweep must not mark was_low handled");
+    assert!(small.exists());
+
+    // Next tick resumes Scope::Targets past aaa-huge, removes zzz-small, and marks was_low handled.
+    tick_at(&dir, &activity, &mut low, t0 + 25, limits, || false);
+    let second = last(&dir);
+    assert_eq!(second["reason"], "low_disk", "{second}");
+    assert_eq!(second["budget_exhausted"], false);
+    assert_eq!(second["child_cursors"], json!({}));
+    assert_eq!(second["last_full_sweep"], t0);
+    assert!(low, "completed low-disk sweep should mark was_low handled");
+    assert!(huge.exists());
+    assert!(!small.exists());
+}
+
+#[test]
+fn failed_manual_run_preserves_rotation_and_child_cursors() {
+    fn fail_on_worker(_dir: &Path) -> bool {
+        thread::current().name() == Some("hygiene-request")
+    }
+    let tmp = TempDir::new("hygiene-fail-preserve");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pool_a = tmp.path().join("pool-a");
+    let pool_b = tmp.path().join("pool-b");
+    fs::create_dir(&pool_a).unwrap();
+    fs::create_dir(&pool_b).unwrap();
+    send(
+        &dir,
+        "PATCH",
+        "config",
+        json!({"enabled": true, "roots": [pool_a, pool_b]}),
+        true,
+        200,
+    );
+    let key_a = pool_a.to_string_lossy().into_owned();
+    save(
+        &dir,
+        REPORT,
+        &json!({
+            "finished_at": 100,
+            "last_full_sweep": 100,
+            "last_attempt": 200,
+            "next_root": 1,
+            "child_cursors": { (&key_a): "aaa-huge" }
+        }),
+    )
+    .unwrap();
+    let body = r#"{"dry_run":true,"scope":"all","reason":"preview"}"#;
+    let raw = format!(
+        "POST /v1/hygiene/run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let head = fw_http_proto::parse_head(raw.as_bytes()).ok().unwrap();
+    let activity = Arc::default();
+    let receipt = respond(
+        Some(&dir),
+        &head,
+        Some(&activity),
+        StopSignals {
+            estop: fail_on_worker,
+            shutdown: || false,
+        },
+    );
+    assert_eq!(receipt.status, 200);
+    let receipt: Value = serde_json::from_slice(&receipt.body).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let report = last(&dir);
+        if report["run_id"] == receipt["run_id"]
+            && !storage::is_locked(&dir.join("build_hygiene.lock")).unwrap()
+        {
+            assert!(!report["error"].is_null());
+            assert_eq!(report["last_full_sweep"], 100);
+            assert_eq!(report["last_attempt"], 200);
+            assert_eq!(report["next_root"], 1);
+            assert_eq!(report["child_cursors"][&key_a], "aaa-huge");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{report}");
+        thread::sleep(Duration::from_millis(5));
+    }
 }

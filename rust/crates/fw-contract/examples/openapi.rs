@@ -54,13 +54,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         let bytes = json!({"type":["integer","null"],"minimum":0});
         let issues = json!({"type":"array","items":{"type":"object","properties":{
             "path":{"type":"string"},"reason":{"type":"string"}}}});
-        let report = json!({"type":"object","properties":{
-            "dry_run":{"type":"boolean"},"reason":{"type":"string"},
-            "before_free_bytes":bytes,"after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},
-            "removed_worktrees":paths,"removed_targets":paths,"candidates":paths,
-            "skipped":issues,"partially_removed":issues,
-            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]}
-        }});
+        let report = json!({"type":"object","properties":{"run_id":{"type":"string"},"dry_run":{"type":"boolean"},
+            "budget_exhausted":{"type":"boolean"},"reason":{"type":"string"},"before_free_bytes":bytes,
+            "after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},"removed_worktrees":paths,
+            "removed_targets":paths,"candidates":paths,"skipped":issues,"partially_removed":issues,
+            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]},
+            "last_attempt":{"type":["integer","null"]},"next_root":{"type":["integer","null"],"minimum":0},
+            "child_cursors":{"type":"object","additionalProperties":{"type":"string"}},
+            "error":{"type":["object","null"],"additionalProperties":true}}});
+        let receipt = json!({"type":"object","additionalProperties":false,
+            "required":["accepted","run_id","reason","dry_run","status_url"],"properties":{
+            "accepted":{"type":"boolean","const":true},"run_id":{"type":"string"},"reason":{"type":"string"},
+            "dry_run":{"type":"boolean"},"status_url":{"type":"string"}}});
         return match route.method {
             "GET" => read(media(json!({"type":"object","properties":{
                 "config":config,"root_errors":issues,"last_report":{"anyOf":[report,{"type":"null"}]},
@@ -72,7 +77,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
                 "required":["dry_run","scope","reason"],"properties":{
                 "dry_run":{"type":"boolean"},"scope":{"enum":["all","worktrees","targets"]},
                 "reason":{"type":"string","minLength":1,"maxLength":128}
-            }})),media(report)),
+            }})),media(receipt)),
             _ => unreachable!(),
         };
     }

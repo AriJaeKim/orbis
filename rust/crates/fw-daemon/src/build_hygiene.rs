@@ -2,12 +2,13 @@
 use crate::{host, storage, worktree_activity::Activity};
 use chrono::Utc;
 use fw_core::{
-    build_hygiene::{self, Config, GIB, Scope},
+    build_hygiene::{self, Config, GIB, Scope, SweepLimits},
     json::{Limits, parse_strict},
 };
 use fw_http_proto::{Head, Response, error, json_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::{io, path::Path, sync::mpsc, thread, time::Duration};
 
@@ -64,16 +65,15 @@ fn due(cfg: &Config, last: &Value, now: i64) -> Option<i64> {
     if !cfg.enabled || cfg.roots.is_empty() {
         return None;
     }
-    Some(
-        last["last_full_sweep"]
-            .as_i64()
-            .map(|t| {
-                t.saturating_add(
-                    i64::try_from(cfg.interval_minutes.saturating_mul(60)).unwrap_or(i64::MAX),
-                )
-            })
-            .unwrap_or(now),
-    )
+    let interval = i64::try_from(cfg.interval_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
+    let anchor = [
+        last["last_full_sweep"].as_i64(),
+        last["last_attempt"].as_i64(),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    Some(anchor.map(|t| t.saturating_add(interval)).unwrap_or(now))
 }
 
 fn rotated_config(cfg: &Config, previous: &Value) -> (Config, usize) {
@@ -87,22 +87,55 @@ fn rotated_config(cfg: &Config, previous: &Value) -> (Config, usize) {
     (rotated, start)
 }
 
+fn filter_cursors(raw: &Value, cfg: &Config) -> BTreeMap<String, String> {
+    let allowed: std::collections::BTreeSet<String> = cfg
+        .roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    raw.as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| {
+                    allowed
+                        .contains(k)
+                        .then(|| Some((k.clone(), v.as_str()?.to_owned())))
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn saved_cursors(previous: &Value, cfg: &Config) -> BTreeMap<String, String> {
+    filter_cursors(&previous["child_cursors"], cfg)
+}
+
 fn record_progress(
     value: &mut Value,
     previous: &Value,
+    cfg: &Config,
     start: usize,
-    count: usize,
-    applied_all: bool,
+    scope: Scope,
+    applied: bool,
     now: i64,
 ) {
+    let reported_cursors = filter_cursors(&value["child_cursors"], cfg);
     value["last_full_sweep"] = previous["last_full_sweep"].clone();
+    value["last_attempt"] = previous["last_attempt"].clone();
     value["next_root"] = previous["next_root"].clone();
-    if applied_all {
+    value["child_cursors"] = json!(saved_cursors(previous, cfg));
+    if applied {
+        value["last_attempt"] = json!(now);
         if value["budget_exhausted"] == true {
-            value["next_root"] = json!((start + 1) % count.max(1));
+            value["next_root"] = json!((start + 1) % cfg.roots.len().max(1));
+            value["child_cursors"] = json!(reported_cursors);
         } else {
-            value["last_full_sweep"] = json!(now);
             value["next_root"] = json!(0);
+            value["child_cursors"] = json!({});
+            if scope == Scope::All {
+                value["last_full_sweep"] = json!(now);
+            }
         }
     }
 }
@@ -115,6 +148,29 @@ fn execute(
     activity: &Arc<Activity>,
     stopped: impl Fn() -> bool,
 ) -> Result<Value, Response> {
+    execute_with(
+        dir,
+        cfg,
+        req,
+        run_id,
+        activity,
+        Utc::now().timestamp(),
+        SweepLimits::default(),
+        stopped,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with(
+    dir: &Path,
+    cfg: &Config,
+    req: Request,
+    run_id: Option<&str>,
+    activity: &Arc<Activity>,
+    now: i64,
+    limits: SweepLimits,
+    stopped: impl Fn() -> bool,
+) -> Result<Value, Response> {
     if stopped() {
         return Err(error(409, "estop_active"));
     }
@@ -123,16 +179,22 @@ fn execute(
     }
     let previous = last(dir);
     let (rotated, start) = rotated_config(cfg, &previous);
-    let report = build_hygiene::sweep(
+    let cursors = if req.dry_run {
+        BTreeMap::new()
+    } else {
+        saved_cursors(&previous, cfg)
+    };
+    let report = build_hygiene::sweep_with_options(
         &rotated,
         req.scope,
         req.dry_run,
+        &cursors,
+        limits,
         available,
         &stopped,
         |path| activity.remove(path.file_name()?.to_str()?).ok(),
     )
     .map_err(|_| error(503, "hygiene_unavailable"))?;
-    let now = Utc::now().timestamp();
     let mut value = json!(report);
     value["reason"] = json!(req.reason);
     if let Some(id) = run_id {
@@ -142,9 +204,10 @@ fn execute(
     record_progress(
         &mut value,
         &previous,
+        cfg,
         start,
-        cfg.roots.len(),
-        !req.dry_run && req.scope == Scope::All && !stopped(),
+        req.scope,
+        !req.dry_run && !stopped(),
         now,
     );
     save(dir, REPORT, &value)?;
@@ -235,12 +298,18 @@ fn handle(
                 if let Err(response) = result {
                     let failure =
                         serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+                    let previous = last(&dir);
                     let _ = save(
                         &dir,
                         REPORT,
                         &json!({
-                            "run_id": id, "error": failure, "finished_at": Utc::now().timestamp(),
-                            "last_full_sweep": last(&dir)["last_full_sweep"]
+                            "run_id": id,
+                            "error": failure,
+                            "finished_at": Utc::now().timestamp(),
+                            "last_full_sweep": previous["last_full_sweep"],
+                            "last_attempt": previous["last_attempt"],
+                            "next_root": previous["next_root"],
+                            "child_cursors": saved_cursors(&previous, &cfg),
                         }),
                     );
                 }
@@ -266,6 +335,24 @@ pub(crate) fn respond(
 }
 
 fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl Fn() -> bool) {
+    tick_at(
+        dir,
+        activity,
+        was_low,
+        Utc::now().timestamp(),
+        SweepLimits::default(),
+        stopping,
+    );
+}
+
+fn tick_at(
+    dir: &Path,
+    activity: &Arc<Activity>,
+    was_low: &mut bool,
+    now: i64,
+    limits: SweepLimits,
+    stopping: impl Fn() -> bool,
+) {
     let Ok(cfg) = load(dir) else { return };
     if !cfg.enabled || cfg.roots.is_empty() {
         *was_low = false;
@@ -275,7 +362,6 @@ fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl
         return;
     }
     let low = cfg.under_pressure(minimum(dir, &cfg));
-    let now = Utc::now().timestamp();
     let scheduled = due(&cfg, &last(dir), now).is_some_and(|t| t <= now);
     if !low {
         *was_low = false;
@@ -300,7 +386,9 @@ fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl
         },
         reason: if scheduled { "scheduled" } else { "low_disk" }.into(),
     };
-    if execute(dir, &current, req, None, activity, stopping).is_ok() {
+    if let Ok(report) = execute_with(dir, &current, req, None, activity, now, limits, stopping)
+        && report["budget_exhausted"] != true
+    {
         *was_low = low;
     }
 }

@@ -1,0 +1,349 @@
+use super::*;
+
+struct TempPool {
+    root: PathBuf,
+    cfg: Config,
+}
+
+impl TempPool {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "orbis-hygiene-fix-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let pool = root.join("pool");
+        fs::create_dir_all(&pool).unwrap();
+        Self {
+            root,
+            cfg: Config {
+                enabled: true,
+                roots: vec![pool],
+                worktree_min_age_minutes: 0,
+                target_min_age_minutes: 0,
+                low_disk_target_min_age_minutes: 0,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn git_project(&self, name: &str, extra_target_files: usize) -> PathBuf {
+        let project = self.cfg.roots[0].join(name);
+        let target = project.join("rust/target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        run_git(&project, &["init", "-b", "main"]);
+        fs::write(project.join(".gitignore"), "/rust/target/\n").unwrap();
+        fs::write(target.with_file_name("Cargo.toml"), "").unwrap();
+        fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+        for i in 0..extra_target_files {
+            fs::write(target.join(format!("debug/out-{i}")), "artifact").unwrap();
+        }
+        target
+    }
+
+    fn linked_checkout(&self, name: &str, extra_files: usize) -> PathBuf {
+        let repo = self.root.join(format!("repo-{name}"));
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("source"), "original").unwrap();
+        for i in 0..extra_files {
+            fs::write(repo.join(format!("f-{i:03}.txt")), "payload").unwrap();
+        }
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        run_git(&repo, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+        let path = self.cfg.roots[0].join(name);
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", name, path.to_str().unwrap()],
+        );
+        path
+    }
+}
+
+impl Drop for TempPool {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let mut cmd = crate::child_env::command("git", crate::child_env::Child::Tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let result = cmd
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn oversized_target_is_skipped_without_zeroing_shared_budget() {
+    let f = TempPool::new();
+    // 25 entries total in aaa-big: initial inspect fits in max_entries=65 (leaving ~35),
+    // but 25*2 = 50 >= remaining (~35), so aaa-big must be skipped WITHOUT zeroing budget.
+    let big = f.git_project("aaa-big", 22);
+    // Small target in zzz-small (~4 entries, needs <= 12 total) must still be cleaned!
+    let small = f.git_project("zzz-small", 1);
+    let limits = SweepLimits {
+        max_entries: 65,
+        max_duration: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let report = sweep_with_options(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        &BTreeMap::new(),
+        limits,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(!report.budget_exhausted, "{report:?}");
+    assert!(big.exists(), "oversized target should be skipped intact");
+    assert!(!small.exists(), "smaller subsequent target should be cleaned");
+    assert_eq!(report.removed_targets, std::slice::from_ref(&small));
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.path == big && s.reason.contains("exceeds remaining sweep budget")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn per_root_child_cursor_advances_past_exhausting_first_child() {
+    let f = TempPool::new();
+    // aaa-huge has enough entries to exhaust max_entries=20 during inspect.
+    let huge = f.git_project("aaa-huge", 30);
+    // zzz-small fits inside max_entries=20.
+    let small = f.git_project("zzz-small", 1);
+    let limits = SweepLimits {
+        max_entries: 20,
+        max_duration: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let first = sweep_with_options(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        &BTreeMap::new(),
+        limits,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    let root_key = f.cfg.roots[0].to_string_lossy().into_owned();
+    assert!(first.budget_exhausted, "{first:?}");
+    assert_eq!(first.child_cursors.get(&root_key).map(String::as_str), Some("aaa-huge"));
+    assert!(huge.exists() && small.exists());
+
+    let second = sweep_with_options(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        &first.child_cursors,
+        limits,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(!second.budget_exhausted, "{second:?}");
+    assert!(second.child_cursors.is_empty(), "{second:?}");
+    assert!(huge.exists());
+    assert!(!small.exists());
+    assert_eq!(second.removed_targets, std::slice::from_ref(&small));
+}
+
+#[test]
+fn worktree_removal_requires_time_reserve_and_finishes_under_dedicated_limit() {
+    // Part A: when remaining time is below the worktree removal reserve, do not start removal.
+    let f_reserve = TempPool::new();
+    let wt_a = f_reserve.linked_checkout("topic-a", 2);
+    let tight = SweepLimits {
+        max_entries: 50_000,
+        max_duration: Duration::from_secs(5),
+        worktree_remove_reserve: Duration::from_secs(15),
+        worktree_remove_limit: Duration::from_secs(30),
+    };
+    let skipped = sweep_with_options(
+        &f_reserve.cfg,
+        Scope::Worktrees,
+        false,
+        &BTreeMap::new(),
+        tight,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(skipped.budget_exhausted, "{skipped:?}");
+    assert!(skipped.removed_worktrees.is_empty() && skipped.partially_removed.is_empty());
+    assert!(wt_a.exists() && wt_a.join("source").exists());
+    assert!(
+        skipped
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("insufficient sweep time remaining")),
+        "{skipped:?}"
+    );
+
+    // Part B: once removal starts with remaining >= reserve, an approaching shared
+    // deadline must NOT kill `git worktree remove` mid-flight.
+    let f_finish = TempPool::new();
+    let wt_b = f_finish.linked_checkout("topic-b", 120);
+    // Count the exact number of budget checks inside one `eligible` pass so we
+    // trigger the approaching deadline on the final check right before removal.
+    let per_eligible = Cell::new(0usize);
+    let count_stopped = || {
+        per_eligible.set(per_eligible.get() + 1);
+        false
+    };
+    let probe_budget = Budget {
+        left: Cell::new(50_000),
+        deadline: Instant::now() + Duration::from_secs(15),
+        worktree_remove_reserve: Duration::from_millis(1),
+        worktree_remove_limit: Duration::from_secs(20),
+        stopped: &count_stopped,
+    };
+    let mut dry_report = BuildHygieneReport {
+        dry_run: true,
+        ..Default::default()
+    };
+    worktrees::clean_old_worktrees(&wt_b, 0, &[], &probe_budget, &mut dry_report).unwrap();
+    let final_check = per_eligible.get() * 2 + 4;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let reserve = Duration::from_millis(1);
+    let remove_limit = Duration::from_secs(20);
+    let checks = Cell::new(0usize);
+    let stopped = || {
+        let count = checks.get() + 1;
+        checks.set(count);
+        if count == final_check {
+            while deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(15) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        false
+    };
+    let budget = Budget {
+        left: Cell::new(50_000),
+        deadline,
+        worktree_remove_reserve: reserve,
+        worktree_remove_limit: remove_limit,
+        stopped: &stopped,
+    };
+    let mut report = BuildHygieneReport::default();
+    worktrees::clean_old_worktrees(&wt_b, 0, &[], &budget, &mut report).unwrap();
+    assert!(
+        Instant::now() >= deadline,
+        "shared sweep deadline should have elapsed during removal"
+    );
+    assert_eq!(report.removed_worktrees, std::slice::from_ref(&wt_b));
+    assert!(report.partially_removed.is_empty(), "{report:?}");
+    assert!(!wt_b.exists(), "checkout should be completely removed");
+}
+
+#[test]
+fn empty_orbis_retirement_dirs_are_cleaned_while_nonempty_markerless_dirs_survive() {
+    let f = TempPool::new();
+    let target = f.git_project("project", 0);
+    let empty_retired = sibling(&target, "retiring").unwrap();
+    fs::rename(&target, &empty_retired).unwrap();
+    // Simulate interruption right after deleting the last Cargo marker file,
+    // leaving only nested empty subdirectories.
+    fs::remove_file(empty_retired.join("debug/.cargo-lock")).unwrap();
+    fs::create_dir_all(empty_retired.join("debug/deps/nested")).unwrap();
+
+    // Preview detects the empty retirement shell.
+    let preview = sweep(
+        &f.cfg,
+        Scope::Targets,
+        true,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert_eq!(
+        preview.candidates,
+        std::slice::from_ref(&empty_retired),
+        "{preview:?}"
+    );
+    assert!(empty_retired.exists());
+
+    // Apply cleanly removes it.
+    let applied = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert_eq!(
+        applied.removed_targets,
+        std::slice::from_ref(&empty_retired),
+        "{applied:?}"
+    );
+    assert!(!empty_retired.exists());
+
+    // A retirement dir with even a 0-byte regular file and no Cargo marker must still survive.
+    let with_file = sibling(&target, "retiring").unwrap();
+    fs::create_dir_all(with_file.join("debug")).unwrap();
+    fs::write(with_file.join("debug/zero.bin"), b"").unwrap();
+    // A plain empty `target` dir without a Cargo marker must also survive.
+    fs::create_dir_all(target.join("debug")).unwrap();
+
+    let guarded = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(guarded.removed_targets.is_empty(), "{guarded:?}");
+    assert!(with_file.join("debug/zero.bin").is_file());
+    assert!(target.join("debug").is_dir());
+    assert!(
+        guarded
+            .skipped
+            .iter()
+            .any(|s| s.path == with_file && s.reason == "unrecognized Cargo output"),
+        "{guarded:?}"
+    );
+    assert!(
+        guarded
+            .skipped
+            .iter()
+            .any(|s| s.path == target && s.reason == "unrecognized Cargo output"),
+        "{guarded:?}"
+    );
+}

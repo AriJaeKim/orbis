@@ -326,24 +326,11 @@ export type HygieneV1Responses = {
   worktree_min_age_minutes?: number;
 };
   postHygieneRun: {
-  after_free_bytes?: number | null;
-  before_free_bytes?: number | null;
-  candidates?: Array<string>;
-  dry_run?: boolean;
-  finished_at?: number;
-  last_full_sweep?: number | null;
-  partially_removed?: Array<{
-  path?: string;
-  reason?: string;
-}>;
-  reason?: string;
-  reclaimed_bytes?: number;
-  removed_targets?: Array<string>;
-  removed_worktrees?: Array<string>;
-  skipped?: Array<{
-  path?: string;
-  reason?: string;
-}>;
+  accepted: true;
+  dry_run: boolean;
+  reason: string;
+  run_id: string;
+  status_url: string;
 };
   getHygieneStatus: {
   config?: {
@@ -361,10 +348,15 @@ export type HygieneV1Responses = {
   last_report?: {
   after_free_bytes?: number | null;
   before_free_bytes?: number | null;
+  budget_exhausted?: boolean;
   candidates?: Array<string>;
+  child_cursors?: Record<string, string>;
   dry_run?: boolean;
+  error?: Record<string, unknown> | null;
   finished_at?: number;
+  last_attempt?: number | null;
   last_full_sweep?: number | null;
+  next_root?: number | null;
   partially_removed?: Array<{
   path?: string;
   reason?: string;
@@ -373,6 +365,7 @@ export type HygieneV1Responses = {
   reclaimed_bytes?: number;
   removed_targets?: Array<string>;
   removed_worktrees?: Array<string>;
+  run_id?: string;
   skipped?: Array<{
   path?: string;
   reason?: string;
