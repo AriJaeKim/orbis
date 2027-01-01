@@ -1,5 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const { rawPage, bundle } = require("./support/web_page.cjs");
@@ -17,6 +19,35 @@ function open(t, prefs, setup) {
   win.eval(bundle("boot-appearance.js").replace('import("/assets/generated/v1-routes.js")', "window.routes"));
   return win;
 }
+
+// The page, its stylesheet, its script and the generated route table are the only cold static files.
+const MAX_COLD_BOOT_BYTES = 395_000;
+const MAX_PAGE_BYTES = 350_000;
+
+test("the cold page and its boot files stay inside the boot budget", () => {
+  const page = rawPage();
+  const bytes = Buffer.byteLength(page);
+  assert.ok(bytes <= MAX_PAGE_BYTES, `web/index.html: ${bytes} bytes`);
+  const script = bundle("boot-appearance.js");
+  const imports = [...script.matchAll(/\bimport\s*\(\s*"([^"]+)"\s*\)/g)].map(match => match[1]);
+  assert.deepEqual(imports, ["/assets/generated/v1-routes.js"]);
+  const routes = readFileSync(join(__dirname, "../web", imports[0]), "utf8");
+  assert.doesNotMatch(routes, /^\s*import\b|\bfrom\s*["']/m);
+  const total = bytes + [bundle("boot.css"), script, routes].reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+  assert.ok(total <= MAX_COLD_BOOT_BYTES, `cold boot: ${total} bytes`);
+  assert.doesNotMatch(bundle("boot.css"), /@import|url\(/);
+  const images = page.match(/data:image\/[^"]+/g);
+  assert.equal(new Set(images).size, images.length, "an inline image is repeated");
+  const { document } = new JSDOM(page).window;
+  for (const image of document.images) assert.match(image.getAttribute("src") ?? "data:", /^data:/);
+});
+
+test("the sidebar reuses the header logo before the dashboard activates", t => {
+  const doc = open(t, {}).document;
+  const header = doc.getElementById("fwHeaderBrandLogo").src;
+  assert.match(header, /^data:image\/png;base64,/);
+  assert.equal(doc.getElementById("fwSidebarBrandLogo").src, header);
+});
 
 test("the same live Now controls boot in each theme without opening another surface", t => {
   for (const [theme, themeId] of [["dark", "obsidian"], ["light", "alabaster"],
