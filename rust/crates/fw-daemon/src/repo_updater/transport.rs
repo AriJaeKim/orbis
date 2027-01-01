@@ -1,3 +1,5 @@
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
+
 fn split_curl_status_trailer(raw: &[u8]) -> Result<TransportResponse, String> {
     let trimmed = if raw.ends_with(b"\r\n") {
         &raw[..raw.len() - 2]
@@ -96,34 +98,20 @@ impl GitHubReleaseTransport for CurlGitHubTransport {
 
         let deadline =
             Instant::now() + Duration::from_secs(self.timeout_secs + PROCESS_KILL_GRACE_SECS);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(h) = stdout_handle {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = stderr_handle {
-                            let _ = h.join();
-                        }
-                        return Err("GitHub release check timed out".into());
-                    }
-                    thread::sleep(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
+        let poll = Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS);
+        let status = match wait_child_until(&mut child, deadline, poll, TimeoutPolicy::KillAndWait) {
+            Ok(Some(st)) => st,
+            failed => {
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
                 }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(format!("curl wait failed: {e}"));
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
                 }
+                return Err(match failed {
+                    Err(e) => format!("curl wait failed: {e}"),
+                    _ => "GitHub release check timed out".into(),
+                });
             }
         };
 

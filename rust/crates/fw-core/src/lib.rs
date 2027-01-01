@@ -7,6 +7,7 @@ pub mod build_hygiene;
 pub mod cache_warming;
 pub mod child_checkpoint;
 pub mod child_env;
+pub mod child_wait;
 pub mod commit_pin;
 pub mod compact_log;
 pub mod config_sync;
@@ -78,6 +79,7 @@ pub mod slot_refill;
 pub mod source_utilization;
 pub mod standalone_cutover;
 pub mod storage;
+pub mod text_hex;
 #[cfg(feature = "signing")]
 pub mod tailnet_dispatch;
 pub mod catalog_drift_state;

@@ -1,4 +1,5 @@
 use super::*;
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_meters::ChildGuard;
 
 const STDERR_READ_CHUNK_BYTES: usize = 4096;
@@ -377,30 +378,22 @@ impl StdColabProcessRunner {
             .map(|p| drain_bounded_pipe(p, COLAB_OUTPUT_CAPTURE_LIMIT));
 
         let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(h) = stdout_handle {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = stderr_handle {
-                            let _ = h.join();
-                        }
-                        return Err(ColabError::Unavailable("colab runner timed out".into()));
-                    }
-                    thread::sleep(Duration::from_millis(PROCESS_POLL_INTERVAL_MS));
+        let poll = Duration::from_millis(PROCESS_POLL_INTERVAL_MS);
+        let status = match wait_child_until(&mut child, deadline, poll, TimeoutPolicy::KillAndWait) {
+            Ok(Some(st)) => st,
+            Ok(None) => {
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
                 }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ColabError::Internal(format!(
-                        "failed to poll colab runner: {e}"
-                    )));
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
                 }
+                return Err(ColabError::Unavailable("colab runner timed out".into()));
+            }
+            Err(e) => {
+                return Err(ColabError::Internal(format!(
+                    "failed to poll colab runner: {e}"
+                )));
             }
         };
 

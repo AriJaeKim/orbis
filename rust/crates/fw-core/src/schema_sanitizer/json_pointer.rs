@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use super::nullable::{extend_unique, push_all_of};
+use crate::text_hex::hex_nibble;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
@@ -239,15 +240,6 @@ pub(super) fn percent_decode(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(super) fn unescape_pointer_token(raw: &str) -> Result<String, SchemaRefError> {

@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
@@ -150,16 +151,10 @@ pub(crate) fn antigravity(
         })
         .map_err(|_| MeterError::Unavailable)?;
     let bytes = receive(&receiver, deadline)?;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait_exited()
-            .map_err(|_| MeterError::Unavailable)?
-        {
-            break status;
-        }
-        let remaining = time_left(deadline)?;
-        thread::sleep(remaining.min(Duration::from_millis(10)));
-    };
+    let poll = Duration::from_millis(10);
+    let status = wait_child_until(&mut child, deadline, poll, TimeoutPolicy::Detach)
+        .map_err(|_| MeterError::Unavailable)?
+        .ok_or(MeterError::Timeout)?;
     if !status.success() {
         return Err(MeterError::Unavailable);
     }
@@ -453,6 +448,17 @@ impl ChildGuard {
     }
 }
 
+/// Polls without releasing the process group, and kills the whole tree.
+impl fw_core::child_wait::PollChild for ChildGuard {
+    fn poll_exit(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait_exited()
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.bounded_kill_attempted {
@@ -523,6 +529,7 @@ mod windows_job_tests {
 
     use super::ChildGuard;
     use super::job::Job;
+    use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 
     type Handle = *mut c_void;
     const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -677,10 +684,8 @@ mod windows_job_tests {
         let job = Job::for_child(&child).expect("job assigned");
         drop(job);
         let deadline = Instant::now() + TREE_WAIT;
-        while child.try_wait().expect("try_wait").is_none() {
-            assert!(Instant::now() < deadline, "child survived job close");
-            thread::sleep(POLL);
-        }
+        let exit = wait_child_until(&mut child, deadline, POLL, TimeoutPolicy::Detach);
+        assert!(exit.expect("try_wait").is_some(), "child survived job close");
     }
 
     #[test]
@@ -766,13 +771,9 @@ mod windows_job_tests {
             .stderr(Stdio::null());
         let mut guard = ChildGuard::spawn_in_tree(&mut cmd).expect("spawn_in_tree");
         let deadline = Instant::now() + TREE_WAIT;
-        let status = loop {
-            if let Some(status) = guard.try_wait_exited().expect("try_wait_exited") {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "child did not exit");
-            thread::sleep(POLL);
-        };
+        let status = wait_child_until(&mut guard, deadline, POLL, TimeoutPolicy::Detach)
+            .expect("try_wait_exited")
+            .expect("child did not exit");
         assert!(status.success());
         guard.kill_and_wait();
     }
@@ -824,13 +825,15 @@ mod unix_pgid_tests {
             .stderr(Stdio::null());
         let mut guard = ChildGuard::spawn_in_tree(&mut cmd).expect("spawn_in_tree");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = guard.try_wait_exited().expect("try_wait_exited") {
-                break status;
-            }
-            assert!(std::time::Instant::now() < deadline, "child did not exit");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        let poll = std::time::Duration::from_millis(10);
+        let status = fw_core::child_wait::wait_child_until(
+            &mut guard,
+            deadline,
+            poll,
+            fw_core::child_wait::TimeoutPolicy::Detach,
+        )
+        .expect("try_wait_exited")
+        .expect("child did not exit");
         assert!(status.success());
         // If `waitid(..., WNOWAIT)` kept the zombie pinned, `kill_process_group` stays armed
         // until `kill_and_wait` kills any surviving grandchildren and then reaps; if it fell

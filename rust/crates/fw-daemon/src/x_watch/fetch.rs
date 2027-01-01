@@ -5,6 +5,7 @@
 //! rebinding cannot redirect the request to a private host. Redirects, proxies
 //! and cookies are disabled. A bearer token travels on curl's stdin, never argv.
 
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
@@ -217,17 +218,9 @@ impl Fetch for CurlFetch {
         let stdout = child.stdout.take().map(|p| drain(p, MAX_RESPONSE_BYTES + STATUS_TRAILER_BYTES));
         let stderr = child.stderr.take().map(|p| drain(p, STDERR_LIMIT_BYTES));
         let deadline = Instant::now() + Duration::from_secs(FETCH_TIMEOUT_SECS + KILL_GRACE_SECS);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        };
+        let status = wait_child_until(&mut child, deadline, POLL_INTERVAL, TimeoutPolicy::KillAndWait)
+            .ok()
+            .flatten();
         let body = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
         drop(stderr.and_then(|h| h.join().ok()));
         let Some(status) = status else {

@@ -6,6 +6,7 @@
 //! schema, size, uniqueness, and field validation across daemon and CLI readers.
 #![forbid(unsafe_code)]
 
+use crate::text_hex::hex_nibble;
 use crate::{
     direct_cli_runner::is_valid_effort_slug,
     json::{Limits, parse_strict},
@@ -174,19 +175,12 @@ fn is_lower_hex_byte(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 /// Parse 16 lowercase hex bytes into an 8-byte ID suffix.
 #[must_use]
 pub fn decode_hex_8(raw: &str) -> Option<[u8; 8]> {
     let bytes = raw.as_bytes();
-    if bytes.len() != OVERFLOW_ENTRY_HEX_LEN {
+    // `hex_nibble` accepts uppercase; IDs must not.
+    if bytes.len() != OVERFLOW_ENTRY_HEX_LEN || !bytes.iter().copied().all(is_lower_hex_byte) {
         return None;
     }
     let mut out = [0u8; 8];

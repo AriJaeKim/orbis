@@ -1,3 +1,7 @@
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
+
+const BOUNDED_CMD_POLL: Duration = Duration::from_millis(25);
+
 /// Parse `xcrun simctl list devices booted -j` JSON output into structured [`DeviceInfo`] entries.
 pub fn parse_simctl_devices_output(stdout: &str) -> Vec<DeviceInfo> {
     let Ok(val) = parse_strict(stdout.as_bytes(), Limits::default()) else {
@@ -94,30 +98,22 @@ fn run_bounded_command(
         let _ = tx.send(buf);
     });
     let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(BoundedCmdError::NonZeroExit);
-                }
-                let remaining = timeout.saturating_sub(start.elapsed());
-                let Ok(out) = rx.recv_timeout(remaining.max(Duration::from_millis(50))) else {
-                    return Err(BoundedCmdError::Timeout);
-                };
-                if out.len() > max_stdout {
-                    return Err(BoundedCmdError::NonZeroExit);
-                }
-                return Ok(out);
+    let deadline = start + timeout;
+    match wait_child_until(&mut child, deadline, BOUNDED_CMD_POLL, TimeoutPolicy::KillAndWait) {
+        Ok(Some(status)) => {
+            if !status.success() {
+                return Err(BoundedCmdError::NonZeroExit);
             }
-            Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let Ok(out) = rx.recv_timeout(remaining.max(Duration::from_millis(50))) else {
                 return Err(BoundedCmdError::Timeout);
+            };
+            if out.len() > max_stdout {
+                return Err(BoundedCmdError::NonZeroExit);
             }
+            Ok(out)
         }
+        _ => Err(BoundedCmdError::Timeout),
     }
 }
 

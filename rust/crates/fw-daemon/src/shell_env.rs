@@ -9,6 +9,7 @@
 //! worker threads are spawned, preserving `mise` (`__MISE_DIFF`), `fnm`
 //! (`FNM_MULTISHELL_PATH`), and keg-only JDK (`JAVA_HOME`) state.
 
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::Read;
@@ -482,36 +483,29 @@ fn run_bounded_probe(
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        #[cfg(target_os = "macos")]
-        let result = child.try_wait_exited();
-        #[cfg(not(target_os = "macos"))]
-        let result = child.try_wait();
-        match result {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(ProbeError::Failed);
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let bytes = rx
-                    .recv_timeout(remaining.max(Duration::from_millis(PROBE_POLL_INTERVAL_MS)))
-                    .map_err(|_| ProbeError::Failed)?
-                    .map_err(|_| ProbeError::Failed)?;
-                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    let poll = Duration::from_millis(PROBE_POLL_INTERVAL_MS);
+    // On macOS the guard polls without reaping and its drop kills the whole session.
+    match wait_child_until(&mut child, deadline, poll, TimeoutPolicy::Detach) {
+        Ok(Some(status)) => {
+            if !status.success() {
+                return Err(ProbeError::Failed);
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    return Err(ProbeError::TimedOut);
-                }
-                thread::sleep(Duration::from_millis(PROBE_POLL_INTERVAL_MS));
-            }
-            Err(_) => return Err(ProbeError::Failed),
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let bytes = rx
+                .recv_timeout(remaining.max(poll))
+                .map_err(|_| ProbeError::Failed)?
+                .map_err(|_| ProbeError::Failed)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
+        Ok(None) => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(ProbeError::TimedOut)
+        }
+        Err(_) => Err(ProbeError::Failed),
     }
 }
 

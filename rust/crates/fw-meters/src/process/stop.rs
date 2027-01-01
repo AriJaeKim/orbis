@@ -21,6 +21,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(unix))]
+use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use serde::{Deserialize, Serialize};
 
 use super::ChildGuard;
@@ -170,19 +172,11 @@ impl ChildGuard {
 
     #[cfg(not(unix))]
     fn wait_child_until(&mut self, deadline: Instant) -> ChildExit {
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return ChildExit::Exited,
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return ChildExit::Running;
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    thread::sleep(remaining.min(Duration::from_millis(STOP_POLL_MS)));
-                }
-                Err(_) => return ChildExit::Error,
-            }
+        let poll = Duration::from_millis(STOP_POLL_MS);
+        match wait_child_until(&mut self.child, deadline, poll, TimeoutPolicy::Detach) {
+            Ok(Some(_)) => ChildExit::Exited,
+            Ok(None) => ChildExit::Running,
+            Err(_) => ChildExit::Error,
         }
     }
 
