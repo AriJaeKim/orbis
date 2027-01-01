@@ -162,7 +162,6 @@ pub mod runner;
 pub mod runtime;
 pub mod runtime_capabilities;
 pub mod schedules;
-#[allow(dead_code, reason = "W12a-SUPPRESS-SECRETS removes respond_submit/respond_cancel; W12-INT-1 deletes this line")]
 pub mod secrets_prompt;
 pub mod service;
 pub mod settings_handle;

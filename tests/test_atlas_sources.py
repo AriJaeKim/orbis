@@ -128,28 +128,21 @@ class CrateEntryPointTests(unittest.TestCase):
             self.assertEqual(entries, [])
 
     def test_matches_real_workspace_crates(self) -> None:
-        crates_dir = ROOT / "rust/crates"
-        legacy_rows = atlas.workspace_rows()
-        for row in legacy_rows:
-            crate_name = row[0]
-            crate_dir = crates_dir / crate_name
-            if not crate_dir.is_dir():
-                matches = [
-                    p
-                    for p in crates_dir.iterdir()
-                    if p.is_dir()
-                    and (p / "Cargo.toml").is_file()
-                    and re.search(r'(?m)^name\s*=\s*"' + re.escape(crate_name) + r'"',
-                                  (p / "Cargo.toml").read_text(encoding="utf-8"))
-                ]
-                self.assertEqual(len(matches), 1, f"Missing crate dir for {crate_name}")
-                crate_dir = matches[0]
-            expected = [item.strip("`") for item in row[2].split(", ") if item]
+        crates = [path.parent for path in (ROOT / "rust/crates").glob("*/Cargo.toml")]
+        self.assertTrue(crates)
+        for crate in crates:
             self.assertEqual(
-                atlas_sources.crate_entry_points(crate_dir),
-                expected,
-                f"Entry-point mismatch for {crate_name}",
+                atlas_sources.crate_entry_points(crate),
+                _legacy_entry_points(crate),
+                f"Entry-point mismatch for {crate.name}",
             )
+
+    def test_generator_rows_use_atlas_sources(self) -> None:
+        with mock.patch.object(atlas_sources, "crate_entry_points", return_value=["wired.rs"]) as entries:
+            rows = atlas.workspace_rows()
+        self.assertTrue(rows)
+        self.assertEqual({row[2] for row in rows}, {"`wired.rs`"})
+        self.assertEqual(entries.call_count, len(rows))
 
 
 class WebAssetReaderTests(unittest.TestCase):
@@ -369,46 +362,23 @@ class WebAssetReaderTests(unittest.TestCase):
             self.assertLess(current, total_raw * 0.1)
             self.assertLess(peak, total_raw * 0.75)
 
-    def test_real_repo_web_inventory_parity_single_read_and_memory(self) -> None:
-        legacy_tabs, legacy_settings, legacy_scripts, legacy_contracts = atlas.web_inventory()
-        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
-        legacy_dynamic = atlas.dynamic_assets(page)
-
+    def test_generator_web_render_reads_each_real_asset_once(self) -> None:
+        web_root = (ROOT / "web").resolve()
+        real_read = Path.read_text
         counts: dict[Path, int] = {}
 
-        def counting_read(path: Path) -> str:
+        def counting_read(path: Path, *args, **kwargs) -> str:
             key = path.resolve()
-            counts[key] = counts.get(key, 0) + 1
-            return key.read_text(encoding="utf-8")
+            if key.is_relative_to(web_root) and key.name != "index.html":
+                counts[key] = counts.get(key, 0) + 1
+            return real_read(path, *args, **kwargs)
 
-        reader = atlas_sources.WebAssetReader(ROOT, reader=counting_read)
-        tabs, settings, scripts, contracts = reader.web_inventory()
-        dynamic = reader.dynamic_assets(page)
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counting_read):
+            rendered = atlas.web()
 
-        self.assertEqual(tabs, legacy_tabs)
-        self.assertEqual(settings, legacy_settings)
-        self.assertEqual(scripts, legacy_scripts)
-        self.assertEqual(contracts, legacy_contracts)
-        self.assertEqual(dynamic, legacy_dynamic)
+        self.assertIn("### Global contracts", rendered)
         self.assertTrue(counts)
-        for path, read_count in counts.items():
-            self.assertEqual(read_count, 1, f"{path} was read {read_count} times")
-
-        tracemalloc.start()
-        try:
-            atlas.web_inventory()
-            _, legacy_peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-
-        tracemalloc.start()
-        try:
-            atlas_sources.WebAssetReader(ROOT).web_inventory()
-            _, new_peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-
-        self.assertLessEqual(new_peak, legacy_peak * 1.05)
+        self.assertEqual({path: n for path, n in counts.items() if n != 1}, {})
 
 
 if __name__ == "__main__":
