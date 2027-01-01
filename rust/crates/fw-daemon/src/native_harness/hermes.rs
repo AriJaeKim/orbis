@@ -111,6 +111,12 @@ mod tests {
             NativeHarnessRunner::with_transport(Local),
         ));
         assert_eq!(alias.handle(&request("alias")).status, 200);
+
+        let mut cfg = config("alias", "http://localhost:8642/v1").unwrap();
+        let worker = config("hermes", "http://127.0.0.1:8642/v1").unwrap();
+        cfg.targets.extend(worker.targets);
+        let managed = Arc::new(HarnessService::new(cfg, NativeHarnessRunner::with_transport(Local)));
+        assert_eq!(managed.handle(&request("alias")).status, 400);
     }
 
     #[test]

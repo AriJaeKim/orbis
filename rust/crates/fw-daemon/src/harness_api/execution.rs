@@ -35,6 +35,14 @@ impl HarnessService {
             let Some(policy) = self.hermes.as_ref() else { return error(403, "hermes_disabled") };
             Some(policy)
         } else {
+            if let Some(worker) = self.config.targets.get("hermes")
+                && let Ok(listener) = worker.provider_target("model").validate()
+                && let Ok(endpoint) = prompt.request.target.validate()
+                && endpoint.is_loopback()
+                && endpoint.port() == listener.port()
+            {
+                return error(400, "reserved_hermes_port");
+            }
             None
         };
         let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);

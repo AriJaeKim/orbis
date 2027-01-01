@@ -656,7 +656,16 @@ impl ColabController for LocalColabController {
         if idle_verified(self.runner.as_ref(), &self.python_exe) {
             Ok(())
         } else {
-            Err(ColabError::Conflict("account not idle or unverifiable".into()))
+            drop(state);
+            if self.scan_status_unlocked().0.fleet.is_some_and(|fleet| {
+                fleet.runtimes.iter().any(|r| {
+                    r.status == ColabRuntimeState::Running
+                        && r.lease_id.as_deref().is_some_and(|id| !id.is_empty())
+                })
+            }) {
+                return Err(ColabError::Conflict("account not idle".into()));
+            }
+            Err(ColabError::Unavailable("account idle unverified".into()))
         }
     }
 
