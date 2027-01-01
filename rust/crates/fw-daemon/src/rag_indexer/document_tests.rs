@@ -357,3 +357,58 @@ fn tree_and_hybrid_selection_reach_query_and_prompt_with_project_scope() {
     assert_eq!(query(PROJECT)["hit_count"], 0);
     assert_eq!(stage.execute(&input, prompt).prompt, prompt);
 }
+
+#[test]
+fn many_changed_files_in_one_sync_match_a_fresh_index() {
+    let write = |fx: &AutoFixture, revision: usize| {
+        for file in 0..4 {
+            fs::write(
+                fx.root.join(format!("doc{file}.md")),
+                format!("# Title{file}r{revision}\n\nbody {file} {revision}\n\n## Child{file}\n\nmore {revision}\n"),
+            )
+            .unwrap();
+            fs::write(
+                fx.root.join(format!("code{file}.rs")),
+                format!("fn item{file}_r{revision}() {{}}\n"),
+            )
+            .unwrap();
+        }
+    };
+    let dump = |fx: &AutoFixture| {
+        let db = fx.symbols_db();
+        let rows = |sql: &str| {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        [
+            rows("SELECT file||'|'||sha FROM files ORDER BY 1"),
+            rows("SELECT file||'|'||name||'|'||start_line||'|'||end_line||'|'||embed_digest FROM symbols ORDER BY 1"),
+            rows("SELECT s.file||'|'||f.name||'|'||f.path FROM symbols_fts f LEFT JOIN symbols s ON s.id=f.rowid ORDER BY 1"),
+            rows("SELECT d.file||'|'||d.sha||'|'||h.ordinal||'|'||f.breadcrumb||'|'||f.body
+                FROM fw_doc_fts f LEFT JOIN fw_doc_chunks c ON c.id=f.rowid
+                LEFT JOIN fw_doc_headings h ON h.id=c.heading_id
+                LEFT JOIN fw_doc_files d ON d.id=h.file_id ORDER BY 1"),
+        ]
+    };
+    let edited = AutoFixture::new("doc-many-edited");
+    write(&edited, 1);
+    edited.sync().unwrap();
+    write(&edited, 22);
+    fs::remove_file(edited.root.join("doc3.md")).unwrap();
+    fs::remove_file(edited.root.join("code3.rs")).unwrap();
+    let progress = edited.sync().unwrap();
+    assert_eq!((progress.files_updated, progress.files_pruned), (6, 2));
+
+    let fresh = AutoFixture::new("doc-many-fresh");
+    write(&fresh, 22);
+    fs::remove_file(fresh.root.join("doc3.md")).unwrap();
+    fs::remove_file(fresh.root.join("code3.rs")).unwrap();
+    fresh.sync().unwrap();
+    let rows = dump(&edited);
+    assert_eq!(rows.each_ref().map(Vec::len), [6, 9, 9, 6]);
+    assert_eq!(rows, dump(&fresh));
+}

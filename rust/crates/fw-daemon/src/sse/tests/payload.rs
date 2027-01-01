@@ -490,3 +490,36 @@ fn a_single_max_size_event_fits_a_one_slot_queue_with_its_framing() {
         .unwrap();
     assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(Box::new(largest))));
 }
+
+#[test]
+fn truncated_and_ineligible_readings_never_replace_or_order_snapshots() {
+    let bus = EventBus::new();
+    let mut sub = bus.subscribe(None).unwrap();
+    let reading = |snapshot: Value, hour: u32| LiveEvent::LocalReadingUpdated {
+        snapshot,
+        updated_at: Some(format!("2026-12-06T{hour:02}:00:00Z")),
+    };
+    for event in [
+        reading(json!({ "weekly_pct": 1 }), 12),
+        // These carry newer valid timestamps, but are not complete snapshots.
+        reading(json!({ "blob": "x".repeat(64 * 1024) }), 13),
+        reading(json!({ "truncated": true }), 14),
+        reading(json!([1]), 15),
+        // Newer than event 1, older than the three markers above.
+        reading(json!({ "weekly_pct": 2 }), 12),
+        // A late stale reading is delivered without replacing the fresher one.
+        reading(json!({ "weekly_pct": 0 }), 11),
+    ] {
+        bus.publish(event);
+    }
+    let mut delivered = Vec::new();
+    while let Some(RecvOutcome::Event(ev)) = sub.try_recv() {
+        delivered.push((ev.id, ev.revision));
+    }
+    // The markers are barriers in the live queue, so a reader receives every event.
+    let expected = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)];
+    assert_eq!(delivered, expected);
+    // The ring keeps one complete snapshot, so event 5 supersedes only event 1.
+    let replayed: Vec<_> = bus.replay_since(0).iter().map(|ev| (ev.id, ev.revision)).collect();
+    assert_eq!(replayed, expected[1..]);
+}

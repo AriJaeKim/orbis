@@ -80,26 +80,24 @@ pub(super) fn register(
         }
         active.insert(id.to_owned());
         let owned_root = previous.get(id);
-        let changed = tx.execute(
-            "INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE
+        let changed = tx
+            .prepare_cached(
+                "INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE
              SET root=excluded.root WHERE repos.root=?",
-            params![id, root, owned_root],
-        )?;
+            )?
+            .execute(params![id, root, owned_root])?;
         if changed > 0 {
             previous.remove(id);
-            tx.execute(
-                "INSERT OR REPLACE INTO rag_project_roots(name,root) VALUES(?,?)",
-                params![id, root],
-            )?;
+            tx.prepare_cached("INSERT OR REPLACE INTO rag_project_roots(name,root) VALUES(?,?)")?
+                .execute(params![id, root])?;
         }
     }
     // A manually retargeted registration no longer matches the recorded root.
     for (name, root) in previous {
-        tx.execute(
-            "DELETE FROM repos WHERE name=? AND root=?",
-            params![name, root],
-        )?;
-        tx.execute("DELETE FROM rag_project_roots WHERE name=?", [name])?;
+        tx.prepare_cached("DELETE FROM repos WHERE name=? AND root=?")?
+            .execute(params![name, root])?;
+        tx.prepare_cached("DELETE FROM rag_project_roots WHERE name=?")?
+            .execute([name])?;
     }
     Ok(active)
 }

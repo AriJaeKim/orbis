@@ -416,3 +416,146 @@ fn an_unchanged_second_count_reads_no_listed_thread_body() {
     assert_ne!(count(), first);
     assert_eq!(store.listed_bodies_read(), before + 1);
 }
+
+fn thread(id: &str, title: &str, project: Option<&str>) -> ThreadMetadata {
+    ThreadMetadata {
+        id: id.into(),
+        title: title.into(),
+        project_id: project.map(Into::into),
+        ..ThreadMetadata::default()
+    }
+}
+
+fn backlog_row(id: &str, repo: &str, worktree: Option<&str>, title: &str) -> ActiveBacklogRow {
+    ActiveBacklogRow {
+        id: id.into(),
+        title: title.into(),
+        repo: repo.into(),
+        worktree: worktree.map(Into::into),
+    }
+}
+
+fn serialized(
+    rows: &[Value],
+    threads: &[ThreadMetadata],
+    backlog: Result<Vec<ActiveBacklogRow>, &'static str>,
+) -> String {
+    serde_json::to_string(&compute_with_metadata(rows, Some(threads), None, backlog)).unwrap()
+}
+
+#[test]
+fn duplicate_ids_and_leads_keep_the_first_project() {
+    let rows = [
+        json!({"id": "dup", "name": "Alpha one", "orchestrator_thread_id": "lead"}),
+        json!({"id": "dup", "name": "Beta two", "orchestrator_thread_id": "lead-b"}),
+        json!({"id": "other", "name": "Gamma three", "orchestrator_thread_id": "lead"}),
+    ];
+    let expected = |dup: usize, other: usize| {
+        let count = |n| {
+            format!(
+                r#"{{"threads":{n},"queue":0,"daemon_threads":{n},"t3_thread_ids":[],"backlog_items":0,"backlog_available":true}}"#
+            )
+        };
+        format!(r#"{{"dup":{},"other":{}}}"#, count(dup), count(other))
+    };
+    let check = |thread: ThreadMetadata, dup, other| {
+        assert_eq!(
+            serialized(&rows, &[thread], Ok(vec![])),
+            expected(dup, other)
+        );
+    };
+    // The first "dup" row takes the match. The last "dup" row supplies the output.
+    check(thread("plain", "Plain", Some("dup")), 0, 0);
+    check(thread("lead", "Lead", None), 0, 0);
+    check(thread("lead-b", "Lead", None), 1, 0);
+    // An explicit project ID outranks the lead of another project.
+    check(thread("lead", "Lead", Some("other")), 0, 1);
+    check(thread("lead-b", "Lead", Some("other")), 0, 1);
+}
+
+#[test]
+fn stale_leads_archives_and_ambiguous_titles_serialize_unchanged() {
+    let rows = [
+        json!({"id": "alpha", "name": "Alpha", "orchestrator_thread_id": "lead",
+            "threads": [{"id": "old"}, {"id": "lead"}]}),
+        json!({"id": "beta", "name": "Beta", "mainThreadId": "old-lead"}),
+    ];
+    let archived = |id, project| ThreadMetadata {
+        archived: true,
+        ..thread(id, "Alpha", project)
+    };
+    let threads = [
+        // A lead whose saved project is gone still counts for its lead project.
+        thread("lead", "Lead", Some("gone")),
+        // Any other thread with an unknown project never reaches title matching.
+        thread("t-unknown", "Alpha", Some("gone")),
+        thread("t-blank", "Alpha", Some("")),
+        thread("t-title", "Beta fix", None),
+        thread("t-both", "Alpha and Beta", None),
+        thread("t-neither", "Unrelated", None),
+        archived("old", Some("alpha")),
+        archived("old-lead", None),
+    ];
+    assert_eq!(
+        serialized(&rows, &threads, Ok(vec![])),
+        concat!(
+            r#"{"alpha":{"threads":1,"queue":0,"daemon_threads":1,"t3_thread_ids":[],"#,
+            r#""inactive_thread_ids":["old"],"backlog_items":0,"backlog_available":true},"#,
+            r#""beta":{"threads":1,"queue":0,"daemon_threads":1,"t3_thread_ids":[],"#,
+            r#""inactive_thread_ids":["old-lead"],"backlog_items":0,"backlog_available":true}}"#
+        )
+    );
+}
+
+#[test]
+fn backlog_collisions_dedupe_and_availability_serialize_unchanged() {
+    let rows = [
+        json!({"id": "alpha", "name": "Alpha", "matchTerms": ["shared"], "queue": [
+            {"id": " m-1 ", "title": "Other"},
+            {"id": "q-2", "title": " Manual Title "},
+            {"id": "q-3", "title": "Alpha manual"},
+            {"id": "m-2", "title": "Finished", "status": "done"}
+        ]}),
+        json!({"id": "beta", "name": "Beta", "matchTerms": ["shared"]}),
+    ];
+    let items = vec![
+        // An ambiguous repo or worktree stops the search before the title.
+        backlog_row("repo-both", "shared", None, "Alpha only"),
+        backlog_row("tree-both", "", Some("/w/alpha/beta"), "Alpha only"),
+        backlog_row("title-both", "unknown", None, "Alpha and Beta"),
+        backlog_row("repo-one", "Org/Alpha", None, "Plain"),
+        backlog_row("tree-one", "", Some("C:\\w\\Beta"), "Alpha"),
+        backlog_row("title-one", "unknown", None, "Alpha fix"),
+        // Manual entries are deduplicated by ID, then by title.
+        backlog_row("m-1", "alpha", None, "Renamed"),
+        backlog_row("dup-title", "alpha", None, "  MANUAL title "),
+        backlog_row("dup-matched-title", "", None, " ALPHA Manual "),
+        // A finished manual entry does not hide active work.
+        backlog_row("m-2", "alpha", None, "Finished"),
+    ];
+    let expected = |alpha: &str, beta: &str| {
+        let count = |tail| format!(r#"{{"threads":0,"queue":{tail}}}"#);
+        format!(r#"{{"alpha":{},"beta":{}}}"#, count(alpha), count(beta))
+    };
+    let tail = r#""daemon_threads":0,"t3_thread_ids":[],"backlog_items""#;
+    assert_eq!(
+        serialized(&rows, &[], Ok(items)),
+        expected(
+            &format!(r#"6,{tail}:6,"backlog_available":true"#),
+            &format!(r#"1,{tail}:1,"backlog_available":true"#),
+        )
+    );
+    assert_eq!(
+        serialized(&rows, &[], Ok(vec![])),
+        expected(
+            &format!(r#"3,{tail}:0,"backlog_available":true"#),
+            &format!(r#"0,{tail}:0,"backlog_available":true"#),
+        )
+    );
+    let unavailable =
+        format!(r#"{tail}:null,"backlog_available":false,"backlog_error":"backlog_unavailable""#);
+    assert_eq!(
+        serialized(&rows, &[], Err(BACKLOG_UNAVAILABLE_CODE)),
+        expected(&format!("3,{unavailable}"), &format!("0,{unavailable}"))
+    );
+}
