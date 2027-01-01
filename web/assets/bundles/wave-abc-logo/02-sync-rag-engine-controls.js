@@ -114,12 +114,13 @@
   }
 
   function hydrateRagEngineFields(data, before) {
+    const dirty = (els) => els.some(f => f && f.value !== before.get(f));
+    const ragDirty = dirty([ragCustomUrl, ragExternalAdapter, ragExternalCollection]);
+    const engDirty = dirty([engRagCustomUrl, engRagExternalAdapter, engRagExternalCollection]);
     const setBoth = (a, b, val, fallback = "") => {
       if (val === undefined) return;
       const value = val == null || val === "" ? fallback : String(val);
-      for (const field of [a, b]) {
-        if (field && field.value === before.get(field)) field.value = value;
-      }
+      for (const f of [a, b]) if (f && f.value === before.get(f)) f.value = value;
     };
     setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
     setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter, "generic");
@@ -128,9 +129,9 @@
     setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
     setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
     if (data.send_local_bge_query_vector !== undefined) {
-      for (const cb of [ragSendBgeVec, engRagSendBgeVec]) {
-        if (cb && cb.checked === before.get(cb)) cb.checked = !!data.send_local_bge_query_vector;
-      }
+      const v = !!data.send_local_bge_query_vector;
+      for (const [cb, d] of [[ragSendBgeVec, ragDirty], [engRagSendBgeVec, engDirty]])
+        if (cb && cb.checked === before.get(cb) && !(v && d)) cb.checked = v;
     }
     if (data.bge_status && typeof data.bge_status === "object") {
       const ready = !!data.bge_status.ready;
