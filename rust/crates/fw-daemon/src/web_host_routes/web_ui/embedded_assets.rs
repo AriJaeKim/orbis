@@ -249,11 +249,6 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/chats_delegate_recovery.js"),
     ),
     (
-        "customizability_router.js",
-        WEB_UI_CONTENT_TYPE_JS,
-        include_bytes!("../../../../../../web/assets/customizability_router.js"),
-    ),
-    (
         "fleet_graph.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/fleet_graph.js"),

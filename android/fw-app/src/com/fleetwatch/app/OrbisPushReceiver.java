@@ -10,10 +10,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.BadParcelableException;
 
+import com.fleetwatch.app.nativeui.NativePushSync;
+
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 
-/** Receives only distributor broadcasts. No session, network or running activity is required. */
+/** Receives only distributor broadcasts. Delivery needs no session, network or running activity. */
 public final class OrbisPushReceiver extends BroadcastReceiver {
     static final String OPEN_ALERT = "com.fleetwatch.app.OPEN_ALERT.";
     private static final String CONNECTOR = "org.unifiedpush.android.connector.";
@@ -24,40 +26,58 @@ public final class OrbisPushReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) return;
+        boolean changed = false;
         synchronized (OrbisPushRegistration.class) {
             try {
-                receive(context, intent);
+                changed = receive(context, intent);
             } catch (BadParcelableException | ClassCastException | SecurityException ignored) {
                 // Malformed extras or revoked OS permission. Never log the intent or its extras.
             }
         }
+        if (changed) syncDaemon(context.getApplicationContext());
     }
 
-    private static void receive(Context context, Intent intent) {
+    // Best effort. The next foreground check repeats it when the phone is offline or not paired.
+    private void syncDaemon(Context context) {
+        PendingResult pending = goAsync();
+        new Thread(() -> {
+            try {
+                NativePushSync.sync(context);
+            } finally {
+                pending.finish();
+            }
+        }, "orbis-push-sync").start();
+    }
+
+    /** True when the local registration changed and the daemon needs to know. */
+    private static boolean receive(Context context, Intent intent) {
         String token = intent.getStringExtra("token");
-        if (!OrbisPushRegistration.accepts(context, token)) return;
+        if (!OrbisPushRegistration.accepts(context, token)) return false;
         String action = intent.getAction();
         if ((CONNECTOR + "REGISTRATION_FAILED").equals(action)
                 || (CONNECTOR + "UNREGISTERED").equals(action)) {
             OrbisPushRegistration.revoked(context);
-            return;
+            return true;
         }
         String id = intent.getStringExtra("id");
-        if (intent.hasExtra("id") && !OrbisPushRegistration.validAckId(id)) return;
+        if (intent.hasExtra("id") && !OrbisPushRegistration.validAckId(id)) return false;
+        boolean changed = false;
         switch (action) {
             case CONNECTOR + "NEW_ENDPOINT":
-                if (!OrbisPushRegistration.saveEndpoint(context, intent.getStringExtra("endpoint"))) return;
+                if (!OrbisPushRegistration.saveEndpoint(context, intent.getStringExtra("endpoint"))) return false;
+                changed = true;
                 break;
             case CONNECTOR + "MESSAGE":
-                if (OrbisPushRegistration.endpoint(context) == null) return;
+                if (OrbisPushRegistration.endpoint(context) == null) return false;
                 OrbisPushPayload payload = OrbisPushPayload.parse(intent.getByteArrayExtra("bytesMessage"));
                 // A malformed payload is terminal. Acknowledge it so it cannot start a retry loop.
-                if (payload != null && !deliver(context, payload)) return;
+                if (payload != null && !deliver(context, payload)) return false;
                 break;
             default:
-                return;
+                return false;
         }
         OrbisPushRegistration.acknowledge(context, token, id);
+        return changed;
     }
 
     private static boolean deliver(Context context, OrbisPushPayload payload) {

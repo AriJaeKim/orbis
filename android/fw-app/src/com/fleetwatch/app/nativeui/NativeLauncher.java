@@ -36,6 +36,7 @@ public final class NativeLauncher implements NativeShellView.Actions {
     private final Runnable phoneDashboard;
     private final Consumer<AlertDialog> show;
     private final OrbisCacheDb database;
+    private final NativeLiveFeed feed;
     private String server;
     private NativeShellView shell;
 
@@ -50,25 +51,34 @@ public final class NativeLauncher implements NativeShellView.Actions {
         this.phoneDashboard = phoneDashboard;
         this.show = show;
         database = new OrbisCacheDb(owner);
+        feed = new NativeLiveFeed(owner.getApplicationContext(), worker, owner::runOnUiThread, database,
+                this::notifyUser);
     }
 
     public boolean bind(String selected) {
         if (selected.equals(server)) return false;
         server = selected;
-        if (shell != null) content.removeView(shell);
-        // No identity is implied by a server URL. Never read another account's projections.
-        String scope = "guest_" + ApkUpdateVerifier.sha256Hex(selected.getBytes(StandardCharsets.UTF_8));
-        String label = selected.isEmpty() ? "Choose host" : Uri.parse(selected).getAuthority();
-        shell = new NativeShellView(owner, scope, label, this);
-        content.addView(shell, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-        if (!selected.isEmpty()) shell.hydrate(worker, database);
+        mount(selected);
         return true;
     }
 
-    public void close() { worker.execute(database::close); }
+    private void mount(String selected) {
+        if (shell != null) content.removeView(shell);
+        String scope = NativePairing.scope(selected);
+        String label = selected.isEmpty() ? "Choose host" : Uri.parse(selected).getAuthority();
+        shell = new NativeShellView(owner, scope, label, this);
+        content.addView(shell, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        feed.bind(selected, shell);
+        if (!selected.isEmpty()) shell.hydrate(worker, database);
+    }
+
+    public void close() {
+        feed.close();
+        worker.execute(database::close);
+    }
     public void showNow() { shell.showNow(); }
-    public void offline() { shell.disconnected(); }
-    public void online() { shell.hostReachable(); }
+    public void offline() { feed.offline(); }
+    public void online() { feed.online(); }
 
     @Override public void chooseHost() { hostPicker.run(); }
     @Override public void openFullWebDashboard() { dashboard.run(); }
@@ -82,6 +92,7 @@ public final class NativeLauncher implements NativeShellView.Actions {
                 .setNeutralButton("Turn off", (d, which) -> {
                     boolean done = OrbisPushRegistration.unregister(owner);
                     notifyUser(done ? "Push disabled" : "Could not fully unregister. Retry turning off push.");
+                    feed.syncPush();
                 });
         if (packages.length == 0) {
             dialog.setMessage("No UnifiedPush distributor found on this phone.");
@@ -89,11 +100,45 @@ public final class NativeLauncher implements NativeShellView.Actions {
             dialog.setItems(packages, (d, which) -> {
                 boolean sent = OrbisPushRegistration.register(owner, packages[which]);
                 notifyUser(sent
-                        ? "Local UnifiedPush registration requested. Daemon sync is coming later."
+                        ? "Push registration requested. Alerts start after the paired daemon accepts it."
                         : "Could not register with this distributor.");
+                feed.syncPush();
             });
         }
         show.accept(dialog.create());
+    }
+
+    @Override public void pairPhone() {
+        if (server.isEmpty()) {
+            notifyUser("Choose a host first.");
+            return;
+        }
+        EditText input = new EditText(owner);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setHint("Daemon bearer token");
+        AlertDialog dialog = new AlertDialog.Builder(owner)
+                .setTitle("Pair this phone")
+                .setMessage("Live readings and push alerts need this phone's own key for "
+                        + Uri.parse(server).getAuthority() + ". The token you enter is exchanged for that key "
+                        + "and is not saved. Pairing replaces any earlier host.")
+                .setView(input)
+                .setPositiveButton("Pair", null)
+                .setNegativeButton(R.string.action_cancel, null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            byte[] token = input.getText().toString().trim().getBytes(StandardCharsets.UTF_8);
+            if (!NativePairing.validToken(token)) {
+                input.setError("Enter the daemon's bearer token");
+                return;
+            }
+            input.getText().clear();
+            dialog.dismiss();
+            feed.pair(token, () -> {
+                mount(server);
+                feed.online();
+            });
+        }));
+        show.accept(dialog);
     }
 
     private void notifyUser(String message) {

@@ -610,7 +610,6 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 - `assets/trace_inspector.js`
 - `assets/chats_delegate_recovery.js`
 - `assets/settings_persistence_bridge.js`
-- `assets/customizability_router.js`
 - `assets/hooks_loops_controller.js`
 - `assets/runtime_badges.js`
 - `assets/agent_rules_editor.js`

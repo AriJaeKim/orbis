@@ -12,16 +12,23 @@ import android.os.Build;
 
 import com.fleetwatch.app.ApkUpdateVerifier;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
 
 /** Transport checks shared by the native home screen and foreground failover probes. */
 public final class NativeTransport {
     private static final int HEALTH_TIMEOUT_MS = 3000;
+    private static final int MAX_REPLY_BYTES = 1 << 20;
 
     private NativeTransport() {}
 
@@ -99,5 +106,71 @@ public final class NativeTransport {
         } finally {
             request.disconnect();
         }
+    }
+
+    /** A bounded JSON reply. The body is empty unless the status is 200. */
+    static final class Reply {
+        final int status;
+        final Map<String, Object> body;
+
+        Reply(int status, Map<String, Object> body) {
+            this.status = status;
+            this.body = body;
+        }
+
+        boolean ok() {
+            return status == HttpURLConnection.HTTP_OK;
+        }
+    }
+
+    /** Plain HTTP is allowed only inside the VPN. Check again before each credential is sent. */
+    static boolean allowsCredentials(Context context, String origin) {
+        return ApkUpdateVerifier.isValidServerUrl(origin)
+                && ("https".equalsIgnoreCase(URI.create(origin).getScheme()) || hasActiveVpnTransport(context));
+    }
+
+    /** GET, or POST when there is a JSON body. Errors never carry the URL, token or reply. */
+    static Reply request(Context context, String origin, String path, byte[] token, String json)
+            throws IOException {
+        if (!allowsCredentials(context, origin)) throw new IOException("Transport not allowed");
+        HttpURLConnection request = (HttpURLConnection)
+                URI.create(origin).resolve(path).toURL().openConnection();
+        try {
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(HEALTH_TIMEOUT_MS);
+            request.setReadTimeout(HEALTH_TIMEOUT_MS);
+            request.setUseCaches(false);
+            request.setRequestProperty("Accept", "application/json");
+            request.setRequestProperty("Authorization",
+                    "Bearer " + new String(token, StandardCharsets.US_ASCII));
+            if (json != null) {
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                request.setRequestMethod("POST");
+                request.setRequestProperty("Content-Type", "application/json");
+                request.setDoOutput(true);
+                try (OutputStream out = request.getOutputStream()) {
+                    out.write(body);
+                }
+            }
+            int status = request.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) return new Reply(status, Collections.emptyMap());
+            try (InputStream in = request.getInputStream()) {
+                return new Reply(status, ApkUpdateVerifier.parseJsonObject(readBounded(in)));
+            }
+        } catch (RuntimeException unusable) {
+            throw new IOException("Unusable reply");
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private static String readBounded(InputStream in) throws IOException {
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        for (int count; (count = in.read(buffer)) != -1; ) {
+            if (data.size() + count > MAX_REPLY_BYTES) throw new IOException("Oversize reply");
+            data.write(buffer, 0, count);
+        }
+        return new String(data.toByteArray(), StandardCharsets.UTF_8);
     }
 }
