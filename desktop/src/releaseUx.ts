@@ -12,8 +12,7 @@ export const PUBLIC_BRAND_TITLE = "Orbis";
 export const AUTOMATIC_ORCHESTRATOR_ID = "automatic";
 export const AUTOMATIC_ORCHESTRATOR_LABEL = "Automatic";
 
-/** Bounds for technical P1-P9 priority levels in Engineer/Complex modes. */
-export const MIN_TECHNICAL_PRIORITY_LEVEL = 1;
+/** Upper bound for technical P1-P9 priority levels in Engineer/Complex modes. */
 export const MAX_TECHNICAL_PRIORITY_LEVEL = 9;
 export const DEFAULT_HUMAN_PRIORITY_CODE = "p4" as const;
 export const DEFAULT_TECHNICAL_PRIORITY_CODE = "p2" as const;
@@ -21,10 +20,6 @@ export const DEFAULT_TECHNICAL_PRIORITY_CODE = "p2" as const;
 /** Input validation bounds for New Project drafts. */
 export const MAX_PROJECT_NAME_LENGTH = 80;
 export const MAX_PROJECT_GOAL_LENGTH = 500;
-
-/** Named UI sizing constants (px) for prominent Default-mode New Project controls. */
-export const PROMINENT_NEW_PROJECT_MIN_HEIGHT_PX = 48;
-export const PROMINENT_NEW_PROJECT_FONT_SIZE_PX = 16;
 
 export type UiComplexityMode =
   | ExperienceMode

@@ -70,19 +70,6 @@ export const QUEUE_STATUS_LABELS: Readonly<Record<QueueItemStatus, string>> = {
   done: "Done",
 };
 
-export const QUEUE_PRIORITY_LABELS: Readonly<Record<QueueItemPriority, string>> = {
-  p0: "P0",
-  p1: "P1",
-  p2: "P2",
-  p3: "P3",
-  p4: "P4",
-  p5: "P5",
-  p6: "P6",
-  p7: "P7",
-  p8: "P8",
-  p9: "P9",
-};
-
 /** Mode-aware priority badge label: human labels in Default/Vibe/Creative, P0-P9 in Engineer/Complex/Pro. */
 export function formatQueuePriorityLabel(
   priority: QueueItemPriority,

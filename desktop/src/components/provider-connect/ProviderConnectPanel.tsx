@@ -20,6 +20,7 @@ import {
   type StorageLike,
 } from "./providerConnectPanelModel";
 import { useProviderLimits } from "../streamSettings";
+import { ProviderStatusPill } from "./ProviderStatusPill";
 import { renderAdvancedPanel } from "./renderAdvancedPanel";
 import "./provider-connect.css";
 
@@ -80,19 +81,11 @@ export function ProviderConnectPanel({
   );
   const [testedObservations, setTestedObservations] = useState<ConnectProviderObservations>({});
   const [focusedProviderId, setFocusedProviderId] = useState<ConnectProviderId | null>(null);
-  const [clockMs, setClockMs] = useState(Date.now);
   const [statusMessage, setStatusMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
   const inFlight = useRef(false);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-
-  useEffect(() => {
-    if (nowMs !== undefined) return;
-    setClockMs(Date.now());
-    const timer = setInterval(() => setClockMs(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [nowMs]);
 
   function selectTab(next: ProviderConnectTab) {
     if (controlledTab === undefined) {
@@ -141,7 +134,6 @@ export function ProviderConnectPanel({
     }
   }
 
-  const effectiveNowMs = nowMs === undefined ? clockMs : nowMs;
   const mergedObservations: ConnectProviderObservations = { ...observations };
   for (const [id, tested] of Object.entries(testedObservations) as [ConnectProviderId, ConnectProviderObservation][]) {
     const fresh = observations?.[id];
@@ -153,7 +145,7 @@ export function ProviderConnectPanel({
   }
 
   const rows = buildProviderConnectPanelModel(state.configs, mergedObservations, {
-    nowMs: effectiveNowMs,
+    nowMs,
     platform: platform ?? browserPlatform(),
     staleAfterMs,
     futureSkewToleranceMs,
@@ -173,7 +165,7 @@ export function ProviderConnectPanel({
       // Fail closed: never fabricate a green Connected state without host verification.
       setTestedObservations((prev) => ({
         ...prev,
-        [row.id]: { status: "unknown", checkedAt: new Date(effectiveNowMs).toISOString() },
+        [row.id]: { status: "unknown", checkedAt: new Date(nowMs ?? Date.now()).toISOString() },
       }));
       setStatusMessage(`${row.name}: host verifier unavailable; status remains Unknown.`);
       return;
@@ -282,9 +274,12 @@ export function ProviderConnectPanel({
                     {row.badge && <span className="pc-meta-badge">{row.badge}</span>}
                   </div>
                   <div className="pc-card-controls">
-                    <span className={`pc-status-pill is-${row.status}`} data-status={row.status}>
-                      {row.statusLabel}
-                    </span>
+                    <ProviderStatusPill
+                      observation={mergedObservations[row.id]}
+                      nowMs={nowMs}
+                      staleAfterMs={staleAfterMs}
+                      futureSkewToleranceMs={futureSkewToleranceMs}
+                    />
                     <div className="pc-switch-wrap">
                       <button
                         type="button"
@@ -374,6 +369,10 @@ export function ProviderConnectPanel({
         state,
         focusedProviderId,
         applyAction,
+        observations: mergedObservations,
+        nowMs,
+        staleAfterMs,
+        futureSkewToleranceMs,
       })}
 
       <p className="pc-live-status" role="status" aria-live="polite" aria-atomic="true">

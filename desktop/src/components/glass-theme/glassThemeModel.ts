@@ -399,11 +399,6 @@ function resolveOpaqueColor(input: string, backdrop?: string): RgbColor | null {
   return compositeOver(parsed, backParsed);
 }
 
-export function relativeLuminanceFromCss(input: string, backdrop?: string): number | null {
-  const resolved = resolveOpaqueColor(input, backdrop);
-  return resolved ? relativeLuminance(resolved) : null;
-}
-
 /**
  * Pure WCAG 2.1 contrast ratio in [1, 21] between two CSS colors.
  * Translucent backgrounds are alpha-composited over `backdrop`; translucent

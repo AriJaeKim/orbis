@@ -89,8 +89,6 @@ export const BURN_LABEL: Record<BurnPolicy, string> = {
   highest: "Highest",
 };
 
-export const BURN_POLICIES: BurnPolicy[] = ["task_aligned", "higher_effort", "highest"];
-
 export const LICENSE_LABEL: Record<LicenseMode, string> = {
   unrestricted: "Unrestricted",
   licensed: "Licensed",

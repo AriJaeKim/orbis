@@ -1,5 +1,6 @@
 import { modelEffort } from "../../carbon";
 import { ProviderDefaults } from "./ProviderDefaults";
+import { ProviderStatusPill } from "./ProviderStatusPill";
 import { StreamInput, type useProviderLimits } from "../streamSettings";
 import {
   CONNECT_AUTH_METHODS,
@@ -12,6 +13,7 @@ import {
   REASONING_EFFORT_LABELS,
   type ConnectAuthMethod,
   type ConnectProviderId,
+  type ConnectProviderObservations,
   type PacingOverride,
   type ProviderConnectPanelAction,
   type ProviderConnectPanelState,
@@ -36,6 +38,10 @@ export function renderAdvancedPanel({
   state,
   focusedProviderId,
   applyAction,
+  observations,
+  nowMs,
+  staleAfterMs,
+  futureSkewToleranceMs,
 }: {
   limits?: ReturnType<typeof useProviderLimits>;
   advancedPanelId: string;
@@ -45,6 +51,10 @@ export function renderAdvancedPanel({
   state: ProviderConnectPanelState;
   focusedProviderId: ConnectProviderId | null;
   applyAction: (action: ProviderConnectPanelAction) => void;
+  observations?: ConnectProviderObservations;
+  nowMs?: number;
+  staleAfterMs?: number;
+  futureSkewToleranceMs?: number;
 }) {
   return (
     <div
@@ -84,9 +94,12 @@ export function renderAdvancedPanel({
                   {row.badge && <span className="pc-meta-badge">{row.badge}</span>}
                 </div>
                 <div className="pc-card-controls">
-                  <span className={`pc-status-pill is-${row.status}`} data-status={row.status}>
-                    {row.statusLabel}
-                  </span>
+                  <ProviderStatusPill
+                    observation={observations?.[row.id]}
+                    nowMs={nowMs}
+                    staleAfterMs={staleAfterMs}
+                    futureSkewToleranceMs={futureSkewToleranceMs}
+                  />
                   <label className="pc-switch-wrap">
                     <button
                       type="button"

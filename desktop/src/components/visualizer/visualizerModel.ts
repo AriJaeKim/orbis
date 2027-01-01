@@ -18,10 +18,6 @@ export const VISUALIZER_MODES: readonly { id: VisualizerMode; label: string }[] 
 
 export const DEFAULT_MODE: VisualizerMode = "obsidian";
 
-export function isVisualizerMode(value: unknown): value is VisualizerMode {
-  return VISUALIZER_MODES.some((m) => m.id === value);
-}
-
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 const clamp = (n: number, lo: number, hi: number) => (n < lo ? lo : n > hi ? hi : n);
 const clamp01 = (n: number) => clamp(n, 0, 1);
