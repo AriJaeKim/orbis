@@ -117,10 +117,8 @@ where
     T: Send + 'static,
     R: Send + 'static,
 {
-    let remaining = budget
-        .checked_sub(started.elapsed())
-        .unwrap_or(Duration::ZERO);
-    if remaining.is_zero() {
+    let deadline = started.checked_add(budget);
+    if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(EmbedError::Timeout);
     }
     let guard = try_acquire_busy(busy).ok_or(EmbedError::Timeout)?;
@@ -131,7 +129,7 @@ where
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 match session.try_with(|inner| {
-                    if started.elapsed() >= budget {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(EmbedError::Timeout);
                     }
                     work(inner)
@@ -150,8 +148,25 @@ where
     if spawned.is_err() {
         return Err(EmbedError::Unavailable);
     }
-    match rx.recv_timeout(remaining) {
-        Ok(result) => result,
+    let recv_result = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EmbedError::Timeout);
+            }
+            rx.recv_timeout(remaining)
+        }
+        None => rx
+            .recv()
+            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+    };
+    match recv_result {
+        Ok(result) => {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(EmbedError::Timeout);
+            }
+            result
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(EmbedError::Timeout),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(EmbedError::Unavailable),
     }
@@ -426,6 +441,52 @@ mod tests {
             "lock contention must fail fast instead of stalling for full budget"
         );
         assert!(!busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn bounded_embed_rejects_late_result_past_deadline() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let session =
+            Arc::new(crate::idle::Idle::new_for_test(Duration::from_secs(120), || Some(99usize))
+                .unwrap());
+        let budget = Duration::from_millis(25);
+        let started = Instant::now();
+        let deadline = started + budget;
+
+        let outcome = run_bounded_single_flight(&busy, &session, started, budget, move |state| {
+            // Sleep slightly past the deadline and still return Ok so any late
+            // delivery past `deadline` must be rejected as EmbedError::Timeout.
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .saturating_add(Duration::from_millis(20));
+            std::thread::sleep(wait);
+            Ok(*state)
+        });
+        assert_eq!(outcome, Err(EmbedError::Timeout));
+
+        // Wait for the background worker to finish and release the single-flight guard.
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while busy.load(Ordering::Acquire) {
+            assert!(Instant::now() < cleanup_deadline, "busy flag did not clear");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // A tight budget that expires during thread spawn must also fail with Timeout
+        // rather than extending the deadline by spawn overhead.
+        let tight_started = Instant::now();
+        let tight_outcome = run_bounded_single_flight(
+            &busy,
+            &session,
+            tight_started,
+            Duration::from_nanos(1),
+            |state| Ok(*state),
+        );
+        assert_eq!(tight_outcome, Err(EmbedError::Timeout));
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while busy.load(Ordering::Acquire) {
+            assert!(Instant::now() < cleanup_deadline, "busy flag did not clear");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[cfg(feature = "inference")]
