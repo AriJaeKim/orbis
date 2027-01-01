@@ -150,6 +150,8 @@ pub(super) fn mutate_json_store<T>(
         serde_json::to_value(&store.records).map_err(|_| CoachWriteError::Unavailable)?,
     );
     if !store.audit_log.is_empty() {
+        let excess = store.audit_log.len().saturating_sub(MAX_AUDIT_LOG_ENTRIES);
+        store.audit_log.drain(..excess);
         out_map.insert("audit_log".to_owned(), Value::Array(store.audit_log));
     }
     let payload = Value::Object(out_map);
@@ -248,6 +250,9 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
         }
         _ => return Err(invalid("coach lessons JSON must be an object or array")),
     };
+    if items.len() > MAX_STORED_LESSONS {
+        return Err(invalid("too many coach lessons"));
+    }
     let mut seen = HashSet::with_capacity(items.len());
     let mut out = Vec::with_capacity(items.len());
     for item in &items {
@@ -319,12 +324,19 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
     for (idx, record) in out.iter().enumerate() {
         by_id.insert(record.id.clone(), idx);
     }
+    // A mirrored pending row already participates in quota and dedup through
+    // records. Keep its original JSON in top_level for round trips.
+    let mut pending_l2 = pending_l2;
     for pending in &pending_l2 {
         if let Some(&idx) = by_id.get(&pending.id)
             && out[idx].to_view() != *pending
         {
             return Err(invalid("conflicting lesson entry in pending_l2"));
         }
+    }
+    pending_l2.retain(|item| !by_id.contains_key(&item.id));
+    if out.len() + pending_l2.len() > MAX_STORED_LESSONS {
+        return Err(invalid("too many coach lessons"));
     }
     Ok(StoredLessonStore {
         top_level,

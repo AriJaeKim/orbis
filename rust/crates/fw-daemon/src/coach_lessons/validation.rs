@@ -33,6 +33,10 @@ pub(super) fn strip_invisible(raw: &str) -> String {
     raw.chars().filter(|c| !is_invisible_format(*c)).collect()
 }
 
+pub(super) fn reserved_actor(name: &str) -> bool {
+    ["owner", "o", "operator"].iter().any(|role| name.eq_ignore_ascii_case(role))
+}
+
 pub(super) fn validate_id(raw: &str) -> io::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()

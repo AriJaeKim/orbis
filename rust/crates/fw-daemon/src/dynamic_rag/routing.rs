@@ -333,7 +333,13 @@ impl DynamicRagRouter {
             && should_skip_for_inline_file(&prompt_lower)
         {
             Some("exact_file_provided")
-        } else if lookup || !input.touched_paths.is_empty() || has_domain_phrase(&prompt_lower) {
+        } else if lookup
+            || input
+                .touched_paths
+                .iter()
+                .any(|path| !path.trim().is_empty())
+            || has_domain_phrase(&prompt_lower)
+        {
             None
         } else if is_trivial_greeting(&prompt_lower) {
             Some("trivial_prompt")

@@ -185,6 +185,29 @@ fn jsonl_event_log_replay_and_lesson_cap_work_fail_closed() {
 }
 
 #[test]
+fn jsonl_and_json_snapshots_reject_excess_history_without_partial_results() {
+    let dir = crate::storage::tests::TempDir::new("coach-history-bounds");
+    let path = dir.path().join("coach-lessons.jsonl");
+    let mut data = String::new();
+    for i in 1..=MAX_STORED_LESSONS {
+        data.push_str(&format!(
+            "{{\"id\":\"L{i:06}\",\"state\":\"active\",\"claim\":\"ok\"}}\n"
+        ));
+    }
+    fs::write(&path, &data).unwrap();
+    assert_eq!(
+        load_snapshot_from_path(&path, None).unwrap().active_count,
+        Some(MAX_STORED_LESSONS)
+    );
+    data.push_str("{\"id\":\"new\",\"state\":\"active\",\"claim\":\"extra\"}\n");
+    fs::write(&path, data).unwrap();
+    assert!(load_snapshot_from_path(&path, None).is_err());
+    let err =
+        snapshot_from_event_values(&vec![Value::Null; MAX_COACH_EVENTS + 1], None).unwrap_err();
+    assert_eq!(err.to_string(), "oversized coach event log");
+}
+
+#[test]
 fn corrupt_and_reparse_paths_fail_closed() {
     let root = temp_root("fw-coach-fail-closed");
     let daemon = root.join("daemon");
@@ -341,6 +364,21 @@ fn replay_enforces_l3_classification_pinning_actor_provider_supersede_and_migrat
         json!({"id": 5, "lesson_id": "L000001", "seq": 5, "kind": "active", "actor": "coach", "payload": {"migrated_from": "approved", "pruned": []}}),
     ];
     assert_eq!(snapshot_from_event_values(&valid_mig, None).unwrap().active_count, Some(1));
+
+    for actor in [json!("N"), json!("TC"), json!("coach"), Value::Null] {
+        let mut bad = valid_mig.clone();
+        bad[3]["actor"] = actor;
+        assert!(snapshot_from_event_values(&bad, None).is_err());
+    }
+    for payload in [
+        json!({}),
+        json!({"migrated_from":"approved"}),
+        json!({"pruned":[]}),
+    ] {
+        let mut bad = valid_mig.clone();
+        bad[4]["payload"] = payload;
+        assert!(snapshot_from_event_values(&bad, None).is_err());
+    }
 
     let bad_mig_pruned = vec![
         base_propose(1, "L000001", "N", json!({})),

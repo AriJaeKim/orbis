@@ -166,7 +166,6 @@ fn read_sqlite_snapshot(
         .map_err(|_| invalid("unreadable or corrupt coach lessons sqlite store"))?;
     let events = doc["events"]
         .as_array()
-        .filter(|rows| rows.len() <= MAX_COACH_SQLITE_EVENTS)
         .ok_or_else(|| invalid("missing or oversized coach event log"))?;
     snapshot_from_event_values(events, filter)
 }

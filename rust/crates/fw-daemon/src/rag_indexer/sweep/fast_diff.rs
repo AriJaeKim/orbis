@@ -321,6 +321,37 @@ pub fn gamma_dispatch(flag: bool) -> bool {
     }
 
     #[test]
+    fn changed_file_that_leaves_the_index_budget_withdraws_old_hits() {
+        let fx = tracked_fixture("git-withdraw");
+        let path = fx.root.join("tracked.rs");
+        for replacement in [
+            vec![b'x'; crate::rag_indexer::MAX_FILE + 1],
+            b"binary\0data".to_vec(),
+            vec![0xff],
+        ] {
+            fx.sync().unwrap();
+            assert_eq!(read_digests(&fx.path)[0].0, "original");
+            fs::write(&path, replacement).unwrap();
+            let result = fx.sync().unwrap();
+            assert_eq!(
+                (result.files_pruned, result.files_skipped_unchanged),
+                (1, 0)
+            );
+            assert!(read_digests(&fx.path).is_empty());
+            let db = fx.symbols_db();
+            let count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM symbols_fts WHERE symbols_fts MATCH 'original'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            run_git(&fx.root, &["checkout", "--", "tracked.rs"]).unwrap();
+        }
+    }
+
+    #[test]
     fn restored_tracked_file_replaces_dirty_symbols() {
         let fx = tracked_fixture("git-restore");
         fx.sync().unwrap();

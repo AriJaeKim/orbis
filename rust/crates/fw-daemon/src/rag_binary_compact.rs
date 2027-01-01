@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Relative path of the canonical 1-bit binary compact SQLite store under `<state_dir>`.
@@ -32,6 +32,8 @@ pub const BINARY_MIN_SIMILARITY: f32 = 0.25;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Rows copied per write transaction, so other writers get a turn between pages.
 const SYNC_PAGE_ROWS: usize = 500;
+const MAX_FIELD_BYTES: usize = 16 * 1024;
+const MAX_SYNC_BYTES: usize = 128 * 1024 * 1024;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS binary_vectors (
     id TEXT PRIMARY KEY,
@@ -143,6 +145,7 @@ impl BinaryVector {
         if dims > MAX_BINARY_DIMS {
             return Err(BinaryCompactError::TooManyDimensions);
         }
+        let text = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_FIELD_BYTES);
         let mut accum = vec![0i32; dims];
         let mut features: Vec<String> = Vec::new();
         for raw_token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
@@ -366,9 +369,11 @@ impl BinaryCompactStore {
         project_id: Option<&str>,
         top_k: usize,
     ) -> Result<Vec<RawRagProbeHit>, BinaryCompactError> {
+        let deadline =
+            Instant::now() + Duration::from_millis(crate::rag_sqlite::SQLITE_QUERY_DEADLINE_MS);
         let sql = if project_id.is_some() {
             "SELECT source, path, symbol, kind, snippet, dims, bits
-             FROM binary_vectors WHERE project_id = ?1"
+             FROM binary_vectors WHERE project_id COLLATE BINARY = ?1"
         } else {
             "SELECT source, path, symbol, kind, snippet, dims, bits
              FROM binary_vectors"
@@ -379,22 +384,36 @@ impl BinaryCompactStore {
                 Some(pid) => stmt.query(params![pid])?,
                 None => stmt.query([])?,
             };
-            let limit = top_k.max(1);
+            let limit = top_k.clamp(1, crate::rag_sqlite::MAX_QUERY_TOP_K);
             let mut hits: Vec<RawRagProbeHit> = Vec::new();
             while let Some(row) = rows.next()? {
+                if Instant::now() >= deadline || crate::dynamic_rag::cancel::cancelled() {
+                    // Never present a partial scan as a complete ranking.
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 let Ok(dims) = usize::try_from(row.get::<_, i64>(5)?) else {
                     continue;
                 };
                 if dims != query.dims() {
                     continue;
                 }
-                let Ok(vec) = BinaryVector::from_packed(dims, row.get(6)?) else {
+                let bits = row.get_ref(6)?.as_blob()?;
+                if bits.len() != dims.div_ceil(8) {
+                    continue;
+                }
+                let Ok(vec) = BinaryVector::from_packed(dims, bits.to_vec()) else {
                     continue;
                 };
                 let Ok(sim) = query.similarity(&vec) else {
                     continue;
                 };
                 if sim < BINARY_MIN_SIMILARITY {
+                    continue;
+                }
+                if (0..5).any(|i| {
+                    row.get_ref(i)
+                        .is_ok_and(|v| v.as_bytes().is_ok_and(|b| b.len() > MAX_FIELD_BYTES))
+                }) {
                     continue;
                 }
                 let score = f64::from(sim);
@@ -486,20 +505,37 @@ impl BinaryCompactStore {
             return Ok(BinarySyncStats::default());
         };
         let _turn = self.sync_turn();
+        // Page size bounds a write, but the digest and occurrence maps survive
+        // the whole sweep. Charge both old and new keys before copying them.
+        let mut remaining = MAX_SYNC_BYTES;
         let existing: HashMap<String, String> = self
             .0
             .pool
             .read(|conn| {
                 let mut q = conn.prepare_cached("SELECT id, digest FROM binary_sync_digests")?;
-                q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<HashMap<_, _>>>()
+                q.query_map([], |r| {
+                    let id = r.get_ref(0)?.as_str()?;
+                    let digest = r.get_ref(1)?.as_str()?;
+                    charge(
+                        &mut remaining,
+                        id.len() + digest.len() + size_of::<(String, String)>(),
+                    )?;
+                    Ok((id.to_owned(), digest.to_owned()))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()
             })?
             .unwrap_or_default();
         let (mut live, mut occ, mut stats, mut last_rowid) =
             (Vec::new(), HashMap::new(), BinarySyncStats::default(), 0i64);
         loop {
-            let page =
-                read_symbol_page(&mut stmt, &mut last_rowid, &mut occ, &existing, &mut live)?;
+            let page = read_symbol_page(
+                &mut stmt,
+                &mut last_rowid,
+                &mut occ,
+                &existing,
+                &mut live,
+                &mut remaining,
+            )?;
             stats.skipped += page.skipped;
             if !page.rows.is_empty() {
                 stats.upserted += page.rows.len();
@@ -566,6 +602,13 @@ struct DeltaPage {
     skipped: usize,
 }
 
+fn charge(remaining: &mut usize, bytes: usize) -> rusqlite::Result<()> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(())
+}
+
 /// Read the next page of `symbols`: rows seen, changed rows, and skipped unchanged rows.
 fn read_symbol_page(
     stmt: &mut rusqlite::Statement<'_>,
@@ -573,18 +616,31 @@ fn read_symbol_page(
     occ: &mut HashMap<(String, String, String), usize>,
     existing: &HashMap<String, String>,
     live: &mut Vec<String>,
+    remaining: &mut usize,
 ) -> rusqlite::Result<DeltaPage> {
     let mut rows = stmt.query(params![*last_rowid, SYNC_PAGE_ROWS as i64])?;
     let (mut seen, mut page, mut skipped) = (0usize, Vec::new(), 0usize);
     while let Some(row) = rows.next()? {
         seen += 1;
         *last_rowid = row.get(0)?;
+        for i in 1..=7 {
+            if row
+                .get_ref(i)?
+                .as_str()
+                .is_ok_and(|s| s.len() > MAX_FIELD_BYTES)
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         let text = |i: usize| row.get::<_, String>(i).unwrap_or_default();
         let (repo, file, name, kind) = (text(1), text(2), text(3), text(4));
         let (signature, doc_summary, sym_digest) = (text(5), text(6), text(7));
         if file.is_empty() {
             continue;
         }
+        let key_bytes = repo.len() + file.len() + name.len();
+        // The occurrence tuple and live ID each hold the same three fields.
+        charge(remaining, 2 * key_bytes + 4 * size_of::<String>() + 32)?;
         let entry = occ.entry((repo.clone(), file.clone(), name.clone())).or_insert(0);
         let ordinal = *entry;
         *entry += 1;

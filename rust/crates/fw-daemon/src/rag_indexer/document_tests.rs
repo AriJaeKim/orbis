@@ -64,6 +64,27 @@ fn request() -> Request {
 }
 
 #[test]
+fn imported_text_documents_obey_the_byte_limit_on_reads_and_search() {
+    let fx = AutoFixture::new("doc-byte-limit");
+    fs::write(fx.root.join(FILE), format!("# Guide\n{TERM}")).unwrap();
+    fx.sync().unwrap();
+    let backend = LocalRagBackend::new(&fx.path);
+    let lookup = || {
+        backend
+            .search_local(&[TERM.into()], Some(PROJECT), 5)
+            .unwrap()
+    };
+    assert_eq!(lookup().len(), 1);
+    assert!(read(&fx.path, &request()).unwrap().is_some());
+    let db = fx.symbols_db();
+    let oversized = "\u{754c}".repeat(super::MAX_FILE / 3 + 1);
+    db.execute("UPDATE fw_doc_files SET body=?", [oversized])
+        .unwrap();
+    assert!(read(&fx.path, &request()).unwrap().is_none());
+    assert!(lookup().is_empty());
+}
+
+#[test]
 fn project_memory_before_document_import_survives_sync_and_stays_out_of_general_search() {
     let mut fx = AutoFixture::new("project-memory-sync");
     let store = crate::project_memory::Store::new(&fx.fw_dir);

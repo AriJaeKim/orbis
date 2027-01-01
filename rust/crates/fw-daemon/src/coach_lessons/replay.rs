@@ -70,6 +70,9 @@ fn optional_pinned(payload: &Map<String, Value>) -> io::Result<Option<bool>> {
 }
 
 pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>> {
+    if events.len() > MAX_COACH_EVENTS {
+        return Err(invalid("oversized coach event log"));
+    }
     let mut lessons: BTreeMap<String, EventLesson> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut last_event_id: Option<i64> = None;
@@ -275,7 +278,7 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 let lesson = lessons
                     .get_mut(&lid)
                     .ok_or_else(|| invalid("l2_pending event for unknown lesson"))?;
-                if lesson.state != "verified" {
+                if lesson.state != "verified" || lesson.classified_level.as_deref() == Some("L3") {
                     return Err(invalid("illegal transition to l2_pending"));
                 }
                 lesson.state = "l2_pending".to_owned();
@@ -291,7 +294,17 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 let lesson = lessons
                     .get_mut(&lid)
                     .ok_or_else(|| invalid("approved event for unknown lesson"))?;
-                if lesson.state != "l2_pending" {
+                // Historical approvals must carry an independent owner/operator
+                // attribution. Replay never grants a writer permission to approve.
+                if lesson.state != "l2_pending"
+                    || !actor.as_deref().is_some_and(|name| {
+                        super::validation::reserved_actor(name)
+                            && ![lesson.proposer.as_deref(), lesson.verifier.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|agent| name.eq_ignore_ascii_case(agent))
+                    })
+                {
                     return Err(invalid("illegal transition to approved"));
                 }
                 lesson.state = "approved".to_owned();
@@ -317,15 +330,13 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                         }
                     }
                     "approved" => {
-                        if let Some(mig) = payload.get("migrated_from") {
-                            if mig.as_str() != Some("approved") {
-                                return Err(invalid("invalid migrated_from marker"));
-                            }
-                            if let Some(pruned) = payload.get("pruned")
-                                && !pruned.as_array().is_some_and(Vec::is_empty)
-                            {
-                                return Err(invalid("migrate-l2 active event must have empty pruned"));
-                            }
+                        if payload.get("migrated_from").and_then(Value::as_str) != Some("approved")
+                            || !payload
+                                .get("pruned")
+                                .and_then(Value::as_array)
+                                .is_some_and(Vec::is_empty)
+                        {
+                            return Err(invalid("invalid L2 migration event"));
                         }
                     }
                     _ => return Err(invalid("illegal transition to active")),
