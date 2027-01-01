@@ -220,31 +220,6 @@ pub struct GateSettings {
     pub pre_reset_burn_available: bool,
 }
 
-fn default_worker_tiers() -> BTreeMap<String, Vec<String>> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        "anthropic".to_owned(),
-        vec![
-            "claude-opus-5-5".to_owned(),
-            "claude-sonnet-5-5".to_owned(),
-            "claude-haiku-5-5".to_owned(),
-        ],
-    );
-    m.insert(
-        "openai".to_owned(),
-        vec![
-            "gpt-6.2-sol".to_owned(),
-            "gpt-6.1-terra".to_owned(),
-            "gpt-6-luna".to_owned(),
-        ],
-    );
-    m.insert(
-        "gemini".to_owned(),
-        vec!["gemini-4-neon".to_owned(), "gemini-4-hydrogen".to_owned(), "gemini-4-carbon".to_owned()],
-    );
-    m
-}
-
 fn default_worker_drivers() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     m.insert("claudeAgent".to_owned(), "anthropic".to_owned());
@@ -259,7 +234,7 @@ impl Default for GateSettings {
             enabled: true,
             step_down: true,
             pace_exemptions: true,
-            worker_tiers: default_worker_tiers(),
+            worker_tiers: fw_core::pacing::team_gate::default_worker_tiers(),
             worker_drivers: default_worker_drivers(),
             // Commercial-neutral defaults: no personal team labels baked in.
             pace_exempt_agents: Vec::new(),
@@ -640,4 +615,11 @@ fn explicit_empty_pool_limits_fail_closed() {
         let pool = serde_json::json!({"agents": ["Worker"], "meters": [], "rate_limits": limits});
         assert_eq!(parse_pool("workers", &pool), Err("pool_rate_limits_invalid"));
     }
+}
+
+#[test]
+fn empty_config_uses_shared_worker_tiers() {
+    let (gate, errors) = settings(&Map::new());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(gate.worker_tiers, fw_core::pacing::team_gate::default_worker_tiers());
 }

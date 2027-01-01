@@ -52,6 +52,12 @@ fn bad(message: &str) -> BadArguments {
 /// a named computer.
 pub(super) fn parse(args: &Map<String, Value>) -> Result<(Map<String, Value>, bool), BadArguments> {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
+    let agy = text("provider").is_some_and(|provider| {
+        matches!(provider.to_ascii_lowercase().as_str(), "antigravity" | "agy" | "gemini")
+    });
+    if let Some(model) = text("model").filter(|_| agy) {
+        fw_core::direct_cli_runner::validate_agy_model(model).map_err(|err| bad(&err.to_string()))?;
+    }
     let mut fields = Map::new();
     let target = match args.get("target_node") {
         None => None,
@@ -107,6 +113,23 @@ mod tests {
 
     fn check(value: &Value) -> Result<(Map<String, Value>, bool), String> {
         parse(value.as_object().unwrap()).map_err(|err| err.0)
+    }
+
+    #[test]
+    fn reject_bare_agy_aliases_for_local_and_linked_delegation() {
+        for provider in ["antigravity", "agy", "gemini"] {
+            for mut args in [json!({}), handoff()] {
+                args["provider"] = json!(provider);
+                for model in ["pro", "flash", "flash_lite", " FLASH ", "pro-high"] {
+                    args["model"] = json!(model);
+                    assert!(check(&args).unwrap_err().contains("explicit model ID"));
+                }
+                args["model"] = json!("gemini-4-neon");
+                assert!(check(&args).is_ok());
+            }
+        }
+        assert!(check(&json!({"provider":"antigravity","model":"inherit"})).is_ok());
+        assert!(check(&json!({"provider":"codex","model":"pro"})).is_ok());
     }
 
     #[test]

@@ -523,6 +523,7 @@ impl ScheduleStore {
             self.scan_count.fetch_add(1, Ordering::SeqCst);
             map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
+                .filter(|record| !incidents::probing(record))
                 .filter_map(|record| record.next_run_at_ms)
                 .min()
         };

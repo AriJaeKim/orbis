@@ -161,7 +161,7 @@ struct GateSettings {
     prior_max_age_s: f64,
     clock_skew_s: f64,
     rate_window_s: f64,
-    worker_tiers: HashMap<String, Vec<String>>,
+    worker_tiers: BTreeMap<String, Vec<String>>,
     worker_drivers: HashMap<String, String>,
     orchestrators: HashSet<String>,
     no_step_down_pools: HashSet<String>,
@@ -189,12 +189,12 @@ fn parse_policy_list(val: &Value, re: &Regex) -> Option<HashSet<String>> {
     Some(out)
 }
 
-fn parse_worker_tiers(val: &Value) -> Option<HashMap<String, Vec<String>>> {
+fn parse_worker_tiers(val: &Value) -> Option<BTreeMap<String, Vec<String>>> {
     let obj = val.as_object()?;
     if obj.len() > MAX_PROVIDERS {
         return None;
     }
-    let mut out = HashMap::with_capacity(obj.len());
+    let mut out = BTreeMap::new();
     for (prov, tiers_val) in obj {
         if !provider_re().is_match(prov) {
             return None;
@@ -283,24 +283,7 @@ impl GateSettings {
         let clock_skew_s = read_num("clock_skew_s", MINUTE_S, 0.0, HOUR_S, &mut errors);
         let rate_window_s = read_num("rate_window_s", MINUTE_S, 1.0, HOUR_S, &mut errors);
 
-        let mut worker_tiers: HashMap<String, Vec<String>> = HashMap::from([
-            (
-                "anthropic".to_owned(),
-                vec![
-                    "claude-opus".to_owned(),
-                    "claude-sonnet".to_owned(),
-                    "claude-haiku".to_owned(),
-                ],
-            ),
-            (
-                "openai".to_owned(),
-                vec!["gpt-5".to_owned(), "gpt-5-mini".to_owned()],
-            ),
-            (
-                "gemini".to_owned(),
-                vec!["gemini-pro".to_owned(), "gemini-flash".to_owned()],
-            ),
-        ]);
+        let mut worker_tiers = fw_core::pacing::team_gate::default_worker_tiers();
         if let Some(wt_val) = block.and_then(|b| b.get("worker_tiers")) {
             match parse_worker_tiers(wt_val) {
                 Some(parsed) => worker_tiers = parsed,
@@ -656,3 +639,10 @@ fn load_pools(config: &Value) -> (BTreeMap<String, PoolSpec>, Vec<String>) {
 
 mod evaluation;
 pub use evaluation::handle_call;
+
+#[test]
+fn empty_config_uses_shared_worker_tiers() {
+    let (gate, errors) = GateSettings::from_config(&json!({}));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(gate.worker_tiers, fw_core::pacing::team_gate::default_worker_tiers());
+}

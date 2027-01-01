@@ -184,6 +184,15 @@ pub fn effort_allowed_with_catalog(model: &str, effort: &str, catalog_efforts: &
             .any(|candidate| is_valid_effort_slug(candidate) && candidate == effort)
 }
 
+/// The AGY CLI strips an effort suffix before passing the model to the provider.
+pub fn validate_agy_model(model: &str) -> io::Result<()> {
+    let (base, _) = super::split_effort_suffix(model.trim());
+    if ["pro", "flash", "flash_lite"].iter().any(|alias| base.eq_ignore_ascii_case(alias)) {
+        return Err(invalid("Antigravity requires an explicit model ID or inherit"));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_model_identifier(model: &str) -> io::Result<()> {
     if model.is_empty()
         || model.len() > MAX_MODEL_BYTES
@@ -214,6 +223,21 @@ pub fn validate_model_and_effort_with_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_rejects_bare_aliases_even_with_a_catalog_or_effort_suffix() {
+        use super::super::{Provider, build_request_with_catalog};
+        let build = |provider, model| {
+            build_request_with_catalog(provider, model, None, &["high".into()], "hello")
+        };
+        for alias in ["pro", "flash", "flash_lite", "FLASH", "pro-high"] {
+            assert!(build(Provider::Agy, alias).is_err(), "{alias}");
+        }
+        for model in ["inherit", "gemini-4-neon", "gemini-4-flash"] {
+            assert!(build(Provider::Agy, model).is_ok(), "{model}");
+        }
+        assert!(build(Provider::Codex, "pro").is_ok());
+    }
 
     #[test]
     fn family_prefix_admits_new_claude_and_gpt_models_without_loosening_guards() {

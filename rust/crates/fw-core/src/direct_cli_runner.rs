@@ -31,7 +31,7 @@ mod catalog_efforts;
 mod efforts;
 pub use bonsai::DEFAULT_BONSAI_BASE_URL;
 pub use efforts::{
-    MAX_EFFORT_SLUG_BYTES, agy_effort, effort_allowed_with_catalog, is_valid_effort_slug,
+    MAX_EFFORT_SLUG_BYTES, agy_effort, validate_agy_model, effort_allowed_with_catalog, is_valid_effort_slug,
     validate_model_and_effort_with_catalog,
 };
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
@@ -369,6 +369,7 @@ fn build_request_with_env_and_catalog(
     efforts::validate_model_and_effort_with_catalog(model, effort, catalog_efforts)?;
     let (base, suffix_effort) = split_effort_suffix(model);
     let requested = if provider == Provider::Agy {
+        validate_agy_model(model)?;
         effort.or(suffix_effort)
     } else {
         effort

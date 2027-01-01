@@ -82,7 +82,8 @@ fn push_notify_revoked_device_and_cross_device_scope() {
 #[test]
 fn push_notify_real_alerts_reach_relay_once_per_transition() {
     use crate::{
-        host::MemoryPressure,
+        host::classify_used_percent,
+        resource_telemetry::MemoryAlert,
         push_notify::{PushSender, validate_payload},
     };
     use std::io::{BufRead, BufReader};
@@ -162,16 +163,30 @@ fn push_notify_real_alerts_reach_relay_once_per_transition() {
     assert_eq!(post("/v1/estop", json!({"reason":"private reason"})), 200);
     crate::estop::poll(temp.path(), app.server.event_bus());
     assert_ne!(first, receive("estop", "urgent"));
-    let mut critical = false;
-    for pressure in [
-        MemoryPressure::Critical,
-        MemoryPressure::Critical,
-        MemoryPressure::Normal,
-        MemoryPressure::Critical,
-    ] {
-        crate::resource_telemetry::memory_alert(&mut critical, pressure, &app.server.events.push);
-    }
-    assert_ne!(receive("critical", "urgent"), receive("critical", "urgent"));
+    let mut memory = MemoryAlert::default();
+    let start = Instant::now();
+    let mut sample = |seconds, percent| {
+        memory.observe(
+            classify_used_percent(percent).unwrap(),
+            start + Duration::from_secs(seconds),
+            &app.server.events.push,
+        );
+    };
+    sample(0, 90.1);
+    let first_critical = receive("critical", "urgent");
+    sample(5, 89.9);
+    sample(10, 90.1);
+    sample(15, 79.9);
+    sample(899, 90.1); // Recovered, but still cooling down.
+    // Use an ordered relay event to prove that neither bounce queued another push.
+    app.server.events.push.upgrade().unwrap().alert(crate::push_notify::Severity::Approval);
+    receive("approval", "high");
+    sample(900, 90.1);
+    assert_ne!(first_critical, receive("critical", "urgent"));
+    sample(1800, 89.9);
+    sample(1805, 90.1); // Cooldown expired without recovery.
+    sample(1810, 80.0);
+    sample(1815, 90.1);
     app.server
         .auto_policy_store()
         .unwrap()

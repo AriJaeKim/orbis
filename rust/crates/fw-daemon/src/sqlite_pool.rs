@@ -14,7 +14,7 @@ use crate::{ports::memory_profile, storage, store_migration::verify_schema_versi
 use rusqlite::{Connection, Error, OpenFlags, Result, Transaction, TransactionBehavior};
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
     time::Duration,
 };
 
@@ -214,7 +214,11 @@ impl DbPool {
     /// Keep `f` short: an open snapshot stops the WAL from being reset.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
         // Overflow reads never wait on another reader or retain a page cache.
-        let mut slot = self.readers.iter().find_map(|s| s.try_lock().ok());
+        let mut slot = self.readers.iter().find_map(|s| match s.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        });
         let idle = slot.as_mut().and_then(|s| s.take());
         let Some(mut conn) = idle.map_or_else(|| self.open_reader(), |conn| Ok(Some(conn)))? else {
             return Ok(None);
@@ -259,6 +263,21 @@ mod tests {
 
     fn number(conn: &Connection, name: &str) -> i64 {
         conn.pragma_query_value(None, name, |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn panic_during_read_does_not_retire_the_reader_slot() {
+        let dir = TempDir::new("reader-panic");
+        let db = pool(&dir);
+        db.write(|_| Ok(())).unwrap();
+        let panic = std::panic::catch_unwind(|| {
+            let _ = db.read::<()>(|_| panic!("interrupted read"));
+        });
+        assert!(panic.is_err());
+        assert!(db.readers[0].is_poisoned());
+        assert!(lock(&db.readers[0]).is_none());
+        assert_eq!(db.read(|c| Ok(number(c, "query_only"))).unwrap(), Some(1));
+        assert!(lock(&db.readers[0]).is_some());
     }
 
     #[test]

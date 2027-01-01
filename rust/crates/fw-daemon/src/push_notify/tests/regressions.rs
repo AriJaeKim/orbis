@@ -240,9 +240,11 @@ fn estop_discovery_retries_after_registry_contention() {
     let dir = TempDir::new("push-busy");
     let mock = Mock::new();
     let sender = std::sync::Arc::new(mock.sender(&dir));
-    sender
-        .registry()
-        .while_locked(|| sender.alert(Severity::Estop));
+    sender.registry().while_locked(|| {
+        sender.alert(Severity::Estop);
+        // Outlast both old relay backoff delays (150 + 450 ms).
+        thread::sleep(Duration::from_millis(850));
+    });
     let deadline = Instant::now() + WAIT;
     let mut socket = loop {
         match mock.listener.accept() {

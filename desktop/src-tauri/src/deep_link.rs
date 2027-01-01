@@ -6,9 +6,9 @@ use std::ffi::OsString;
 const VIEW_PREFIX: &str = "orbis://view/";
 /// Longest link considered; every allowlisted link is far shorter.
 pub const MAX_LINK_BYTES: usize = 64;
-pub const VIEWS: [&str; 14] = [
+pub const VIEWS: [&str; 15] = [
     "home", "chats", "work", "fleet", "usage", "settings",
-    "overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels",
+    "overview", "providers", "graph", "flowchart", "diagnostics", "updates", "schedules", "panels", "system",
 ];
 
 /// The allowlisted view name for `name`, borrowed from the list rather than from the input.
@@ -47,6 +47,7 @@ mod tests {
         assert_eq!(&VIEWS[..6], &["home", "chats", "work", "fleet", "usage", "settings"]);
         assert_eq!(parse("orbis://view/overview"), Some("overview"));
         assert_eq!(parse("orbis://view/panels"), Some("panels"));
+        assert_eq!(parse("orbis://view/system"), Some("system"));
     }
 
     #[test]

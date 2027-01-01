@@ -69,14 +69,17 @@ public final class OrbisPushReceiver extends BroadcastReceiver {
         if (!recent.add(payload.eventId)) return true;
 
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (manager == null || !manager.areNotificationsEnabled()) return false;
+        if (manager == null) return false;
+        // Respect the user's notification settings even if a duplicate arrives after re-enabling.
+        if (!manager.areNotificationsEnabled()) return remember(prefs, recent);
         NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
         if (channel == null) {
             manager.createNotificationChannel(new NotificationChannel(
                     CHANNEL, "Orbis alerts", NotificationManager.IMPORTANCE_HIGH));
             channel = manager.getNotificationChannel(CHANNEL);
         }
-        if (channel == null || channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
+        if (channel == null) return false;
+        if (channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return remember(prefs, recent);
 
         Intent open = new Intent(context, MainActivity.class)
                 .setAction(OPEN_ALERT + payload.eventId)
@@ -94,6 +97,10 @@ public final class OrbisPushReceiver extends BroadcastReceiver {
                 .build();
         // A crash between notify and commit replaces the same notification on retry.
         manager.notify(payload.eventId, 0, notification);
+        return remember(prefs, recent);
+    }
+
+    private static boolean remember(SharedPreferences prefs, LinkedHashSet<String> recent) {
         if (recent.size() > RECENT_LIMIT) recent.remove(recent.iterator().next());
         return prefs.edit().putString(RECENT, String.join("\n", recent)).commit();
     }
