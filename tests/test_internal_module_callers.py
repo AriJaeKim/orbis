@@ -36,6 +36,7 @@ class RealRepoInternalModuleTests(unittest.TestCase):
             self.assertEqual(core.get(mod), imc.LIVE, f"fw-core::{mod}")
         # #[cfg(test)]-only modules declared in lib.rs must not appear in the production inventory.
         self.assertNotIn("rag_golden_eval", daemon)
+        self.assertEqual(daemon.get("audit_chain"), imc.LIVE, "fw-daemon::audit_chain")
         self.assertNotIn("rag_fts_merge_bench", daemon)
         self.assertGreater(len(meters), 0)
         self.assertEqual(meters.get("transcript_reader"), imc.LIVE)

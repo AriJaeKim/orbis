@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
 
 pub(crate) const AUDIT_FILE: &str = "estop-audit.jsonl";
-const AUDIT_BACKUP_FILE: &str = "estop-audit.jsonl.1";
-const MAX_AUDIT_FILE_BYTES: u64 = 256 * 1024;
+const LOG: crate::audit_chain::Log = crate::audit_chain::Log(AUDIT_FILE, "estop-audit.jsonl.1");
 const MAX_AUDIT_REASON_BYTES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +28,10 @@ pub(crate) struct EstopAuditRecord {
     pub prior_activated_by: Option<String>,
 }
 
+pub(crate) fn chain_status(dir: &Path) -> &'static str {
+    LOG.status::<EstopAuditRecord>(dir)
+}
+
 fn bound_utf8(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
@@ -43,6 +46,7 @@ fn bound_utf8(text: String, max_bytes: usize) -> String {
 fn sanitize_field(value: Option<String>) -> Option<String> {
     value
         .and_then(super::clean_text)
+        .map(|s| fw_core::redact::scrub_diagnostics_text_fail_closed(&s, None))
         .map(|s| bound_utf8(s, MAX_AUDIT_REASON_BYTES))
 }
 
@@ -54,7 +58,7 @@ fn preflight_audit(dir: &Path) -> io::Result<()> {
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
     state_vdir.regular_exists(AUDIT_FILE)?;
-    state_vdir.regular_exists(AUDIT_BACKUP_FILE)?;
+    state_vdir.regular_exists(LOG.1)?;
     Ok(())
 }
 
@@ -75,9 +79,6 @@ fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
     record.reason = sanitize_field(record.reason);
     record.prior_activated_by = sanitize_field(record.prior_activated_by);
     record.error = sanitize_field(record.error);
-    let mut line = serde_json::to_string(&record)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    line.push('\n');
     storage::verify_dir_no_reparse(&paths.absolute)?;
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
@@ -86,12 +87,7 @@ fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
     if FAIL_APPEND.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    state_vdir.rotating_append(
-        AUDIT_FILE,
-        AUDIT_BACKUP_FILE,
-        MAX_AUDIT_FILE_BYTES,
-        line.as_bytes(),
-    )?;
+    LOG.append_locked(&state_vdir, &record)?;
     super::sync_verified_dir(&state_vdir)
 }
 

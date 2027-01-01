@@ -18,9 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
 pub(crate) const OUTCOMES_FILE: &str = "operator-outcomes.jsonl";
-const OUTCOMES_BACKUP_FILE: &str = "operator-outcomes.jsonl.1";
-/// Maximum size of the active audit file before rotation (256 KiB).
-const MAX_OUTCOMES_FILE_BYTES: u64 = 256 * 1024;
+const LOG: crate::audit_chain::Log = crate::audit_chain::Log(OUTCOMES_FILE, "operator-outcomes.jsonl.1");
 /// Maximum byte length of identifier-like audit fields (action, actor, target, code).
 const MAX_FIELD_BYTES: usize = 128;
 /// Maximum byte length of sanitized reason codes.
@@ -52,6 +50,10 @@ pub(crate) struct OperatorOutcomeRecord {
     pub refresh_error: Option<String>,
 }
 
+pub(crate) fn chain_status(dir: &Path) -> &'static str {
+    LOG.status::<OperatorOutcomeRecord>(dir)
+}
+
 fn bound_utf8(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
@@ -64,7 +66,9 @@ fn bound_utf8(text: String, max_bytes: usize) -> String {
 }
 
 fn sanitize_bounded(value: &str, max_bytes: usize) -> Option<String> {
-    clean_text(value.to_owned()).map(|s| bound_utf8(s, max_bytes))
+    clean_text(value.to_owned())
+        .map(|s| fw_core::redact::scrub_diagnostics_text_fail_closed(&s, None))
+        .map(|s| bound_utf8(s, max_bytes))
 }
 
 fn is_safe_opaque_id(raw: &str) -> bool {
@@ -85,7 +89,7 @@ pub(crate) fn opaque_target(raw: &str) -> String {
     if trimmed.is_empty() {
         return "none".to_owned();
     }
-    if is_safe_opaque_id(trimmed) {
+    if is_safe_opaque_id(trimmed) && !fw_core::redact::secret(trimmed, false) {
         return trimmed.to_owned();
     }
     let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
@@ -160,9 +164,6 @@ thread_local! {
 pub(crate) fn record_outcome(dir: &Path, record: &OperatorOutcomeRecord) -> io::Result<()> {
     let (absolute, parent, lock, dir_name) = lock_path(dir)?;
     let _guard = storage::store_lock(&lock)?;
-    let mut line = serde_json::to_string(record)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    line.push('\n');
     storage::verify_dir_no_reparse(&absolute)?;
     let parent_vdir = VerifiedDir::strict(&parent)?;
     let state_vdir = VerifiedDir::strict(&absolute)?;
@@ -171,12 +172,7 @@ pub(crate) fn record_outcome(dir: &Path, record: &OperatorOutcomeRecord) -> io::
     if FAIL_APPEND.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    state_vdir.rotating_append(
-        OUTCOMES_FILE,
-        OUTCOMES_BACKUP_FILE,
-        MAX_OUTCOMES_FILE_BYTES,
-        line.as_bytes(),
-    )?;
+    LOG.append_locked(&state_vdir, record)?;
     #[cfg(unix)]
     if let Err(err) = state_vdir.sync()
         && !storage::is_ignorable_dir_sync_error(&err)
@@ -206,7 +202,7 @@ pub(crate) fn read_outcomes(dir: &Path) -> io::Result<Vec<OperatorOutcomeRecord>
     if !storage::regular_exists_no_follow(&path)? {
         return Ok(Vec::new());
     }
-    let bytes = storage::read(&path, MAX_OUTCOMES_FILE_BYTES as usize)?;
+    let bytes = storage::read(&path, crate::audit_chain::READ_BYTES)?;
     let text = String::from_utf8(bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     text.lines()
@@ -257,6 +253,7 @@ mod tests {
         let rows = read_outcomes(dir.path()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0], rec);
+        assert_eq!(chain_status(dir.path()), "verified");
 
         FAIL_APPEND.set(true);
         assert_eq!(

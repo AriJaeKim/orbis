@@ -440,14 +440,14 @@ class RustLiveDoctorTests(unittest.TestCase):
     def test_daemon_probe_blocks_redirect_without_leaking_token(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "probe-redirect")
         token = "sk-ant-secret123"
-        metadata_host = "169.254.169.254"
-        location = f"http://{metadata_host}/latest/meta-data?token={token}"
-        # Exercise HTTP redirect handling without racing a server thread against the probe deadline.
+        location = f"http://169.254.169.254/latest/meta-data?token={token}"
         response = f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
         sock = mock.Mock(spec=socket.socket)
         sock.makefile.return_value = io.BufferedReader(io.BytesIO(response.encode("ascii")))
-        with mock.patch("socket.create_connection", return_value=sock) as connect:
-            code, out, _ = _run_cli(
+        # Freeze the probe budget even if Windows deschedules the worker before connect().
+        with mock.patch("time.monotonic", return_value=100.0), \
+                mock.patch("socket.create_connection", return_value=sock) as connect:
+            code, out, err = _run_cli(
                 ["--home", str(home), "--install-dir", str(install_dir),
                  "--probe-daemon", "http://127.0.0.1:8765", "--json"]
             )
@@ -456,8 +456,8 @@ class RustLiveDoctorTests(unittest.TestCase):
         self.assertEqual(connect.call_args.args[0], ("127.0.0.1", 8765))
         sock.sendall.assert_called_once()
         self.assertTrue(sock.sendall.call_args.args[0].startswith(b"GET /v1/ready HTTP/"))
-
-        self.assertNotIn(token, out)
+        self.assertNotIn(token, out + err)
+        self.assertNotIn("169.254.169.254", out + err)
         self.assertEqual(code, 1)
         probe = json.loads(out)["checks"]["daemon_probe"]
         self.assertEqual(probe["status"], "fail")

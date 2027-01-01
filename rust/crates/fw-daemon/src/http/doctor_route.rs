@@ -235,6 +235,16 @@ pub(super) fn respond(
         Box::new(move || crate::host::sample_disk(&dir))
             as Box<dyn FnOnce() -> Option<DiskSnapshot> + Send>
     });
+    let deadline = std::time::Instant::now() + DOCTOR_PROBE_TIMEOUT;
+    let audit = state_dir.map(|dir| {
+        let dir = dir.to_path_buf();
+        PendingProbe::spawn(move || {
+            Some(json!({
+                "estop": crate::estop::audit::chain_status(&dir),
+                "operator": crate::operator_outcomes::chain_status(&dir),
+            }))
+        })
+    });
     let response = build_with_timeouts(
         snapshot,
         environment,
@@ -243,12 +253,43 @@ pub(super) fn respond(
         |binaries| Box::new(move || on_path(binaries)),
         DOCTOR_PROBE_TIMEOUT,
     );
-    json_response(200, &json!(response))
+    let mut body = json!(response);
+    body["audit_chain"] = audit.and_then(|probe| probe.wait_until(deadline))
+        .unwrap_or_else(|| json!({"estop": UNKNOWN, "operator": UNKNOWN}));
+    json_response(200, &body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_audit_is_lazy_and_reports_only_chain_status() {
+        let tmp = crate::storage::tests::TempDir::new("doctor-audit");
+        let dir = tmp.path();
+        let report = || {
+            let response = respond(
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                RuntimeEnvironment::Production, None, Some(dir), Utc::now(),
+            );
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()["audit_chain"].clone()
+        };
+        assert_eq!(report(), json!({"estop":"absent", "operator":"absent"}));
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        let secret = "example-private-value";
+        let reason = format!("Authorization: Bearer {secret}");
+        crate::estop::audit::mutate(dir, true, Some(reason), Utc::now()).unwrap();
+        let path = dir.join(crate::estop::audit::AUDIT_FILE);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret));
+        assert_eq!(report()["estop"], "verified");
+        std::fs::write(&path, raw.replace("engage", "clear")).unwrap();
+        std::fs::write(dir.join(crate::operator_outcomes::OUTCOMES_FILE), secret).unwrap();
+        assert_eq!(report(), json!({"estop":"invalid", "operator":"invalid"}));
+        assert!(crate::estop::audit::mutate(dir, false, None, Utc::now()).is_err());
+        assert!(crate::estop::active(dir));
+    }
 
     #[test]
     fn unmeasured_values_are_unknown_never_zero() {
