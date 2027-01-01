@@ -56,13 +56,14 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         daemon_dir.join("team_gate.json"),
         r#"{
             "enabled": true,
-            "observed_at": "2026-12-08T19:00:00Z",
+            "observed_at": "OBSERVED_AT",
             "toggles": { "enabled": true, "enforce": true },
             "settings": { "hold_at_pct": 95, "reopen_margin_pts": 5 },
             "pools": {
                 "claude": { "state": "open", "reason": "under_cap", "usage_percent": 42.5, "latched": false }
             }
-        }"#,
+        }"#
+        .replace("OBSERVED_AT", &Utc::now().to_rfc3339()),
     )
     .unwrap();
     let t3_sched_file = daemon_dir.join("t3_schedules.json");

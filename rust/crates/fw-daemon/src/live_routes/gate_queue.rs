@@ -3,7 +3,7 @@ use super::helpers::{
     KIB_BYTES, MIB_BYTES, epoch_f64_to_rfc3339, has_parent_dir, read_bounded_json_object,
 };
 use crate::storage::verify_dir_no_reparse;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fw_core::secrets::redact_string;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,6 +20,10 @@ pub const MAX_GATE_QUEUE_ACTIVE_ENTRIES: usize = 64;
 pub const MAX_GATE_QUEUE_RECENT_COMPLETED: usize = 8;
 /// Maximum byte size read for `<daemon_dir>/team_gate.json` (64 KiB).
 pub const MAX_TEAM_GATE_FILE_BYTES: usize = 64 * KIB_BYTES;
+/// Oldest `observed_at` still served as current. Matches the gate's default `doc_max_age_s`.
+const TEAM_GATE_DOC_MAX_AGE_SECS: i64 = 10 * 60;
+/// Furthest `observed_at` may be ahead of the clock. Matches the gate's default `clock_skew_s`.
+const TEAM_GATE_CLOCK_SKEW_SECS: i64 = 60;
 
 /// Counts of CORE gate entries by state in `<daemon_dir>/gates/queue.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,9 +352,14 @@ pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQue
 
 /// Read `<daemon_dir>/team_gate.json` fail-closed (bounded 64 KiB, no reparse/symlink).
 ///
-/// Returns `None` (`null` over JSON) when absent, redirected, oversized, or corrupt.
+/// Returns `None` (`null` over JSON) when absent, redirected, oversized, or corrupt, and when
+/// `observed_at` is missing, not RFC 3339, too old, or too far in the future.
 #[must_use]
 pub fn read_team_gate(daemon_dir: &Path) -> Option<Value> {
+    read_team_gate_at(daemon_dir, Utc::now())
+}
+
+fn read_team_gate_at(daemon_dir: &Path, now: DateTime<Utc>) -> Option<Value> {
     if daemon_dir.as_os_str().is_empty()
         || has_parent_dir(daemon_dir)
         || verify_dir_no_reparse(daemon_dir).is_err()
@@ -360,6 +369,15 @@ pub fn read_team_gate(daemon_dir: &Path) -> Option<Value> {
     let path = daemon_dir.join("team_gate.json");
     let raw = read_bounded_json_object(&path, MAX_TEAM_GATE_FILE_BYTES, 16)?;
     let obj = raw.as_object()?;
+
+    // An old document's holds say nothing about the fleet now.
+    let observed_at = obj.get("observed_at").and_then(Value::as_str)?;
+    let age = now.signed_duration_since(DateTime::parse_from_rfc3339(observed_at).ok()?);
+    if age > TimeDelta::seconds(TEAM_GATE_DOC_MAX_AGE_SECS)
+        || age < TimeDelta::seconds(-TEAM_GATE_CLOCK_SKEW_SECS)
+    {
+        return None;
+    }
 
     let mut toggles = Map::new();
     if let Some(toggles_raw) = obj.get("toggles").and_then(Value::as_object) {
@@ -406,15 +424,10 @@ pub fn read_team_gate(daemon_dir: &Path) -> Option<Value> {
         _ => {}
     }
 
-    let observed_at = obj
-        .get("observed_at")
-        .and_then(Value::as_str)
-        .map(redact_string);
-
     Some(json!({
         "available": true,
         "enabled": obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        "observed_at": observed_at,
+        "observed_at": redact_string(observed_at),
         "toggles": toggles,
         "settings": settings,
         "pools": pools,
@@ -442,4 +455,77 @@ fn project_team_gate_pool(name: &str, p: &Map<String, Value>) -> Value {
         "latched": p.get("latched").and_then(Value::as_bool).unwrap_or(false),
         "failover": p.get("failover").cloned().unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn at(offset_secs: i64) -> Value {
+        json!((now() + TimeDelta::seconds(offset_secs)).to_rfc3339())
+    }
+
+    /// Write a gate document holding one pool, stamped `observed_at`, and read it back at `now()`.
+    fn read(label: &str, observed_at: Option<Value>) -> Option<Value> {
+        let dir = crate::storage::tests::temp_root(label);
+        let mut doc = json!({"enabled": true, "pools": {"claude": {"state": "held"}}});
+        if let Some(value) = observed_at {
+            doc["observed_at"] = value;
+        }
+        std::fs::write(dir.join("team_gate.json"), doc.to_string()).unwrap();
+        let gate = read_team_gate_at(&dir, now());
+        let _ = std::fs::remove_dir_all(&dir);
+        gate
+    }
+
+    #[test]
+    fn fresh_observed_at_is_available() {
+        for offset in [0, -TEAM_GATE_DOC_MAX_AGE_SECS, TEAM_GATE_CLOCK_SKEW_SECS] {
+            let gate = read("fw-team-gate-fresh", Some(at(offset))).expect("current document");
+            assert_eq!(gate["available"], true, "offset {offset}");
+            assert_eq!(gate["observed_at"], at(offset), "offset {offset}");
+            assert_eq!(gate["pools"][0]["state"], "held", "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn stale_observed_at_is_unavailable() {
+        for offset in [-TEAM_GATE_DOC_MAX_AGE_SECS - 1, -22 * 24 * 60 * 60] {
+            assert_eq!(
+                read("fw-team-gate-stale", Some(at(offset))),
+                None,
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_observed_at_is_unavailable() {
+        for observed_at in [
+            None,
+            Some(Value::Null),
+            Some(json!(1_800_000_000)),
+            Some(json!("")),
+            Some(json!("yesterday")),
+            Some(json!("2027-01-15T08:00:00")),
+        ] {
+            let label = format!("{observed_at:?}");
+            assert_eq!(read("fw-team-gate-invalid", observed_at), None, "{label}");
+        }
+    }
+
+    #[test]
+    fn future_observed_at_beyond_clock_skew_is_unavailable() {
+        for offset in [TEAM_GATE_CLOCK_SKEW_SECS + 1, 24 * 60 * 60] {
+            assert_eq!(
+                read("fw-team-gate-future", Some(at(offset))),
+                None,
+                "offset {offset}"
+            );
+        }
+    }
 }
