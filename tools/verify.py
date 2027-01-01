@@ -404,9 +404,10 @@ def main(argv=None):
     start = time.monotonic()
     deadline = start + args.core_timeout if args.core_timeout else None
     extra = [n for s in selected for n in suites.SUITES[s]] if selected != ["core"] else []
-    plan = verify_rust.impact(args, ROOT, suites.CORE, extra) if not args.guardrails_only else None
+    available = tuple(dict.fromkeys((*suites.CORE, *extra)))
+    plan = verify_rust.impact(args, ROOT, available, extra) if not args.guardrails_only else None
     if plan:
-        selected = suites.impact_suites(plan)
+        selected = suites.impact_suites(plan, selected)
         verify_rust.print_impact(plan)
     names = [name for suite in selected for name in suites.SUITES[suite]]
     desktop = ROOT / "desktop"

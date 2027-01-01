@@ -32,6 +32,8 @@ if os.name == "nt":
 
 
 CORE = ("rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node")
+# CORE as focused suites, for a request that mixes it with others.
+SPLIT_CORE = ("rust", "desktop", "docs", "python", "web")
 # Python tests invoke Cargo and depend on binaries built by the Rust checks.
 CARGO_GROUP = ("rust", "desktop_rust", "rust_clippy", "desktop_clippy", "python")
 SUITES = {
@@ -44,7 +46,7 @@ SUITES = {
     "python": ("python",),
     "web": ("web_node",),
     "mobile": ("mobile",),
-    # Opt-in CI jobs outside CORE.
+    # Opt-in suites outside CORE.
     "clippy": ("rust_clippy", "desktop_clippy"),
     "typecheck": ("desktop_typecheck",),
     "android": ("android",),
@@ -57,7 +59,7 @@ NON_TESTS = frozenset({
 
 
 def opt_in_commands(python, npm, base):
-    """Match the clippy, typecheck, android and quality commands in .github/workflows/ci.yml."""
+    """Commands for the clippy, typecheck, android and quality suites."""
     clippy = ["--locked", "--all-targets", "--", "-D", "warnings"]
     return {
         "rust_clippy": ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--workspace", *clippy],
@@ -86,18 +88,25 @@ def select_suites(parser, flags):
         return ["core"]
     # A mixed request remains focused even when its union covers every check.
     if "core" in requested:
-        requested = {"rust", "desktop", "docs", "python", "web"}
+        requested = (requested - {"core"}) | set(SPLIT_CORE)
     if "desktop" in requested:
         requested.difference_update(SUITES["desktop"])
     return [name for name in SUITES if name in requested]
 
 
-def impact_suites(plan):
-    """A package-filtered run can never attest full CORE, even with every check."""
+def impact_suites(plan, requested=()):
+    """A package-filtered run can never attest full CORE, even with every check.
+
+    Change filtering narrows CORE only. A requested suite outside CORE always runs."""
+    chosen = {suite for suite in requested if set(SUITES[suite]).isdisjoint(CORE)}
     if plan["full"]:
-        return ["core"]
-    return [suite for suite, checks in SUITES.items()
-            if len(checks) == 1 and checks[0] in plan["selected_suites"]]
+        if not chosen:
+            return ["core"]
+        chosen.update(SPLIT_CORE)
+    else:
+        chosen.update(suite for suite, checks in SUITES.items()
+                      if len(checks) == 1 and checks[0] in plan["selected_suites"])
+    return [suite for suite in SUITES if suite in chosen]
 
 
 def safe_print(line):

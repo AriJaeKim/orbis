@@ -567,7 +567,7 @@
     "rust/crates/fw-daemon/src/ad_hoc/spawn.rs::spawn_tracked": 514,
     "rust/crates/fw-daemon/src/auto_policy/rules.rs::default_high_risk_rules": 250,
     "rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs::refill_guarded": 400,
-    "rust/crates/fw-daemon/src/coach_lessons/replay.rs::replay_events": 356,
+    "rust/crates/fw-daemon/src/coach_lessons/replay.rs::replay_events": 355,
     "rust/crates/fw-daemon/src/colab_routes/controller/status.rs::scan_status_unlocked": 482,
     "rust/crates/fw-daemon/src/context_policy/verifier.rs::evaluate_at_idle": 218,
     "rust/crates/fw-daemon/src/custom_scripts/store.rs::run": 252,

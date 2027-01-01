@@ -104,6 +104,7 @@ PURE = (
     "test_tauri_release_package.py",
     "test_verify_android_apk.py",
     "test_verify_mobile.py",
+    "test_verify_opt_in.py",
     "test_verify_suites.py",
     "test_verify_web_node.py",
     "test_wave10b_failure_evidence.py",

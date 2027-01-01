@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -415,6 +416,14 @@ class AiLintRulesTest(unittest.TestCase):
             self.assertIn(("FWL006", "tools/only_in_head.py", "os"), found)
             self.assertIn(("Q102", "desktop/eslint.config.js", "src/Added.tsx"), found)
             self.assertIn(("Q102", "web/only_in_head.js", ".innerHTML"), found)
+
+    def test_linter_crash_exits_2_with_traceback(self):
+        err = io.StringIO()
+        with patch.object(cli, "_collect_diagnostics", side_effect=RuntimeError("boom")), redirect_stderr(err):
+            rc = cli.main(["--all"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Traceback", err.getvalue())
+        self.assertIn("RuntimeError: boom", err.getvalue())
 
 
 if __name__ == "__main__":
