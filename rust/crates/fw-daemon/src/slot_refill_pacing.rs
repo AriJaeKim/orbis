@@ -264,10 +264,8 @@ fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_se
 
 /// Saved and metered modes come from hand-edited files and other processes, so case and
 /// surrounding space are not significant.
-fn is_step_down_mode(mode: &Value) -> bool {
-    mode.as_str().is_some_and(|m| {
-        matches!(m.trim().to_ascii_lowercase().as_str(), "slow" | "step_down")
-    })
+pub(crate) fn is_step_down_mode(mode: &str) -> bool {
+    matches!(mode.trim().to_ascii_lowercase().as_str(), "slow" | "step_down")
 }
 
 #[cfg(test)]
@@ -336,7 +334,7 @@ pub(crate) fn pacing_gate_with_toggles(
             &modes["provider_pacing_modes"][name],
         ]
         .iter()
-        .any(|m| is_step_down_mode(m));
+        .any(|m| m.as_str().is_some_and(is_step_down_mode));
     }
     if step_down && !never_hold {
         return ProviderGateDecision::StepDown;

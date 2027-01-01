@@ -123,6 +123,9 @@ PRIVATE_NETWORKS = tuple(ip_network(network) for network in (
 # Each exception binds the complete URL to its tracked file.
 SYNTHETIC_SERVICE_URLS = {
     b"tests/test_android_launch_choice.py": {b"http://" + b"pc.tail1234.ts.net"},
+    b"tests/test_android_native_feed.py": {
+        b"http://" + b"100.64.0.1:7777", b"http://" + b"100.64.0.2:7777",
+    },
     b"tests/test_collab_rules.py": {b"http://" + b"10.0.0.1/headroom"},
     b"tests/test_prewake.py": {b"http://" + b"192.168.1.5:3773"},
     b"rust/crates/fw-daemon/src/browser_url_policy/tests.rs": {

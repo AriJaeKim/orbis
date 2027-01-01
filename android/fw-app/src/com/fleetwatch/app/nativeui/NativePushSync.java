@@ -17,6 +17,8 @@ public final class NativePushSync {
     public enum Result { OFF, SYNCED, WAITING, REFUSED }
 
     private static final String REGISTERED = "registered";
+    private static final String UNREGISTER = "/v1/push/unregister";
+    private static final String SELF = "{\"device_id\":\"self\"}";
 
     // Guarded by the class monitor. Each process registers once, in case the daemon lost its copy.
     private static String confirmed;
@@ -55,12 +57,29 @@ public final class NativePushSync {
         }
     }
 
+    /** The phone has a key for another pairing. Its daemon has no registration from this phone yet. */
+    static synchronized void repaired(Context context) {
+        confirmed = refused = null;
+        state(context).edit().putBoolean(REGISTERED, false).commit();
+    }
+
+    /** True when the previous daemon holds no registration. Uses the key it issued, never the new one. */
+    static synchronized boolean withdrawPrevious(Context context, String origin, byte[] key) {
+        if (!state(context).getBoolean(REGISTERED, false)) return true;
+        if (key == null) return false;
+        try {
+            return NativeTransport.request(context, origin, UNREGISTER, key, SELF).ok();
+        } catch (IOException offline) {
+            return false;
+        }
+    }
+
     /** True when the paired daemon holds no registration from this phone. */
-    static synchronized boolean withdraw(Context context) {
+    private static synchronized boolean withdraw(Context context) {
         confirmed = refused = null;
         if (!state(context).getBoolean(REGISTERED, false)) return true;
         try {
-            Reply reply = NativePairing.call(context, "/v1/push/unregister", "{\"device_id\":\"self\"}");
+            Reply reply = NativePairing.call(context, UNREGISTER, SELF);
             return reply != null && reply.ok()
                     && state(context).edit().putBoolean(REGISTERED, false).commit();
         } catch (IOException offline) {

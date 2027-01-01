@@ -108,7 +108,7 @@ final class NativeLiveFeed {
             if (closed) return;
             if (keyRefused && !keyNoticed) {
                 keyNoticed = true;
-                notice.accept("The daemon no longer accepts this phone. Pair it again under System.");
+                notice.accept("This phone's key expired or was revoked. Pair it again under System.");
             } else if (endpointRefused && !pushNoticed) {
                 pushNoticed = true;
                 notice.accept("The daemon refused this push endpoint. Push alerts are not active.");

@@ -131,11 +131,26 @@ VIEW_DOUBLES = {
             public void setTransactionSuccessful() {}
             public void endTransaction() {}
         }""",
-    "android.net.Network": "public class Network {}",
+    "android.net.Network": """
+        public class Network {
+            static final Network WIFI = new Network(), VPN = new Network();
+            /** Connections opened on the VPN network. Each one must carry the only copy of a request. */
+            public static final java.util.concurrent.atomic.AtomicInteger bound =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            public static volatile RuntimeException failure;
+            public java.net.URLConnection openConnection(java.net.URL url) throws java.io.IOException {
+                assert this == VPN : "credential sent outside the VPN";
+                if (failure != null) throw failure;
+                bound.incrementAndGet();
+                return url.openConnection();
+            }
+        }""",
     "android.net.NetworkCapabilities": """
         public class NetworkCapabilities {
             public static final int TRANSPORT_VPN = 4;
-            public boolean hasTransport(int t) { return t == TRANSPORT_VPN; }
+            final boolean vpn;
+            NetworkCapabilities(boolean vpn) { this.vpn=vpn; }
+            public boolean hasTransport(int t) { return vpn && t == TRANSPORT_VPN; }
         }""",
     "android.net.LinkAddress": """
         public class LinkAddress {
@@ -162,25 +177,80 @@ VIEW_DOUBLES = {
         }""",
     "android.net.ConnectivityManager": """
         public class ConnectivityManager {
-            public static volatile boolean vpn = true;
-            public Network getActiveNetwork() { return vpn ? new Network() : null; }
-            public Network[] getAllNetworks() { return new Network[0]; }
-            public NetworkCapabilities getNetworkCapabilities(Network n) { return new NetworkCapabilities(); }
+            /** With split set, the VPN is connected but is not the default network. */
+            public static volatile boolean vpn = true, split;
+            public Network getActiveNetwork() { return vpn && !split ? Network.VPN : Network.WIFI; }
+            public Network[] getAllNetworks() {
+                return vpn ? new Network[] {Network.WIFI, Network.VPN} : new Network[] {Network.WIFI};
+            }
+            public NetworkCapabilities getNetworkCapabilities(Network n) {
+                return new NetworkCapabilities(n == Network.VPN);
+            }
             public LinkProperties getLinkProperties(Network n) { return new LinkProperties(); }
         }""",
-    # The JVM has no Android Keystore. test_android_native_ui.py covers the real encryption.
-    "com.fleetwatch.app.nativeui.NativeSessionStore": """
-        class NativeSessionStore {
-            static final Map<String,byte[]> KEYS = new java.util.concurrent.ConcurrentHashMap<>();
-            static volatile boolean broken;
-            NativeSessionStore(Context c) {}
-            void save(String scope, byte[] key, long expires) throws java.security.GeneralSecurityException {
-                if (broken) throw new java.security.GeneralSecurityException();
-                assert expires > System.currentTimeMillis() && expires < 99_999_999_999_999L;
-                KEYS.clear();
-                KEYS.put(scope, key.clone());
+    "android.security.keystore.KeyProperties": """
+        public class KeyProperties {
+            public static final String KEY_ALGORITHM_AES="AES", BLOCK_MODE_GCM="GCM", ENCRYPTION_PADDING_NONE="NoPadding";
+            public static final int PURPOSE_ENCRYPT=1, PURPOSE_DECRYPT=2;
+        }""",
+    "android.security.keystore.KeyGenParameterSpec": """
+        public class KeyGenParameterSpec implements java.security.spec.AlgorithmParameterSpec {
+            public String alias;
+            public static class Builder {
+                final KeyGenParameterSpec spec = new KeyGenParameterSpec();
+                public Builder(String alias, int purposes) { spec.alias=alias; }
+                public Builder setKeySize(int n) { return this; }
+                public Builder setBlockModes(String m) { return this; }
+                public Builder setEncryptionPaddings(String p) { return this; }
+                public Builder setRandomizedEncryptionRequired(boolean b) { return this; }
+                public KeyGenParameterSpec build() { return spec; }
             }
-            byte[] load(String scope) { byte[] key=KEYS.get(scope); return key==null ? null : key.clone(); }
-            void clear() throws java.security.GeneralSecurityException, java.io.IOException { KEYS.clear(); }
+        }""",
+    # An in-memory AndroidKeyStore provider, so the real NativeSessionStore runs on a JVM.
+    "com.fleetwatch.app.nativeui.TestKeystore": """
+        public class TestKeystore extends java.security.Provider {
+            static final Map<String,java.security.Key> KEYS = new java.util.concurrent.ConcurrentHashMap<>();
+            static volatile boolean broken;
+            TestKeystore() {
+                super("AndroidKeyStore", "1", "test");
+                put("KeyStore.AndroidKeyStore", Store.class.getName());
+                put("KeyGenerator.AES", Generator.class.getName());
+            }
+            public static class Generator extends javax.crypto.KeyGeneratorSpi {
+                String alias;
+                protected void engineInit(java.security.SecureRandom r) {}
+                protected void engineInit(int n, java.security.SecureRandom r) {}
+                protected void engineInit(java.security.spec.AlgorithmParameterSpec s, java.security.SecureRandom r) {
+                    alias=((android.security.keystore.KeyGenParameterSpec) s).alias;
+                }
+                protected javax.crypto.SecretKey engineGenerateKey() {
+                    byte[] raw=new byte[32];
+                    new java.security.SecureRandom().nextBytes(raw);
+                    javax.crypto.SecretKey key=new javax.crypto.spec.SecretKeySpec(raw, "AES");
+                    KEYS.put(alias, key);
+                    return key;
+                }
+            }
+            public static class Store extends java.security.KeyStoreSpi {
+                public java.security.Key engineGetKey(String a, char[] p) throws java.security.UnrecoverableKeyException {
+                    if (broken) throw new java.security.UnrecoverableKeyException();
+                    return KEYS.get(a);
+                }
+                public void engineDeleteEntry(String a) { KEYS.remove(a); }
+                public void engineLoad(java.io.InputStream in, char[] p) {}
+                public void engineStore(java.io.OutputStream out, char[] p) {}
+                public boolean engineContainsAlias(String a) { return KEYS.containsKey(a); }
+                public boolean engineIsKeyEntry(String a) { return KEYS.containsKey(a); }
+                public boolean engineIsCertificateEntry(String a) { return false; }
+                public int engineSize() { return KEYS.size(); }
+                public Enumeration<String> engineAliases() { return Collections.enumeration(KEYS.keySet()); }
+                public Date engineGetCreationDate(String a) { return null; }
+                public String engineGetCertificateAlias(java.security.cert.Certificate c) { return null; }
+                public java.security.cert.Certificate engineGetCertificate(String a) { return null; }
+                public java.security.cert.Certificate[] engineGetCertificateChain(String a) { return null; }
+                public void engineSetCertificateEntry(String a, java.security.cert.Certificate c) {}
+                public void engineSetKeyEntry(String a, byte[] k, java.security.cert.Certificate[] c) {}
+                public void engineSetKeyEntry(String a, java.security.Key k, char[] p, java.security.cert.Certificate[] c) {}
+            }
         }""",
 }

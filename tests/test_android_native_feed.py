@@ -10,7 +10,7 @@ from tests.test_fw_android_app import FW_APP, JDK, NO_WINDOW
 
 NATIVE = FW_APP / "src/com/fleetwatch/app/nativeui"
 REAL = [NATIVE / f"{name}.java" for name in (
-    "NativeLiveFeed", "NativePairing", "NativePushSync", "NativeShellView", "NativeTransport",
+    "NativeLiveFeed", "NativePairing", "NativePushSync", "NativeSessionStore", "NativeShellView", "NativeTransport",
     "OrbisCacheDb", "StateBootSnapshot")]
 VERIFIER = FW_APP / "src/com/fleetwatch/app/ApkUpdateVerifier.java"
 
@@ -19,7 +19,7 @@ package com.fleetwatch.app.nativeui;
 
 import android.content.*;
 import android.database.sqlite.SQLiteDatabase;
-import android.net.ConnectivityManager;
+import android.net.*;
 import android.view.View;
 import android.widget.TextView;
 import com.fleetwatch.app.*;
@@ -38,6 +38,7 @@ public class FeedProbe implements NativeShellView.Actions {
     static final OrbisCacheDb db=new OrbisCacheDb(c);
     static final List<String> notices=new ArrayList<>(), calls=new CopyOnWriteArrayList<>();
     static final Map<String,String> replies=new ConcurrentHashMap<>();
+    static final Map<String,String> keys=new ConcurrentHashMap<>();
     static final Map<String,Integer> codes=new ConcurrentHashMap<>();
     static volatile int issued;
     static volatile String lastBody;
@@ -49,19 +50,21 @@ public class FeedProbe implements NativeShellView.Actions {
     public void open(NativeShellView.Destination d) {} public void openFullWebDashboard() {}
     public void openPhoneDashboard() {} public void chooseDistributor() {} public void pairPhone() {}
 
-    static String key() { return "orb_d1_"+String.format("%064x", issued); }
     static void serve() throws Exception {
         HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         server.createContext("/", x -> {
             String path=x.getRequestURI().getPath(), body=new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             String auth=x.getRequestHeaders().getFirst("Authorization"), reply=replies.get(path);
+            String to=x.getRequestHeaders().getFirst("Host");
             boolean pairing=path.equals("/v1/pairing/device");
-            calls.add(x.getRequestMethod()+" "+x.getRequestHeaders().getFirst("Host")+path);
+            calls.add(x.getRequestMethod()+" "+to+path);
             if (!body.isEmpty()) lastBody=body;
-            int code=("Bearer "+(pairing ? PAIRING : key())).equals(auth) ? codes.getOrDefault(path,200) : 401;
+            int code=("Bearer "+(pairing ? PAIRING : keys.get(to))).equals(auth)
+                    ? codes.getOrDefault(to+path, codes.getOrDefault(path,200)) : 401;
             if (pairing && code==200) {
-                issued++;
-                reply="{\"token\":\""+key()+"\",\"device\":{\"device_id\":\"d\",\"expires_at\":"
+                // Each host accepts only the key it issued last.
+                keys.put(to, "orb_d1_"+String.format("%064x", ++issued));
+                reply="{\"token\":\""+keys.get(to)+"\",\"device\":{\"device_id\":\"d\",\"expires_at\":"
                         +(System.currentTimeMillis()/1000+7776000)+"}}";
             }
             byte[] out=(reply==null ? "{\"ok\":true}" : reply).getBytes(StandardCharsets.UTF_8);
@@ -87,6 +90,26 @@ public class FeedProbe implements NativeShellView.Actions {
         done();
     }
     static void online() throws Exception { feed.online(); done(); }
+    static String exchange() throws Exception {
+        notices.clear();
+        calls.clear();
+        feed.pair(PAIRING.getBytes(StandardCharsets.UTF_8), () -> {});
+        done();
+        assert notices.size()==1 : notices;
+        return notices.get(0);
+    }
+    static void subscribed() throws Exception {
+        send("NEW_ENDPOINT",subscribe());
+        assert BroadcastReceiver.finished.tryAcquire(20,TimeUnit.SECONDS);
+        pair();
+        online();
+        assert NativePushSync.sync(c)==SYNCED;
+    }
+    static NativeSessionStore.Session session() { return new NativeSessionStore(c).load(NativePairing.scope(HOST)); }
+    static long daysLeft() { return TimeUnit.MILLISECONDS.toDays(session().expiresAtMs-System.currentTimeMillis()+60000); }
+    static void expireIn(long ms) throws Exception {
+        new NativeSessionStore(c).save(NativePairing.scope(HOST), session().token, System.currentTimeMillis()+ms);
+    }
     static void pair() throws Exception {
         byte[] token=PAIRING.getBytes(StandardCharsets.UTF_8);
         feed.pair(token, () -> {});
@@ -263,7 +286,7 @@ public class FeedProbe implements NativeShellView.Actions {
         assert count("/v1/push/register")==3 && notices.size()==1 : notices;
         assert NativePushSync.sync(c)==REFUSED && text("status").equals("Live");
         // A revoked key stops all traffic until the phone is paired again.
-        issued++;
+        keys.clear();
         notices.clear();
         online();
         calls.clear();
@@ -289,8 +312,6 @@ public class FeedProbe implements NativeShellView.Actions {
         pair();
         online();
         assert notices.get(0).startsWith("Could not reach") && calls.isEmpty() && issued==0;
-        assert !NativeTransport.allowsCredentials(c,HOST) && !NativeTransport.allowsCredentials(c,"http://example.test");
-        assert NativeTransport.allowsCredentials(c,"https://example.test");
         ConnectivityManager.vpn=true;
         notices.clear();
         codes.put("/v1/pairing/device",403);
@@ -299,15 +320,128 @@ public class FeedProbe implements NativeShellView.Actions {
         codes.clear();
         pair();
         assert NativePairing.ready(c);
-        NativeSessionStore.broken=true;
+        codes.put("/v1/pairing/device",409);
+        pair();
+        assert notices.get(notices.size()-1).startsWith("This daemon cannot pair another phone") : notices;
+        assert NativePairing.ready(c);
+        codes.clear();
+        TestKeystore.broken=true;
         pair();
         online();
         assert !NativePairing.ready(c) && calls.isEmpty() && !text("status").contains("Live");
         assert NativePairing.pair(c,HOST,"short".getBytes(),db)==NativePairing.Result.REJECTED && calls.isEmpty();
     }
+    static boolean opens(String origin) {
+        try {
+            NativeTransport.open(c,origin,"/v1/estop").disconnect();
+            return true;
+        } catch (java.io.IOException closed) {
+            return false;
+        }
+    }
+    static void bound() throws Exception {
+        pair();
+        // Every request with a credential used the VPN network itself, also when it is not the default.
+        for (boolean split : new boolean[] {false,true}) {
+            ConnectivityManager.split=split;
+            calls.clear();
+            Network.bound.set(0);
+            online();
+            assert text("status").equals("Live") && calls.size()==3 && Network.bound.get()==3 : calls;
+        }
+        // No fallback to another network when the VPN refuses the connection or is gone.
+        calls.clear();
+        Network.failure=new SecurityException();
+        online();
+        assert calls.isEmpty() && !opens(HOST) && !text("status").contains("Live");
+        Network.failure=null;
+        ConnectivityManager.vpn=false;
+        online();
+        assert calls.isEmpty() && !opens(HOST);
+        // HTTPS needs no VPN and stays on the default network.
+        Network.bound.set(0);
+        assert opens("https://example.test") && !opens("http://example.test");
+        ConnectivityManager.vpn=true;
+        assert opens("https://example.test") && !opens("http://example.test") && Network.bound.get()==0;
+        assert opens(HOST) && Network.bound.get()==1;
+    }
+    static void moved() throws Exception {
+        subscribed();
+        bind(OTHER);
+        for (int code : new int[] {401,403,409,429,503}) {
+            codes.put("/v1/pairing/device",code);
+            assert !exchange().startsWith("Phone paired");
+            assert calls.equals(List.of("POST 100.64.0.2:7777/v1/pairing/device")) : calls;
+            assert NativePairing.origin(c).equals(HOST) && NativePushSync.sync(c)==SYNCED;
+        }
+        codes.clear();
+        ConnectivityManager.vpn=false;
+        assert exchange().startsWith("Could not reach") && calls.isEmpty();
+        ConnectivityManager.vpn=true;
+        assert NativePushSync.sync(c)==SYNCED && NativePairing.ready(c);
+        // The old host drops the registration with its own key, after the new key exists.
+        assert exchange().equals("Phone paired.");
+        assert calls.equals(List.of("POST 100.64.0.2:7777/v1/pairing/device",
+                "POST 100.64.0.1:7777/v1/push/unregister")) : calls;
+        online();
+        assert count("100.64.0.2:7777/v1/push/register")==1 && text("status").equals("Live");
+        // An old host that fails or has revoked the key must not break the new pairing.
+        for (boolean revoked : new boolean[] {false,true}) {
+            String next=host.equals(HOST) ? OTHER : HOST, old=host.substring(7);
+            if (revoked) keys.remove(old); else codes.put(old+"/v1/push/unregister",503);
+            bind(next);
+            assert exchange().startsWith("Phone paired. The previous host could not be reached");
+            assert NativePairing.ready(c) && NativePairing.origin(c).equals(next);
+            online();
+            assert text("status").equals("Live") && count(next.substring(7)+"/v1/push/register")==1 : calls;
+            codes.clear();
+        }
+        // Pairing the same host again replaces its key. There is no other host to ask.
+        assert exchange().equals("Phone paired.") && count("/v1/push/unregister")==0;
+        online();
+        assert count("/v1/push/register")==1;
+        // If the new key cannot be stored, the old host is still named as possibly active.
+        bind(host.equals(HOST) ? OTHER : HOST);
+        TestKeystore.broken=true;
+        assert exchange().startsWith("Could not store") && count("/v1/push/unregister")==0;
+        TestKeystore.broken=false;
+        assert exchange().startsWith("Phone paired. The previous host");
+    }
+    static void expiry() throws Exception {
+        pair();
+        assert daysLeft()==90;
+        byte[] key=session().token;
+        expireIn(TimeUnit.DAYS.toMillis(5));
+        // Only an accepted call counts as use.
+        codes.put("/v1/estop",503);
+        assert NativePairing.call(c,"/v1/estop",null).status==503 && daysLeft()==5;
+        codes.clear();
+        new NativeSessionStore(c).extend(NativePairing.scope(HOST),"replaced".getBytes(),Long.MAX_VALUE);
+        assert daysLeft()==5;
+        online();
+        assert daysLeft()==90 && Arrays.equals(key,session().token);
+        // The record is rewritten at most once a day.
+        expireIn(TimeUnit.DAYS.toMillis(90)-TimeUnit.HOURS.toMillis(2));
+        long before=session().expiresAtMs;
+        online();
+        assert session().expiresAtMs==before && text("status").equals("Live");
+        // An idle key expires on the phone. Nothing is sent, and the user is told once.
+        expireIn(300);
+        Thread.sleep(400);
+        calls.clear();
+        notices.clear();
+        online();
+        online();
+        assert calls.isEmpty() && !text("status").contains("Live") && !NativePairing.ready(c);
+        assert notices.equals(List.of("This phone's key expired or was revoked. Pair it again under System.")) : notices;
+        pair();
+        online();
+        assert text("status").equals("Live") && daysLeft()==90;
+    }
     public static void main(String[] args) throws Exception {
         int code=1;
         try {
+            java.security.Security.addProvider(new TestKeystore());
             serve();
             bind(HOST);
             FeedProbe.class.getDeclaredMethod(args[0]).invoke(null);
@@ -372,6 +506,15 @@ class NativeFeedTests(unittest.TestCase):
 
     def test_credentials_need_vpn_and_a_stored_key(self):
         self.probe("guards")
+
+    def test_plain_http_credentials_are_bound_to_the_vpn_network(self):
+        self.probe("bound")
+
+    def test_old_host_keeps_push_until_the_new_pairing_succeeds(self):
+        self.probe("moved")
+
+    def test_accepted_calls_extend_the_key_and_local_expiry_is_announced(self):
+        self.probe("expiry")
 
 
 class NativeWiringTests(unittest.TestCase):

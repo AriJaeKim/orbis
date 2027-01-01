@@ -20,7 +20,7 @@ use cached::allowed_providers;
 mod pacing;
 #[cfg(test)]
 use {crate::slot_refill_concurrency::burn_raises_quota_cap, pacing::pacing_gate};
-pub(crate) use pacing::{pacing_gate_with_toggles, step_down};
+pub(crate) use pacing::{is_step_down_mode, pacing_gate_with_toggles, step_down};
 use pacing::{ProviderStreams, candidate_capacity};
 #[path = "slot_refill_pools.rs"]
 pub(crate) mod pools;

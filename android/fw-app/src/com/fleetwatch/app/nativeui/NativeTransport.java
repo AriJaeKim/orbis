@@ -33,26 +33,32 @@ public final class NativeTransport {
     private NativeTransport() {}
 
     public static boolean hasActiveVpnTransport(Context context) {
+        return activeVpn(context) != null;
+    }
+
+    /** The connected Tailscale VPN, or null. */
+    private static Network activeVpn(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) {
-                return false;
+                return null;
             }
-            if (isTailscaleCgnatVpn(cm, cm.getActiveNetwork())) {
-                return true;
+            Network active = cm.getActiveNetwork();
+            if (isTailscaleCgnatVpn(cm, active)) {
+                return active;
             }
             @SuppressWarnings("deprecation")
             Network[] networks = cm.getAllNetworks();
             if (networks != null) {
                 for (Network net : networks) {
                     if (isTailscaleCgnatVpn(cm, net)) {
-                        return true;
+                        return net;
                     }
                 }
             }
-            return false;
+            return null;
         } catch (RuntimeException ignored) {
-            return false;
+            return null;
         }
     }
 
@@ -123,18 +129,28 @@ public final class NativeTransport {
         }
     }
 
-    /** Plain HTTP is allowed only inside the VPN. Check again before each credential is sent. */
-    static boolean allowsCredentials(Context context, String origin) {
-        return ApkUpdateVerifier.isValidServerUrl(origin)
-                && ("https".equalsIgnoreCase(URI.create(origin).getScheme()) || hasActiveVpnTransport(context));
+    /**
+     * Opens a connection that may carry a credential. Plain HTTP is bound to the VPN network, so it
+     * fails instead of falling back to another network when the VPN stops.
+     */
+    static HttpURLConnection open(Context context, String origin, String path) throws IOException {
+        if (!ApkUpdateVerifier.isValidServerUrl(origin)) throw new IOException("Transport not allowed");
+        try {
+            URI base = URI.create(origin);
+            URL url = base.resolve(path).toURL();
+            if ("https".equalsIgnoreCase(base.getScheme())) return (HttpURLConnection) url.openConnection();
+            Network vpn = activeVpn(context);
+            if (vpn == null) throw new IOException("Transport not allowed");
+            return (HttpURLConnection) vpn.openConnection(url);
+        } catch (RuntimeException unusable) {
+            throw new IOException("Transport not available");
+        }
     }
 
     /** GET, or POST when there is a JSON body. Errors never carry the URL, token or reply. */
     static Reply request(Context context, String origin, String path, byte[] token, String json)
             throws IOException {
-        if (!allowsCredentials(context, origin)) throw new IOException("Transport not allowed");
-        HttpURLConnection request = (HttpURLConnection)
-                URI.create(origin).resolve(path).toURL().openConnection();
+        HttpURLConnection request = open(context, origin, path);
         try {
             request.setInstanceFollowRedirects(false);
             request.setConnectTimeout(HEALTH_TIMEOUT_MS);
