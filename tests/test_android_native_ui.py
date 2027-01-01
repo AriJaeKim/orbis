@@ -138,11 +138,14 @@ class Check {
         SecretKey key = keys.generateKey();
         byte[] token = {12, 24, 36};
         byte[] saved = NativeSessionStore.seal(key, "alpha", token, Long.MAX_VALUE);
-        assert Arrays.equals(token, NativeSessionStore.open(key, "alpha", saved));
+        assert Arrays.equals(token, NativeSessionStore.open(key, "alpha", saved).token);
         assert !Arrays.equals(saved, NativeSessionStore.seal(key, "alpha", token, Long.MAX_VALUE));
         reject(key, "beta", saved);
         reject(keys.generateKey(), "alpha", saved);
-        reject(key, "alpha", NativeSessionStore.seal(key, "alpha", token, 1));
+        // An expired session stays recognizable but gives up no token.
+        NativeSessionStore.Session old = NativeSessionStore.open(key, "alpha",
+                NativeSessionStore.seal(key, "alpha", token, 1));
+        assert old.token == null && old.expiresAtMs == 1;
         for (int i = 0; i < saved.length; i++) {
             byte[] changed = saved.clone();
             changed[i] ^= 1;

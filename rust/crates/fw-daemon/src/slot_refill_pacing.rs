@@ -262,6 +262,12 @@ fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_se
     observed
 }
 
+/// Saved and metered modes come from hand-edited files and other processes, so case and
+/// surrounding space are not significant.
+pub(crate) fn is_step_down_mode(mode: &str) -> bool {
+    matches!(mode.trim().to_ascii_lowercase().as_str(), "slow" | "step_down")
+}
+
 #[cfg(test)]
 pub(super) fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDecision {
     pacing_gate_with_toggles(status, modes, None, provider)
@@ -328,7 +334,7 @@ pub(crate) fn pacing_gate_with_toggles(
             &modes["provider_pacing_modes"][name],
         ]
         .iter()
-        .any(|m| matches!(m.as_str(), Some("slow" | "step_down")));
+        .any(|m| m.as_str().is_some_and(is_step_down_mode));
     }
     if step_down && !never_hold {
         return ProviderGateDecision::StepDown;
@@ -395,6 +401,35 @@ mod catch_up_burn_tests {
                 provider_burn_until_on_pace_eligible(&s, &s, &Value::Null, Some(&t), "claude", now),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn slot_refill_pacing_step_down_modes_ignore_case_and_space() {
+        let gate = |mode: &str, place: &str| {
+            let mut meter = serde_json::json!({
+                "ok": true, "stale": false,
+                "five_hour": {"pct": 10.0}, "weekly": {"pct": 10.0},
+            });
+            let mut status = serde_json::json!({});
+            let mut saved = serde_json::json!({});
+            match place {
+                "meter" => meter["pacing_mode"] = mode.into(),
+                "status" => status["provider_pacing_modes"]["claude"] = mode.into(),
+                _ => saved["provider_pacing_modes"]["claude"] = mode.into(),
+            }
+            status["meters"]["claude"] = meter;
+            pacing_gate(&status, &saved, "claude")
+        };
+        for place in ["meter", "status", "saved"] {
+            for mode in ["slow", "Slow", "step_down", "STEP_DOWN", " Step_Down\n"] {
+                let got = gate(mode, place);
+                assert!(matches!(got, ProviderGateDecision::StepDown), "{place} {mode:?}");
+            }
+            for mode in ["normal", "slower", "step down", ""] {
+                let got = gate(mode, place);
+                assert!(matches!(got, ProviderGateDecision::Allow), "{place} {mode:?}");
+            }
         }
     }
 }

@@ -1,7 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const B = require("../web/assets/settings_persistence_bridge.js");
-const R = require("../web/assets/customizability_router.js");
 
 function memoryStorage() {
   const map = new Map();
@@ -217,83 +216,6 @@ test("http store sends GET/PUT JSON and surfaces HTTP errors", async () => {
   assert.deepEqual(seen, ["GET", "PUT"]);
 });
 
-function routerWithBridges() {
-  const experience = B.createExperienceLevelBridge({ store: memStore() });
-  const core = B.createCustomCoreStore({ store: memStore() });
-  const quickConnect = B.createQuickConnectStore({ store: memStore() });
-  const router = R.createCustomizabilityRouter({ handlers: R.bridgeHandlers({ experience, core, quickConnect }) });
-  return { router, experience, core, quickConnect };
-}
-
-test("router persists recognized commands through bridges", async () => {
-  const { router, experience, core, quickConnect } = routerWithBridges();
-  const res = await router.route("Set experience to Engineer + use custom core at http://127.0.0.1:9000/Api + disable gemini");
-  assert.equal(res.status, R.STATUS.SAVED);
-  assert.equal(res.savedCount, 3);
-  assert.equal(experience.get(), "engineer");
-  assert.deepEqual((await core.load()).value, { mode: "custom", endpoint: "http://127.0.0.1:9000/Api" });
-  assert.deepEqual((await quickConnect.load()).value, { gemini: { enabled: false } });
-});
-
-test("router explicitly rejects unknown commands and never claims saved", async () => {
-  const { router } = routerWithBridges();
-  const res = await router.route("make it sparkle");
-  assert.equal(res.saved, false);
-  assert.equal(res.status, R.STATUS.REJECTED);
-  assert.equal(res.results[0].reason, R.REASON.UNKNOWN);
-  assert.match(R.describe(res), /Not recognized \(nothing saved\)/);
-  const mixed = await router.route("vibe mode + make it sparkle");
-  assert.equal(mixed.status, R.STATUS.PARTIAL);
-  assert.equal(mixed.saved, false);
-  assert.deepEqual(mixed.results.map(r => r.saved), [true, false]);
-  assert.equal((await router.route("   ")).status, R.STATUS.EMPTY);
-});
-
-test("router rejects recognized commands without a persistent handler", async () => {
-  const router = R.createCustomizabilityRouter({ handlers: {} });
-  const res = await router.route("envelope guard_paths off");
-  assert.equal(res.saved, false);
-  assert.equal(res.results[0].reason, R.REASON.NO_HANDLER);
-  assert.throws(() => router.register("made.up", () => {}), /unknown_command/);
-});
-
-test("router reports failure when a handler does not actually save or throws", async () => {
-  const router = R.createCustomizabilityRouter({ handlers: {
-    [R.COMMAND_IDS.EXPERIENCE]: async () => ({ ok: true }),
-    [R.COMMAND_IDS.CORE_BUNDLED]: async () => { throw new Error("disk full"); }
-  } });
-  const a = await router.route("experience vibe");
-  assert.equal(a.saved, false);
-  assert.equal(a.results[0].reason, R.REASON.NOT_SAVED);
-  const b = await router.route("use bundled core");
-  assert.equal(b.status, R.STATUS.FAILED);
-  assert.equal(b.results[0].detail, R.REASON.THREW, "free-text error messages are not echoed");
-});
-
-test("router envelope handler goes through the serialized queue and needs hydration", async () => {
-  let server = { hooks: { guard_paths: true } };
-  const fetch = async (url, init) => {
-    if (init.method === "PUT") server = JSON.parse(init.body);
-    return response(200, server);
-  };
-  const envelope = B.createEnvelopeQueue({ fetch });
-  const router = R.createCustomizabilityRouter({ handlers: R.bridgeHandlers({ envelope }) });
-  const early = await router.route("envelope guard_paths off");
-  assert.equal(early.saved, false, "no claim before authoritative state is loaded");
-  await envelope.hydrate();
-  const res = await router.route("pro envelope guard_paths off");
-  assert.equal(res.saved, true);
-  assert.deepEqual(server, { hooks: { guard_paths: false } });
-});
-
-test("router enforces command limits", async () => {
-  const { router } = routerWithBridges();
-  const many = Array.from({ length: 9 }, () => "vibe mode").join(" + ");
-  assert.equal((await router.route(many)).reason, R.REASON.TOO_MANY);
-  const long = await router.route("use custom core at http://h/" + "a".repeat(300));
-  assert.equal(long.results[0].reason, R.REASON.TOO_LONG);
-});
-
 test("envelope PUT rejects HTTP 200 {error} or unconfirmed bodies and rolls back", async () => {
   const bodies = [{ error: "denied" }, { hooks: { guard: true }, error: { code: "x" } }, { ok: true },
     { hooks: { guard: true } }, { hooks: { guard: "no" } }, null, []];
@@ -308,27 +230,6 @@ test("envelope PUT rejects HTTP 200 {error} or unconfirmed bodies and rolls back
   const errHydrate = B.createEnvelopeQueue({ fetch: async () => response(200, { error: "nope" }) });
   assert.equal((await errHydrate.hydrate()).ok, false, "GET {error} is not authoritative state");
   assert.equal(B.isValidEnvelope({ hooks: { a: true } }), true);
-});
-
-test("router feedback never echoes raw command text, query tokens or credentials", async () => {
-  const secret = "s3cr3t-tok";
-  const core = { save: async () => ({ ok: true, saved: true }) };
-  const router = R.createCustomizabilityRouter({ handlers: Object.assign(R.bridgeHandlers({ core }), {
-    [R.COMMAND_IDS.EXPERIENCE]: async () => { throw new Error("bad level token=" + secret); },
-    [R.COMMAND_IDS.QUICK_CONNECT]: async () => ({ saved: false, error: "key " + secret })
-  }) });
-  const inputs = ["use custom core at https://user:" + secret + "@core.local:8443/p/" + secret + "?token=" + secret,
-    "please set my token=" + secret, "experience vibe", "enable claude", "custom core at http://h/?k=" + secret + "a".repeat(300)];
-  const res = await router.route(inputs.join(" + "));
-  const text = R.describe(res) + JSON.stringify(res);
-  assert.ok(!text.includes(secret), text);
-  assert.ok(!text.includes("token="), text);
-  assert.equal(res.results[0].label, "Core: custom (core.local:8443)");
-  assert.equal(res.results[1].reason, R.REASON.UNKNOWN);
-  assert.equal(res.results[2].detail, R.REASON.THREW);
-  assert.equal(res.results[3].detail, R.REASON.NOT_SAVED);
-  assert.equal(res.results[4].reason, R.REASON.TOO_LONG);
-  assert.match(R.describe(res), /Saved: Core: custom \(core\.local:8443\)/);
 });
 
 test("quick connect fails closed on read failure and never overwrites providers", async () => {

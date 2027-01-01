@@ -447,10 +447,12 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
 /// Modes can arrive with stray case or spaces, so every arm matches one normalized form.
 fn pacing_mode_gate(mode: &str) -> fw_core::slot_refill::ProviderGateDecision {
     use fw_core::slot_refill::ProviderGateDecision::{Allow, Hold, StepDown};
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "hold" => Hold,
-        "slow" | "step_down" => StepDown,
-        _ => Allow,
+    if mode.trim().eq_ignore_ascii_case("hold") {
+        Hold
+    } else if crate::slot_refill_publisher::live::is_step_down_mode(mode) {
+        StepDown
+    } else {
+        Allow
     }
 }
 
@@ -470,6 +472,19 @@ mod tests {
             for mode in modes {
                 assert_eq!(pacing_mode_gate(mode), gate, "{mode:?}");
             }
+        }
+    }
+
+    #[test]
+    fn step_down_gate_agrees_with_slot_refill() {
+        use crate::slot_refill_publisher::live::is_step_down_mode;
+        use fw_core::slot_refill::ProviderGateDecision::StepDown;
+        for (mode, slow) in [
+            ("slow", true), ("SLOW\n", true), ("Step_Down", true), (" STEP_DOWN ", true),
+            ("hold", false), ("step down", false), ("slower", false), ("burn", false), ("", false),
+        ] {
+            assert_eq!(is_step_down_mode(mode), slow, "{mode:?}");
+            assert_eq!(pacing_mode_gate(mode) == StepDown, slow, "{mode:?}");
         }
     }
 

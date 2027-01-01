@@ -38,6 +38,7 @@ public final class NativeShellView extends LinearLayout {
         void openFullWebDashboard();
         void openPhoneDashboard();
         void chooseDistributor();
+        void pairPhone();
     }
 
     private static final int BACKGROUND = Color.parseColor("#080A0E");
@@ -158,6 +159,11 @@ public final class NativeShellView extends LinearLayout {
     public void disconnected() {
         reachable = false;
         offline = true;
+        unverified();
+    }
+
+    /** The host may answer, but there is no accepted session or its readings failed. */
+    public void unverified() {
         live.clear();
         pending = StateBootSnapshot.UNKNOWN;
         render();
@@ -169,11 +175,13 @@ public final class NativeShellView extends LinearLayout {
         String message = saved == null ? null : saved.summary;
         summary.setText(TextUtils.isEmpty(message) ? "No readings available" : message);
         int count = fresh ? pending : saved == null ? StateBootSnapshot.UNKNOWN : saved.pendingApprovals;
-        approvals.setText("Pending approvals · " + (count < 0 ? "Unknown" : Integer.toString(count)));
+        approvals.setText("Pending approvals · " + (count < 0 ? "Unknown"
+                // A device key cannot read approvals that wait in T3.
+                : count + " (T3 not included)"));
         String state = fresh ? "Live" : saved != null ? "Stale · cached"
                 : offline ? "No recent data" : reachable ? "Host online · No live readings" : "Waiting for live data";
         if (offline) state = "Offline · " + state;
-        if (stopped) state = (offline ? "Last known ESTOP" : "ESTOP active") + " · " + state;
+        if (stopped) state = (live.isEmpty() ? "Last known ESTOP" : "ESTOP active") + " · " + state;
         status.setTextColor(stopped ? ALERT : ACCENT);
         status.setText(state);
     }
@@ -201,6 +209,7 @@ public final class NativeShellView extends LinearLayout {
                 link("Usage", Destination.USAGE);
                 link("Fleet", Destination.FLEET);
                 link("Settings", Destination.SETTINGS);
+                addAction("Pair this phone", v -> actions.pairPhone());
                 addAction("UnifiedPush distributor", v -> actions.chooseDistributor());
                 link("Grants", Destination.GRANTS);
                 addAction("Open Full Web Dashboard", v -> actions.openFullWebDashboard());

@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.ProviderException;
 import java.util.Arrays;
 
@@ -30,6 +31,17 @@ public final class NativeSessionStore {
     private static final int OVERHEAD = IV_BYTES + Long.BYTES + TAG_BITS / 8;
     private static final Object LOCK = new Object();
     private final Path file;
+
+    /** An opened record. The token is null once the session has expired. */
+    static final class Session {
+        final byte[] token;
+        final long expiresAtMs;
+
+        Session(byte[] token, long expiresAtMs) {
+            this.token = token;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
 
     public NativeSessionStore(Context context) {
         file = context.getNoBackupFilesDir().toPath().resolve("native_session.bin");
@@ -83,22 +95,23 @@ public final class NativeSessionStore {
         }
     }
 
-    static byte[] open(SecretKey key, String scope, byte[] record) throws GeneralSecurityException {
+    static Session open(SecretKey key, String scope, byte[] record) throws GeneralSecurityException {
         if (record.length <= OVERHEAD || record.length > OVERHEAD + MAX_TOKEN_BYTES) return null;
         Cipher cipher = Cipher.getInstance(TRANSFORM);
         cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, record, 0, IV_BYTES));
         cipher.updateAAD(scope.getBytes(StandardCharsets.US_ASCII));
         byte[] plain = cipher.doFinal(record, IV_BYTES, record.length - IV_BYTES);
         try {
-            if (ByteBuffer.wrap(plain).getLong() <= System.currentTimeMillis()) return null;
-            return Arrays.copyOfRange(plain, Long.BYTES, plain.length);
+            long expiresAtMs = ByteBuffer.wrap(plain).getLong();
+            return new Session(expiresAtMs <= System.currentTimeMillis() ? null
+                    : Arrays.copyOfRange(plain, Long.BYTES, plain.length), expiresAtMs);
         } finally {
             Arrays.fill(plain, (byte) 0);
         }
     }
 
-    /** Null means no usable credential. The caller owns and must clear the returned bytes. */
-    public byte[] load(String scope) {
+    /** Null means no readable session. The caller owns and must clear the returned token. */
+    Session load(String scope) {
         StateBootSnapshot.requireScope(scope);
         synchronized (LOCK) {
             try {
@@ -107,6 +120,19 @@ public final class NativeSessionStore {
                 return key == null ? null : open(key, scope, record);
             } catch (GeneralSecurityException | IOException | ProviderException unavailable) {
                 return null;
+            }
+        }
+    }
+
+    /** Moves the expiry of the session that holds this token. A replaced session is left alone. */
+    void extend(String scope, byte[] token, long expiresAtMs) throws GeneralSecurityException, IOException {
+        synchronized (LOCK) {
+            Session current = load(scope);
+            if (current == null || current.token == null) return;
+            try {
+                if (MessageDigest.isEqual(current.token, token)) save(scope, token, expiresAtMs);
+            } finally {
+                Arrays.fill(current.token, (byte) 0);
             }
         }
     }

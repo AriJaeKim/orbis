@@ -122,7 +122,7 @@
     {
       "id": "push-notify",
       "status": "Live & Wired",
-      "summary": "**Private push alerts** ({status}). Register via POST with `device_id`, `endpoint_url` and `token`. To unregister, POST just `device_id` to the unregister route. Use the operator bearer with a named registration or a device key with its pairing ID or `self`. Mobile users can paste a private HTTPS endpoint under the Push alerts section of System. The daemon sends only a random event ID and severity on ESTOP activation, new high-risk or critical approvals, and critical memory pressure. The owner can set `ORBIS_PUSH_TAILNET_RELAYS` to a JSON array of exact [host, port] pairs at startup. Android distributor registration remains local until the app submits its endpoint.",
+      "summary": "**Private push alerts** ({status}). Register via POST with `device_id`, `endpoint_url` and `token`. To unregister, POST just `device_id` to the unregister route. Use the operator bearer with a named registration or a device key with its pairing ID or `self`. Mobile users can paste a private HTTPS endpoint under the Push alerts section of System. The daemon sends only a random event ID and severity on ESTOP activation, new high-risk or critical approvals, and critical memory pressure. The owner can set `ORBIS_PUSH_TAILNET_RELAYS` to a JSON array of exact [host, port] pairs at startup. On Android, pair the phone under System with the daemon bearer. The app then registers its UnifiedPush endpoint with that daemon, and removes it when push is turned off.",
       "title": "Private push alerts",
       "wiring_checks": [
         [

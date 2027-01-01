@@ -229,7 +229,7 @@
       ],
       "source": "web/assets/bundles/dashboard/49-minimized-storage-key.js",
       "source_token": "Saved locally (unapplied rule):",
-      "note": "applyCustomCommand mutates local-only state without daemon API calls; customizability_router.js and settings_persistence_bridge.js have zero callers."
+      "note": "applyCustomCommand mutates local-only state without daemon API calls."
     },
     {
       "surface": "Settings groups",

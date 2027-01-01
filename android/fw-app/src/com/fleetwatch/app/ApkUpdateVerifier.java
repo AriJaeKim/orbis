@@ -397,8 +397,15 @@ public final class ApkUpdateVerifier {
         return new String(out);
     }
 
+    /** Strict JSON for daemon replies. Throws SecurityException on malformed or deeply nested input. */
+    public static Map<String, Object> parseJsonObject(String json) {
+        return new JsonParser(json).parseObject();
+    }
+
     static final class JsonParser {
+        private static final int MAX_DEPTH = 64;
         private boolean flat;
+        private int depth;
         private final String s;
         private int pos;
 
@@ -428,11 +435,11 @@ public final class ApkUpdateVerifier {
             }
             char c = s.charAt(pos);
             if (flat && (c == '{' || c == '[')) throw new SecurityException("Expected scalar value");
-            if (c == '{') {
-                return readObject();
-            }
-            if (c == '[') {
-                return readArray();
+            if (c == '{' || c == '[') {
+                if (++depth > MAX_DEPTH) throw new SecurityException("JSON nested too deeply");
+                Object nested = c == '{' ? readObject() : readArray();
+                depth--;
+                return nested;
             }
             if (c == '"') {
                 return readString();

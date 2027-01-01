@@ -26,10 +26,19 @@ DOUBLES = {
                 return ++errors;
             }
         }""",
-    "android.os.Build": "public class Build { public static class VERSION { public static int SDK_INT = 33; } }",
+    "android.os.Build": """
+        public class Build {
+            public static class VERSION { public static int SDK_INT = 33; }
+            public static class VERSION_CODES { public static final int TIRAMISU = 33; }
+        }""",
     "android.os.BadParcelableException": "public class BadParcelableException extends RuntimeException {}",
     "android.content.BroadcastReceiver": """
-        public abstract class BroadcastReceiver { public abstract void onReceive(Context c, Intent i); }""",
+        public abstract class BroadcastReceiver {
+            public static final java.util.concurrent.Semaphore finished = new java.util.concurrent.Semaphore(0);
+            public static class PendingResult { public void finish() { finished.release(); } }
+            public final PendingResult goAsync() { return new PendingResult(); }
+            public abstract void onReceive(Context c, Intent i);
+        }""",
     "android.content.pm.ResolveInfo": """
         public class ResolveInfo {
             public ResolveInfo activityInfo = this;
@@ -50,6 +59,8 @@ DOUBLES = {
             public SharedPreferences edit() { return this; }
             public SharedPreferences clear() { values.clear(); return this; }
             public SharedPreferences putString(String k, String v) { values.put(k,v); return this; }
+            public SharedPreferences putBoolean(String k, boolean v) { return putString(k, "" + v); }
+            public boolean getBoolean(String k, boolean d) { return Boolean.parseBoolean(getString(k, "" + d)); }
             public boolean fail;
             public boolean commit() { return !fail; }
         }""",
@@ -74,6 +85,12 @@ DOUBLES = {
     "android.content.Context": """
         public class Context {
             public static final int MODE_PRIVATE = 0;
+            public static final String CONNECTIVITY_SERVICE = "connectivity";
+            public Context getApplicationContext() { return this; }
+            public Object getSystemService(String name) {
+                try { return Class.forName("android.net.ConnectivityManager").getConstructor().newInstance(); }
+                catch (ReflectiveOperationException missing) { throw new AssertionError(missing); }
+            }
             public final Map<String,SharedPreferences> disk = new HashMap<>();
             public final NotificationManager manager = new NotificationManager();
             public java.io.File getNoBackupFilesDir() {
@@ -158,6 +175,12 @@ DOUBLES = {
     "com.fleetwatch.app.R": """
         class R { static class drawable { static int ic_page_notification=1; } }
         class MainActivity {}""",
+    "com.fleetwatch.app.nativeui.NativePushSync": """
+        public class NativePushSync {
+            public static final java.util.concurrent.atomic.AtomicInteger calls =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            public static void sync(Context c) { calls.incrementAndGet(); }
+        }""",
 }
 
 HARNESS = r"""
@@ -270,6 +293,27 @@ public class PushProbe {
         message("stale","approval");
         assert URL.equals(endpoint(c)) && c.manager.count==0;
     }
+    // Only a changed registration reaches the daemon. Messages and rejected broadcasts never do.
+    static void sync() throws Exception {
+        start();
+        message("one","estop");
+        send(action("UNREGISTERED").putExtra("token","wrong"));
+        send(action("TEMP_UNAVAILABLE"));
+        synced(1);
+        send(action("UNREGISTERED"));
+        synced(2);
+        send(action("UNREGISTERED"));
+        c.manager.count=0;
+        start();
+        send(action("REGISTRATION_FAILED"));
+        synced(4);
+    }
+    static void synced(int count) throws Exception {
+        assert BroadcastReceiver.finished.tryAcquire(count,20,java.util.concurrent.TimeUnit.SECONDS);
+        assert BroadcastReceiver.finished.availablePermits()==0;
+        BroadcastReceiver.finished.release(count);
+        assert com.fleetwatch.app.nativeui.NativePushSync.calls.get()==count;
+    }
     static void failedCommit(String kind) {
         start();
         c.getSharedPreferences("orbis_push_registration", 0).fail=true;
@@ -291,7 +335,7 @@ public class PushProbe {
         start();
         assert !token.equals(old);
     }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         if (args[0].equals("parse")) {
             assert OrbisPushPayload.parse(null)==null;
             for (int i=1;i<args.length;i++) {
@@ -299,6 +343,7 @@ public class PushProbe {
                 System.out.println(p==null ? "-" : p.eventId+":"+p.severity);
             }
         } else if (args[0].equals("delivery")) delivery();
+        else if (args[0].equals("sync")) sync();
         else if (args[0].equals("fail")) failedCommit(args[1]);
         else if (args[0].equals("restart")) restart(args[1]);
         else revoke(args[0]);
@@ -363,6 +408,9 @@ class PushJvmTests(unittest.TestCase):
 
     def test_retry_dedup_and_bounded_history(self):
         self.probe("delivery")
+
+    def test_registration_changes_are_sent_to_the_daemon(self):
+        self.probe("sync")
 
     def test_failed_revocation_commit_survives_process_restart(self):
         for action in ("REGISTRATION_FAILED", "UNREGISTERED", "local"):
