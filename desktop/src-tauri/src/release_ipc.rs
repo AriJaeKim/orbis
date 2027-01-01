@@ -238,6 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn license_body_rejects_one_byte_over_the_limit() {
+        // Both inputs are valid JSON objects, so only the size can decide the outcome.
+        let sized = |len: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(len - "{\"a\":\"\"}".len()));
+        let at_limit = sized(MAX_LICENSE_JSON_BYTES);
+        assert_eq!(at_limit.len(), MAX_LICENSE_JSON_BYTES);
+        assert!(license_body(&at_limit).is_ok());
+
+        let over = sized(MAX_LICENSE_JSON_BYTES + 1);
+        assert_eq!(over.len(), 32_769);
+        assert_eq!(license_body(&over).unwrap_err().code, IpcErrorCode::InvalidInput);
+    }
+
+    #[test]
     fn fails_closed_when_daemon_absent_or_disabled() {
         let none = skill_with_port(None);
         assert_eq!(license_status_in(&none).unwrap_err().code, IpcErrorCode::DaemonAbsent);
