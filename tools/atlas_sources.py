@@ -59,9 +59,17 @@ def crate_entry_points(crate: Path) -> list[str]:
     src = Path(crate) / "src"
     if not src.is_dir():
         return []
-    entries = [name for name in DIRECT_ENTRY_FILES if (src / name).is_file()]
-    bin_dir = src / "bin"
-    if bin_dir.is_dir():
+    found_files: set[str] = set()
+    has_bin_dir = False
+    with os.scandir(src) as scan:
+        for entry in scan:
+            if entry.name in DIRECT_ENTRY_FILES and entry.is_file():
+                found_files.add(entry.name)
+            elif entry.name == "bin" and entry.is_dir():
+                has_bin_dir = True
+    entries = [name for name in DIRECT_ENTRY_FILES if name in found_files]
+    if has_bin_dir:
+        bin_dir = src / "bin"
         bin_entries: list[str] = []
         for dirpath, _dirnames, filenames in os.walk(bin_dir):
             base = Path(dirpath)

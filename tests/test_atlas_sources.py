@@ -112,6 +112,21 @@ class CrateEntryPointTests(unittest.TestCase):
 
             self.assertEqual(entries, ["main.rs"])
 
+    def test_exact_lowercase_casing_on_src_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = Path(tmp) / "crate"
+            _write(crate / "src/LIB.RS", "")
+            _write(crate / "src/Main.rs", "")
+            _write(crate / "src/BIN/tool.rs", "")
+
+            with (
+                mock.patch.object(os, "walk", side_effect=AssertionError("walk forbidden")),
+                mock.patch.object(Path, "rglob", side_effect=AssertionError("rglob forbidden")),
+            ):
+                entries = atlas_sources.crate_entry_points(crate)
+
+            self.assertEqual(entries, [])
+
     def test_matches_real_workspace_crates(self) -> None:
         crates_dir = ROOT / "rust/crates"
         legacy_rows = atlas.workspace_rows()
