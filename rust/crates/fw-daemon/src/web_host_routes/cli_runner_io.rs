@@ -173,7 +173,7 @@ impl StdCliPromptRunner {
     }
 
     #[must_use]
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn with_trace_store(mut self, store: Arc<PromptTraceStore>) -> Self {
         self.trace_store = Some(store);
         self
