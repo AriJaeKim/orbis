@@ -58,6 +58,7 @@ PURE = (
     "test_file_size_web.py",
     "test_fw_android_app.py",
     "test_fw_android_version.py",
+    "test_fw_javac_flags.py",
     "test_gate_receipt.py",
     "test_gate_receipt_bound.py",
     "test_generated_clients.py",

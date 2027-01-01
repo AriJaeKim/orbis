@@ -28,6 +28,12 @@ final class PageBubbles {
 
     private PageBubbles() {}
 
+    // API 30 fallback before NotificationManager.getBubblePreference() was added in API 31.
+    @SuppressWarnings("deprecation")
+    private static boolean legacyBubblesAllowed(NotificationManager manager) {
+        return manager.areBubblesAllowed();
+    }
+
     /**
      * True when this channel may post notifications at all. This is the gate for conversation notifications:
      * it deliberately ignores the per-app bubble preference, because Android 12+ and One UI default to
@@ -55,7 +61,7 @@ final class PageBubbles {
         } else {
             // Android 11 exposes the global switch through Settings.Global.
             if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) return false;
-            all = manager.areBubblesAllowed();
+            all = legacyBubblesAllowed(manager);
         }
         if (all) return parent.canBubble();
         if (shortcutId != null) {
@@ -84,7 +90,7 @@ final class PageBubbles {
                 if (!manager.areBubblesEnabled()
                         || manager.getBubblePreference() != NotificationManager.BUBBLE_PREFERENCE_ALL) return false;
             } else if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
-                    || !manager.areBubblesAllowed()) {
+                    || !legacyBubblesAllowed(manager)) {
                 return false;
             }
             return resolved[0].canBubble();
@@ -111,7 +117,7 @@ final class PageBubbles {
             if (Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0) {
                 return "Off globally";
             }
-            return manager.areBubblesAllowed() ? "All" : "Selected or None";
+            return legacyBubblesAllowed(manager) ? "All" : "Selected or None";
         } catch (RuntimeException unavailable) {
             return "Unavailable";
         }
@@ -125,7 +131,7 @@ final class PageBubbles {
                     || manager.getBubblePreference() == NotificationManager.BUBBLE_PREFERENCE_NONE;
         }
         return Settings.Global.getInt(activity.getContentResolver(), "notification_bubbles", 1) == 0
-                || !manager.areBubblesAllowed();
+                || !legacyBubblesAllowed(manager);
     }
 
     /** Eagerly renames the legacy "Fleet Watch pages" channel if already created on existing installs. */

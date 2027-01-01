@@ -14,6 +14,9 @@ import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -53,7 +56,26 @@ final class NativePairing {
     // Stop sending a key that expired or that the daemon refused. A new process checks it once more.
     private static volatile boolean refused;
 
+    // Dedicated single-thread background executor keeps durable SharedPreferences.Editor.commit()
+    // off the main thread while completing durability before pairing callbacks run.
+    private static final ExecutorService COMMIT_EXECUTOR = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "orbis-pairing-prefs");
+        worker.setDaemon(true);
+        return worker;
+    });
+
     private NativePairing() {}
+
+    private static boolean commitOffMainThread(SharedPreferences.Editor editor) {
+        try {
+            return COMMIT_EXECUTOR.submit(editor::commit).get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException failed) {
+            return false;
+        }
+    }
 
     private static SharedPreferences state(Context context) {
         return context.getSharedPreferences("orbis_native_pairing", Context.MODE_PRIVATE);
@@ -129,7 +151,7 @@ final class NativePairing {
                 String client = prefs.getString(CLIENT, null);
                 if (client == null) {
                     client = UUID.randomUUID().toString();
-                    if (!prefs.edit().putString(CLIENT, client).commit()) return Result.NOT_STORED;
+                    if (!commitOffMainThread(prefs.edit().putString(CLIENT, client))) return Result.NOT_STORED;
                 }
                 Reply reply = NativeTransport.request(context, origin, "/v1/pairing/device", pairingToken,
                         "{\"client_id\":\"" + client + "\",\"name\":\"Orbis Android app\"}");
@@ -159,7 +181,7 @@ final class NativePairing {
         try {
             if (!store(context, origin, token, expires, database)) {
                 // The earlier host may still hold a registration. Remember it for the next attempt.
-                state(context).edit().putString(ORIGIN, previous).commit();
+                commitOffMainThread(state(context).edit().putString(ORIGIN, previous));
                 return Result.NOT_STORED;
             }
             boolean withdrawn = !moved || NativePushSync.withdrawPrevious(context, previous,
@@ -180,7 +202,7 @@ final class NativePairing {
             StateBootSnapshot.clear(context.getNoBackupFilesDir().toPath());
             database.clear(scope(origin));
             sessions.save(scope(origin), key, Math.multiplyExact(expires, 1000L));
-            if (state(context).edit().putString(ORIGIN, origin).commit()) {
+            if (commitOffMainThread(state(context).edit().putString(ORIGIN, origin))) {
                 refused = false;
                 return true;
             }

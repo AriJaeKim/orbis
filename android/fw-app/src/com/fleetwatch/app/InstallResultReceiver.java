@@ -36,6 +36,14 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         if (state(context).getInt(SESSION, -1) == id) state(context).edit().remove(SESSION).apply();
     }
 
+    // API 26-32 lack the typed Intent.getParcelableExtra(String, Class) overload (minSdk 26).
+    @SuppressWarnings("deprecation")
+    private static Intent extractConfirmIntent(Intent intent) {
+        return Build.VERSION.SDK_INT >= 33
+                ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
+                : intent.getParcelableExtra(Intent.EXTRA_INTENT);
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null) {
@@ -48,9 +56,7 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         switch (status) {
             case PackageInstaller.STATUS_PENDING_USER_ACTION: {
                 boolean launched = UpdateGuard.launch(() -> {
-                    Intent confirm = Build.VERSION.SDK_INT >= 33
-                            ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
-                            : intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    Intent confirm = extractConfirmIntent(intent);
                     if (confirm == null) throw new IllegalStateException("No install confirmation");
                     context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 });

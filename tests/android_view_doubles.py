@@ -66,10 +66,13 @@ VIEW_DOUBLES = {
     "android.widget.TextView": """
         public class TextView extends android.view.View {
             public String text = "";
+            public int textWrites;
+            public int colorWrites;
             public TextView(Context c) { super(c); }
-            public void setText(CharSequence s) { text=s.toString(); }
+            public String getText() { return text; }
+            public void setText(CharSequence s) { text=s.toString(); textWrites++; }
             public void setTextSize(float f) {}
-            public void setTextColor(int c) {}
+            public void setTextColor(int c) { colorWrites++; }
             public void setGravity(int g) {}
             public void setSingleLine(boolean b) {}
             public void setEllipsize(android.text.TextUtils.TruncateAt t) {}
@@ -80,6 +83,34 @@ VIEW_DOUBLES = {
         public class Button extends TextView {
             public Button(Context c) { super(c); }
             public void setAllCaps(boolean b) {}
+        }""",
+    "android.content.SharedPreferences": """
+        public class SharedPreferences {
+            public interface Editor {
+                Editor clear();
+                Editor putString(String k, String v);
+                Editor putBoolean(String k, boolean v);
+                boolean commit();
+            }
+            public static final List<String> commitThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
+            final Map<String,String> values = new java.util.concurrent.ConcurrentHashMap<>();
+            public boolean fail;
+            public String getString(String k, String d) { return values.getOrDefault(k, d); }
+            public boolean getBoolean(String k, boolean d) { return Boolean.parseBoolean(getString(k, "" + d)); }
+            public Editor edit() {
+                return new Editor() {
+                    public Editor clear() { values.clear(); return this; }
+                    public Editor putString(String k, String v) {
+                        if (v == null) values.remove(k); else values.put(k, v);
+                        return this;
+                    }
+                    public Editor putBoolean(String k, boolean v) { return putString(k, "" + v); }
+                    public boolean commit() {
+                        commitThreads.add(Thread.currentThread().getName());
+                        return !fail;
+                    }
+                };
+            }
         }""",
     "android.database.Cursor": """
         public class Cursor implements AutoCloseable {
