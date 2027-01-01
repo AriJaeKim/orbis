@@ -399,8 +399,20 @@ fn execute() -> io::Result<Value> {
     }
     Ok(json!({"ok":true,"action":cli.action.trim_start_matches("--")}))
 }
+
+/// The version line when a version flag is the only argument. Nothing else is read or started.
+fn version_line(mut args: impl Iterator<Item = OsString>) -> Option<String> {
+    let flag = args.next()?;
+    (args.next().is_none() && (flag == "--version" || flag == "-V"))
+        .then(|| format!("fw-daemon {}", env!("CARGO_PKG_VERSION")))
+}
+
 fn main() -> ExitCode {
     fw_daemon::golden::retain_build_identity();
+    if let Some(line) = version_line(env::args_os().skip(1)) {
+        println!("{line}");
+        return ExitCode::SUCCESS;
+    }
     #[cfg(windows)]
     release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
@@ -432,6 +444,23 @@ mod tests {
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn version_flag_answers_only_when_alone() {
+        let line = |items: &[&str]| version_line(os_args(items).into_iter());
+        let expected = Some(format!("fw-daemon {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(line(&["--version"]), expected);
+        assert_eq!(line(&["-V"]), expected);
+        for args in [
+            &[][..],
+            &["--run"],
+            &["--run", "--version"],
+            &["--version", "--run"],
+        ] {
+            assert_eq!(line(args), None, "{args:?}");
+        }
+        assert!(parse_args(os_args(&["--run", "--version"])).is_err());
     }
 
     #[test]

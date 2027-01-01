@@ -27,9 +27,10 @@ Each command also prints JSON. Exit 1 means an error or failed gate.
    come from PagefileUsage. CPU is time-weighted over one core. The growth
    slope fits samples after hour two and percent growth uses their peak.
 6. Run `estop-saturate --port PORT --count 100` only on disposable state.
-   Each delivery needs an ordinary connection limit rejection, a unique
-   acknowledged stop and a matching readback. Time to HTTP response headers
-   is a conservative upper bound on admission. The harness leaves ESTOP active.
+   Each delivery needs an ordinary connection limit rejection before and after
+   it, a unique acknowledged stop and a matching readback. Time to HTTP
+   response headers is a conservative upper bound on admission. The harness
+   leaves ESTOP active.
 7. Run `shutdown-latency --exe EXE --port PORT` against the same fixture.
    The timer includes the stop subprocess and waiting for primary exit.
 
