@@ -319,14 +319,11 @@ fn run(
                     let Some(lang) = language(&path) else {
                         continue;
                     };
-                    if !allowed(&path)? {
+                    if !allowed(&path)? || storage::verify_parent_no_reparse(&path).is_err() {
                         if old.remove(&file).is_some() {
                             remove(tx, repo, &file, edges)?;
                             progress.files_pruned += 1;
                         }
-                        continue;
-                    }
-                    if storage::verify_parent_no_reparse(&path).is_err() {
                         continue;
                     }
                     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -345,7 +342,7 @@ fn run(
                     }
                     process_file(
                         &path,
-                        file,
+                        file.clone(),
                         &meta,
                         lang,
                         &mut old,
@@ -354,6 +351,12 @@ fn run(
                         &mut bytes,
                         &mut progress,
                     )?;
+                    // A skipped replacement (oversized, binary, or withdrawn during
+                    // discovery) must not be counted as an untouched Git path.
+                    if old.remove(&file).is_some() {
+                        remove(tx, repo, &file, edges)?;
+                        progress.files_pruned += 1;
+                    }
                 }
                 // All remaining files in `old` were verified untouched by `git diff`.
                 progress.files_scanned += old.len();

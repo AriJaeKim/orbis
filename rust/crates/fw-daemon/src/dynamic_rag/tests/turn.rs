@@ -46,6 +46,7 @@ impl RagRetriever for Probe {
 fn no_cue_never_opens_an_index_even_with_project_category_or_prior_turn() {
     let probe = Arc::new(Probe::default());
     let stage = DynamicRagStage::with_static_policy(automatic_policy(), Some(probe.clone()));
+    let blank_paths = [String::new(), " \t".to_owned()];
     let prior = [ChatMessage::assistant("previous code in example.rs")];
     for prompt in [
         "Thanks!",
@@ -62,6 +63,11 @@ fn no_cue_never_opens_an_index_even_with_project_category_or_prior_turn() {
         for history in [&[][..], &prior[..]] {
             let input = RagRouteInput {
                 project: Some("demo"),
+                touched_paths: if history.is_empty() {
+                    &[]
+                } else {
+                    &blank_paths
+                },
                 category: Some(crate::auto_policy::CATEGORY_CODING_REFACTORING),
                 rag_auto_inject_override: Some(true),
                 ..RagRouteInput::for_prompt(prompt)

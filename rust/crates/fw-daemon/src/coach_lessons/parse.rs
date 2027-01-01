@@ -108,6 +108,9 @@ fn parse_json_object_store(map: &Map<String, Value>) -> io::Result<ParsedStore> 
                     return Err(invalid("conflicting lesson entry in pending_l2"));
                 }
             } else {
+                if lessons.len() >= MAX_STORED_LESSONS {
+                    return Err(invalid("too many coach lessons"));
+                }
                 by_id.insert(item.id.clone(), lessons.len());
                 lessons.push(item);
             }
@@ -128,6 +131,9 @@ fn parse_jsonl_store(bytes: &[u8]) -> io::Result<ParsedStore> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if records.len() >= MAX_COACH_EVENTS.max(MAX_STORED_LESSONS) {
+            return Err(invalid("too many coach JSONL records"));
         }
         let val = parse_strict(trimmed.as_bytes(), limits)
             .map_err(|_| invalid("corrupt coach lessons JSONL line"))?;
@@ -158,6 +164,9 @@ pub(super) fn parse_lesson_array(
     items: &[Value],
     expected_state: Option<&str>,
 ) -> io::Result<Vec<CoachLessonView>> {
+    if items.len() > MAX_STORED_LESSONS {
+        return Err(invalid("too many coach lessons"));
+    }
     let mut seen = HashSet::with_capacity(items.len());
     let mut out = Vec::with_capacity(items.len());
     for item in items {

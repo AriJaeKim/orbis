@@ -201,7 +201,7 @@ pub fn propose_lesson_in_path(
         {
             return Err(CoachWriteError::SeqConflict);
         }
-        if store.records.len() >= MAX_STORED_LESSONS {
+        if store.records.len() + store.pending_l2.len() >= MAX_STORED_LESSONS {
             return Err(CoachWriteError::StoreLimitReached);
         }
         let cand_hash = simhash64(&claim);
@@ -214,15 +214,11 @@ pub fn propose_lesson_in_path(
             {
                 return None;
             }
-            let hash = r
-                .extra
-                .get("simhash64")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    let hash = simhash64(&r.claim);
-                    r.extra.insert("simhash64".into(), hash.into());
-                    hash
-                });
+            // A mirrored pending row is checked only here. Its stored hash may be stale.
+            let hash = simhash64(&r.claim);
+            if r.extra.get("simhash64").and_then(Value::as_u64) != Some(hash) {
+                r.extra.insert("simhash64".into(), hash.into());
+            }
             Some((r.id.as_str(), r.claim.as_str(), hash, same))
         });
         let pending = store.pending_l2.iter().filter_map(|r| {
@@ -262,10 +258,6 @@ pub fn propose_lesson_in_path(
             "proposer": &proposer,
         });
         store.seq = next_seq;
-        if store.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
-            let excess = store.audit_log.len() + 1 - MAX_AUDIT_LOG_ENTRIES;
-            store.audit_log.drain(..excess);
-        }
         store.audit_log.push(audit_entry);
         store.records.push(record);
         Ok(ProposeLessonResponse {
@@ -312,6 +304,17 @@ pub fn verify_lesson_in_path(
             return Err(CoachWriteError::SelfVerificationForbidden);
         }
         if req.supported {
+            // A standalone JSON verifier cannot promote a restricted tier or
+            // reserved target by supplying a different tier in the verdict.
+            if (activate || requested_tier.is_some())
+                && (!matches!(record.tier.as_str(), "unknown" | "L3")
+                    || record.nodes.iter().any(|node| {
+                        node.eq_ignore_ascii_case("owner")
+                            || node.eq_ignore_ascii_case("l2-approval")
+                    }))
+            {
+                return Err(CoachWriteError::InvalidStateTransition);
+            }
             if activate {
                 record.state = "active".to_owned();
                 record.tier = requested_tier.unwrap_or_else(|| "L3".to_owned());
@@ -352,6 +355,7 @@ fn parse_write_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Coac
 fn validate_actor(raw: &str, err_code: &'static str) -> Result<String, CoachWriteError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || fw_core::lesson_replay::reserved_actor(trimmed)
         || trimmed.chars().count() > MAX_ACTOR_CHARS
         || !trimmed
             .bytes()

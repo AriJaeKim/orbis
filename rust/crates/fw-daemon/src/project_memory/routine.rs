@@ -5,9 +5,22 @@ use fw_core::secrets::redact_rule;
 use serde_json::{Value, json};
 
 pub(super) fn scrub(m: &mut ProjectMemory) {
-    m.key = redact_rule(&m.key);
-    m.content = redact_rule(&m.content);
-    m.evidence_ref = m.evidence_ref.take().map(|s| redact_rule(&s));
+    // Replacing short URL userinfo can grow a field beyond its storage
+    // limit. Never commit a row that the next validated read would reject.
+    let bounded = |s: &str, max: usize| {
+        let clean = redact_rule(s);
+        if clean.len() <= max {
+            clean
+        } else {
+            fw_core::secrets::REDACTED.to_owned()
+        }
+    };
+    m.key = bounded(&m.key, MAX_KEY_BYTES);
+    m.content = bounded(&m.content, MAX_CONTENT_BYTES);
+    m.evidence_ref = m
+        .evidence_ref
+        .take()
+        .map(|s| bounded(&s, MAX_EVIDENCE_BYTES));
 }
 
 pub(crate) const TABLE_NAME: &str = "routine_memory";
@@ -95,7 +108,7 @@ impl Capture {
         let generated;
         let task = if local {
             if let Some(t) = thread {
-                t
+                safe_id(t).then_some(t)?
             } else {
                 generated = crate::threads::generate_id("task").ok()?;
                 &generated
@@ -126,14 +139,15 @@ impl Capture {
     }
 
     pub(crate) fn save(&self, now: i64, worker: Option<&str>) -> Result<()> {
-        let mut db = Store::new(&self.dir)
-            .routine_connection(Access::Create)?
-            .ok_or(Error::Unavailable)?;
         let task = if self.task.is_empty() {
             ""
         } else {
-            worker.unwrap_or(&self.task)
+            let task = worker.unwrap_or(&self.task);
+            safe_id(task).then_some(task).ok_or(Error::Invalid)?
         };
+        let mut db = Store::new(&self.dir)
+            .routine_connection(Access::Create)?
+            .ok_or(Error::Unavailable)?;
         let id = crate::threads::generate_id("pref").map_err(|_| Error::Unavailable)?;
         let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         tx.execute(
@@ -142,6 +156,24 @@ impl Capture {
              ON CONFLICT(project,task,preference) WHERE status='active' DO UPDATE SET changed_ms=excluded.changed_ms",
             params![id, self.project, task, self.task, self.preference, now],
         )?;
+        // Apply retention in the upsert transaction. At capacity a repeated
+        // preference still refreshes, and a new task never displaces a live one.
+        let excess: i64 = tx.query_row(
+            "SELECT count(*) - ?2 FROM routine_memory WHERE project=?1",
+            params![self.project, MAX_ENTRIES as i64],
+            |r| r.get(0),
+        )?;
+        if excess > 0 {
+            let removed = tx.execute(
+                "DELETE FROM routine_memory WHERE id IN (
+                    SELECT id FROM routine_memory WHERE project=? AND status='archived'
+                    ORDER BY changed_ms,id LIMIT ?)",
+                params![self.project, excess],
+            )?;
+            if removed != excess as usize {
+                return Err(Error::Full);
+            }
+        }
         tx.commit()?;
         // A fast worker can finish before the submission receipt reaches us.
         if let Some(id) = worker
@@ -214,13 +246,24 @@ impl Store {
              AND instr(lower(preference),lower(?4))>0 ORDER BY changed_ms DESC,id LIMIT ?5",
         )?;
         let rows = stmt.query_map(params![project, audit, task, q, MAX_ENTRIES as i64], |r| {
-            let p: String = r.get(1)?;
-            let t: String = r.get(2)?;
-            let value: String = r.get(3)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"project":p,"task":t,
+            let id = r.get_ref(0)?.as_str()?;
+            let p = r.get_ref(1)?.as_str()?;
+            let t = r.get_ref(2)?.as_str()?;
+            let value = r.get_ref(3)?.as_str()?;
+            let status = r.get_ref(4)?.as_str()?;
+            let origin = r.get_ref(7)?.as_str()?;
+            if !safe_id(id)
+                || (!t.is_empty() && !safe_id(t))
+                || value.len() > 256
+                || !matches!(status, "active" | "archived")
+                || origin != "authenticated_user"
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(json!({"id":id,"project":p,"task":t,
               "scope":if !t.is_empty(){"task"}else if p.is_empty(){"global"}else{"project"},
-              "preference":preference(&value.to_ascii_lowercase()),"status":r.get::<_,String>(4)?,
-              "created_ms":r.get::<_,i64>(5)?,"changed_ms":r.get::<_,i64>(6)?,"origin":r.get::<_,String>(7)?}))
+              "preference":preference(&value.to_ascii_lowercase()),"status":status,
+              "created_ms":r.get::<_,i64>(5)?,"changed_ms":r.get::<_,i64>(6)?,"origin":origin}))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -324,6 +367,70 @@ mod tests {
             store.routines(Some("a"), None, true, "tables").unwrap()[0]["status"],
             "archived"
         );
+    }
+
+    #[test]
+    fn routine_capacity_refreshes_duplicates_reclaims_archive_and_rolls_back_overflow() {
+        let root = TempDir::new("routine-quota");
+        let store = Store::new(root.path());
+        let capture = |project, thread| {
+            Capture::parse(
+                Some(root.path()),
+                "For this task, use tables",
+                Some(project),
+                Some(thread),
+            )
+            .unwrap()
+        };
+        let db = store.routine_connection(Access::Create).unwrap().unwrap();
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+             INSERT INTO routine_memory SELECT 'pref'||i,'a','t'||i,'t'||i,'tables',
+             'active',i,i,'authenticated_user' FROM n",
+            [MAX_ENTRIES as i64],
+        )
+        .unwrap();
+        capture("a", "t1").save(900, None).unwrap();
+        assert_eq!(capture("a", "new").save(901, None), Err(Error::Full));
+        assert!(store.preferences(Some("a"), Some("new")).is_empty());
+        capture("b", "other").save(902, None).unwrap();
+        store.archive_task("t2").unwrap();
+        capture("a", "new").save(903, None).unwrap();
+        let rows = store.routines(Some("a"), None, true, "").unwrap();
+        assert_eq!(rows.len(), MAX_ENTRIES);
+        assert!(rows.iter().all(|r| r["task"] != "t2"));
+        assert!(
+            rows.iter()
+                .any(|r| r["task"] == "t1" && r["changed_ms"] == 900)
+        );
+        assert!(store.preferences(Some("a"), Some("new")).contains("tables"));
+        assert!(
+            store
+                .preferences(Some("b"), Some("other"))
+                .contains("tables")
+        );
+    }
+
+    #[test]
+    fn task_capture_rejects_invalid_or_secret_identifiers_before_writing() {
+        let root = TempDir::new("routine-ids");
+        let parse = |id| {
+            Capture::parse(
+                Some(root.path()),
+                "For this task, use tables",
+                Some("a"),
+                Some(id),
+            )
+        };
+        let secret = format!("sk-{}", "z".repeat(20));
+        for id in ["", "password=synthetic", &"x".repeat(1024), &secret] {
+            assert!(parse(id).is_none());
+            assert_eq!(
+                parse("thread").unwrap().save(1, Some(id)),
+                Err(Error::Invalid)
+            );
+        }
+        assert!(!Store::new(root.path()).0.exists());
     }
 
     #[test]

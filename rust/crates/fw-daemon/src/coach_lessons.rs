@@ -81,7 +81,7 @@ const DEFAULT_SQLITE_SUBDIR: &str = "lessons";
 const DEFAULT_SQLITE_STORE_FILE: &str = "lessons.sqlite3";
 const DEFAULT_WRITE_STORE_FILE: &str = "coach-lessons.json";
 const DEFAULT_JSONL_STORE_FILE: &str = "coach-lessons.jsonl";
-const MAX_COACH_SQLITE_EVENTS: usize = 10_000;
+const MAX_COACH_EVENTS: usize = 10_000;
 const STORE_LOCK_FILE: &str = ".coach-lessons.lock";
 /// Maximum total time spent waiting for the Coach lessons store lock before failing closed.
 pub const COACH_LOCK_WAIT_MS: u64 = 2_000;

@@ -2,6 +2,7 @@
 //! rendered responses, vector candidates, or the outcome of an embedding check.
 use super::{RawRagProbeHit, query_scoped_terms, reader};
 use std::collections::VecDeque;
+use std::mem::size_of_val;
 use std::{
     path::Path,
     sync::Mutex,
@@ -10,7 +11,8 @@ use std::{
 
 const TTL_MS: u64 = 750;
 const TTL: Duration = Duration::from_millis(TTL_MS);
-const MAX_TEXT_BYTES: usize = 128 * 1024;
+const MAX_ENTRY_BYTES: usize = 128 * 1024;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_ENTRIES: usize = 64;
 
@@ -41,6 +43,7 @@ pub(crate) struct Key<'a> {
 }
 
 struct Entry {
+    bytes: usize,
     generation: Generation,
     mode: Mode,
     started: Instant,
@@ -112,25 +115,31 @@ impl SearchCache {
             }
         }
         let hits = query()?;
-        if let Some(before) = before
-            && !hits.is_empty()
-            && started.elapsed() < TTL
-            && hits
+        // Charge the cloned strings and their containers, including empty fields.
+        let bytes = size_of::<Entry>()
+            + size_of_val(terms)
+            + terms.iter().map(String::len).sum::<usize>()
+            + project.map_or(0, str::len)
+            + size_of_val(hits.as_slice())
+            + hits
                 .iter()
                 .map(|h| {
                     h.path.len() + h.snippet.len() + h.symbol.len() + h.source.len() + h.kind.len()
                 })
-                .sum::<usize>()
-                + terms.iter().map(String::len).sum::<usize>()
-                + project.map_or(0, str::len)
-                <= MAX_TEXT_BYTES
+                .sum::<usize>();
+        if let Some(before) = before
+            && !hits.is_empty()
+            && started.elapsed() < TTL
+            && bytes <= MAX_ENTRY_BYTES
             && generation(index, docs).as_ref() == Some(&before)
             && let Ok(mut slot) = self.0.lock()
         {
-            if slot.len() >= MAX_ENTRIES {
-                slot.pop_front();
+            let mut total = slot.iter().map(|e| e.bytes).sum::<usize>() + bytes;
+            while slot.len() >= MAX_ENTRIES || total > MAX_CACHE_BYTES {
+                total -= slot.pop_front().expect("a single entry fits").bytes;
             }
             slot.push_back(Entry {
+                bytes,
                 mode,
                 generation: before,
                 started,
@@ -147,6 +156,44 @@ impl SearchCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_results_evict_oldest_before_the_entry_count_limit() {
+        reader::FIXTURE_POOL.set(Some(Default::default()));
+        let dir = crate::storage::tests::TempDir::new("rag-cache-budget");
+        let index = dir.path().join("symbols.sqlite3");
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("CREATE TABLE symbols(name TEXT)")
+            .unwrap();
+        let cache = SearchCache::default();
+        let hit: RawRagProbeHit = serde_json::from_value(serde_json::json!({
+            "path":"a.rs","snippet":"x".repeat(MAX_ENTRY_BYTES - 1024)
+        }))
+        .unwrap();
+        for i in 0..40 {
+            let key = Key {
+                index: &index,
+                docs: None,
+                terms: &[i.to_string()],
+                limit: 1,
+                project: None,
+                mode: Mode::Excerpts,
+            };
+            assert_eq!(
+                cache
+                    .get_or_query(key, || Some(vec![hit.clone()]))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries.front().unwrap().terms, ["8"]);
+        assert!(entries.iter().map(|e| e.bytes).sum::<usize>() <= MAX_CACHE_BYTES);
+        reader::FIXTURE_POOL.take();
+    }
 
     #[test]
     fn lexical_generation_expires_and_tracks_wal_writes() {

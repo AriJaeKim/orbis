@@ -29,6 +29,7 @@ pub mod host_guards;
 pub mod jira_adf;
 pub mod json;
 pub mod lesson_dedup;
+pub mod lesson_replay;
 #[cfg(feature = "signing")]
 pub mod license;
 pub mod managed_policy;

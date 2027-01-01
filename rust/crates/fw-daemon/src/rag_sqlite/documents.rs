@@ -19,11 +19,11 @@ pub(super) fn search(
     let label = excerpt("h.breadcrumb", excerpts);
     let sql = format!(
         "SELECT f.repo,f.file,{label},{snippet},h.end_line-h.start_line+1,
-                c.end_byte-c.start_byte,length(f.body),fw_doc_fts.rank
+                c.end_byte-c.start_byte,octet_length(f.body),fw_doc_fts.rank
          FROM fw_doc_fts JOIN fw_doc_chunks c ON c.id=fw_doc_fts.rowid
          JOIN fw_doc_headings h ON h.id=c.heading_id JOIN fw_doc_files f ON f.id=h.file_id
          JOIN repos r ON r.name COLLATE BINARY=f.repo
-         WHERE fw_doc_fts MATCH ? AND f.version=? AND {scope}
+         WHERE fw_doc_fts MATCH ? AND f.version=? AND octet_length(f.body)<={MAX_FILE} AND {scope}
          ORDER BY fw_doc_fts.rank,c.id LIMIT ?"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -72,7 +72,7 @@ pub(crate) fn tree_search(
     let mut body = tx
         .prepare_cached(
             "SELECT CAST(body AS TEXT) FROM fw_doc_files
-         WHERE repo=? AND file=? AND version=? AND length(body)<=?",
+         WHERE repo=? AND file=? AND version=? AND octet_length(body)<=?",
         )
         .ok()?;
     let mut seen = HashSet::new();
@@ -124,7 +124,7 @@ pub(crate) fn read(db: &Path, input: &Request) -> Result<Option<Value>> {
     let file: Option<(i64, String)> = tx
         .query_row(
             "SELECT f.id,f.sha FROM fw_doc_files f JOIN repos r ON r.name COLLATE BINARY=f.repo
-         WHERE f.repo=? AND f.file=? AND f.version=? AND length(f.body)<=?",
+         WHERE f.repo=? AND f.file=? AND f.version=? AND octet_length(f.body)<=?",
             params![input.project_id, input.path, VERSION, MAX_FILE as i64],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -143,10 +143,10 @@ pub(crate) fn read(db: &Path, input: &Request) -> Result<Option<Value>> {
         // Extract the complete half-open byte span before scrubbing and paging.
         let raw: Option<String> = tx
             .query_row(
-                "SELECT CAST(substr(f.body,h.start_byte+1,h.end_byte-h.start_byte) AS TEXT)
+                "SELECT CAST(substr(CAST(f.body AS BLOB),h.start_byte+1,h.end_byte-h.start_byte) AS TEXT)
              FROM fw_doc_headings h JOIN fw_doc_files f ON f.id=h.file_id
              WHERE h.file_id=? AND h.ordinal=? AND h.start_byte>=0
-             AND h.end_byte BETWEEN h.start_byte AND length(f.body)",
+             AND h.end_byte BETWEEN h.start_byte AND octet_length(f.body)",
                 params![file, section as i64],
                 |row| row.get(0),
             )

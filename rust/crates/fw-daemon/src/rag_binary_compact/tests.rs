@@ -66,6 +66,39 @@ fn top_k_evicts_later_paths_and_keeps_the_minimum_one_result() {
 }
 
 #[test]
+fn binary_search_bounds_results_and_ignores_malformed_rows() {
+    let dir = TempDir::new("binary-search-bounds");
+    let store = BinaryCompactStore::for_state_dir(dir.path());
+    let vector = BinaryVector::from_f32(&[1.0; 8]).unwrap();
+    for i in 0..40 {
+        let id = format!("{i:02}");
+        store
+            .upsert_binary(&sample_meta(&id, "demo", &id, "x", "y"), &vector, 1)
+            .unwrap();
+    }
+    store
+        .0
+        .pool
+        .write(|db| {
+            db.execute(
+                "UPDATE binary_vectors SET bits=zeroblob(4096) WHERE id='00'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE binary_vectors SET snippet=? WHERE id='01'",
+                ["x".repeat(MAX_FIELD_BYTES + 1)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let hits = store
+        .search_bits(&vector, Some("demo"), usize::MAX)
+        .unwrap();
+    assert_eq!(hits.len(), crate::rag_sqlite::MAX_QUERY_TOP_K);
+    assert_eq!(hits[0].path, "02");
+}
+
+#[test]
 fn sqlite_store_persists_ranks_and_scopes_by_project() {
     let dir = TempDir::new("fw-binary-compact-store");
     let store = BinaryCompactStore::for_state_dir(dir.path());
@@ -128,6 +161,30 @@ fn sync_from_symbols_db_disambiguates_same_name_lines_and_prunes_deleted_rows() 
     assert_eq!(store.count().unwrap(), 0);
     let leftover = store.0.pool.write(|conn| conn.table_exists(Some("temp"), "_sync_live"));
     assert!(!leftover.unwrap());
+}
+
+#[test]
+fn sync_rejects_oversized_fields_before_pruning_the_previous_index() {
+    let root = TempDir::new("rag-binary-sync-budget");
+    let path = root.path().join("symbols.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE symbols(repo,file,name,kind,signature,doc_summary);
+         INSERT INTO symbols VALUES('demo','lib.rs','example','fn','fn example()','')",
+    )
+    .unwrap();
+    let store = BinaryCompactStore::for_state_dir(root.path());
+    assert_eq!(store.sync_from_symbols_db(&path, 1).unwrap(), 1);
+    db.execute(
+        "UPDATE symbols SET file=?",
+        ["x".repeat(MAX_FIELD_BYTES + 1)],
+    )
+    .unwrap();
+    assert_eq!(
+        store.sync_from_symbols_db(&path, 2),
+        Err(BinaryCompactError::StoreUnavailable)
+    );
+    assert_eq!(store.count().unwrap(), 1);
 }
 
 #[test]

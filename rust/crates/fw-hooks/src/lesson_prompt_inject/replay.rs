@@ -1,4 +1,5 @@
 use super::*;
+use fw_core::lesson_replay::{independent_l2_approval, valid_l2_migration};
 
 struct EventState {
     id: String,
@@ -8,8 +9,9 @@ struct EventState {
     nodes: Vec<String>,
     state: String,
     events: u64,
-    proposer: Option<String>,
-    verified_pair: bool,
+    proposer: String,
+    verifier: String,
+    pinned_pair: bool,
     level: Option<String>,
 }
 
@@ -32,13 +34,9 @@ pub(super) fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>>
         };
         let payload = payload_val.as_object()?;
 
-        let pinned_actor = || {
-            if payload.get("pinned")?.as_bool()? {
-                validate_id(obj.get("actor")?.as_str()?)
-            } else {
-                None
-            }
-        };
+        let actor = obj.get("actor").and_then(Value::as_str).unwrap_or_default();
+        let pinned =
+            || payload.get("pinned") == Some(&Value::Bool(true)) && validate_id(actor).is_some();
         let expected_seq = lessons
             .get(&lid)
             .map_or(INITIAL_EVENT_SEQ, |l| l.events + 1);
@@ -75,8 +73,9 @@ pub(super) fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>>
                         nodes,
                         state: "proposed".to_owned(),
                         events: INITIAL_EVENT_SEQ,
-                        proposer: pinned_actor(),
-                        verified_pair: false,
+                        proposer: actor.to_owned(),
+                        verifier: String::new(),
+                        pinned_pair: pinned(),
                         level: None,
                     },
                 );
@@ -86,11 +85,8 @@ pub(super) fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>>
                 if l.state != "proposed" {
                     return None;
                 }
-                l.verified_pair = l
-                    .proposer
-                    .as_ref()
-                    .zip(pinned_actor())
-                    .is_some_and(|(p, v)| !p.eq_ignore_ascii_case(&v));
+                l.verifier = actor.to_owned();
+                l.pinned_pair &= pinned() && !l.proposer.trim().eq_ignore_ascii_case(actor.trim());
                 l.state = "verified".to_owned();
                 l.events += 1;
             }
@@ -118,7 +114,9 @@ pub(super) fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>>
             }
             "approved" => {
                 let l = lessons.get_mut(&lid)?;
-                if l.state != "l2_pending" {
+                if l.state != "l2_pending"
+                    || !independent_l2_approval(actor, &l.proposer, &l.verifier)
+                {
                     return None;
                 }
                 l.state = "approved".to_owned();
@@ -126,12 +124,13 @@ pub(super) fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>>
             }
             "active" => {
                 let l = lessons.get_mut(&lid)?;
-                if l.state != "approved"
-                    && !(l.state == "verified"
-                        && l.level.as_deref() == Some("L3")
-                        && l.verified_pair)
-                {
-                    return None;
+                match l.state.as_str() {
+                    "approved" if valid_l2_migration(payload) => {}
+                    "verified"
+                        if l.level.as_deref() == Some("L3")
+                            && l.pinned_pair
+                            && !payload.contains_key("migrated_from") => {}
+                    _ => return None,
                 }
                 l.state = "active".to_owned();
                 l.events += 1;
@@ -204,9 +203,47 @@ mod tests {
         let mut bad = rows.clone();
         bad[2]["payload"]["level"] = json!("L2");
         assert!(replay_events_to_live(&bad).is_none());
+        let mut bad = rows.clone();
+        bad[3]["payload"] = json!({"migrated_from":"approved","pruned":[]});
+        assert!(replay_events_to_live(&bad).is_none());
         let mut bad = rows;
         bad[2]["kind"] = json!("active");
         assert!(replay_events_to_live(&bad[..3]).is_none());
+    }
+
+    #[test]
+    fn legacy_approval_checks_unpinned_actors_and_migration_before_injection() {
+        let rows = [
+            json!({"lesson_id":"L1","seq":1,"kind":"proposed","actor":"N","payload":{"claim":"run tests"}}),
+            json!({"lesson_id":"L1","seq":2,"kind":"verified","actor":"TC"}),
+            json!({"lesson_id":"L1","seq":3,"kind":"l2_pending"}),
+            json!({"lesson_id":"L1","seq":4,"kind":"approved","actor":"Owner"}),
+            json!({"lesson_id":"L1","seq":5,"kind":"active","payload":{"migrated_from":"approved","pruned":[]}}),
+        ];
+        assert_eq!(replay_events_to_live(&rows[..4]).unwrap()[0].id, "L1");
+        assert_eq!(replay_events_to_live(&rows).unwrap()[0].id, "L1");
+        for (idx, actor) in [
+            (0, json!(" owner ")),
+            (0, json!("operator")),
+            (1, json!("O")),
+            (1, json!("OW\u{200b}NER")),
+            (1, Value::Null),
+            (3, json!("coach")),
+            (3, Value::Null),
+        ] {
+            let mut bad = rows.clone();
+            bad[idx]["actor"] = actor;
+            assert!(replay_events_to_live(&bad[..4]).is_none());
+        }
+        for payload in [
+            json!({"pruned":[]}),
+            json!({"migrated_from":"approved"}),
+            json!({"migrated_from":"approved","pruned":["L2"]}),
+        ] {
+            let mut bad = rows.clone();
+            bad[4]["payload"] = payload;
+            assert!(replay_events_to_live(&bad).is_none());
+        }
     }
 
     #[test]

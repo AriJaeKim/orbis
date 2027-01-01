@@ -242,11 +242,11 @@ fn lifecycle(sqlite: bool) {
 
         // Replay historical owner decisions without enabling new L2 approvals.
         let db = rusqlite::Connection::open(&path).unwrap();
-        let append = |id: &str, kind: &str| {
+        let append = |id: &str, kind: &str, actor: &str| {
             assert_eq!(db.execute(
                 "INSERT INTO events(lesson_id,seq,kind,actor,payload,created_at)
-                 SELECT ?1,MAX(seq)+1,?2,'owner','{}',MAX(created_at)+1 FROM events WHERE lesson_id=?1",
-                [id, kind],
+                 SELECT ?1,MAX(seq)+1,?2,?3,'{}',MAX(created_at)+1 FROM events WHERE lesson_id=?1",
+                [id, kind, actor],
             ).unwrap(), 1);
         };
         // Proposals are searchable for review before they become eligible for injection.
@@ -255,11 +255,11 @@ fn lifecycle(sqlite: bool) {
                 ["results"].as_array().unwrap().clone()
         };
         assert_eq!(search(&mut proposer, "focused")[0]["id"], "L000002");
-        append("L000001", "rolled_back");
+        append("L000001", "rolled_back", "owner");
         cfg.enabled = true;
         assert!(evaluate_event(&event, &cfg).is_none());
-        append("L000002", "verified");
-        append("L000002", "l2_pending");
+        append("L000002", "verified", "TC");
+        append("L000002", "l2_pending", "coach");
         let snapshot = || fw_daemon::coach_lessons::load_snapshot_from_path(&path, None).unwrap();
         let pending = snapshot();
         assert_eq!(pending.active_count, Some(0));
@@ -269,7 +269,7 @@ fn lifecycle(sqlite: bool) {
                 .unwrap()
                 .is_empty()
         );
-        append("L000002", "approved");
+        append("L000002", "approved", "owner");
         let approved = snapshot();
         assert_eq!(approved.pending_l2_count, Some(0));
         assert_eq!(approved.approved_count, Some(1));
@@ -280,7 +280,7 @@ fn lifecycle(sqlite: bool) {
             1
         );
         assert_eq!(search(&mut proposer, "focused")[0]["id"], "L000002");
-        append("L000002", "retired");
+        append("L000002", "retired", "owner");
         assert_eq!(snapshot().approved_count, Some(0));
         assert!(evaluate_event(&event, &cfg).is_none());
         let matched = call_tool(&mut proposer, MATCH_TOOL, json!({"text":"cargo clippy"}));

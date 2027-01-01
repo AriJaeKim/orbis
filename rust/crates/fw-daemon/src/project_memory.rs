@@ -60,8 +60,12 @@ fn valid_text(s: &str, max: usize, multiline: bool) -> bool {
             .all(|c| !c.is_control() || multiline && matches!(c, '\n' | '\r' | '\t'))
 }
 
+fn safe_id(id: &str) -> bool {
+    crate::threads::validate_id(id).is_ok() && !fw_core::secrets::looks_like_raw_secret(id, false)
+}
+
 fn validate(m: &ProjectMemory) -> Result<()> {
-    if crate::threads::validate_id(&m.id).is_err()
+    if !safe_id(&m.id)
         || !valid_text(&m.key, MAX_KEY_BYTES, false)
         || !CATEGORIES.contains(&m.category.as_str())
         || !valid_text(&m.content, MAX_CONTENT_BYTES, true)
@@ -79,10 +83,32 @@ fn validate(m: &ProjectMemory) -> Result<()> {
 }
 
 fn scope(project: &str) -> Result<()> {
-    crate::design_docs::validate_project_id(project).map_err(|_| Error::Invalid)
+    crate::design_docs::validate_project_id(project).map_err(|_| Error::Invalid)?;
+    if fw_core::secrets::looks_like_raw_secret(project, false) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectMemory> {
+    // The database may predate these bounds. Inspect borrowed fields before
+    // copying an imported row into a ranking or edit request.
+    for (column, max) in [
+        (0, 64),
+        (1, 64),
+        (2, MAX_KEY_BYTES),
+        (3, MAX_KEY_BYTES),
+        (4, MAX_CONTENT_BYTES),
+        (5, MAX_EVIDENCE_BYTES),
+        (6, SHA256_LENGTH),
+    ] {
+        if r.get_ref(column)?
+            .as_str_or_null()?
+            .is_some_and(|s| s.len() > max)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     Ok(ProjectMemory {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -348,7 +374,8 @@ impl Store {
 }
 
 pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Result<()> {
-    scope(project_id)?;
+    // An older project with a now-disallowed ID must still be purgeable.
+    crate::design_docs::validate_project_id(project_id).map_err(|_| Error::Invalid)?;
     if let Some(mut db) = Store::new(state_dir).open(Access::WriteExisting)? {
         let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         routine::purge_project(&tx, project_id)?;
@@ -462,6 +489,45 @@ mod tests {
                 1,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn redaction_growth_stays_readable_and_stale_edits_leave_no_partial_write() {
+        let dir = crate::storage::tests::TempDir::new("memory-redact-patch");
+        let store = Store::new(dir.path());
+        let m = create_canary(&store);
+        let key = "https://u@host/".to_owned();
+        let key = format!("{key}{}", "x".repeat(MAX_KEY_BYTES - key.len()));
+        let edit = PatchProjectMemory {
+            key: Some(key),
+            content: Some("Authorization: Bearer syntheticCredential123".into()),
+            evidence_ref: Some(Some("password=syntheticValue".into())),
+            expected_updated_at_ms: Some(m.updated_at_ms),
+            ..Default::default()
+        };
+        let saved = store.patch("a", &m.id, edit, 2).unwrap();
+        assert_eq!(saved.key, fw_core::secrets::REDACTED);
+        let stale = PatchProjectMemory {
+            content: Some("must not persist".into()),
+            expected_updated_at_ms: Some(m.updated_at_ms),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.patch("a", &m.id, stale, 3).unwrap_err(),
+            Error::Conflict
+        );
+        let rows = Store::new(dir.path())
+            .query_project_memory("a", "", 1)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rows[0]).unwrap(),
+            serde_json::to_value(saved).unwrap()
+        );
+        let mut prompt = "build".to_owned();
+        store.append_to_prompt("a", prompt.len(), &mut prompt);
+        assert!(prompt.contains(PACKET_HEADER));
+        assert!(!prompt.contains("synthetic"));
+        assert!(!prompt.contains("u@host"));
     }
 
     #[test]
