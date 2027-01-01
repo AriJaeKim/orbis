@@ -148,7 +148,7 @@
     return Boolean(window.__fwT3RunningHere?.());
   }
   function toast(msg) {
-    if (typeof window.showToast === "function") window.showToast(msg);
+    try { (window.fwToast || window.showToast)?.(msg); } catch (_) {}
   }
   // Effective action for a message sent while a turn runs: "steer" or "queue".
   function effectiveMode(text) {

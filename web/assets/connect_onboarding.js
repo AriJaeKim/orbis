@@ -7,6 +7,8 @@
   const TOKEN_KEY = "fw_pairing_token_v1";
   const guide = typeof module !== "undefined" && module.exports
     ? require("./connect_guide.js") : window.fwConnectGuide;
+  const domHelpers = typeof module !== "undefined" && module.exports
+    ? require("./dom_helpers.js") : null;
   const { DEFAULT_DAEMON_BASE, detectOs, bootstrapCommand, isLoopbackHost } = guide;
   const APPROVED_MESSAGE = "orbis-pairing-approved";
   const DENIED_MESSAGE = "orbis-pairing-denied";
@@ -344,12 +346,10 @@
       if (state.status !== status || enabled) set({ status, error: "" });
     }
 
-    function el(tag, text, className) {
-      const node = doc.createElement(tag);
-      if (text != null) node.textContent = text;
-      if (className) node.className = className;
-      return node;
-    }
+    const fwTextClass = (win && win.fwElTextClass) || (typeof window !== "undefined" && window.fwElTextClass) || domHelpers?.fwElTextClass;
+    const el = (tag, text, className) => typeof fwTextClass === "function"
+      ? fwTextClass(tag, text, className, doc)
+      : Object.assign(doc.createElement(tag), text != null ? { textContent: String(text) } : null, className ? { className } : null);
 
     function button(id, label, onClick, className) {
       const btn = el("button", label, className || "keycap-btn");

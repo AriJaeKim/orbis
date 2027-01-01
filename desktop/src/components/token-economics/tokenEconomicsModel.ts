@@ -5,6 +5,8 @@
 // Optional range / provider rollups let every metric follow the selected time range
 // and provider filter (selectEconomics / selectHistogram); a missing rollup is Unknown.
 
+import { isRecord } from "../../lib/guardsAndStorage";
+
 export const LIVE_WINDOW_LABEL = "Live window";
 export const DEFAULT_STALE_AFTER_MS = 15 * 60 * 1000;
 export const TOKENS_PER_RATE_UNIT = 1_000_000;
@@ -351,8 +353,6 @@ export function safeErrorCode(v: unknown): ErrorCode {
 
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isSignedNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 const num = (v: unknown): number | null => (isNum(v) ? v : null);
 const signedNum = (v: unknown): number | null => (isSignedNum(v) ? v : null);
 const listOf = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);

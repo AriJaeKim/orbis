@@ -22,12 +22,9 @@
   };
   const enc = new TextEncoder();
   const $ = (id) => document.getElementById(id);
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    return n;
-  }
+  const el = (tag, cls, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, cls, text)
+    : Object.assign(document.createElement(tag), cls ? { className: cls } : null, text != null ? { textContent: String(text) } : null);
   function btn(label, cls, onClick, title) {
     const b = el("button", "fws-btn" + (cls ? " " + cls : ""), label);
     b.type = "button";

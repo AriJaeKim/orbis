@@ -11,12 +11,9 @@
     zoomMin: 0.20, zoomMax: 2.00, zoomStep: 1.2, wheelK: 0.002, dragPx: 3, fitPad: 48, fitMax: 1.25,
     gridPx: 24, canvasW: 1500, flashMs: 3500, schedMax: 50
   };
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    return n;
-  }
+  const el = (tag, cls, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, cls, text)
+    : Object.assign(document.createElement(tag), cls ? { className: cls } : null, text != null ? { textContent: String(text) } : null);
   function safe(fn, label) { try { return fn(); } catch (err) { console.warn("[FW W4] " + label, err); return null; } }
 
   /* ═════════ 1. MIRO-STYLE INFINITE PAN / ZOOM FLOWCHART ═════════ */

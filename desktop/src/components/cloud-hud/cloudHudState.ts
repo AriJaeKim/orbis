@@ -1,4 +1,6 @@
+import { getBrowserStorage, type StorageLike } from "../../lib/guardsAndStorage";
 import { TAILSCALE_ONBOARDING_STEPS } from "./tailscaleSteps";
+export { getBrowserStorage, type StorageLike };
 export * from "./tailscaleSteps";
 
 // Pure state, validation, honest-quota formatting, and localStorage persistence
@@ -124,22 +126,6 @@ export interface InviteDraft {
 export interface InviteValidationResult {
   ok: boolean;
   error: string | null;
-}
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
-export function getBrowserStorage(): StorageLike | null {
-  try {
-    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
-      return globalThis.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 export function defaultTeamCloudState(): TeamCloudState {

@@ -13,10 +13,10 @@
   const REASON_PROMPT = "Why is this line safe? The reason is saved with the waiver.";
 
   function el(tag, text, className) {
-    const node = document.createElement(tag);
-    if (text != null) node.textContent = text;
-    if (className) node.className = className;
-    return node;
+    const fn = (typeof window !== "undefined" && window.fwElTextClass) || host.fwElTextClass;
+    return typeof fn === "function"
+      ? fn(tag, text, className)
+      : Object.assign(document.createElement(tag), text != null ? { textContent: String(text) } : null, className ? { className } : null);
   }
   function button(label, action) {
     const node = el("button", label, "mini-btn");

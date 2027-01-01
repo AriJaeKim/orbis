@@ -480,3 +480,25 @@ describe("RagDirectoryPanel rendering", () => {
     expect(emptyHtml).toContain("nonexistent-xyz");
   });
 });
+
+describe("formatByteSize 1024-based KB/MB contract & boundary values", () => {
+  it("formats exact 1024-based binary boundaries with KB and MB labels", () => {
+    expect(formatByteSize(0)).toBe("0 B");
+    expect(formatByteSize(999)).toBe("999 B");
+    expect(formatByteSize(1000)).toBe("1000 B");
+    expect(formatByteSize(1023)).toBe("1023 B");
+    expect(formatByteSize(1024)).toBe("1.0 KB");
+    expect(formatByteSize(1048575)).toBe("1024.0 KB");
+    expect(formatByteSize(1048576)).toBe("1.0 MB");
+  });
+
+  it("normalizes fractional inputs via sanitizeNonNegativeInt and returns UNKNOWN_COUNT_DISPLAY for invalid inputs", () => {
+    expect(formatByteSize(1.5)).toBe("1 B");
+    expect(formatByteSize(-1)).toBe(UNKNOWN_COUNT_DISPLAY);
+    expect(formatByteSize(Number.NaN)).toBe(UNKNOWN_COUNT_DISPLAY);
+    expect(formatByteSize(Number.POSITIVE_INFINITY)).toBe(UNKNOWN_COUNT_DISPLAY);
+    expect(formatByteSize(Number.NEGATIVE_INFINITY)).toBe(UNKNOWN_COUNT_DISPLAY);
+    expect(formatByteSize(null)).toBe(UNKNOWN_COUNT_DISPLAY);
+    expect(formatByteSize(undefined)).toBe(UNKNOWN_COUNT_DISPLAY);
+  });
+});

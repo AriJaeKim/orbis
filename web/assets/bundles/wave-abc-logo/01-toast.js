@@ -2,8 +2,26 @@
   "use strict";
 
   function toast(msg) {
-    if (typeof window.showToast === "function") window.showToast(msg);
+    try {
+      if (typeof window !== "undefined" && typeof window.showToast === "function") {
+        window.showToast(msg);
+        return;
+      }
+      const node = typeof document !== "undefined" && document && typeof document.getElementById === "function"
+        ? document.getElementById("toast")
+        : null;
+      if (node) {
+        node.textContent = msg == null ? "" : String(msg);
+        if (node.classList && typeof node.classList.add === "function") node.classList.add("is-open");
+        if (toast._timer) clearTimeout(toast._timer);
+        toast._timer = setTimeout(() => {
+          if (node.classList && typeof node.classList.remove === "function") node.classList.remove("is-open");
+        }, 2600);
+        if (toast._timer && typeof toast._timer.unref === "function") toast._timer.unref();
+      }
+    } catch (_) {}
   }
+  if (typeof window !== "undefined" && window) window.fwToast = toast;
 
   const WAVE_API_TIMEOUT_MS = 8000;
   async function apiJson(url, opts) {

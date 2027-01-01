@@ -14,7 +14,7 @@
   const currentOrigin = (window.location && window.location.origin) ? window.location.origin : "";
 
   function toast(msg) {
-    if (typeof window.showToast === "function") window.showToast(msg);
+    try { (window.fwToast || window.showToast)?.(msg); } catch (_) {}
   }
 
   function syncAppConnectionCard() {

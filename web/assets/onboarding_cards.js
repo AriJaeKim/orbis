@@ -2,6 +2,7 @@
  * and "Pick a project folder & start" (creates a project and opens its thread). */
 (function () {
   "use strict";
+  const domHelpers = typeof module !== "undefined" && module.exports ? require("./dom_helpers.js") : null;
   const UNKNOWN = "unknown";
   const BYTES_PER_GIB = 1024 ** 3;
   const CHECK_ID = "fwCheckComputerCard";
@@ -62,12 +63,10 @@
     const doc = env.document;
     const calls = env.api || api(env.routes, env.fetch);
     const authHeaders = () => (win.fwPairing?.authHeaders ? win.fwPairing.authHeaders() : {});
-    function el(tag, text, className) {
-      const node = doc.createElement(tag);
-      if (text != null) node.textContent = text;
-      if (className) node.className = className;
-      return node;
-    }
+    const fwTextClass = (win && win.fwElTextClass) || domHelpers?.fwElTextClass;
+    const el = (tag, text, className) => typeof fwTextClass === "function"
+      ? fwTextClass(tag, text, className, doc)
+      : Object.assign(doc.createElement(tag), text != null ? { textContent: String(text) } : null, className ? { className } : null);
     function button(id, label, onClick, className) {
       const btn = el("button", label, className || "mini-btn");
       btn.id = id;

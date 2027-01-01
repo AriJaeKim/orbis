@@ -146,7 +146,7 @@
   let armedDeleteTimer = 0;
 
   function toast(msg) {
-    if (typeof window.showToast === "function") window.showToast(msg);
+    try { (window.fwToast || window.showToast)?.(msg); } catch (_) {}
   }
 
   function setFeedback(msg, tone) {

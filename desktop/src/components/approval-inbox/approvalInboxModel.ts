@@ -3,6 +3,8 @@
 /// Only a human may decide these categories; the inbox never auto-approves. Every function fails closed:
 /// malformed host data yields `null` (unavailable) or is dropped, never a guessed approval.
 
+import { isRecord } from "../../lib/guardsAndStorage";
+
 export const APPROVAL_CATEGORIES = [
   "outbound_connector",
   "prod_deploy",
@@ -105,10 +107,6 @@ function isCategory(value: unknown): value is ApprovalCategory {
 
 function isRisk(value: unknown): value is ApprovalRisk {
   return typeof value === "string" && (APPROVAL_RISKS as readonly string[]).includes(value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /// Validates a host-issued revision token: non-empty, bounded, no control chars, no surrounding whitespace.

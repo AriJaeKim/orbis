@@ -95,6 +95,8 @@
   /* ───────────────────────── tiny safe DOM helper ───────────────────────── */
 
   function h(tag, attrs, kids) {
+    var shared = (root && root.fwDocElProps) || (typeof window !== "undefined" && window.fwDocElProps);
+    if (typeof shared === "function") return shared(root.document, tag, attrs, kids);
     var el = root.document.createElement(tag);
     if (attrs) {
       Object.keys(attrs).forEach(function (k) {

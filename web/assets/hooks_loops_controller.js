@@ -5,6 +5,7 @@
    DOM output uses createElement/textContent only. */
 (function () {
   "use strict";
+  const domHelpers = typeof require === "function" ? require("./dom_helpers.js") : null;
 
   // Daemon routes from generated V1_ROUTES (explicit dynamic import in browser, CJS require in Node tests).
   let cachedV1Routes = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || null;
@@ -429,11 +430,10 @@
 
   // ---------- Rendering ----------
   function el(doc, tag, props, children) {
+    const fn = (typeof window !== "undefined" && window.fwDocElProps) || globalThis.fwDocElProps || domHelpers?.fwDocElProps;
+    if (typeof fn === "function") return fn(doc, tag, props, children);
     const node = doc.createElement(tag);
-    for (const [k, v] of Object.entries(props || {})) {
-      if (k === "attrs") for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, String(av));
-      else if (v !== undefined) node[k] = v;
-    }
+    for (const [k, v] of Object.entries(props || {})) if (k === "attrs") { for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, String(av)); } else if (v !== undefined) node[k] = v;
     for (const c of children || []) if (c) node.append(c);
     return node;
   }

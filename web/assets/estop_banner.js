@@ -254,6 +254,8 @@
   }
 
   function makeEl(doc) {
+    const shared = (root && root.fwDocElProps) || (typeof window !== "undefined" && window.fwDocElProps);
+    if (typeof shared === "function") return (tag, props, children) => shared(doc, tag, props, children);
     return function el(tag, props, children) {
       const node = doc.createElement(tag);
       for (const [key, value] of Object.entries(props || {})) {
@@ -262,9 +264,7 @@
           else node.setAttribute?.("style", value);
         } else if (value !== undefined) node[key] = value;
       }
-      for (const child of children || []) {
-        if (child != null) node.append(child);
-      }
+      for (const child of children || []) if (child != null) node.append(child);
       return node;
     };
   }

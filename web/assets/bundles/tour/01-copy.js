@@ -303,12 +303,9 @@
   function errText(e) { return (e && e.message) ? e.message : String(e || "error"); }
   function setTone(node, tone) { if (tone) node.setAttribute("data-tone", tone); else node.removeAttribute("data-tone"); }
 
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = String(text);
-    return n;
-  }
+  const el = (tag, cls, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, cls, text)
+    : Object.assign(document.createElement(tag), cls ? { className: cls } : null, text != null ? { textContent: String(text) } : null);
   function btn(label, cls, onClick, attrs) {
     const b = el("button", "fws-btn" + (cls ? " " + cls : ""), label);
     b.type = "button";

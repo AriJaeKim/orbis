@@ -7,6 +7,10 @@
   let cachedPolicy = null;
 
   function toast(msg) {
+    if (typeof window.fwToast === "function") {
+      window.fwToast(msg);
+      return;
+    }
     if (typeof window.showToast === "function") {
       try { window.showToast(msg); return; } catch (_) {}
     }
@@ -29,19 +33,22 @@
   }
 
   function el(tag, attrs, children) {
+    if (typeof window !== "undefined" && typeof window.fwElProps === "function") {
+      return window.fwElProps(tag, attrs, children);
+    }
     const node = document.createElement(tag);
     if (attrs) {
-      Object.entries(attrs).forEach(([k, v]) => {
+      for (const [k, v] of Object.entries(attrs)) {
         if (k === "style" && typeof v === "string") node.style.cssText = v;
         else if (k === "class") node.className = v;
         else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
         else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
-      });
+      }
     }
-    (children || []).forEach((c) => {
+    for (const c of children || []) {
       if (typeof c === "string") node.appendChild(document.createTextNode(c));
       else if (c) node.appendChild(c);
-    });
+    }
     return node;
   }
 

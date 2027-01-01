@@ -10,12 +10,9 @@ import("/assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
   const led = document.getElementById("parallelLanesLed");
   if (!panel || !listEl) return;
 
-  function el(tag, className, text) {
-    const n = document.createElement(tag);
-    if (className) n.className = className;
-    if (text !== undefined) n.textContent = text;
-    return n;
-  }
+  const el = (tag, className, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, className, text)
+    : Object.assign(document.createElement(tag), className ? { className } : null, text != null ? { textContent: String(text) } : null);
 
   async function readJson(path) {
     try {

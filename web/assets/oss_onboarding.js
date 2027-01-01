@@ -1,5 +1,6 @@
 (() => {
   "use strict";
+  const domHelpers = typeof module !== "undefined" && module.exports ? require("./dom_helpers.js") : null;
 
   const DEMO_BANNER_TEXT = "DEMO MODE \u2014 Synthetic Data";
   const DEMO_BADGE_TEXT = "DEMO MODE";
@@ -84,12 +85,10 @@
     let savedBadgeText = null;
     let savedBadgeLabel = null;
 
-    function el(tag, text, className) {
-      const node = doc.createElement(tag);
-      if (text) node.textContent = text;
-      if (className) node.className = className;
-      return node;
-    }
+    const fwTextClass = (win && win.fwElTextClass) || domHelpers?.fwElTextClass;
+    const el = (tag, text, className) => typeof fwTextClass === "function"
+      ? fwTextClass(tag, text, className, doc)
+      : Object.assign(doc.createElement(tag), text ? { textContent: String(text) } : null, className ? { className } : null);
 
     function ensureBanner() {
       let banner = doc.getElementById("ossDemoBanner");

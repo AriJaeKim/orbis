@@ -4,7 +4,7 @@ import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
 import { projectFromDaemon, ROUTE_PROJECTS } from "./daemonPersistence";
 import { V1_CLIENT } from "./generated/v1-client";
-import { getBrowserStorage } from "./shellState";
+import { getBrowserStorage } from "./lib/guardsAndStorage";
 import type { CreatedProjectPayload } from "./components/project-create";
 
 export const DESTINATIONS = [

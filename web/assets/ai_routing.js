@@ -192,12 +192,9 @@
   }
 
   /* ---------- UI ---------- */
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    return n;
-  }
+  const el = (tag, cls, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, cls, text)
+    : Object.assign(document.createElement(tag), cls ? { className: cls } : null, text != null ? { textContent: String(text) } : null);
   function connectedSummary() {
     const keys = connectedProviders();
     return keys.length ? keys.map((k) => CFG.providers[k].label).join(", ") : "none detected";
