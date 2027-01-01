@@ -121,6 +121,7 @@ public final class WebShellTest {
         disposedShellCannotOverwriteReplacementCookies();
         unsafeManifestsAreRejected();
         transportSendsPlainRequests();
+        lostPlainHttpIsDeniedNotLeftToTheWebView();
         System.out.println("OK");
     }
 
@@ -431,6 +432,61 @@ public final class WebShellTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    private static void lostPlainHttpIsDeniedNotLeftToTheWebView() throws Exception {
+        String plain = "http://100.64.0.1:8444";
+        String head = "HEAD " + plain + "/";
+        String list = "GET " + plain + "/assets/manifest.json";
+
+        // The VPN drops after admission, so the real transport cannot open either connection.
+        WebShell.Opener dropped = url -> {
+            throw new IOException("Transport not allowed");
+        };
+        World apk = new World(SYNC_MS);
+        WebShell shell = new WebShell(apk, apk,
+                (method, url, headers) -> WebShell.http(dropped, method, url, headers), SYNC_MS);
+        denied(shell.intercept(plain, page(plain + "/")));
+        denied(shell.intercept(plain, page(plain + "/?demo=1")));
+        equal(null, shell.intercept(PROD, page(PROD + "/")));
+
+        // Losing either answer is enough.
+        for (String request : new String[] {head, list}) {
+            World world = new World(SYNC_MS);
+            world.serve(plain, PAGE, assets());
+            world.replies.remove(request);
+            denied(world.load(plain));
+            equal(0, world.stored.size());
+        }
+
+        // So is running out of time.
+        CountDownLatch never = new CountDownLatch(1);
+        WebShell slow = new WebShell(apk, apk, (method, url, headers) -> {
+            try {
+                never.await();
+            } catch (InterruptedException stopped) {
+                throw new IOException(stopped);
+            }
+            throw new IOException("offline");
+        }, SHORT_SYNC_MS);
+        denied(slow.intercept(plain, page(plain + "/")));
+        never.countDown();
+
+        // A server that answered, such as one without a manifest, still loads through WebView.
+        World older = new World(SYNC_MS);
+        older.serve(plain, PAGE, assets());
+        older.replies.put(list, reply(404, ""));
+        equal(null, older.load(plain));
+        older.serve(plain, PAGE, assets());
+        equal(PAGE, body(older.load(plain)));
+    }
+
+    private static void denied(WebShell.Served served) throws IOException {
+        if (served == null) throw new AssertionError("left to the WebView network");
+        equal(503, served.status);
+        equal("Service Unavailable", served.reason);
+        equal("no-store", served.headers.get("Cache-Control"));
+        equal("", body(served));
     }
 
     private static Map<String, String> assets() {

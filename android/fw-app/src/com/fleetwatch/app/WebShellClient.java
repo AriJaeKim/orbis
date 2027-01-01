@@ -9,8 +9,6 @@ import android.webkit.WebResourceResponse;
 
 import com.fleetwatch.app.nativeui.NativeTransport;
 
-import java.net.HttpURLConnection;
-
 /** Connects {@link WebShell} to the APK assets, the WebView cookies and WebView requests. */
 final class WebShellClient {
     private static final String ASSET_ROOT = "web-shell/";
@@ -41,6 +39,6 @@ final class WebShellClient {
         WebShell.Served served = shell.intercept(server, new WebShell.Request(request.getMethod(),
                 request.getUrl().toString(), request.isForMainFrame(), request.getRequestHeaders()));
         return served == null ? null : new WebResourceResponse(served.mimeType, served.charset,
-                HttpURLConnection.HTTP_OK, "OK", served.headers, served.body);
+                served.status, served.reason, served.headers, served.body);
     }
 }

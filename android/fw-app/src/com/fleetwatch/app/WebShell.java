@@ -1,5 +1,6 @@
 package com.fleetwatch.app;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -113,6 +115,8 @@ final class WebShell {
     }
 
     static final class Served {
+        final int status;
+        final String reason;
         final String mimeType;
         /** Null for binary files. */
         final String charset;
@@ -120,11 +124,28 @@ final class WebShell {
         final InputStream body;
 
         Served(String mimeType, Map<String, String> headers, InputStream body) {
+            this(HttpURLConnection.HTTP_OK, "OK", mimeType, headers, body);
+        }
+
+        private Served(int status, String reason, String mimeType, Map<String, String> headers, InputStream body) {
+            this.status = status;
+            this.reason = reason;
             this.mimeType = mimeType;
             this.charset = isText(mimeType) ? "utf-8" : null;
             this.headers = headers;
             this.body = body;
         }
+
+        /** An empty 503 that ends the request, unlike null, which hands it to WebView. */
+        static Served denied() {
+            return new Served(HttpURLConnection.HTTP_UNAVAILABLE, "Service Unavailable", "text/plain",
+                    Collections.singletonMap("Cache-Control", "no-store"), new ByteArrayInputStream(new byte[0]));
+        }
+    }
+
+    /** The transport failed or ran out of time before both answers arrived. */
+    private static final class Unanswered extends Exception {
+        private static final long serialVersionUID = 1L;
     }
 
     static final class Manifest {
@@ -218,7 +239,10 @@ final class WebShell {
         }
     }
 
-    /** Runs on a WebView background thread. Null means WebView must use the network. */
+    /**
+     * Runs on a WebView background thread. Null means WebView must use the network. A plain HTTP page
+     * load that got no answer is denied instead, because WebView's own connection is not bound to the VPN.
+     */
     Served intercept(String server, Request request) {
         if (!"GET".equals(request.method) || request.url == null) return null;
         int fragment = request.url.indexOf('#');
@@ -234,7 +258,12 @@ final class WebShell {
                 snapshot = null;
             }
             if (!"/".equals(path) || request.header("Range") != null) return null;
-            Snapshot synced = sync(server, request, id);
+            Snapshot synced;
+            try {
+                synced = sync(server, request, id);
+            } catch (Unanswered lost) {
+                return "http".equalsIgnoreCase(uri.getScheme()) ? Served.denied() : null;
+            }
             return synced == null || synced.pageHeaders == null || uri.getRawQuery() != null
                     ? null : open(INDEX_FILE, "text/html", synced.pageHeaders);
         }
@@ -270,7 +299,7 @@ final class WebShell {
         }
     }
 
-    private Snapshot sync(String server, Request request, long id) {
+    private Snapshot sync(String server, Request request, long id) throws Unanswered {
         Manifest local = packedManifest();
         String entry = BubblePage.entryUrl(server);
         if (local == null || entry == null) return null;
@@ -283,9 +312,19 @@ final class WebShell {
         Map<String, String> pageHeaders = new LinkedHashMap<>(headers);
         String cookie = cookies.get(entry);
         if (cookie != null && !cookie.isEmpty()) pageHeaders.put("Cookie", cookie);
-        FutureTask<Reply> page = start(() -> transport.send("HEAD", entry, pageHeaders));
+        // Tells a lost connection apart from an answer that cannot be used, such as a 404.
+        AtomicBoolean lost = new AtomicBoolean();
+        Transport watched = (method, url, sent) -> {
+            try {
+                return transport.send(method, url, sent);
+            } catch (IOException | RuntimeException failed) {
+                lost.set(true);
+                throw failed;
+            }
+        };
+        FutureTask<Reply> page = start(() -> watched.send("HEAD", entry, pageHeaders));
         FutureTask<Manifest> listed = start(() -> {
-            Reply reply = transport.send("GET", URI.create(entry).resolve(MANIFEST_PATH).toString(), headers);
+            Reply reply = watched.send("GET", URI.create(entry).resolve(MANIFEST_PATH).toString(), headers);
             if (reply.status != HttpURLConnection.HTTP_OK) throw new IOException("No web manifest");
             // Parsing here keeps even a stack overflow from hostile JSON inside this task.
             return Manifest.parse(reply.body);
@@ -308,8 +347,11 @@ final class WebShell {
             return fresh;
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
-            return null;
-        } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
+            throw new Unanswered();
+        } catch (TimeoutException slow) {
+            throw new Unanswered();
+        } catch (ExecutionException | RuntimeException unavailable) {
+            if (lost.get()) throw new Unanswered();
             return null;
         } finally {
             page.cancel(true);
