@@ -85,6 +85,8 @@
       set(older, "fw-before-window", next);
     }
     set(toast, "fw-before-pill", pill && !pill.hidden && toast?.nextElementSibling === pill);
+    const stage = byId("orbStageShell");
+    set(stage, "fw-has-viz-select", stage && has(stage, "#fw5VizModeSelect"));
   }
 
   function sync(records) {

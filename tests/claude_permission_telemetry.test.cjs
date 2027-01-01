@@ -157,7 +157,7 @@ test("live trace ingestion and the finished reply footer both apply the executed
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);
   // A background turn must not clear the route displayed for the selected chat.
-  assert.match(html, /if \(turn\.wrap\) return;\s*if \(key === fwViewedTurnKey\(\)\) \{\s*fwResolvedRoute = null;/);
+  assert.match(html, /if \(turn\.wrap\) return;\s*fwSetStoreOwner\(turn\);\s*if \(key === fwViewedTurnKey\(\)\) \{\s*fwResolvedRoute = null;/);
 });
 
 function fakeResponse(status, body) {

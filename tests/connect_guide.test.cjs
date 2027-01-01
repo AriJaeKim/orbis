@@ -127,7 +127,7 @@ test("a remote 401 leaves setup as the only message even if project sync starts 
     requestProject: method => { reads.push(method); throw new Error("Project sync failed (401)"); },
   };
   const code = page.slice(page.indexOf("let projectSync = null;"), page.indexOf("async function addProject(raw)"));
-  vm.runInNewContext(code, context);
+  vm.runInNewContext(page.match(/const demoEpoch = .*;/)[0] + "\n" + code, context);
   const syncing = context.syncProjects();
   await tick();
   gate.resolve(controller);

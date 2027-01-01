@@ -180,7 +180,7 @@ test("stay only applies from Main Console and is threaded into the prompt body",
 
 // ---- Unified design ----
 
-const unified = section('<style id="fwUnifiedSettingsCss">', "</style>");
+const unified = require("./support/web_page.cjs").pageStylesheet("assets/bundles/unified-settings.css");
 
 test("settings controls use shared classes instead of inline max-width hacks", () => {
   assert.ok(!/max-width:\s*52%/.test(html.replace(unified, "")), "no inline max-width:52% left outside the shared CSS");
@@ -207,9 +207,10 @@ test("unified CSS: 36px controls, shared focus ring, responsive wrap, theme toke
   assert.ok(!/data-theme/.test(unified), "no per-theme forks: Light and Dark share one rule set");
 });
 
-test("CRLF line endings are preserved in the edited sections", () => {
+test("line endings are preserved in the edited sections", () => {
   assert.ok(raw.includes("\r\n"));
   assert.ok(!/[^\r]\n/.test(unified), "unified CSS block is CRLF");
   const group = section('<div class="setting-group-label">Main Console</div>', '<div class="setting-group" id="modelCatalogPanel">');
-  assert.ok(!/[^\r]\n/.test(group), "Main Console settings group is CRLF");
+  // web/index.html is stored with LF; a CR here would mean one edit mixed line endings in.
+  assert.ok(!group.includes("\r"), "Main Console settings group is LF");
 });

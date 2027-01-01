@@ -830,8 +830,9 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
       assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
     }
   }
-  const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126); let ackRes = {}, sendRes = {};
+  const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126); let ackRes = {}, sendRes = {}, pctReadable = false;
   const pPct = await openMailbox((path, method) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
+    : !pctReadable && path.includes("command%253A1/profile") ? {__status: 500, data: {error: {code: "err"}}}
     : method === "POST" ? (path.endsWith("/ack") ? ackRes : sendRes)
     : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}, {id: longT3, provider: "codex", model: "gpt-6.3-astra"}]})
       || (path.startsWith("/v1/messages?") ? {schema_version: 1, latest_sequence: 2, discarded_through: 0, next_since: 2, has_more: false,
@@ -844,6 +845,9 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   pPct.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; pPct.findAll(n => n.name === "subject")[0].value = "KeepDraft"; pPct.findAll(n => n.name === "body")[0].value = "KeepBody";
   for (const r of [{}, {message: {id: "m-wrong", to: "orbis:opus-review"}}]) { sendRes = r; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(x => setImmediate(x));
     assert.equal(pPct.findAll(n => n.name === "body")[0].value, "KeepBody"); assert.match(pPct.status(), /Invalid daemon send response/); }
+  // A delegated T3 id keeps its %3A in the thread key, so a readable non-excluded profile unlocks the view.
+  pctReadable = true; await pPct.refresh(); assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 1);
+  assert.ok(pPct.calls.some(c => c.path === "/v1/threads/t3%3Athread%3Adelegated-task%3Acommand%253A1/profile"));
   for (const viaFilter of [false, true]) { let flipped = false, hold = false, rel = null;
     const pf = await openMailbox((path) => ((flipped || hold) && path.includes("main-console/profile") ? new Promise(r => { rel = () => r(profRes(path)); })
       : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})

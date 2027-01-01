@@ -5,6 +5,7 @@ const path = require("node:path");
 const { readFileSync } = require("node:fs");
 const web = path.join(__dirname, "../web");
 const html = require("./support/web_page.cjs").dashboardPage();
+const calmModeCss = require("./support/web_page.cjs").pageStylesheet("assets/bundles/simple-default-vibe.css");
 const styles = /<style\b[^>]*>([\s\S]*?)<\/style>|<link\b[^>]*rel="stylesheet"[^>]*href="(assets\/styles\/[^"]+)"[^>]*>/g;
 const css = [...html.matchAll(styles)]
   .map(([, inline, href]) => href ? readFileSync(path.join(web, href), "utf8") : inline)
@@ -75,7 +76,7 @@ test("technical telemetry (Pipeline, Devices, Expand all, CORE) is hidden in def
 });
 
 test("settings, drawer, attach, voice and send are never hidden by the calm-mode gates", () => {
-  const block = section('<style id="fwSimpleDefaultVibeCss">', "</style>");
+  const block = calmModeCss;
   for (const token of ["orchRightDrawerBtn", "orchAttachBtn", "orchVoiceBtn", "orchSend", "orchDraft", "ettings"]) {
     assert.equal(block.includes(token), false, token + " must not appear in the calm-mode CSS");
   }
@@ -251,7 +252,7 @@ test("summary uses textContent only and in-place text patches keep every node (a
 });
 
 test("live feed collapse is gated to default and vibe; engineer and complex always show everything", () => {
-  const sels = html.match(/<style id="fwSimpleDefaultVibeCss">[\s\S]*?<\/style>/)[0];
+  const sels = calmModeCss;
   const collapsing = [...sels.matchAll(/([^{}]*#fwMainConsoleLiveFeed\[data-collapsed="1"\][^{}]*)\{/g)].map(m => m[1]).join(",");
   assert.match(collapsing, /data-mode="default"/);
   assert.match(collapsing, /data-mode="vibe"/);

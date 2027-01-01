@@ -18,6 +18,22 @@ test("stylesheets use state classes that state_classes.js maintains, never :has(
   assert.deepEqual(managed.filter(name => !new RegExp("\\." + name + "(?![a-z-])").test(css)), []);
 });
 
+test("the map mode buttons stay as a fallback only until the mode dropdown mounts", async t => {
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const { window } = new JSDOM('<div id="orbStageShell"><div id="orb-title-bar"></div></div>', { runScripts: "outside-only", pretendToBeVisual: true });
+  t.after(() => window.close());
+  window.eval(read("assets/state_classes.js"));
+  await new Promise(resolve => setTimeout(resolve));
+  const stage = window.document.getElementById("orbStageShell");
+  assert.equal(stage.classList.contains("fw-has-viz-select"), false);
+  const select = window.document.createElement("select");
+  select.id = "fw5VizModeSelect";
+  window.document.getElementById("orb-title-bar").append(select);
+  await new Promise(resolve => setTimeout(resolve));
+  assert.equal(stage.classList.contains("fw-has-viz-select"), true);
+  assert.match(read("assets/styles/settings-overhaul.css"), /#orbStageShell:not\(\.fw-has-viz-select\) #fwxVizModes \{ display: flex !important; \}/);
+});
+
 test("paced intervals slow down when idle and recover on interaction", t => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const source = html.match(/<script id="fwVisibleTimers">([\s\S]*?)<\/script>/)[1];

@@ -188,7 +188,7 @@ test("resuming after a long pause advances one small step and never blanks or te
 });
 
 test("wallpaper stage and canvas are promoted to stable compositor layers", () => {
-  const css = section('<style id="fwLiveWallpaper20261210Css">', "</style>");
+  const css = require("./support/web_page.cjs").pageStylesheet("assets/bundles/live-wallpaper.css");
   const rule = sel => css.slice(css.indexOf(sel), css.indexOf("}", css.indexOf(sel)));
   const stage = rule("#fwLiveBgLayer .fw-live-bg-stage {");
   assert.match(stage, /transform:\s*translate3d\(0,\s*0,\s*0\)/);
