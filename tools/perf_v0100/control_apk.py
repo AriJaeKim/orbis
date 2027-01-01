@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import zipfile
 
 from android import build_apk as sdk_tools
@@ -64,7 +65,7 @@ def build(output, sdk=None, java_home=None):
             "package": PACKAGE, "signed": False}
 
 
-def parse_meminfo(text):
+def parse_meminfo(text, status=None):
     # Android's detailed table starts with Pss Total, Private Dirty. Only
     # newer versions include Rss Total. Never substitute heap size for RSS.
     rows = re.findall(r"(?m)^[ \t]*TOTAL[ \t]+(\d+(?:[ \t]+\d+)+)[ \t]*\r?$", text)
@@ -77,6 +78,11 @@ def parse_meminfo(text):
         rss_kib = int(rss[0])
     elif not rss and header and "Rss" in header.group().split():
         rss_kib = values[header.group().split().index("Rss")]
+    elif not rss and status is not None:
+        matches = re.findall(r"(?m)^VmRSS:[ \t]+(\d+)[ \t]+kB[ \t]*\r?$", status)
+        if len(matches) != 1:
+            raise ValueError("expected one VmRSS")
+        rss_kib = int(matches[0])
     else:
         raise ValueError("missing or ambiguous total RSS")
     if not rss_kib or not values[0]:
@@ -90,10 +96,105 @@ def d3_metric(rss_kib):
     return "PSS" if rss_kib * 1024 > LIMIT_BYTES else "RSS"
 
 
-def measure(serial, sdk=None):
+def device(serial, sdk):
     adb = tool(Path(sdk_tools.sdk_root(sdk)) / "platform-tools", "adb")
-    text = sdk_tools.run([adb, "-s", serial, "shell", "dumpsys", "meminfo", PACKAGE], os.environ.copy())
-    totals = parse_meminfo(text)
-    return {"serial": serial, "package": PACKAGE, **totals,
-            "metric": d3_metric(totals["rss_kib"]), "limit_bytes_exclusive": LIMIT_BYTES,
+
+    def shell(*args):
+        return sdk_tools.run([adb, "-s", serial, "shell", *args], os.environ.copy())
+
+    return shell
+
+
+def pid_of(shell, package):
+    pid = shell("pidof", package).strip()
+    if not re.fullmatch(r"[1-9][0-9]*", pid):
+        raise ValueError("expected a single running process")
+    return pid
+
+
+def memory(shell, package):
+    text = shell("dumpsys", "meminfo", package)
+    source = "dumpsys meminfo"
+    try:
+        totals = parse_meminfo(text)
+    except ValueError:
+        if "TOTAL RSS:" in text:
+            raise
+        pid = pid_of(shell, package)
+        source = f"/proc/{pid}/status:VmRSS"
+        totals = parse_meminfo(text, shell("cat", f"/proc/{pid}/status"))
+        if pid_of(shell, package) != pid:
+            raise ValueError("process changed during VmRSS read")
+    return {**totals, "rss_source": source,
             "meminfo_text_sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def measure(serial, sdk=None):
+    totals = memory(device(serial, sdk), PACKAGE)
+    return {"serial": serial, "package": PACKAGE, **totals,
+            "metric": d3_metric(totals["rss_kib"]), "limit_bytes_exclusive": LIMIT_BYTES}
+
+
+def webviews(text, package):
+    # Dedicated test device. Count even unowned renderers conservatively.
+    names = [row.split()[-1] for row in text.splitlines() if row.strip()]
+    if package not in names:
+        raise ValueError("missing candidate in process list")
+    return sum("webview" in name.lower() or ":sandboxed_process" in name.lower()
+               for name in names)
+
+
+def alarm_count(text, package):
+    # Alarm Stats uses a uid/package header followed by aggregate and per-tag rows.
+    found = re.findall(r"(?m)^[ \t]*\S+[:/]" + re.escape(package)
+                       + r":?\s+[^\n]*?\b(\d+)\s+wakeups?\b", text)
+    if len(found) == 1:
+        return int(found[0])
+    return None
+
+
+def battery_count(text, package):
+    blocks = re.split(r"(?m)^[ \t]*Apk\s+", text)
+    matches = [re.search(r"(?mi)^\s*Wakeup alarm(?:s)?:\s*(\d+)\b", b)
+               for b in blocks[1:] if b.startswith(package + ":")]
+    if len(matches) == 1 and matches[0]:
+        return int(matches[0][1])
+    return None
+
+
+def wakeups(shell, package):
+    alarm = shell("dumpsys", "alarm")
+    battery = shell("dumpsys", "batterystats", package)
+    return {"alarm": alarm_count(alarm, package), "batterystats": battery_count(battery, package)}
+
+
+def candidate(serial, package, sdk=None, idle_s=0, control=None):
+    if not re.fullmatch(r"[A-Za-z]\w*(?:\.[A-Za-z]\w*)+", package, re.ASCII) or idle_s < 0:
+        raise ValueError("invalid package or idle interval")
+    shell = device(serial, sdk)
+    pid = pid_of(shell, package)
+    totals = memory(shell, package)
+    count = webviews(shell("ps", "-A", "-o", "NAME"), package)
+    if pid_of(shell, package) != pid:
+        raise ValueError("candidate restarted")
+    metric = "RSS"
+    if control is not None:
+        if control["package"] != PACKAGE or control["serial"] != serial:
+            raise ValueError("control device or package mismatch")
+        metric = d3_metric(control["rss_kib"])
+    start = wakeups(shell, package)
+    end, rate = None, None
+    if idle_s:
+        time.sleep(idle_s)
+        end = wakeups(shell, package)
+        changes = [end[k] - v for k, v in start.items() if v is not None and end[k] is not None]
+        if changes and min(changes) >= 0:
+            rate = max(changes) * 60 / idle_s
+    failed = (count != 0 or totals[metric.lower() + "_kib"] * 1024 >= LIMIT_BYTES
+              or (rate is not None and rate > 0) or all(v is None for v in start.values())
+              or (idle_s > 0 and rate is None))
+    return {"serial": serial, "package": package, "metric": metric, **totals,
+            "webview_processes": count, "webview_ram_bytes": None if count else 0,
+            "wakeups": start, "wakeups_end": end, "idle_s": idle_s,
+            "wakeups_per_min": rate, "status": "FAIL" if failed else (
+                "PASS" if idle_s >= 3600 else "MEASURED")}

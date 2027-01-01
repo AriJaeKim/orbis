@@ -11,6 +11,7 @@ from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 try:
+    from tools.perf_v0100 import daemon_gates as gates, fixture, web_boot
     from tools.perf_v0100 import cli, control_apk as apk, daemon_probe as daemon, paired_stats as stats
 finally:
     sys.path.pop(0)
@@ -36,7 +37,7 @@ class PairedTests(unittest.TestCase):
 
     def test_matrix(self):
         good = {"status": "PASS", "throttled": False}
-        self.assertEqual(stats.evaluate_matrix(["a"], {"a": good})["status"], "PASS")
+        self.assertEqual(stats.evaluate_matrix(["a"], {"a": good})["status"], "FAIL")
         for bad in (None, {}, {"status": "PASS"}, dict(good, status="UNTESTED"), {"status": "unknown"},
                     {"status": "FAIL"}, dict(good, throttled=True), dict(good, throttled=None)):
             self.assertEqual(stats.evaluate_matrix(["a"], {"a": bad})["status"], "FAIL")
@@ -111,7 +112,328 @@ class DaemonTests(unittest.TestCase):
     def test_process_window(self, snapshot, _routes):
         start = dict(pid=10, binary=__file__, started=1, ticks=0, hz=100, cpu_s=1, rss_bytes=10)
         snapshot.side_effect = [start, dict(start, ticks=200, cpu_s=1.5, rss_bytes=15)]
-        result = daemon.probe(39280, "dev", 2)
+        def routes(port, count, token, warmup, keep_alive, start_probe):
+            start_probe()
+            return {"fixture": [1, 2]}
+        _routes.side_effect = routes
+        with patch.object(daemon, "listener_pid", return_value=10), patch.object(daemon, "validate"):
+            result = daemon.probe(39280, "dev", 2)
         self.assertEqual(result["cpu_percent_one_core"], 25)
         self.assertEqual(result["rss_bytes"], [10, 15])
         self.assertEqual(result["binary_sha256"], hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+
+
+def invoke(*argv, code=0):
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        actual = cli.main(list(argv))
+    receipt = json.loads(out.getvalue())
+    if actual != code or receipt["sha256"] != stats.digest(receipt["result"]):
+        raise AssertionError(receipt)
+    return receipt["result"]
+
+
+class FixtureTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.target = self.root / "orbis-perf-test"
+        self.enterContext(patch.object(fixture.tempfile, "gettempdir", return_value=str(self.root)))
+
+    def test_new_dir_only_and_verified_bytes(self):
+        result = invoke("load-fixture", "--target", str(self.target))
+        state = Path(result["state_dir"])
+        self.assertEqual(state, fixture.verify(state))
+        self.assertEqual(daemon.resolve(39450, "iso", state), (39450, "iso", state))
+        for dest, raw in fixture.payload().items():
+            self.assertEqual((self.target / dest).read_bytes(), raw)
+        with self.assertRaises(FileExistsError):
+            fixture.install(self.target)
+        (self.target / "config.json").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            fixture.verify(state)
+
+    def test_reject_prod_nonfixture_and_tamper(self):
+        for target in (fixture.SHARED, self.root / "daemon", self.root / "prod" / self.target.name):
+            with self.assertRaises(ValueError):
+                fixture.install(target)
+        with patch.object(fixture, "SHARED", self.target):
+            with self.assertRaises(ValueError):
+                fixture.install(self.target)
+        with patch.object(fixture, "regular", return_value=b"{}"):
+            with self.assertRaisesRegex(ValueError, "hash"):
+                fixture.install(self.target)
+        self.assertFalse(self.target.exists())
+
+    def test_no_follow(self):
+        self.target.mkdir()
+        link = self.root / "orbis-perf-link"
+        try:
+            link.symlink_to(self.target, target_is_directory=True)
+        except OSError:
+            # Windows may disallow symlinks. Exercise the same resolved-path
+            # rejection without requesting developer mode or elevated rights.
+            original = Path.resolve
+            with patch.object(Path, "resolve", lambda path: self.target if path == link else original(path)):
+                with self.assertRaises(ValueError):
+                    fixture.check_root(link)
+            return
+        with self.assertRaises(ValueError):
+            fixture.install(link)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_default_is_fresh_and_pid_bound(self):
+        result = fixture.install()
+        state = Path(result["state_dir"])
+        (state / "status.json").write_bytes(b'{"pid":12}')
+        (state / "local-api.json").write_bytes(b'{"http_port":39550}')
+        with patch.object(daemon, "HTTPConnection") as http:
+            for port, pid in ((39550, 13), (39551, 12)):
+                with self.assertRaises(ValueError):
+                    daemon.validate(port, "iso", state, pid)
+            http.assert_not_called()
+
+
+class GateTests(unittest.TestCase):
+    def test_ports_and_mutation_guard(self):
+        self.assertEqual(daemon.resolve(None, "prod"), (39180, "prod", fixture.SHARED))
+        self.assertEqual(daemon.resolve(None, "dev"), (39280, "dev", fixture.SHARED))
+        for role, port in (("dev", 39180), ("prod", 39280), ("iso", None), ("invalid", 2)):
+            with self.assertRaises(ValueError):
+                daemon.resolve(port, role)
+        with patch.object(daemon, "snapshot") as snapshot:
+            for port in ("39180", "39280", "8444", "8447", "0"):
+                invoke("shutdown-latency", "--port", port, "--exe", "unused", code=1)
+                invoke("estop-saturate", "--port", port, code=1)
+            snapshot.assert_not_called()
+
+    @patch.object(daemon, "HTTPConnection")
+    def test_environment_and_descriptor(self, http):
+        response = http.return_value.getresponse.return_value
+        response.status = 200
+        with tempfile.TemporaryDirectory() as tmp:
+            for role, port, env, name in (("prod", 39180, "production", "local-api.json"),
+                                          ("dev", 39280, "staging", "local-api.staging.json")):
+                (Path(tmp) / name).write_bytes(json.dumps({"http_port": port}).encode())
+                response.read.return_value = json.dumps({"ok": True, "environment": env})
+                daemon.validate(port, role, Path(tmp), 1)
+                self.assertEqual(http.call_args.args, ("127.0.0.1", port))
+                for body in (b'{}', b'{"ok":true,"environment":"wrong"}'):
+                    response.read.return_value = body
+                    with self.assertRaises(ValueError):
+                        daemon.validate(port, role, Path(tmp), 1)
+
+    @patch.object(daemon, "HTTPConnection")
+    def test_keep_alive_and_warmup(self, http):
+        responses = [Mock(status=s) for s in (200, 200, 200, 304, 200) * 3]
+        http.return_value.getresponse.side_effect = responses
+        routes = daemon.sample_routes(39551, 2, warmup=1, keep_alive=True)
+        self.assertEqual([len(x) for x in routes.values()], [2] * 5)
+        self.assertEqual(http.return_value.request.call_count, 15)
+        self.assertEqual(http.return_value.request.call_args.kwargs["headers"]["Connection"], "keep-alive")
+        http.return_value.close.assert_called_once()
+
+    @patch.object(gates.time, "sleep")
+    @patch.object(daemon, "snapshot")
+    def test_sample_counters_and_growth(self, snapshot, sleep):
+        first = dict(pid=3, started=4, binary="synthetic", hz=1, handles=5, private_bytes=90)
+        snapshot.side_effect = [dict(first, cpu_s=i, ticks=i*3600, rss_bytes=(50+i)*2**20)
+                                for i in range(25)]
+        data = invoke("sample-daemon", "--pid", "3", "--interval-s", "3600", "--duration-s", "86400")
+        self.assertEqual(data["rss_mib_per_hour_after_2h"], 1)
+        self.assertAlmostEqual(data["rss_growth_percent_after_2h"], 2200/52)
+        self.assertAlmostEqual(data["cpu_percent_one_core"], 100/3600)
+        self.assertEqual(data["samples"][1]["handles"], 5)
+        self.assertEqual(data["samples"][1]["private_bytes"], 90)
+        self.assertEqual(data["soak_status"], "UNTESTED")
+        self.assertEqual(sleep.call_count, 24)
+
+    @patch.object(gates, "primary", return_value=(None, {"pid": 4}, {}))
+    @patch.object(daemon, "listener_pid", return_value=4)
+    @patch.object(gates, "HTTPConnection")
+    @patch.object(gates, "request")
+    def test_estop_full_and_partial(self, request, http, pid, primary):
+        reason = None
+
+        def respond(port, headers, method, path, body=None):
+            nonlocal reason
+            if path == "/v1/status":
+                return 503, {"error": {"code": "too_many_connections"}}, 0, 0
+            if method == "POST":
+                reason = json.loads(body)["reason"]
+            return 200, {"active": True, "reason": reason, "corrupt": False}, 15, 100
+
+        request.side_effect = respond
+        with patch.object(gates, "ORDINARY_SLOTS", 2):
+            receipt = invoke("estop-saturate", "--port", "41000", "--count", "100")
+            self.assertEqual(receipt["delivered"], 100)
+            self.assertEqual(http.return_value.close.call_count, 200)
+            self.assertEqual(receipt["admission_upper_ms"]["p99"], 15)
+            invoke("estop-saturate", "--port", "41000", "--count", "1", code=1)
+            request.side_effect = None
+            request.return_value = 200, {}, 0, 0
+            failure = invoke("estop-saturate", "--port", "41000", code=1)
+            self.assertEqual(failure["delivered"], 0)
+
+    @patch.object(gates, "stop_and_wait")
+    @patch.object(gates, "primary", return_value=(Path("."), {"pid": 23, "binary": __file__}, {}))
+    def test_shutdown(self, primary, stop):
+        for seconds, code in ((2, 0), (2.001, 1)):
+            stop.return_value = seconds
+            result = invoke("shutdown-latency", "--exe", __file__, "--port", "41100", code=code)
+            self.assertEqual(result["shutdown_s"], seconds)
+        invoke("shutdown-latency", "--exe", sys.executable, "--port", "41100", code=1)
+        self.assertEqual(stop.call_count, 2)
+
+
+class AndroidTests(unittest.TestCase):
+    @patch.object(apk.time, "sleep")
+    @patch.object(apk, "device")
+    def test_api26_candidate(self, device, sleep):
+        package = "org.example.test"
+
+        def shell(*args):
+            return {"pidof": "42", "dumpsys meminfo": " TOTAL 12345 6543 88 11 90000",
+                    "cat": "VmRSS:\t21765 kB\n", "ps": "NAME\n" + package,
+                    "dumpsys alarm": " u0a15/" + package + " +1s running, 3 wakeups: 9 alarms",
+                    "dumpsys batterystats": "  Apk " + package + ":\n    Wakeup alarm: 3 times"}[
+                        " ".join(args[:2]) if args[0] == "dumpsys" else args[0]]
+
+        device.return_value.side_effect = shell
+        receipt = invoke("measure-apk", "--serial", "synthetic", "--package", package,
+                         "--idle-s", "3600")
+        self.assertEqual(receipt["rss_source"], "/proc/42/status:VmRSS")
+        self.assertEqual(receipt["rss_kib"], 21765)
+        self.assertEqual(receipt["webview_ram_bytes"], 0)
+        self.assertEqual(receipt["wakeups"], {"alarm": 3, "batterystats": 3})
+        self.assertEqual(receipt["wakeups_per_min"], 0)
+        device.return_value.assert_any_call("cat", "/proc/42/status")
+        sleep.assert_called_once_with(3600)
+
+    def test_unavailable_data(self):
+        self.assertIsNone(apk.alarm_count("no data", "app"))
+        self.assertIsNone(apk.battery_count("Apk other:\n Wakeup alarm: 0", "app"))
+        for status in ("", "VmRSS: 0 kB", "VmRSS: 1 kB\nVmRSS: 2 kB"):
+            with self.assertRaises(ValueError):
+                apk.parse_meminfo(" TOTAL 1 2 3 4", status)
+        with self.assertRaises(ValueError):
+            apk.webviews("NAME\nother", "app")
+        with patch.object(apk, "device") as device:
+            invoke("measure-apk", "--serial", "phone", "--package", "bad name", code=1)
+            device.assert_not_called()
+
+    @patch.object(apk, "device")
+    @patch.object(apk, "wakeups", return_value={"alarm": 1, "batterystats": None})
+    def test_d3_and_webview(self, wakeups, device):
+        control = {"package": apk.PACKAGE, "serial": "phone", "rss_kib": 40000}
+        for name, expected in (("", "MEASURED"), ("app:webview", "FAIL"),
+                               ("chrome:sandboxed_process0", "FAIL"), ("WebViewZygote", "FAIL")):
+            device.return_value.side_effect = ["42", MEMINFO, "NAME\norg.app\n" + name, "42"]
+            result = apk.candidate("phone", "org.app", control=control)
+            self.assertEqual(result["metric"], "PSS")
+            self.assertEqual(result["status"], expected)
+            self.assertEqual(result["webview_processes"], int(bool(name)))
+        device.return_value.side_effect = ["42", MEMINFO, "org.app", "42"]
+        self.assertEqual(apk.candidate("phone", "org.app")["status"], "FAIL")
+
+
+class BrowserTests(unittest.TestCase):
+    @staticmethod
+    def events(n):
+        def event(method, **params):
+            return {"message": json.dumps({"message": {"method": "Network." + method,
+                                                       "params": {"requestId": i, **params}}})}
+        events = []
+        for i in range(n + 1):
+            kind = "Document" if not i else "Script"
+            path = "/v1/live" if i == n else "/"
+            events.extend([event("requestWillBeSent", type=kind, request={"url": "https://example.org" + path}),
+                           event("responseReceived", type=kind, response={"status": 200}),
+                           event("loadingFinished")])
+        return events
+
+    def test_bytes_and_limits(self):
+        body = lambda key: {"body": "YWI=", "base64Encoded": True}
+        for n in (6, 7):
+            result = web_boot.collect(self.events(n), body)
+            self.assertEqual(result["raw_bytes"], 2*n)
+            self.assertGreater(result["gzip_bytes"], 0)
+            self.assertEqual(result["status"], "PASS" if n == 6 else "FAIL")
+        for bad in ([], self.events(1)[:2]):
+            with self.assertRaises(ValueError):
+                web_boot.collect(bad, body)
+        huge = web_boot.collect(self.events(1), lambda _: {"body": "a"*430081, "base64Encoded": False})
+        self.assertEqual(huge["status"], "FAIL")
+
+    @patch.object(web_boot, "driver")
+    def test_browser_lifecycle(self, driver):
+        driver.side_effect = [{"sessionId": "test"}, {}, {}, [], {}, self.events(1),
+                              {"body": "abc", "base64Encoded": False}, {}]
+        receipt = invoke("web-boot-measure", "--url", "https://example.org", "--settle-s", "0")
+        self.assertEqual(receipt["static_requests"], 1)
+        driver.assert_called_with("DELETE", "/session/test", port=9515)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_ratio_and_order(self):
+        samples = {"baseline": [2, 200, 4], "candidate": [1, 100, 2]}
+        for order in (None, ["CB", "BC", "CB"], ["BC", "BC", "CB"], ["BC"]):
+            with self.assertRaises(ValueError):
+                stats.summarize(dict(samples, order=order))
+        summary = stats.summarize(dict(samples, order=stats.schedule(3)))
+        self.assertEqual(summary["p95_ratio_ci95"], [.5, .5])
+        self.assertEqual(summary["p95_ratio"], .5)
+        self.assertIsNone(stats.ratio_ci95([0, 0], [0, 0]))
+
+    @patch.object(stats, "BOOTSTRAP_DRAWS", 50)
+    def test_hash_matrix_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            manifest = Path(tmp) / "matrix.json"
+            for metric, value, code in (("api_ms", 5, 1), ("api_ms", 4.99, 0),
+                                        ("web_cold_ms", 6, 0), ("web_cold_ms", 6.1, 1),
+                                        ("apk_cold_ms", 100, 1), ("warm_deferred_ms", 200, 0)):
+                data = {"cell": "phone", "metric": metric, "throttled": False,
+                        "baseline": [10]*50, "candidate": [value]*50, "order": stats.schedule(50)}
+                raw = json.dumps(data).encode()
+                path.write_bytes(raw)
+                cell = {"file": path.name, "sha256": hashlib.sha256(raw).hexdigest(),
+                        "status": "PASS", "metric": metric, "throttled": False}
+                matrix = {"required": ["phone"], "cells": {"phone": cell, "extra": {"status": "FAIL"}}}
+                manifest.write_bytes(json.dumps(matrix).encode())
+                receipt = invoke("stats", str(manifest), code=code)
+                self.assertEqual(list(receipt["matrix"]["cells"]), ["phone"])
+                path.write_bytes(raw + b" ")
+                self.assertIn("hash", invoke("stats", str(manifest), code=1)["matrix"]["details"]["phone"]["error"])
+
+    @patch.object(stats, "BOOTSTRAP_DRAWS", 25)
+    @patch.object(stats.runner, "_run")
+    def test_driver_order_receipt_and_replay(self, run):
+        def observe(cmd, *args, **kwargs):
+            return 0, json.dumps(
+                {"value": 2 if cmd[0] == "B" else 1, "throttled": False}).encode()
+
+        run.side_effect = observe
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pairs.json"
+            args = ("paired-run", "--baseline", '["B"]', "--candidate", '["C"]',
+                    "--cell", "phone", "--metric", "api_ms", "--out", str(path))
+            result = invoke(*args)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], list("BCCB"*25))
+            self.assertEqual(result["order"], stats.schedule(50))
+            raw = path.read_bytes()
+            self.assertTrue(raw.startswith(b"{"))
+            cell = {"metric": "api_ms", "throttled": False, "file": path.name,
+                    "sha256": hashlib.sha256(raw).hexdigest()}
+            self.assertEqual(stats.evaluate_matrix(["phone"], {"phone": cell}, path.parent)["status"], "PASS")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(list(args)), 1)
+            self.assertEqual(run.call_count, 100)
+            self.assertEqual(path.read_bytes(), raw)
+
+    @patch.object(stats, "BOOTSTRAP_DRAWS", 10)
+    def test_incomplete_and_throttled(self):
+        for count, throttled in ((49, False), (50, True), (50, None)):
+            sample = {"baseline": [1]*count, "candidate": [1]*count,
+                      "throttled": throttled, "order": stats.schedule(count)}
+            self.assertEqual(stats.evaluate(sample, "api_ms")["status"], "FAIL")
