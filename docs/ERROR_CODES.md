@@ -266,12 +266,14 @@ in `fw-daemon` and `fw-http-proto`. Dynamically selected codes are outside this 
 
 ## Environment variables
 
-Orbis-prefixed names in the daemon, HTTP protocol and shared core, including constants
-and names passed to child processes. Values are never read.
+Orbis-prefixed names in the daemon, HTTP protocol, shared core and ONNX runtime,
+including constants and names passed to child processes. Values are never read.
 
 | Variable | Source under `rust/crates/` |
 | --- | --- |
 | `FLEET_WATCH_SKILL_DIR` | `fw-core/src/skill_dir.rs` |
+| `FW_BGE_MODEL_SHA256` | `fw-ml-onnx/src/bge.rs` |
+| `FW_BGE_TOKENIZER_SHA256` | `fw-ml-onnx/src/bge.rs` |
 | `FW_CHILD_CHECKPOINT_DIR` | `fw-core/src/child_checkpoint.rs` |
 | `FW_CHILD_CHECKPOINT_SEQUENCE` | `fw-core/src/child_checkpoint.rs` |
 | `FW_CHILD_CHECKPOINT_TOKENS` | `fw-core/src/child_checkpoint.rs` |
@@ -279,11 +281,15 @@ and names passed to child processes. Values are never read.
 | `FW_CLAUDE_PERMISSION_MODE` | `fw-daemon/src/web_host_routes/claude_permission.rs` |
 | `FW_CLI_PROMPT_TIMEOUT_SECS` | `fw-daemon/src/web_host_routes.rs` |
 | `FW_COMPACT_MCP` | `fw-daemon/src/runner/command.rs`, `fw-daemon/src/runner/command/staged.rs`, `fw-daemon/src/web_host_routes/cli_command_spec.rs` |
-| `FW_DECISION_MODEL_DIR` | `fw-daemon/src/slot_refill_classifications.rs` |
+| `FW_DECISION_MODEL_DIR` | `fw-daemon/src/slot_refill_classifications.rs`, `fw-ml-onnx/src/gliclass.rs` |
+| `FW_DECISION_MODEL_SHA256` | `fw-ml-onnx/src/gliclass.rs` |
+| `FW_DECISION_TOKENIZER_SHA256` | `fw-ml-onnx/src/gliclass.rs` |
 | `FW_DOCTOR_HOST_HOME` | `fw-daemon/src/context_policy/migration.rs` |
 | `FW_GITHUB_REPO` | `fw-daemon/src/live_routes/prs.rs` |
+| `FW_GLICLASS_MIN_MARGIN` | `fw-ml-onnx/src/gliclass.rs` |
 | `FW_MCP_TOOL_PROFILE` | `fw-daemon/src/web_host_routes/cli_prompt_runner.rs`, `fw-daemon/src/web_host_routes/cli_prompt_runner/warm.rs` |
 | `FW_MODEL` | `fw-daemon/src/runner/command.rs` |
+| `FW_ORT_DYLIB_SHA256` | `fw-ml-onnx/src/runtime.rs` |
 | `FW_PARENT_THREAD_ID` | `fw-daemon/src/runner/command.rs` |
 | `FW_PERMISSION_MODE` | `fw-daemon/src/mcp_manager/stage.rs`, `fw-daemon/src/runner/command.rs`, `fw-daemon/src/subprocess_runner.rs`, `fw-daemon/src/subprocess_runner/runner.rs`, `fw-daemon/src/web_host_routes/cli_prompt_runner.rs`, `fw-daemon/src/web_host_routes/cli_prompt_runner/warm.rs` |
 | `FW_PREVIEW_BROWSER` | `fw-daemon/src/preview_routes.rs` |

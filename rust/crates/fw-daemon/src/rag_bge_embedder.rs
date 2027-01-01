@@ -171,9 +171,7 @@ impl BgeEmbedderCache {
         }
         let loaded = Arc::new(loader(model_dir));
         if let Ok(mut guard) = self.entries.lock() {
-            if !loaded.is_ready()
-                && let Some(CachedEmbedderEntry::Ready(existing)) = guard.get(&key)
-            {
+            if let Some(CachedEmbedderEntry::Ready(existing)) = guard.get(&key) {
                 return Arc::clone(existing);
             }
             if guard.len() >= MAX_CACHED_BGE_EMBEDDERS && !guard.contains_key(&key) {
@@ -592,5 +590,65 @@ mod tests {
             panic!("cached ready embedder should not be reloaded")
         });
         assert!(after.is_ready());
+    }
+
+    #[test]
+    fn concurrent_ready_cold_loads_deduplicate_to_single_shared_arc() {
+        use std::sync::mpsc;
+
+        let cache = Arc::new(BgeEmbedderCache::default());
+        let dir = TempDir::new("fw-bge-concurrent-ready");
+        let path = dir.path().to_path_buf();
+        let ttl = Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS);
+        let t0 = Instant::now();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let make_ready = || LocalBgeEmbedder {
+            model_id: DEFAULT_EMBED_MODEL.to_owned(),
+            #[cfg(feature = "onnx-decision")]
+            model: None,
+            fallback: Some(
+                LoopbackHttpQueryEmbedder::new("http://127.0.0.1:8096", DEFAULT_EMBED_MODEL)
+                    .unwrap(),
+            ),
+        };
+
+        let cache_bg = Arc::clone(&cache);
+        let path_bg = path.clone();
+        let slower_ready = std::thread::spawn(move || {
+            cache_bg.get_or_load_at(&path_bg, t0, ttl, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                make_ready()
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first concurrent loader should enter");
+
+        // Second concurrent caller finishes first and publishes the canonical Ready Arc.
+        let first_ready = cache.get_or_load_at(&path, t0, ttl, |_| make_ready());
+        assert!(first_ready.is_ready());
+
+        // Release the slower concurrent caller; it must reuse the published Ready Arc
+        // instead of overwriting it with a second instance and separate single-flight flag.
+        release_tx.send(()).unwrap();
+        let second_ready = slower_ready.join().unwrap();
+        assert!(second_ready.is_ready());
+        assert!(
+            Arc::ptr_eq(&first_ready, &second_ready),
+            "concurrent ready cold loads must return the exact same Arc"
+        );
+
+        let cached = cache.get_or_load_at(&path, t0 + ttl * 2, ttl, |_| {
+            panic!("cached ready embedder should not be reloaded")
+        });
+        assert!(
+            Arc::ptr_eq(&first_ready, &cached),
+            "cache must retain the single published Ready Arc"
+        );
     }
 }

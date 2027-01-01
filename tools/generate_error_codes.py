@@ -75,7 +75,7 @@ in `fw-daemon` and `fw-http-proto`. Dynamically selected codes are outside this 
 
 def scan(root):
     errors, variables = defaultdict(set), defaultdict(set)
-    for crate in ("fw-daemon", "fw-http-proto", "fw-core"):
+    for crate in ("fw-daemon", "fw-http-proto", "fw-core", "fw-ml-onnx"):
         src = root / "rust/crates" / crate / "src"
         for path in sorted(src.rglob("*.rs")):
             rel = path.relative_to(src)
@@ -87,7 +87,7 @@ def scan(root):
                 continue
             strings = []
             code = strip_cfg_test(_strip_comments_and_strings(raw, placeholders=strings))
-            if crate != "fw-core":
+            if crate in ("fw-daemon", "fw-http-proto"):
                 for status, index in ERROR.findall(code):
                     name = strings[int(index)]
                     if CODE.fullmatch(name):
@@ -116,8 +116,8 @@ def render(root):
         for start in range(0, len(names), 4):
             lines.append(f"| {status} | {', '.join(names[start:start + 4])} |")
     lines.extend(["", "## Environment variables", "",
-                  "Orbis-prefixed names in the daemon, HTTP protocol and shared core, including constants",
-                  "and names passed to child processes. Values are never read.", "",
+                  "Orbis-prefixed names in the daemon, HTTP protocol, shared core and ONNX runtime,",
+                  "including constants and names passed to child processes. Values are never read.", "",
                   "| Variable | Source under `rust/crates/` |", "| --- | --- |"])
     for name, paths in sorted(variables.items()):
         sources = ", ".join(f"`{path}`" for path in sorted(paths))
