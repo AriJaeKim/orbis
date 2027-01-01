@@ -353,7 +353,14 @@ class AndroidTests(unittest.TestCase):
                     app = target + f"{indent}  +1s running, 4 wakeups: 6 alarms\n"
                     zero = target + f"{indent}  0 running, 4 wakeups: 6 alarms\n"
                     self.assertEqual(apk.alarm_count(header + other + zero, "org.app"), 4)
-                    for total in ("", f"{indent}  +1s running, bad wakeups:", f"{indent}0 running, 4 wakeups:"):
+                    inline = f"{indent}{prefix}u0a15/org.app"
+                    for suffix in ("", " +1s running, bad wakeups:", " bad running, 0 wakeups:"):
+                        with self.subTest(suffix=suffix):
+                            self.assertIsNone(apk.alarm_count(header + other + inline + suffix, "org.app"))
+                    for total in (
+                        "", f"{indent}  +1s running, bad wakeups:", f"{indent}0 running, 4 wakeups:",
+                        f"{indent}  bad running, 0 wakeups:",
+                    ):
                         with self.subTest(total=total):
                             self.assertIsNone(apk.alarm_count(header + other + target + total, "org.app"))
                     self.assertEqual(apk.alarm_count(header + app, "org.app"), 4)

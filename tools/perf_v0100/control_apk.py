@@ -168,8 +168,9 @@ def alarm_count(text, package):
     if len(starts) != 1:
         return None
     # AOSP prints package totals at the same indentation as the section title.
+    duration = r"(?:0|[+-](?:\d+(?:d|h|ms|m|s))+)"
     aggregate = re.compile(
-        r"^\s*(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+)\s.*\brunning,\s*(\d+)\s+wakeups:"
+        rf"^\s*(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+)\s+{duration} running,\s*(\d+)\s+wakeups:"
     )
     package_header = re.compile(r"^(\s*)(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+):$")
     title = lines[starts[0]]
@@ -182,7 +183,7 @@ def alarm_count(text, package):
         if header:
             total = lines[index + 1] if index + 1 < len(lines) else ""
             if len(total) - len(total.lstrip()) > len(header[1]) and re.match(
-                r"\s*\S+ running,\s*\d+\s+wakeups:", total
+                rf"\s*{duration} running,\s*\d+\s+wakeups:", total
             ):
                 line = line[:-1] + " " + total.lstrip()
             elif header["pkg"] == package:
@@ -194,6 +195,8 @@ def alarm_count(text, package):
                 if count is not None:
                     return None
                 count = int(match[2])
+        elif re.match(rf"\s*(?:\*ACTIVE\* )?[^\s:/]+[:/]{re.escape(package)}(?=[\s:]|$)", line):
+            return None
         elif len(line) - len(line.lstrip()) <= title_indent and re.fullmatch(r"[^:]+:", line.strip()):
             break
     return (count or 0) if seen else None
