@@ -24,14 +24,24 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 1. Send `PATCH /v1/hygiene/config` with the settings below, replacing the example paths.
    The daemon persists partial changes atomically in `build_hygiene.json`.
 2. Send `POST /v1/hygiene/run` with
-   `{"dry_run":true,"scope":"all","reason":"review"}`. Review `candidates` and
-   `skipped` before enabling deletion. Scope also accepts `worktrees` or `targets`.
+   `{"dry_run":true,"scope":"all","reason":"review"}`. The daemon acquires the
+   hygiene lock, spawns a background sweep worker, and returns an immediate HTTP 200
+   receipt `{"accepted":true,"run_id":"...","reason":"...","dry_run":true,"status_url":"/v1/hygiene/status"}`.
+   Poll `GET /v1/hygiene/status` until `last_report.run_id` matches the receipt's
+   `run_id`, then review `candidates` and `skipped` (or `error` on failure) before
+   enabling deletion. Scope also accepts `worktrees` or `targets`.
 3. Send `PATCH /v1/hygiene/config` with `{"enabled":true}` to allow automatic
    and manual removal. The first sweep can start on the next poll. For a manual sweep,
-   repeat the run request with `dry_run` set to `false`.
+   repeat the run request with `dry_run` set to `false` and poll `status_url` for
+   the matching `run_id`.
 4. Read `GET /v1/hygiene/status` for the configuration, lowest free space in GiB,
-   last report, ESTOP and next scheduled sweep (Unix seconds). The report includes free
+   last report, ESTOP and next scheduled sweep (Unix seconds). The report includes
+   `run_id` (for manual runs), `budget_exhausted`, `next_root`, `child_cursors`,
+   `last_full_sweep`, `last_attempt`, `error` (when a background run fails), free
    bytes before and after, logical bytes removed, removed paths and reasons for skips.
+   Exhausted sweeps persist root and per-root child cursors so later sweeps advance
+   past earlier entries instead of starving the tail, and back off scheduled retries
+   from `last_attempt` using `interval_minutes`.
    The status response lists unavailable roots in `root_errors` and samples the remaining
    volumes. Invalid roots block sweeps until the paths or configuration are repaired.
    Check `partially_removed` for incomplete removals before retrying.
@@ -78,8 +88,10 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
   cleanup. Windows also checks for busy executable files and DLLs. The daemon verifies
   directory identity and reacquires locks after renaming. Reserve sibling names of the
   form `.orbis-retiring-` followed by 32 hexadecimal digits for interrupted cleanup.
-  Later sweeps retry them only while Cargo markers remain. If a partial cleanup
-  removed the markers, the daemon skips the directory for manual inspection.
+  Later sweeps retry them while Cargo markers remain, or remove them cleanly when
+  only empty subdirectories remain after final Cargo marker removal. If a partial
+  cleanup removed the markers while regular files remain, the daemon skips the
+  directory for manual inspection.
 
 ### Environment overrides
 

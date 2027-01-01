@@ -58,19 +58,7 @@ fn allowed_with_extra(part: &std::ffi::OsStr, extra: &[String]) -> bool {
     true
 }
 
-pub(super) fn plain(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-        {
-            return false;
-        }
-    }
-    meta.is_file() || meta.is_dir()
-}
+pub(super) use crate::storage::plain;
 
 // Validate from the volume root down. Canonicalizing first would traverse a redirect.
 pub(super) fn checked(path: &Path, excluded_dirs: &[String]) -> io::Result<fs::Metadata> {

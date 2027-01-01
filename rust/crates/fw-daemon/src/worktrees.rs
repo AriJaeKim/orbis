@@ -94,8 +94,12 @@ pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<Strin
     }
     use fw_core::git_read::Repository;
     let fact = match args {
-        ["symbolic-ref", "--short", "HEAD"] => Repository::open(root)?.branch()?,
-        ["rev-parse", "--verify", "HEAD"] => Repository::open(root)?.head()?,
+        ["symbolic-ref", "--short", "HEAD"] | ["rev-parse", "--verify", "HEAD"] => {
+            let Some(repo) = Repository::open(root).filter(|repo| !repo.has_includes()) else {
+                return handoff_command(root, &["--git-dir=.git", args[0], args[1], "HEAD"]);
+            };
+            if args[0] == "symbolic-ref" { repo.branch()? } else { repo.head()? }
+        }
         ["config", "--local", "--no-includes", "--get", "remote.origin.url"] => {
             Repository::open(root)?.local_origin()?
         }

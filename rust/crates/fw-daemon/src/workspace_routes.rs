@@ -469,6 +469,11 @@ fn build_readonly_git_command(root_dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONTEXT_GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // The context packet needs only two local facts. Keep the richer porcelain
 // and history runner private to the browsing routes.
 pub(crate) fn run_git_bounded(root: &Path, args: &[&str]) -> Option<(String, bool)> {
@@ -478,13 +483,22 @@ pub(crate) fn run_git_bounded(root: &Path, args: &[&str]) -> Option<(String, boo
         return None;
     }
     let checkout = directory.ancestors().find(|path| path.join(".git").symlink_metadata().is_ok())?;
-    let repo = fw_core::git_read::Repository::open(checkout)?;
-    let value = match args {
-        ["branch", "--show-current"] => repo.branch().unwrap_or_default(),
-        ["rev-parse", "--verify", "HEAD"] => repo.head()?,
-        _ => return None,
-    };
-    (value.len() <= MAX_GIT_OUTPUT_BYTES).then_some((value, false))
+    if !matches!(args, ["branch", "--show-current"] | ["rev-parse", "--verify", "HEAD"]) {
+        return None;
+    }
+    if let Some(repo) = fw_core::git_read::Repository::open(checkout).filter(|repo| !repo.has_includes()) {
+        let value = if args[0] == "branch" {
+            repo.branch().unwrap_or_default()
+        } else {
+            repo.head()?
+        };
+        return (value.len() <= MAX_GIT_OUTPUT_BYTES).then_some((value, false));
+    }
+    let mut command = build_readonly_git_command(checkout, &[]);
+    command.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "")
+        .arg("--git-dir=.git").args(args);
+    let (out, truncated) = browsing::capture_git(command)?;
+    (!truncated).then(|| (out.trim_end().to_owned(), false))
 }
 
 pub(crate) use browsing::{respond_file, respond_git, respond_tree};

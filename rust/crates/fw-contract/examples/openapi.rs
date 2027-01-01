@@ -36,6 +36,12 @@ fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
     json!({"application/json": {"schema": schemas.subschema_for::<T>()}})
 }
 
+fn rw<Req: JsonSchema, Res: JsonSchema>(
+    schemas: &mut SchemaGenerator,
+) -> (Option<Value>, Option<Value>) {
+    (Some(content::<Req>(schemas)), Some(content::<Res>(schemas)))
+}
+
 // Generate the operation references and their transitive definitions together.
 fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Option<Value>) {
     let read = |response| (None, Some(response));
@@ -54,13 +60,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         let bytes = json!({"type":["integer","null"],"minimum":0});
         let issues = json!({"type":"array","items":{"type":"object","properties":{
             "path":{"type":"string"},"reason":{"type":"string"}}}});
-        let report = json!({"type":"object","properties":{
-            "dry_run":{"type":"boolean"},"reason":{"type":"string"},
-            "before_free_bytes":bytes,"after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},
-            "removed_worktrees":paths,"removed_targets":paths,"candidates":paths,
-            "skipped":issues,"partially_removed":issues,
-            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]}
-        }});
+        let report = json!({"type":"object","properties":{"run_id":{"type":"string"},"dry_run":{"type":"boolean"},
+            "budget_exhausted":{"type":"boolean"},"reason":{"type":"string"},"before_free_bytes":bytes,
+            "after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},"removed_worktrees":paths,
+            "removed_targets":paths,"candidates":paths,"skipped":issues,"partially_removed":issues,
+            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]},
+            "last_attempt":{"type":["integer","null"]},"next_root":{"type":["integer","null"],"minimum":0},
+            "child_cursors":{"type":"object","additionalProperties":{"type":"string"}},
+            "error":{"type":["object","null"],"additionalProperties":true}}});
+        let receipt = json!({"type":"object","additionalProperties":false,
+            "required":["accepted","run_id","reason","dry_run","status_url"],"properties":{
+            "accepted":{"type":"boolean","const":true},"run_id":{"type":"string"},"reason":{"type":"string"},
+            "dry_run":{"type":"boolean"},"status_url":{"type":"string"}}});
         return match route.method {
             "GET" => read(media(json!({"type":"object","properties":{
                 "config":config,"root_errors":issues,"last_report":{"anyOf":[report,{"type":"null"}]},
@@ -72,7 +83,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
                 "required":["dry_run","scope","reason"],"properties":{
                 "dry_run":{"type":"boolean"},"scope":{"enum":["all","worktrees","targets"]},
                 "reason":{"type":"string","minLength":1,"maxLength":128}
-            }})),media(report)),
+            }})),media(receipt)),
             _ => unreachable!(),
         };
     }
@@ -210,32 +221,14 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
         ("GET", AUTH_STATUS) => read(content::<AuthStatus>(schemas)),
-        ("POST", AUTH_INIT) => write(
-            content::<AuthInitRequest>(schemas),
-            content::<AuthInitResponse>(schemas),
-        ),
-        ("POST", AUTH_LOGIN) => write(
-            content::<LoginRequest>(schemas),
-            content::<SessionResponse>(schemas),
-        ),
+        ("POST", AUTH_INIT) => rw::<AuthInitRequest, AuthInitResponse>(schemas),
+        ("POST", AUTH_LOGIN) => rw::<LoginRequest, SessionResponse>(schemas),
         ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
-        ("POST", PAIRING_BEGIN) => write(
-            content::<PairingBeginRequest>(schemas),
-            content::<PairingGrant>(schemas),
-        ),
-        ("POST", PAIRING_APPROVE) => write(
-            content::<PairingApproveRequest>(schemas),
-            content::<PairingApproved>(schemas),
-        ),
-        ("POST", PAIRING_DISCONNECT) => write(
-            content::<PairingDisconnectRequest>(schemas),
-            content::<PairingDisconnected>(schemas),
-        ),
+        ("POST", PAIRING_BEGIN) => rw::<PairingBeginRequest, PairingGrant>(schemas),
+        ("POST", PAIRING_APPROVE) => rw::<PairingApproveRequest, PairingApproved>(schemas),
+        ("POST", PAIRING_DISCONNECT) => rw::<PairingDisconnectRequest, PairingDisconnected>(schemas),
         ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
-        ("POST", PAIRING_DEVICE) => write(
-            content::<PairingDeviceRequest>(schemas),
-            content::<PairingDeviceIssued>(schemas),
-        ),
+        ("POST", PAIRING_DEVICE) => rw::<PairingDeviceRequest, PairingDeviceIssued>(schemas),
         ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
@@ -254,33 +247,15 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<ScheduleResponse>(schemas),
         ),
         ("GET", "/v1/loops/catalog") => read(content::<LoopCatalogResponse>(schemas)),
-        ("POST", "/v1/loops/toggle") => write(
-            content::<LoopRequest>(schemas),
-            content::<LoopResponse>(schemas),
-        ),
+        ("POST", "/v1/loops/toggle") => rw::<LoopRequest, LoopResponse>(schemas),
         ("GET", "/v1/backlog") => read(content::<BacklogResponse>(schemas)),
-        ("POST", "/v1/backlog") => write(
-            content::<BacklogRequest>(schemas),
-            content::<BacklogMutationResponse>(schemas),
-        ),
+        ("POST", "/v1/backlog") => rw::<BacklogRequest, BacklogMutationResponse>(schemas),
         ("GET", "/v1/delegates") => read(content::<DelegatesResponse>(schemas)),
-        ("POST", "/v1/delegates") => write(
-            content::<DelegateRequest>(schemas),
-            content::<DelegateResponse>(schemas),
-        ),
+        ("POST", "/v1/delegates") => rw::<DelegateRequest, DelegateResponse>(schemas),
         ("GET", "/v1/approvals") => read(content::<ApprovalsResponse>(schemas)),
-        ("POST", "/v1/approvals/{id}/decide") => write(
-            content::<DecisionInput>(schemas),
-            content::<DecisionResponse>(schemas),
-        ),
-        ("POST", APPROVAL_RESPOND) => write(
-            content::<ApprovalRespondInput>(schemas),
-            content::<ApprovalReceipt>(schemas),
-        ),
-        ("POST", APPROVAL_CHECK) => write(
-            content::<ApprovalCheckInput>(schemas),
-            content::<ApprovalReceipt>(schemas),
-        ),
+        ("POST", "/v1/approvals/{id}/decide") => rw::<DecisionInput, DecisionResponse>(schemas),
+        ("POST", APPROVAL_RESPOND) => rw::<ApprovalRespondInput, ApprovalReceipt>(schemas),
+        ("POST", APPROVAL_CHECK) => rw::<ApprovalCheckInput, ApprovalReceipt>(schemas),
         ("GET", "/v1/secrets/pending") => read(content::<ApprovalSecretsResponse>(schemas)),
         ("POST", "/v1/secrets/{id}/submit") => write(
             content::<ApprovalSecretSubmit>(schemas),
@@ -304,14 +279,8 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<RuntimeRequestResponse>(schemas),
         ),
         ("GET", MESSAGES) => read(content::<PollMessagesResponse>(schemas)),
-        ("POST", MESSAGES) => write(
-            content::<SendMessageRequest>(schemas),
-            content::<SendMessageResponse>(schemas),
-        ),
-        ("POST", MESSAGE_ACK) => write(
-            content::<AckMessageRequest>(schemas),
-            content::<AckMessageResponse>(schemas),
-        ),
+        ("POST", MESSAGES) => rw::<SendMessageRequest, SendMessageResponse>(schemas),
+        ("POST", MESSAGE_ACK) => rw::<AckMessageRequest, AckMessageResponse>(schemas),
         ("GET", DELIVERIES) => read(content::<DeliveriesResponse>(schemas)),
         ("POST", DELIVERY_REPLAY) => write(
             content::<DeliveryReplayRequest>(schemas),

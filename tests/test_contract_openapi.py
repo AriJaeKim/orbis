@@ -480,6 +480,15 @@ fn method_allowed(res: Resource, method: &str) {
             )
             self.assertEqual(dispatched_operations(http, route_constants(root, http)), {("GET", "/v1/other")})
 
+    def test_hygiene_async_run_receipt_and_report_schema(self):
+        run = self.paths["/v1/hygiene/run"]["post"]["responses"]["2XX"]["content"]["application/json"]["schema"]
+        self.assertEqual(set(run["required"]), {"accepted", "run_id", "reason", "dry_run", "status_url"})
+        self.assertIs(run["properties"]["accepted"]["const"], True)
+        status = self.paths["/v1/hygiene/status"]["get"]["responses"]["2XX"]["content"]["application/json"]["schema"]
+        report = status["properties"]["last_report"]["anyOf"][0]["properties"]
+        for field in ("run_id", "budget_exhausted", "next_root", "last_attempt", "child_cursors", "error"):
+            self.assertIn(field, report)
+
     def test_compound_method_guard_fails_closed(self):
         source = """
 fn resource(path: &str) {

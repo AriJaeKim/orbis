@@ -183,12 +183,7 @@ fn reject_prohibited_and_overlapping_roots() {
         ..Default::default()
     };
     assert!(f.cfg.validate().is_ok());
-    for name in [
-        "Documents",
-        "VAULT-A",
-        "private-dir",
-        "nested",
-    ] {
+    for name in ["Documents", "VAULT-A", "private-dir", "nested"] {
         let path = f.cfg.roots[0].join(name);
         fs::create_dir(&path).unwrap();
         if name == "Documents" {
@@ -217,21 +212,26 @@ fn redirect_inside_target_and_in_ancestor_never_followed() {
     fs::create_dir(&external).unwrap();
     fs::write(external.join("keep"), "safe").unwrap();
     let link = target.join("junction");
+    redirect(&link, &external);
+    assert!(checked(&link.join("keep"), &[]).is_err());
+    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
+    assert!(target.exists() && external.join("keep").exists());
+}
+
+fn redirect(link: &Path, external: &Path) {
     #[cfg(windows)]
     assert!(
         command("cmd")
-            .current_dir(&target)
-            .args(["/D", "/C", "mklink", "/J", "junction"])
-            .arg(&external)
+            .current_dir(link.parent().unwrap())
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.file_name().unwrap())
+            .arg(external)
             .status()
             .unwrap()
             .success()
     );
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&external, &link).unwrap();
-    assert!(checked(&link.join("keep"), &[]).is_err());
-    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
-    assert!(target.exists() && external.join("keep").exists());
+    std::os::unix::fs::symlink(external, link).unwrap();
 }
 
 fn command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -568,7 +568,10 @@ fn excluded_dirs_protect_direct_child_and_nested_directories_during_sweep() {
     fs::write(nested_wt.join("keep.txt"), "safe").unwrap();
     run(&checkout, &["add", "Private-Dir/keep.txt"]);
     run(&checkout, &["commit", "-m", "add nested"]);
-    run(&checkout, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    run(
+        &checkout,
+        &["update-ref", "refs/remotes/origin/dev", "HEAD"],
+    );
 
     let target = f2.target();
     let nested_target = target.join("Private-Dir");
@@ -600,4 +603,134 @@ fn excluded_dirs_protect_direct_child_and_nested_directories_during_sweep() {
             .any(|s| s.path == target && s.reason.contains("prohibited path")),
         "{report2:?}"
     );
+}
+
+#[test]
+fn entry_and_time_budgets_stop_before_retirement() {
+    let f = Fixture::new();
+    let target = f.target();
+    for i in 0..20 {
+        fs::write(target.join(format!("file-{i}")), "keep").unwrap();
+    }
+    for (entries, duration) in [(5, Duration::from_secs(5)), (100, Duration::ZERO)] {
+        let budget = Budget {
+            left: Cell::new(entries),
+            deadline: Instant::now() + duration,
+            worktree_remove_reserve: Duration::from_secs(WORKTREE_REMOVE_RESERVE_SECS),
+            worktree_remove_limit: Duration::from_secs(WORKTREE_REMOVE_LIMIT_SECS),
+            stopped: &|| false,
+        };
+        let mut report = BuildHygieneReport::default();
+        rust_targets::clean_old_rust_targets(
+            &f.cfg.roots[0].join("project"),
+            0,
+            &[],
+            &budget,
+            &mut report,
+        );
+        assert!(budget.exhausted());
+        assert!(report.removed_targets.is_empty() && report.partially_removed.is_empty());
+        assert_eq!(fs::read_to_string(target.join("file-19")).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn active_cargo_build_and_artifact_locks_protect_all_outputs() {
+    let f = Fixture::new();
+    let target = f.target();
+    for name in [".cargo-build-lock", ".cargo-artifact-lock"] {
+        let path = target.join("debug").join(name);
+        fs::write(&path, "").unwrap();
+        let _lock = rust_targets::claim(&path).unwrap();
+        let report = f.sweep(Scope::All, false);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.reason.contains("active Cargo lock"))
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("debug/output")).unwrap(),
+            "artifact"
+        );
+    }
+}
+
+#[test]
+fn redirect_at_project_parent_cannot_expose_another_target() {
+    let f = Fixture::new();
+    let target = f.target();
+    let project = f.cfg.roots[0].join("project");
+    let outside = f.root.join("outside");
+    fs::rename(project.join("rust"), &outside).unwrap();
+    redirect(&project.join("rust"), &outside);
+    assert!(target.exists());
+    let report = f.sweep(Scope::Targets, false);
+    assert!(report.removed_targets.is_empty() && !report.skipped.is_empty());
+    assert!(outside.join("target/debug/output").is_file());
+}
+
+#[test]
+fn interrupted_retirement_keeps_nested_lock_until_payload_is_gone() {
+    let f = Fixture::new();
+    let target = f.target();
+    let retired = sibling(&target, "retiring").unwrap();
+    fs::rename(target, &retired).unwrap();
+    let output = retired.join("debug/output");
+    let report = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| None,
+        || !output.exists(),
+        |_| Some(()),
+    )
+    .unwrap();
+    assert_eq!(report.partially_removed.len(), 1, "{report:?}");
+    assert!(!output.exists());
+    assert!(retired.join("debug/.cargo-lock").is_file());
+    let retry = f.sweep(Scope::Targets, false);
+    assert_eq!(retry.removed_targets, std::slice::from_ref(&retired));
+    assert!(!retired.exists());
+}
+
+#[test]
+fn git_read_linked_private_and_remote_refs_are_bounded() {
+    let f = Fixture::new();
+    let linked = f.checkout();
+    let repo = crate::git_read::Repository::open(&linked).unwrap();
+    let oid = repo.head().unwrap();
+    for name in ["HEAD", "main", "refs/heads/topic"] {
+        assert_eq!(repo.hot_commit(name), Some(oid.clone()), "{name}");
+    }
+    let admin = repo.git_dir();
+    assert_ne!(
+        admin.canonicalize().unwrap(),
+        repo.common_dir().canonicalize().unwrap()
+    );
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "refs/bisect/test",
+        "refs/worktree/test",
+        "refs/rewritten/test",
+    ] {
+        let path = admin.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+        assert_eq!(repo.hot_commit(name), None, "{name}");
+    }
+    let remote = repo.common_dir().join("refs/remotes/alias");
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(remote.join("HEAD"), format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+    assert_eq!(repo.hot_commit("alias"), None);
+    let outside = f.root.join("external");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("tip"), format!("{oid}\n")).unwrap();
+    let link = admin.join("refs/worktree/redirect");
+    redirect(&link, &outside);
+    assert_eq!(repo.hot_commit("refs/worktree/redirect/tip"), None);
+    assert_eq!(repo.hot_commit("refs/worktree/../heads/topic"), None);
+    fs::write(admin.join("HEAD"), format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+    assert_eq!(repo.hot_commit("HEAD"), None);
 }

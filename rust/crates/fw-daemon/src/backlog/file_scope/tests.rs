@@ -96,3 +96,33 @@ fn fail_closed_on_truncation_empty_exit_one_unc_paths_and_bad_refs() {
         assert_eq!(validate_git_ref(bad), Err(MergeProbeError::InvalidRef), "{bad}");
     }
 }
+
+#[test]
+fn probe_inputs_match_git_without_launching_it() {
+    use crate::worktrees::tests::{TempGitFixture, run_test_git as git};
+    let f = TempGitFixture::new("scope-hot");
+    git(&f.repo, &["worktree", "add", "-b", "topic", "../linked"]);
+    let linked = f.base.join("linked");
+    git(&linked, &["commit", "--allow-empty", "-m", "linked"]);
+    let check = |root: &Path, spawns| {
+        let expected = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir",
+            "main^{commit}", "HEAD^{commit}", "refs/heads/topic^{commit}"]);
+        let lines: Vec<_> = expected.lines().collect();
+        PROBE_SPAWNS.with(|n| n.set(0));
+        let (objects, base, a, b) = resolve_probe_inputs(root, "main", "HEAD", "refs/heads/topic",
+            Instant::now() + Duration::from_secs(6)).unwrap();
+        assert_eq!(objects.canonicalize().unwrap(), Path::new(lines[0]).join("objects").canonicalize().unwrap());
+        assert_eq!([base, a, b], lines[1..]);
+        assert_eq!(PROBE_SPAWNS.with(std::cell::Cell::get), spawns, "{root:?}");
+    };
+    check(&f.repo, 0);
+    check(&linked, 0);
+    git(&f.repo, &["pack-refs", "--all", "--prune"]);
+    check(&linked, 0);
+    git(&linked, &["checkout", "--detach"]);
+    check(&linked, 0);
+    git(&f.repo, &["config", "include.path", "optional-config"]);
+    check(&f.repo, 1);
+    assert_eq!(resolve_probe_inputs(&f.repo, "main", "HEAD", "topic", Instant::now()),
+               Err(MergeProbeError::GitTimedOut));
+}
