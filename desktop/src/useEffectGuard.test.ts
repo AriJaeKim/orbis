@@ -16,7 +16,7 @@ describe("desktop useEffect guard", () => {
   });
 
   it("keeps an existing panel at warning severity", async () => {
-    const [result] = await eslint.lintText("useEffect(() => {}, []);", { filePath: "src/App.tsx" });
+    const [result] = await eslint.lintText("useEffect(() => {}, []);", { filePath: "src/LicenseDiagnosticsPanel.tsx" });
     expect(result.errorCount).toBe(0);
     expect(result.warningCount).toBe(1);
     expect(result.messages).toMatchObject([{ ruleId }]);
