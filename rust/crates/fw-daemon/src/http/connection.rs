@@ -1,7 +1,5 @@
 //! Connection lifecycle and request dispatch.
-
 use super::*;
-
 mod admission;
 
 impl LoopbackServer {
@@ -242,7 +240,6 @@ impl LoopbackServer {
                 return;
             }
         };
-
         if let Some(content_len) = need_body {
             let body_until = Instant::now() + body_read_deadline(content_len);
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
@@ -256,7 +253,6 @@ impl LoopbackServer {
                 return;
             }
         }
-
         if let Ok(mut head) = parse_head(&raw)
             && let Some(res) = worktree_routes::request_resource(&head)
         {
