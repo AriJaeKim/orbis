@@ -1,5 +1,4 @@
 //! Wire schemas for headless DOM snapshot and public URL fetch operations.
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -55,6 +55,7 @@ impl ChildGuard {
 
 /// Restrictions on the primary token of a child that has not run yet.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: lowers the child token through Win32")]
 mod token {
     use std::ffi::c_void;
     use std::io;

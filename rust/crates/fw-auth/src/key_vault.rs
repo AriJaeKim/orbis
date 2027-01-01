@@ -328,6 +328,7 @@ mod master_key {
 
 /// DPAPI bound to the current Windows user. No UI and no machine-wide key.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: encrypts and decrypts through DPAPI")]
 mod dpapi {
     use std::{
         io,

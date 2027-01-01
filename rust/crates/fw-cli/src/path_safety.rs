@@ -314,6 +314,7 @@ struct WinHandleInfo {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads file identity through `GetFileInformationByHandle`")]
 fn win_handle_info(file: &File) -> std::io::Result<WinHandleInfo> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -321,6 +322,7 @@ fn win_handle_info(file: &File) -> std::io::Result<WinHandleInfo> {
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
 
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` holds only integers, so all-zero bytes are valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file.as_raw_handle()` is a valid open Win32 handle for the duration of the call,
     // and `&mut info` points to valid writable storage for BY_HANDLE_FILE_INFORMATION.

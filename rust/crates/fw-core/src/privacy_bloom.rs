@@ -5,6 +5,7 @@
 //! out-of-repo 256-bit secret (`ORBIS_PRIVACY_FILTER_KEY` or `~/.fleet-watch/privacy_filter.key`).
 //! Independent bit indices are sliced from `HMAC-SHA256(key, DOMAIN_TAG || counter || token)`.
 
+use crate::text_hex::hex_nibble;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -658,15 +659,6 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (&x, &y)| acc | (x ^ y)) == 0
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

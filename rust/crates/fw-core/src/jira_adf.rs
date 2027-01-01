@@ -182,8 +182,10 @@ fn iso_date(node: &Value) -> String {
     let Some(millis) = number_attr(node, "timestamp").filter(|m| m.is_finite()) else {
         return String::new();
     };
-    // Truncation is intended: sub-millisecond precision is meaningless for a date.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a date does not need the fraction of a millisecond"
+    )]
     let millis = millis as i64;
     chrono::DateTime::from_timestamp(millis.div_euclid(MILLIS_PER_SECOND), 0)
         .map(|date| date.format("%Y-%m-%d").to_string())
@@ -330,8 +332,11 @@ fn table(node: &Value, depth: usize) -> String {
 fn heading_level(node: &Value) -> usize {
     let level = number_attr(node, "level").unwrap_or(1.0);
     if level >= 1.0 {
-        // Clamped to the heading range first, so the cast cannot lose anything meaningful.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the value is at least 1 and capped at the highest heading level first"
+        )]
         let level = level.min(MAX_HEADING_LEVEL as f64) as usize;
         level
     } else {
@@ -361,9 +366,15 @@ fn block(node: &Value, depth: usize) -> String {
             let start = number_attr(node, "order")
                 .filter(|n| *n != 0.0)
                 .unwrap_or(1.0);
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "list starts are whole numbers, and the cast saturates outside i64"
+            )]
             let start = start as i64;
-            #[allow(clippy::cast_possible_wrap)]
+            #[allow(
+                clippy::cast_possible_wrap,
+                reason = "a list index never exceeds isize::MAX, which fits in i64"
+            )]
             list(
                 node,
                 &|index| format!("{}. ", start.saturating_add(index as i64)),

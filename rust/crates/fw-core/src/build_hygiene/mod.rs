@@ -265,7 +265,10 @@ pub fn sweep<P>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public entry point also called by fw-daemon; each argument is an independent input"
+)]
 pub fn sweep_with_options<P>(
     config: &Config,
     scope: Scope,

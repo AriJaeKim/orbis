@@ -3,6 +3,7 @@
 //! Lease windows use this clock. `Utc::now()` moves when NTP or a person sets
 //! the time, and `Instant` stops during sleep on some systems. Readings from
 //! two computers, or from before and after a reboot, are not comparable.
+#![allow(unsafe_code, reason = "audited FFI module: reads the OS boot clock and boot session")]
 use std::{
     sync::atomic::{AtomicI64, AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},

@@ -6,9 +6,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub struct Temp(pub PathBuf);
+pub(crate) struct Temp(pub(crate) PathBuf);
 impl Temp {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut token = [0; 16];
         getrandom::fill(&mut token).unwrap();
         let path =
@@ -22,7 +22,7 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap()
     }
 }
-pub fn python(script: &str) -> Command {
+pub(crate) fn python(script: &str) -> Command {
     let cwd = std::env::current_dir().unwrap();
     let scripts = cwd
         .ancestors()
@@ -37,7 +37,7 @@ pub fn python(script: &str) -> Command {
         .arg(scripts);
     cmd
 }
-pub fn oracle(script: &str, input: &[u8]) -> Vec<u8> {
+pub(crate) fn oracle(script: &str, input: &[u8]) -> Vec<u8> {
     let mut child = python(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

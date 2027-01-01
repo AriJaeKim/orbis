@@ -119,6 +119,7 @@ fn checked_addresses(
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "overlapped named-pipe I/O through Win32")]
 pub fn exchange_tailscale_localapi_pipe(
     path: &str,
     request: &[u8],
@@ -160,9 +161,12 @@ pub fn exchange_tailscale_localapi_pipe(
         )
     };
     if raw_pipe == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error()); }
+    // SAFETY: valid handle from `CreateFileW`, with no other owner.
     let pipe = unsafe { OwnedHandle::from_raw_handle(raw_pipe) };
+    // SAFETY: null attributes and a null name are allowed.
     let raw_evt = unsafe { CreateEventW(null(), 1, 0, null()) };
     if raw_evt.is_null() { return Err(std::io::Error::last_os_error()); }
+    // SAFETY: valid handle from `CreateEventW`, with no other owner.
     let event = unsafe { OwnedHandle::from_raw_handle(raw_evt) };
 
     let finish = |ok: i32, imm: u32, ov: &mut OVERLAPPED, deadline: Instant| -> std::io::Result<usize> {
@@ -171,6 +175,7 @@ pub fn exchange_tailscale_localapi_pipe(
         if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) { return Err(err); }
         let rem = deadline.saturating_duration_since(Instant::now()).as_millis();
         let ms = rem.min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `event` keeps its handle open for the wait.
         let ready = ms > 0 && unsafe { WaitForSingleObject(event.as_raw_handle(), ms) } == WAIT_OBJECT_0;
         if !ready {
             // SAFETY: Cancel and drain completion before `ov`/buffer can go out of scope.
@@ -182,6 +187,7 @@ pub fn exchange_tailscale_localapi_pipe(
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         let mut n = 0u32;
+        // SAFETY: the event says the operation in `ov` is done. `n` is writable.
         if unsafe { GetOverlappedResult(pipe.as_raw_handle(), ov, &mut n, 0) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -190,9 +196,12 @@ pub fn exchange_tailscale_localapi_pipe(
 
     let mut written = 0usize;
     while written < request.len() {
+        // SAFETY: integers and a nullable handle, so all zeros is valid.
         let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
         ov.hEvent = event.as_raw_handle();
         let slice = &request[written..];
+        // SAFETY: `slice` is readable for the length passed. `finish` completes or
+        // drains the write, so `slice`, `imm` and `ov` outlive it.
         let ok = unsafe {
             WriteFile(
                 pipe.as_raw_handle(), slice.as_ptr(),
@@ -209,8 +218,11 @@ pub fn exchange_tailscale_localapi_pipe(
         if out.len() > max_response_bytes {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "localapi response too large"));
         }
+        // SAFETY: integers and a nullable handle, so all zeros is valid.
         let (mut ov, mut imm) = (unsafe { std::mem::zeroed::<OVERLAPPED>() }, 0u32);
         ov.hEvent = event.as_raw_handle();
+        // SAFETY: `buf` is writable for the length passed. `finish` completes or
+        // drains the read before `buf`, `imm` or `ov` is used or dropped.
         let ok = unsafe {
             ReadFile(pipe.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, &mut imm, &mut ov)
         };

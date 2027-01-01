@@ -20,6 +20,8 @@ impl VerifiedDir {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `openat` just returned this non-negative descriptor and nothing else owns it,
+        // so `File` becomes its only owner.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 

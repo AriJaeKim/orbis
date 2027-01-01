@@ -2441,6 +2441,7 @@ fn dispatch_gate_hook_lone_surrogate_fails_closed_and_probes_truncation_first() 
 }
 
 #[test]
+#[allow(unsafe_code, reason = "the chmod case does not apply to root, so the test asks libc for the user ID")]
 fn dispatch_gate_hook_load_config_missing_vs_unreadable_access() {
     let dir = TempDir::new("dgh-cfg-access");
     let missing_skill = dir.path().join("does-not-exist");
@@ -2479,6 +2480,7 @@ fn dispatch_gate_hook_load_config_missing_vs_unreadable_access() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no caller memory and cannot fail.
         if unsafe { libc::geteuid() } != 0 {
             fs::set_permissions(&skill, fs::Permissions::from_mode(0o000)).unwrap();
             let ans = dgh::decide(&send, &skill, Some(NOW), None);

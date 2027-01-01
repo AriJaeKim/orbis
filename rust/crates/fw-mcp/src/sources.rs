@@ -288,7 +288,8 @@ impl FileIdentity {
 }
 
 #[cfg(windows)]
-#[allow(clippy::upper_case_acronyms)]
+#[allow(clippy::upper_case_acronyms, reason = "types keep their Win32 names, such as HANDLE")]
+#[allow(unsafe_code, reason = "audited FFI module: reads file identity through kernel32")]
 mod win_identity {
     use super::FileIdentity;
     use std::ffi::c_void;

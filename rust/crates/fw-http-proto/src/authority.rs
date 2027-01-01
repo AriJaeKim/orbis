@@ -3,7 +3,6 @@
 //! Every Host-based decision (DNS-rebinding refusal, strict loopback detection
 //! and same-origin checks) goes through [`parse_authority`], so a single set of
 //! rules decides what a well-formed authority is.
-#![forbid(unsafe_code)]
 
 /// Hosts that always mean this machine.
 const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];

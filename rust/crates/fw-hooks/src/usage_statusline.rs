@@ -541,17 +541,21 @@ fn which_git_windows() -> Option<PathBuf> {
 struct WinJob(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 job object calls, each with its own SAFETY note")]
 impl WinJob {
     fn attach(child: &Child) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: null attributes and a null name ask for an unnamed job with default security.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return None;
         }
+        // SAFETY: `handle` is the live job created above and `child` keeps its process handle open.
         let ok = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) };
         if ok == 0 {
+            // SAFETY: `handle` is valid, owned only by this function, and not used again.
             unsafe {
                 CloseHandle(handle);
             }
@@ -562,14 +566,17 @@ impl WinJob {
 
     fn terminate(&self) -> bool {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self` owns the job handle and keeps it open for the call.
         unsafe { TerminateJobObject(self.0, 1) != 0 }
     }
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "closes the owned Win32 job handle")]
 impl Drop for WinJob {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self` is the only owner of this valid handle, and `drop` runs once.
         unsafe {
             CloseHandle(self.0);
         }
@@ -619,9 +626,12 @@ fn end_tree(child: &mut Child, job: Option<&WinJob>, drain_deadline: Instant) {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "signals the wrapped child process group through libc")]
 fn end_tree(child: &mut Child, _drain_deadline: Instant) {
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
         if pid > 1 {
+            // SAFETY: plain integer arguments. `pid > 1` means the negated value names one
+            // process group and never the "every process" target `-1`.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -630,6 +640,7 @@ fn end_tree(child: &mut Child, _drain_deadline: Instant) {
     let _ = child.kill();
 }
 
+#[allow(unsafe_code, reason = "`pre_exec` is unsafe: the child must lead its own process group")]
 fn run_wrapped_with_limits(
     cmd: &str,
     raw: &[u8],
@@ -651,6 +662,9 @@ fn run_wrapped_with_limits(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs in the forked child before exec. It only makes the
+        // async-signal-safe calls `setsid` and `setpgid` and reads `errno`. It takes no
+        // locks and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 && libc::setpgid(0, 0) == -1 {

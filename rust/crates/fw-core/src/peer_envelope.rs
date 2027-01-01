@@ -217,7 +217,10 @@ fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Build the unambiguous length-prefixed canonical bytes to sign or verify.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public function also called by fw-daemon; one argument per signed field"
+)]
 pub fn canonical_signing_bytes(
     method: &str,
     path: &str,

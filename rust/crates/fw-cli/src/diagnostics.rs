@@ -349,6 +349,7 @@ fn validate_export_path(output_path: &Path, skill_root: &Path) -> Result<PathBuf
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "replaces the target through `MoveFileExW`")]
 pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};

@@ -1,5 +1,4 @@
 //! Shared wire and persistence types for fail-closed dual thread bookmarks and restores.
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -391,7 +391,10 @@ pub fn raw_tool_descriptor_with_context(
 /// Every production `tools/call` passes through here. A `permission_mode` other than
 /// `full_access` reaches only read-only tools and the acknowledgement allowlist, whatever
 /// the individual tool checks. See [`permission_gate`].
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single entry point for tools/call; each argument is independent request context"
+)]
 pub fn call_tool_with_context(
     name: &str,
     args: &Map<String, Value>,

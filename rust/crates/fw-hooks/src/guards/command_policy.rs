@@ -625,7 +625,10 @@ fn feeds_recursive_rm(exe: &str, args: &[String]) -> bool {
 }
 
 impl Policy {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate fact about the one command being checked"
+    )]
     pub(super) fn inspect(
         &mut self,
         program: &str,
