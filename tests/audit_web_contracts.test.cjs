@@ -755,11 +755,11 @@ test("RAG GET reads external_url and guards SendBgeVec on dirty URL", async () =
   const ctx = ragCtx({ adapter: "generic" }, { ragSendBgeVec: { type: "checkbox", checked: false },
     engRagSendBgeVec: { type: "checkbox", checked: false }, apiJsonLive: () => pending.promise });
   const req = vm.runInNewContext(src + "\nfetchRagEngine", ctx)();
-  ctx.ragCustomUrl.value = "http://new-target.local:6333";
+  ctx.ragCustomUrl.value = "http://127.0.0.1:6334";
   pending.resolve({ ok: true, status: 200, data: { engine: "external_http", external_url: "http://127.0.0.1:6333",
     external_adapter: "qdrant", external_collection: "orbis", send_local_bge_query_vector: true } });
   await req;
-  assert.deepEqual([ctx.ragCustomUrl.value, ctx.ragSendBgeVec.checked], ["http://new-target.local:6333", false]);
+  assert.deepEqual([ctx.ragCustomUrl.value, ctx.ragSendBgeVec.checked], ["http://127.0.0.1:6334", false]);
   assert.deepEqual([ctx.engRagCustomUrl.value, ctx.engRagSendBgeVec.checked], ["http://127.0.0.1:6333", true]);
 });
 
