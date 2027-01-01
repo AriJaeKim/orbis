@@ -435,7 +435,7 @@ mod tests {
     fn legacy_approval_requires_an_independent_owner_and_explicit_migration() {
         let rows = [
             json!({"id":1,"lesson_id":"L000001","seq":1,"kind":"proposed","actor":"N","payload":{"claim":"run tests"}}),
-            json!({"id":2,"lesson_id":"L000001","seq":2,"kind":"verified","actor":"TC"}),
+            json!({"id":2,"lesson_id":"L000001","seq":2,"kind":"verified","actor":"reviewer"}),
             json!({"id":3,"lesson_id":"L000001","seq":3,"kind":"l2_pending"}),
             json!({"id":4,"lesson_id":"L000001","seq":4,"kind":"approved","actor":"operator"}),
             json!({"id":5,"lesson_id":"L000001","seq":5,"kind":"active","payload":{"migrated_from":"approved","pruned":[]}}),
@@ -449,6 +449,8 @@ mod tests {
         assert_eq!(replay(&rows).unwrap().lessons["L000001"].state, "active");
         for (idx, actor) in [
             (0, json!("Ope\u{200b}rator")),
+            (0, json!("owner")),
+            (1, json!("O")),
             (1, json!(" OPERATOR ")),
             (1, Value::Null),
             (3, json!("coach")),

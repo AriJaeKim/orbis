@@ -224,6 +224,8 @@ mod tests {
         assert_eq!(replay_events_to_live(&rows).unwrap()[0].id, "L1");
         for (idx, actor) in [
             (0, json!(" owner ")),
+            (0, json!("operator")),
+            (1, json!("O")),
             (1, json!("OW\u{200b}NER")),
             (1, Value::Null),
             (3, json!("coach")),

@@ -47,8 +47,8 @@ pub fn independent_l2_approval(actor: &str, proposer: &str, verifier: &str) -> b
         && !proposer.is_empty()
         && !verifier.is_empty()
         && !proposer.eq_ignore_ascii_case(verifier)
-        && !actor.eq_ignore_ascii_case(proposer)
-        && !actor.eq_ignore_ascii_case(verifier)
+        && !reserved_actor(proposer)
+        && !reserved_actor(verifier)
 }
 
 /// Only an explicit, non-pruning migration may activate an approved L2 lesson.
@@ -58,4 +58,20 @@ pub fn valid_l2_migration(payload: &Map<String, Value>) -> bool {
             .get("pruned")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_aliases_are_reserved_for_approval_only() {
+        for approver in ["owner", "O", "operator"] {
+            assert!(independent_l2_approval(approver, "author", "reviewer"));
+            for alias in [" Ow\u{200b}ner ", " o ", "OPERATOR"] {
+                assert!(!independent_l2_approval(approver, alias, "reviewer"));
+                assert!(!independent_l2_approval(approver, "author", alias));
+            }
+        }
+    }
 }

@@ -365,6 +365,11 @@ fn replay_enforces_l3_classification_pinning_actor_provider_supersede_and_migrat
     ];
     assert_eq!(snapshot_from_event_values(&valid_mig, None).unwrap().active_count, Some(1));
 
+    for (idx, alias) in [(0, "O"), (1, "operator")] {
+        let mut bad = valid_mig.clone();
+        bad[idx]["actor"] = json!(alias);
+        assert!(snapshot_from_event_values(&bad, None).is_err());
+    }
     for actor in [json!("N"), json!("TC"), json!("coach"), Value::Null] {
         let mut bad = valid_mig.clone();
         bad[3]["actor"] = actor;
