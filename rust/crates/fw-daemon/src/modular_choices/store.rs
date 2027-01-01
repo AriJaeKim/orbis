@@ -143,19 +143,54 @@ impl ModularChoicesStore {
                 Some(dir.to_owned())
             }
         };
-        let (external_adapter, external_api_key_env, external_collection, external_timeout_ms) =
-            if engine == RagEngineType::ExternalHttp {
-                (
-                    update.external_adapter,
-                    normalized_api_key_env,
-                    normalized_collection,
-                    update.external_timeout_ms,
-                )
-            } else {
-                (None, None, None, None)
+        let _guard = self
+            .rag_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Verify existing store is healthy before writing (never overwrite corrupt state).
+        let existing = self.load_rag_engine_unlocked()?;
+        let same_external_destination = engine == RagEngineType::ExternalHttp
+            && existing.engine == RagEngineType::ExternalHttp
+            && existing.external_url == external_url
+            && existing.external_adapter.unwrap_or_default()
+                == update.external_adapter.unwrap_or_default()
+            && existing
+                .external_collection
+                .as_deref()
+                .unwrap_or(DEFAULT_EXTERNAL_RAG_COLLECTION)
+                == normalized_collection
+                    .as_deref()
+                    .unwrap_or(DEFAULT_EXTERNAL_RAG_COLLECTION);
+        let (
+            external_adapter,
+            external_api_key_env,
+            external_collection,
+            external_timeout_ms,
+            send_local_bge_query_vector,
+        ) = if engine == RagEngineType::ExternalHttp {
+            let send_vec = match update.send_local_bge_query_vector {
+                Some(explicit) => explicit,
+                None if same_external_destination => existing.send_local_bge_query_vector,
+                None => false,
             };
+            (
+                update.external_adapter,
+                normalized_api_key_env,
+                normalized_collection,
+                update.external_timeout_ms,
+                send_vec,
+            )
+        } else {
+            (None, None, None, None, false)
+        };
         let bge_model_dir = if engine == RagEngineType::HybridBgeSmall {
             normalized_bge_dir
+        } else if engine == RagEngineType::ExternalHttp && send_local_bge_query_vector {
+            if update.bge_model_dir.is_none() && same_external_destination {
+                existing.bge_model_dir.clone()
+            } else {
+                normalized_bge_dir
+            }
         } else {
             None
         };
@@ -167,17 +202,12 @@ impl ModularChoicesStore {
             external_api_key_env,
             external_collection,
             external_timeout_ms,
+            send_local_bge_query_vector,
             bge_model_dir,
             updated_at_ms: now_ms,
         };
         next.validate()?;
 
-        let _guard = self
-            .rag_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Verify existing store is healthy before writing (never overwrite corrupt state).
-        let _ = self.load_rag_engine_unlocked()?;
         ensure_dir_no_reparse(&self.state_dir)
             .map_err(|_| ModularChoicesError::StoreUnavailable)?;
         let path = self.rag_engine_path();
@@ -328,5 +358,143 @@ impl ModularChoicesStore {
 impl crate::rag_backend_select::EngineReader for ModularChoicesStore {
     fn read_engine(&self) -> Option<RagEngineType> {
         self.load_rag_engine().ok().map(|cfg| cfg.engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::TempDir;
+
+    #[test]
+    fn external_http_bge_vector_opt_in_preserves_on_same_dest_and_resets_on_change() {
+        let dir = TempDir::new("fw-modular-bge-optin");
+        let store = ModularChoicesStore::new(dir.path());
+
+        // Initial explicit opt-in with custom bge_model_dir.
+        let initial = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6333".into()),
+                    external_adapter: Some(ExternalRagAdapter::Qdrant),
+                    external_collection: Some("orbis".into()),
+                    external_timeout_ms: Some(2500),
+                    send_local_bge_query_vector: Some(true),
+                    bge_model_dir: Some("/opt/models/bge-small".into()),
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        assert!(initial.send_local_bge_query_vector);
+        assert_eq!(initial.bge_model_dir.as_deref(), Some("/opt/models/bge-small"));
+
+        // Saving same destination with send_local_bge_query_vector=None and bge_model_dir=None preserves both.
+        let preserved = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6333".into()),
+                    external_adapter: Some(ExternalRagAdapter::Qdrant),
+                    external_collection: None, // defaults to "orbis", same effective collection
+                    external_timeout_ms: Some(4000),
+                    send_local_bge_query_vector: None,
+                    bge_model_dir: None,
+                    ..Default::default()
+                },
+                2000,
+            )
+            .unwrap();
+        assert!(preserved.send_local_bge_query_vector);
+        assert_eq!(preserved.bge_model_dir.as_deref(), Some("/opt/models/bge-small"));
+        assert_eq!(preserved.external_timeout_ms, Some(4000));
+
+        // Changing collection resets opt-in to false and clears bge_model_dir unless explicitly opted in.
+        let changed_col = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6333".into()),
+                    external_adapter: Some(ExternalRagAdapter::Qdrant),
+                    external_collection: Some("other_col".into()),
+                    send_local_bge_query_vector: None,
+                    ..Default::default()
+                },
+                3000,
+            )
+            .unwrap();
+        assert!(!changed_col.send_local_bge_query_vector);
+        assert_eq!(changed_col.bge_model_dir, None);
+
+        // Re-enable on new destination, then verify URL change resets it.
+        let reenabled = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6333".into()),
+                    external_adapter: Some(ExternalRagAdapter::Qdrant),
+                    external_collection: Some("other_col".into()),
+                    send_local_bge_query_vector: Some(true),
+                    bge_model_dir: Some("/opt/models/bge-v2".into()),
+                    ..Default::default()
+                },
+                4000,
+            )
+            .unwrap();
+        assert!(reenabled.send_local_bge_query_vector);
+
+        let changed_url = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6334".into()),
+                    external_adapter: Some(ExternalRagAdapter::Qdrant),
+                    external_collection: Some("other_col".into()),
+                    send_local_bge_query_vector: None,
+                    ..Default::default()
+                },
+                5000,
+            )
+            .unwrap();
+        assert!(!changed_url.send_local_bge_query_vector);
+        assert_eq!(changed_url.bge_model_dir, None);
+
+        // Explicit opt-in on adapter change succeeds, and explicit Some(false) disables it.
+        let changed_adapter_explicit = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6334".into()),
+                    external_adapter: Some(ExternalRagAdapter::Chroma),
+                    external_collection: Some("other_col".into()),
+                    send_local_bge_query_vector: Some(true),
+                    bge_model_dir: Some("/opt/models/bge-v2".into()),
+                    ..Default::default()
+                },
+                6000,
+            )
+            .unwrap();
+        assert!(changed_adapter_explicit.send_local_bge_query_vector);
+        assert_eq!(
+            changed_adapter_explicit.bge_model_dir.as_deref(),
+            Some("/opt/models/bge-v2")
+        );
+
+        let disabled = store
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some("http://127.0.0.1:6334".into()),
+                    external_adapter: Some(ExternalRagAdapter::Chroma),
+                    external_collection: Some("other_col".into()),
+                    send_local_bge_query_vector: Some(false),
+                    ..Default::default()
+                },
+                7000,
+            )
+            .unwrap();
+        assert!(!disabled.send_local_bge_query_vector);
+        assert_eq!(disabled.bge_model_dir, None);
     }
 }

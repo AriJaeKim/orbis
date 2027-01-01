@@ -71,6 +71,7 @@ fn cfg(url: &str, adapter: ExternalRagAdapter) -> RagEngineConfig {
         external_api_key_env: None,
         external_collection: Some("orbis_docs".into()),
         external_timeout_ms: Some(2_000),
+        send_local_bge_query_vector: false,
         bge_model_dir: None,
         updated_at_ms: 0,
     }
@@ -368,4 +369,34 @@ fn health_probe_reports_reachable_loopback_endpoint() {
     assert!(probe.reachable);
     assert_eq!(probe.status_code, Some(200));
     assert_eq!(probe.adapter, ExternalRagAdapter::Qdrant);
+}
+
+#[test]
+fn chroma_cache_key_distinguishes_scheme_and_port() {
+    let http_default = parse_endpoint("http://rag.example.com/chroma").unwrap();
+    let https_default = parse_endpoint("https://rag.example.com/chroma").unwrap();
+    assert_ne!(
+        chroma_cache_key(&http_default, "orbis_docs"),
+        chroma_cache_key(&https_default, "orbis_docs"),
+        "http:// and https:// targets on the same host/path must never collide"
+    );
+
+    let http_8000 = parse_endpoint("http://rag.example.com:8000/chroma").unwrap();
+    let https_8000 = parse_endpoint("https://rag.example.com:8000/chroma").unwrap();
+    let http_8001 = parse_endpoint("http://rag.example.com:8001/chroma").unwrap();
+    assert_ne!(
+        chroma_cache_key(&http_8000, "orbis_docs"),
+        chroma_cache_key(&https_8000, "orbis_docs")
+    );
+    assert_ne!(
+        chroma_cache_key(&http_8000, "orbis_docs"),
+        chroma_cache_key(&http_8001, "orbis_docs")
+    );
+
+    // Explicit default port and omitted default port normalize to the same key.
+    let http_explicit_80 = parse_endpoint("http://RAG.EXAMPLE.COM:80/chroma").unwrap();
+    assert_eq!(
+        chroma_cache_key(&http_default, "orbis_docs"),
+        chroma_cache_key(&http_explicit_80, "orbis_docs")
+    );
 }

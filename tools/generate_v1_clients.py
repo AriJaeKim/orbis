@@ -125,7 +125,7 @@ def contract_types(spec, routes):
         if "enum" in schema and len(definition) > MAX_ENUM_LINE:
             choices = "".join(f"\n  | {json.dumps(value)}" for value in schema["enum"])
             definition = f"export type {name} ={choices};\n"
-        if "ProjectMemory" in name:
+        if "ProjectMemory" in name or name.startswith("RagEngine") or name in {"BgeModelAvailability", "ExternalRagAdapter", "ExternalRagProbeResult"}:
             memory += definition
             module = "v1-project-memory"
         elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
@@ -166,9 +166,8 @@ def contract_types(spec, routes):
         elif "Schedule" in name or name.startswith("Loop") or name in {"ExecutionMode", "NotepadEntry", "RunRoute"}:
             schedules += definition
             module = "v1-schedules"
-        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
-            "ActionsMode", "BgeModelAvailability", "CloseBacklogRequest", "CloseStatus", "ExternalRagAdapter", "ExternalRagProbeResult",
-            "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
+        elif name.startswith(("AdHoc", "Backlog", "Prompt", "Thread")) or name in {
+            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"

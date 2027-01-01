@@ -115,11 +115,13 @@ export type {
 } from "./v1-pools";
 import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
-  ProjectMemoryResponse
+  ProjectMemoryResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated
 } from "./v1-project-memory";
 export type {
-  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
-  ProjectMemoryResponse
+  BgeModelAvailability, CreateProjectMemory, ExternalRagAdapter, ExternalRagProbeResult,
+  PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList, ProjectMemoryResponse,
+  RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
+  RagEngineUpdated
 } from "./v1-project-memory";
 import type {
   CreateScheduleRequest, LoopCatalogResponse, LoopRequest, LoopResponse, RunScheduleRequest,
@@ -155,20 +157,18 @@ export type {
 } from "./v1-threads";
 import type {
   BacklogClosed, BacklogRequest, BacklogResponse, CloseBacklogRequest, PromptRequest,
-  PromptResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated, ThreadCreateRequest,
-  ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
+  PromptResponse, ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult,
+  ThreadResponse
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
-  BacklogEntry, BacklogItem, BacklogRequest, BacklogResponse, BgeModelAvailability, BindingPatch,
-  CloseBacklogRequest, CloseStatus, ExternalRagAdapter, ExternalRagProbeResult, OverridePatch,
-  PromptRequest, PromptResponse, PromptThreadCreate, RagEngineConfig, RagEngineOption,
-  RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
-  ThreadBindings, ThreadClearEvent, ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse,
-  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
-  ThreadResponse, ThreadRuntime, TokenSource
+  BacklogEntry, BacklogItem, BacklogRequest, BacklogResponse, BindingPatch, CloseBacklogRequest,
+  CloseStatus, OverridePatch, PromptRequest, PromptResponse, PromptThreadCreate, ReceiptKind,
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadCreateRequest, ThreadDeleted,
+  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched,
+  ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
+  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {

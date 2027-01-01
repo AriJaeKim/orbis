@@ -438,8 +438,17 @@ const CHROMA_V2_COLLECTIONS: &str = concat!(
 const CHROMA_V1_COLLECTIONS: &str = concat!("/", "api/v1/collections");
 
 fn chroma_cache_key(endpoint: &ParsedEndpoint, collection: &str) -> (String, String) {
+    let scheme = match endpoint.scheme {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+    };
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host.to_ascii_lowercase())
+    } else {
+        endpoint.host.to_ascii_lowercase()
+    };
     (
-        format!("{}{}", endpoint.host_header, endpoint.base_path),
+        format!("{scheme}://{host}:{}{}", endpoint.port, endpoint.base_path),
         collection.to_owned(),
     )
 }

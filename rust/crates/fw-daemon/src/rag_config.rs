@@ -234,6 +234,8 @@ pub struct RagEngineConfig {
     pub external_collection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub send_local_bge_query_vector: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bge_model_dir: Option<String>,
     #[serde(default)]
@@ -250,6 +252,7 @@ impl Default for RagEngineConfig {
             external_api_key_env: None,
             external_collection: None,
             external_timeout_ms: None,
+            send_local_bge_query_vector: false,
             bge_model_dir: None,
             updated_at_ms: 0,
         }
@@ -257,6 +260,18 @@ impl Default for RagEngineConfig {
 }
 
 impl RagEngineConfig {
+    /// Return `true` only when local 384-d BGE-Small query embeddings may be sent to
+    /// an external HTTP endpoint: explicit opt-in is enabled and the adapter supports
+    /// dense vectors (`Qdrant` or `Chroma`, never `Generic`).
+    #[must_use]
+    pub fn allows_external_bge_query_vector(&self) -> bool {
+        self.send_local_bge_query_vector
+            && matches!(
+                self.external_adapter.unwrap_or_default(),
+                ExternalRagAdapter::Qdrant | ExternalRagAdapter::Chroma
+            )
+    }
+
     /// Validate persisted schema version and engine-specific constraints.
     pub fn validate(&self) -> Result<(), ModularChoicesError> {
         if self.schema_version != MODULAR_CHOICES_SCHEMA_VERSION {
@@ -321,6 +336,8 @@ pub struct RagEngineUpdate {
     pub external_collection: Option<String>,
     #[serde(default)]
     pub external_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub send_local_bge_query_vector: Option<bool>,
     #[serde(default)]
     pub bge_model_dir: Option<String>,
 }

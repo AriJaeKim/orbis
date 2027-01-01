@@ -211,6 +211,35 @@ fn external_query(query: &str) -> String {
     ))
 }
 
+fn external_http_query_vector_with(
+    cfg: &crate::modular_choices::RagEngineConfig,
+    safe_query: &str,
+    embedder: impl FnOnce() -> Option<std::sync::Arc<dyn crate::rag_vector_provider::QueryEmbedder>>,
+) -> Option<Vec<f32>> {
+    if !cfg.allows_external_bge_query_vector() {
+        return None;
+    }
+    embedder()?
+        .embed(safe_query, std::time::Duration::from_millis(500))
+        .ok()
+        .map(|e| e.vector)
+}
+
+fn external_http_query_vector(
+    cfg: &crate::modular_choices::RagEngineConfig,
+    state_dir: Option<&Path>,
+    safe_query: &str,
+) -> Option<Vec<f32>> {
+    external_http_query_vector_with(cfg, safe_query, || {
+        let state_dir = state_dir?;
+        let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
+            state_dir,
+            cfg.bge_model_dir.as_deref(),
+        );
+        crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir).as_ready_arc()
+    })
+}
+
 fn fuse_stage_rrf(
     lexical: Vec<crate::dynamic_rag::RagHitItem>,
     secondary: Vec<crate::dynamic_rag::RagHitItem>,
@@ -279,17 +308,7 @@ pub(crate) fn stage_retrieve_engine(
     match cfg.engine {
         RagEngineType::ExternalHttp => {
             let safe_query = external_query(query);
-            let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
-                state_dir,
-                cfg.bge_model_dir.as_deref(),
-            );
-            let query_vec = crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir)
-                .as_ready_arc()
-                .and_then(|emb| {
-                    emb.embed(&safe_query, std::time::Duration::from_millis(500))
-                        .ok()
-                        .map(|e| e.vector)
-                });
+            let query_vec = external_http_query_vector(cfg, Some(state_dir), &safe_query);
             match crate::rag_external_http::query_external_rag(
                 cfg,
                 &safe_query,
@@ -417,5 +436,168 @@ mod stage_boundary_tests {
         let query = external_query(&format!("debug token {token}"));
         assert!(!query.contains(token));
         assert!(query.contains("<redacted>"));
+    }
+
+    #[test]
+    fn external_http_gates_local_bge_vector_behind_opt_in_and_adapter() {
+        use crate::{
+            modular_choices::{ExternalRagAdapter, RagEngineConfig, RagEngineType},
+            rag_vector_provider::{EmbedError, QueryEmbedder, QueryEmbedding},
+        };
+        use std::{
+            io::{Read, Write},
+            net::{Ipv4Addr, TcpListener},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            thread,
+            time::Duration,
+        };
+
+        struct ReadyBge384Embedder {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl QueryEmbedder for ReadyBge384Embedder {
+            fn embed(&self, _text: &str, _budget: Duration) -> Result<QueryEmbedding, EmbedError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(QueryEmbedding {
+                    scope: "bge-small-en-v1.5".into(),
+                    vector: vec![0.125_f32; 384],
+                })
+            }
+        }
+
+        let run_roundtrip = |adapter: ExternalRagAdapter,
+                             opt_in: bool,
+                             replies: Vec<(&'static str, String)>|
+         -> (Vec<serde_json::Value>, usize) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+            let cap = Arc::clone(&captured);
+            let handle = thread::spawn(move || {
+                for (status, body) in replies {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = stream.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            let s = String::from_utf8_lossy(&raw);
+                            if let Some((h, b)) = s.split_once("\r\n\r\n") {
+                                let cl = h
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if b.len() >= cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let raw_str = String::from_utf8_lossy(&raw);
+                        if let Some((_, body_str)) = raw_str.split_once("\r\n\r\n")
+                            && !body_str.trim().is_empty()
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(body_str)
+                        {
+                            cap.lock().unwrap().push(val);
+                        }
+                        let resp = format!(
+                            "HTTP/1.0 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let embedder: Arc<dyn QueryEmbedder> = Arc::new(ReadyBge384Embedder {
+                calls: Arc::clone(&calls),
+            });
+            let cfg = RagEngineConfig {
+                engine: RagEngineType::ExternalHttp,
+                external_url: Some(format!("http://127.0.0.1:{port}")),
+                external_adapter: Some(adapter),
+                external_collection: Some("123e4567-e89b-12d3-a456-426614174000".into()),
+                send_local_bge_query_vector: opt_in,
+                ..Default::default()
+            };
+            let query_vec = external_http_query_vector_with(&cfg, "hello world", || {
+                Some(Arc::clone(&embedder))
+            });
+            let hits = crate::rag_external_http::query_external_rag(
+                &cfg,
+                "hello world",
+                None,
+                3,
+                query_vec.as_deref(),
+            )
+            .unwrap();
+            handle.join().unwrap();
+            assert_eq!(hits.len(), 1);
+            let bodies = captured.lock().unwrap().clone();
+            (bodies, calls.load(Ordering::SeqCst))
+        };
+
+        let qdrant_ok = json!({
+            "result": { "points": [{ "id": 1, "score": 0.9, "payload": { "path": "a.rs", "text": "ok" } }] }
+        })
+        .to_string();
+        let chroma_ok = json!({
+            "ids": [["1"]],
+            "documents": [["ok"]],
+            "metadatas": [[{"path": "a.rs"}]],
+            "distances": [[0.1]]
+        })
+        .to_string();
+        let generic_ok =
+            json!({ "hits": [{ "source": "ext", "path": "a.rs", "snippet": "ok", "score": 0.9 }] })
+                .to_string();
+
+        // 1. Default (`false`) on Qdrant sends text object even when local BGE is ready.
+        let (bodies, embed_calls) =
+            run_roundtrip(ExternalRagAdapter::Qdrant, false, vec![("200 OK", qdrant_ok.clone())]);
+        assert_eq!(embed_calls, 0);
+        assert_eq!(bodies[0]["query"]["text"], "hello world");
+        assert!(!bodies[0]["query"].is_array());
+
+        // 2. Default (`false`) on Chroma sends query_texts even when local BGE is ready.
+        let (bodies, embed_calls) =
+            run_roundtrip(ExternalRagAdapter::Chroma, false, vec![("200 OK", chroma_ok.clone())]);
+        assert_eq!(embed_calls, 0);
+        assert_eq!(bodies[0]["query_texts"], json!(["hello world"]));
+        assert!(bodies[0].get("query_embeddings").is_none());
+
+        // 3. Opt-in (`true`) on Qdrant sends the 384-d vector.
+        let (bodies, embed_calls) =
+            run_roundtrip(ExternalRagAdapter::Qdrant, true, vec![("200 OK", qdrant_ok)]);
+        assert_eq!(embed_calls, 1);
+        assert_eq!(bodies[0]["query"].as_array().unwrap().len(), 384);
+
+        // 4. Opt-in (`true`) on Chroma sends 384-d query_embeddings.
+        let (bodies, embed_calls) =
+            run_roundtrip(ExternalRagAdapter::Chroma, true, vec![("200 OK", chroma_ok)]);
+        assert_eq!(embed_calls, 1);
+        assert_eq!(
+            bodies[0]["query_embeddings"][0].as_array().unwrap().len(),
+            384
+        );
+        assert!(bodies[0].get("query_texts").is_none());
+
+        // 5. Opt-in (`true`) on Generic still skips local BGE and sends text query only.
+        let (bodies, embed_calls) =
+            run_roundtrip(ExternalRagAdapter::Generic, true, vec![("200 OK", generic_ok)]);
+        assert_eq!(embed_calls, 0);
+        assert_eq!(bodies[0]["query"], "hello world");
     }
 }

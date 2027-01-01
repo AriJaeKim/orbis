@@ -30,3 +30,40 @@ fn validate_dns_host(host: &str) -> bool {
         || last_label.to_ascii_lowercase().starts_with("0x");
     !numeric_tail
 }
+
+#[cfg(test)]
+mod rag_config_tests {
+    use super::*;
+
+    #[test]
+    fn external_bge_query_vector_opt_in_defaults_false_and_skips_generic() {
+        let default_cfg = RagEngineConfig::default();
+        assert!(!default_cfg.send_local_bge_query_vector);
+        assert!(!default_cfg.allows_external_bge_query_vector());
+
+        // Legacy persisted JSON without `send_local_bge_query_vector` deserializes to false.
+        let legacy: RagEngineConfig = serde_json::from_str(
+            r#"{"schema_version":1,"engine":"external_http","external_url":"http://127.0.0.1:6333","external_adapter":"qdrant","updated_at_ms":1}"#,
+        )
+        .unwrap();
+        assert!(!legacy.send_local_bge_query_vector);
+        assert!(!legacy.allows_external_bge_query_vector());
+
+        // Opt-in enables Qdrant and Chroma, while Generic and unset adapter still skip vectors.
+        for (adapter, expected) in [
+            (None, false),
+            (Some(ExternalRagAdapter::Generic), false),
+            (Some(ExternalRagAdapter::Qdrant), true),
+            (Some(ExternalRagAdapter::Chroma), true),
+        ] {
+            let cfg = RagEngineConfig {
+                engine: RagEngineType::ExternalHttp,
+                external_url: Some("http://127.0.0.1:6333".into()),
+                external_adapter: adapter,
+                send_local_bge_query_vector: true,
+                ..Default::default()
+            };
+            assert_eq!(cfg.allows_external_bge_query_vector(), expected, "{adapter:?}");
+        }
+    }
+}

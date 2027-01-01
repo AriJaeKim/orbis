@@ -705,61 +705,62 @@ test("a saved disabled/unknown engine warns on both panels and can be replaced w
   }
 });
 
-test("RAG request body uses the daemon's field names (engine, external_url, adapter, bge_model_dir)", () => {
-  assert.match(modular, /pub struct RagEngineUpdate \{\s*pub engine: String,\s*#\[serde\(default\)\]\s*pub external_url: Option<String>,/);
+const ragCtx = (f = {}, extra = {}) => ({
+  selectedRagEngine: null, activeRagEngine: null, syncRagEngineControls() {},
+  setStatus() {}, ragEngineUnavailable: () => false, toast() {},
+  ragApplyBtn: { disabled: false }, engRagApplyBtn: { disabled: false },
+  ragStatus: {}, engRagStatus: {}, engRagSelect: null, ragBgeBadge: null,
+  ragBgeStatusHint: null, ragSendBgeVec: f.vec || null, engRagSendBgeVec: f.vec || null,
+  RAG_ENGINE_LABELS: { hybrid_bge_small: "H", external_http: "E", off: "Off" },
+  JSON, String, Number, Map, ...Object.fromEntries([["CustomUrl", f.url],
+    ["ExternalAdapter", f.adapter], ["ExternalCollection", f.collection],
+    ["ExternalApiKeyEnv", f.apiKeyEnv], ["ExternalTimeoutMs", f.timeoutMs],
+    ["BgeModelDir", f.bgeDir]].flatMap(([k, x]) => [
+    ["rag" + k, { value: x ?? "" }], ["engRag" + k, { value: x ?? "" }]])), ...extra
+});
+test("RAG request body uses daemon field names", async () => {
+  assert.match(modular, /pub struct RagEngineUpdate \{\s*pub engine: String,/);
   const src = between("  let ragSaving = false;", "  function ensureRagConfigInputs(") +
     between("  function hydrateRagEngineFields(", "  var ragEngineLive = false;") +
     between("  async function applyRagEngine(", "  if (ragEngineGrid) {");
   const run = async (choice, fields, reply) => {
-    const sent = [];
-    const status = [];
-    const ctx = {
-      selectedRagEngine: null, activeRagEngine: null, syncRagEngineControls() {}, setStatus: (_el, msg, tone) => status.push([msg, tone]),
-      ragApplyBtn: { disabled: false }, engRagApplyBtn: { disabled: false }, ragStatus: {}, engRagStatus: {}, engRagSelect: null,
-      ragCustomUrl: { value: fields.url || "" }, engRagCustomUrl: { value: fields.url || "" },
-      ragExternalAdapter: { value: fields.adapter || "" }, engRagExternalAdapter: { value: fields.adapter || "" },
-      ragExternalCollection: { value: fields.collection || "" }, engRagExternalCollection: { value: fields.collection || "" },
-      ragExternalApiKeyEnv: { value: fields.apiKeyEnv || "" }, engRagExternalApiKeyEnv: { value: fields.apiKeyEnv || "" },
-      ragExternalTimeoutMs: { value: fields.timeoutMs ?? "" }, engRagExternalTimeoutMs: { value: fields.timeoutMs ?? "" },
-      ragBgeModelDir: { value: fields.bgeDir || "" }, engRagBgeModelDir: { value: fields.bgeDir || "" },
-      ragBgeBadge: null, ragBgeStatusHint: null,
-      RAG_ENGINE_LABELS: { hybrid_bge_small: "H", binary_compact_1bit: "B", external_http: "E", off: "Off" }, toast() {}, JSON, String, Number,
-      apiJson: async (path, opts) => { sent.push([path, JSON.parse(opts.body)]); return reply; }
-    };
-    const fn = vm.runInNewContext(src + "\napplyRagEngine", ctx);
-    await fn(choice, false);
+    const sent = [], status = [];
+    const ctx = ragCtx(fields, { setStatus: (_el, m, t) => status.push([m, t]),
+      apiJson: async (p, o) => { sent.push([p, JSON.parse(o.body)]); return reply; } });
+    await vm.runInNewContext(src + "\napplyRagEngine", ctx)(choice, false);
     return { sent, status, ctx };
   };
-  return (async () => {
-    let r = await run(
-      "external_http",
-      { url: " http://127.0.0.1:6333 ", adapter: "qdrant", collection: "orbis", timeoutMs: "2500" },
-      { ok: true, status: 200, data: { ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333" } }
-    );
-    assert.deepEqual(r.sent, [["/v1/rag/engine", {
-      engine: "external_http", external_url: "http://127.0.0.1:6333",
-      external_adapter: "qdrant", external_collection: "orbis", external_timeout_ms: 2500
-    }]]);
-    assert.equal(r.ctx.activeRagEngine, "external_http");
-    assert.equal(r.status.at(-1)[1], "is-ok");
-
-    r = await run("hybrid_bge_small", { bgeDir: "/opt/bge" }, { ok: true, status: 200, data: { ok: true, engine: "hybrid_bge_small" } });
-    assert.deepEqual(r.sent[0][1], { engine: "hybrid_bge_small", bge_model_dir: "/opt/bge" });
-
-    r = await run("external_http", { url: "" }, { ok: false, status: 400, data: { error: { code: "external_url_required" } } });
-    assert.equal(r.ctx.activeRagEngine, null);
-    assert.equal(r.status.at(-1)[0], "Apply failed: external_url_required");
-    assert.equal(r.status.at(-1)[1], "is-err");
-
-    r = await run("off", {}, { ok: true, status: 200, data: { engine: "weird" } });
-    assert.equal(r.ctx.activeRagEngine, null, "an unrecognised 200 body is not a success");
-    assert.equal(r.status.at(-1)[1], "is-err");
-  })();
+  const ok = (data) => ({ ok: true, status: 200, data });
+  let r = await run("external_http", { url: " http://127.0.0.1:6333 ", adapter: "qdrant",
+    collection: "orbis", timeoutMs: "2500", vec: { type: "checkbox", checked: true } },
+    ok({ ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333",
+      send_local_bge_query_vector: true }));
+  assert.deepEqual(r.sent, [["/v1/rag/engine", { engine: "external_http",
+    external_url: "http://127.0.0.1:6333", external_adapter: "qdrant",
+    external_collection: "orbis", external_timeout_ms: 2500,
+    send_local_bge_query_vector: true }]]);
+  assert.deepEqual([r.ctx.activeRagEngine, r.status.at(-1)[1]], ["external_http", "is-ok"]);
+  r = await run("hybrid_bge_small", { bgeDir: "/opt/bge" }, ok({ ok: true, engine: "hybrid_bge_small" }));
+  assert.deepEqual(r.sent[0][1], { engine: "hybrid_bge_small", bge_model_dir: "/opt/bge" });
+  r = await run("external_http", { url: "" }, { ok: false, status: 400, data: { error: { code: "external_url_required" } } });
+  assert.deepEqual(r.status.at(-1), ["Apply failed: external_url_required", "is-err"]);
+  r = await run("off", {}, ok({ engine: "weird" }));
+  assert.deepEqual([r.ctx.activeRagEngine, r.status.at(-1)[1]], [null, "is-err"]);
 });
-
-test("RAG GET reads the daemon's external_url field", () => {
+test("RAG GET reads external_url and guards SendBgeVec on dirty URL", async () => {
   assert.match(modular, /"external_url": config\.external_url,/);
-  assert.match(between("  function hydrateRagEngineFields(", "  async function applyRagEngine("), /data\.external_url/);
+  const src = between("  function hydrateRagEngineFields(", "  async function applyRagEngine(");
+  assert.match(src, /data\.external_url/);
+  const pending = Promise.withResolvers();
+  const ctx = ragCtx({ adapter: "generic" }, { ragSendBgeVec: { type: "checkbox", checked: false },
+    engRagSendBgeVec: { type: "checkbox", checked: false }, apiJsonLive: () => pending.promise });
+  const req = vm.runInNewContext(src + "\nfetchRagEngine", ctx)();
+  ctx.ragCustomUrl.value = "http://127.0.0.1:6334";
+  pending.resolve({ ok: true, status: 200, data: { engine: "external_http", external_url: "http://127.0.0.1:6333",
+    external_adapter: "qdrant", external_collection: "orbis", send_local_bge_query_vector: true } });
+  await req;
+  assert.deepEqual([ctx.ragCustomUrl.value, ctx.ragSendBgeVec.checked], ["http://127.0.0.1:6334", false]);
+  assert.deepEqual([ctx.engRagCustomUrl.value, ctx.engRagSendBgeVec.checked], ["http://127.0.0.1:6333", true]);
 });
 
 // ───────────── Gap #9: no web action targets an unmatched daemon route ─────────────

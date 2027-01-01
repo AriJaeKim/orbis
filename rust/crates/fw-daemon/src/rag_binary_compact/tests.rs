@@ -216,3 +216,93 @@ fn an_upsert_waits_for_a_running_sync() {
     });
     assert_eq!(store.count().unwrap(), 1);
 }
+
+#[test]
+fn sync_avoids_id_collision_with_colons_in_repo_file_and_name() {
+    assert_ne!(
+        binary_symbol_id("a", "b:c", "d", 0),
+        binary_symbol_id("a:b", "c", "d", 0)
+    );
+    assert_ne!(
+        binary_symbol_id("orbis", "C:/src/lib.rs", "foo::bar", 0),
+        binary_symbol_id("orbis:C", "/src/lib.rs", "foo::bar", 0)
+    );
+
+    let dir = TempDir::new("fw-binary-compact-colon-ids");
+    let symbols_db = dir.path().join("symbols.sqlite3");
+    let conn = Connection::open(&symbols_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE symbols (repo TEXT, file TEXT, name TEXT, kind TEXT,
+             signature TEXT, doc_summary TEXT);
+         INSERT INTO symbols VALUES ('a', 'b:c', 'd', 'fn', 'fn d()', 'first');
+         INSERT INTO symbols VALUES ('a:b', 'c', 'd', 'fn', 'fn d()', 'second');
+         INSERT INTO symbols VALUES ('orbis', 'C:/src/lib.rs', 'foo::bar', 'fn', 'fn bar()', 'third');
+         INSERT INTO symbols VALUES ('orbis:C', '/src/lib.rs', 'foo::bar', 'fn', 'fn bar()', 'fourth');",
+    )
+    .unwrap();
+
+    let store = BinaryCompactStore::for_state_dir(dir.path());
+    let first = store.sync_delta_from_symbols_db(&symbols_db, 100).unwrap();
+    assert_eq!(
+        (first.total, first.upserted, first.skipped, first.pruned),
+        (4, 4, 0, 0)
+    );
+    assert_eq!(store.count().unwrap(), 4);
+
+    let second = store.sync_delta_from_symbols_db(&symbols_db, 200).unwrap();
+    assert_eq!(
+        (second.total, second.upserted, second.skipped, second.pruned),
+        (4, 0, 4, 0)
+    );
+}
+
+#[test]
+fn sync_recomputes_rows_when_digest_version_or_dims_prefix_changes() {
+    let dir = TempDir::new("fw-binary-compact-digest-prefix");
+    let symbols_db = dir.path().join("symbols.sqlite3");
+    let conn = Connection::open(&symbols_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE symbols (repo TEXT, file TEXT, name TEXT, kind TEXT,
+             signature TEXT, doc_summary TEXT, embed_digest TEXT);
+         INSERT INTO symbols VALUES ('orbis', 'src/rag.rs', 'query', 'fn', 'fn query()', 'docs', 'raw_abc123');",
+    )
+    .unwrap();
+
+    let store = BinaryCompactStore::for_state_dir(dir.path());
+    let first = store.sync_delta_from_symbols_db(&symbols_db, 100).unwrap();
+    assert_eq!((first.total, first.upserted, first.skipped), (1, 1, 0));
+
+    let expected_digest = format!("simhash-v1:{DEFAULT_BINARY_DIMS}:raw_abc123");
+    let read_digest = || -> String {
+        store
+            .0
+            .pool
+            .read(|c| c.query_row("SELECT digest FROM binary_sync_digests", [], |r| r.get(0)))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read_digest(), expected_digest);
+
+    // Mutate stored digest to legacy unprefixed, different dims, and different version.
+    for stale in [
+        "raw_abc123",
+        "simhash-v1:256:raw_abc123",
+        "simhash-v0:384:raw_abc123",
+    ] {
+        store
+            .0
+            .pool
+            .write(|c| {
+                c.execute("UPDATE binary_sync_digests SET digest = ?1", [stale])?;
+                Ok(())
+            })
+            .unwrap();
+        let resync = store.sync_delta_from_symbols_db(&symbols_db, 200).unwrap();
+        assert_eq!(
+            (resync.total, resync.upserted, resync.skipped, resync.pruned),
+            (1, 1, 0, 0),
+            "stale digest {stale:?} must trigger re-sync"
+        );
+        assert_eq!(read_digest(), expected_digest);
+    }
+}
