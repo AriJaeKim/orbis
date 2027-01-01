@@ -5,8 +5,10 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -119,6 +121,7 @@ public final class WebShellTest {
         disposedShellCannotOverwriteReplacementCookies();
         unsafeManifestsAreRejected();
         transportSendsPlainRequests();
+        lostPlainHttpIsDeniedNotLeftToTheWebView();
         System.out.println("OK");
     }
 
@@ -407,19 +410,20 @@ public final class WebShellTest {
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             Map<String, String> headers = new HashMap<>();
+            WebShell.Opener direct = url -> (HttpURLConnection) new URL(url).openConnection();
             headers.put("Cookie", "c=3");
             headers.put("Accept-Encoding", "identity");
-            WebShell.Reply head = WebShell.http("HEAD", base + "/", headers);
+            WebShell.Reply head = WebShell.http(direct, "HEAD", base + "/", headers);
             equal(200, head.status);
             equal(0, head.body.length);
             List<String> cookies = new ArrayList<>(head.all("set-cookie"));
             Collections.sort(cookies);
             equal(Arrays.asList("a=1", "b=2"), cookies);
-            equal(3, WebShell.http("GET", base + "/list", headers).body.length);
-            equal(302, WebShell.http("GET", base + "/moved", headers).status);
+            equal(3, WebShell.http(direct, "GET", base + "/list", headers).body.length);
+            equal(302, WebShell.http(direct, "GET", base + "/moved", headers).status);
             equal(Arrays.asList("HEAD / c=3 identity", "GET /list c=3 identity", "GET /moved c=3 identity"), seen);
             try {
-                WebShell.http("GET", base + "/large", headers);
+                WebShell.http(direct, "GET", base + "/large", headers);
             } catch (IOException expected) {
                 equal("Web manifest is too large", expected.getMessage());
                 return;
@@ -428,6 +432,78 @@ public final class WebShellTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    private static void lostPlainHttpIsDeniedNotLeftToTheWebView() throws Exception {
+        String plain = "http://100.64.0.1:8444";
+        String head = "HEAD " + plain + "/";
+        String list = "GET " + plain + "/assets/manifest.json";
+
+        // The VPN drops after admission, so the real transport cannot open either connection.
+        WebShell.Opener dropped = url -> {
+            throw new IOException("Transport not allowed");
+        };
+        World apk = new World(SYNC_MS);
+        WebShell shell = new WebShell(apk, apk,
+                (method, url, headers) -> WebShell.http(dropped, method, url, headers), SYNC_MS);
+        denied(shell.intercept(plain, page(plain + "/")));
+        denied(shell.intercept(plain, page(plain + "/?demo=1")));
+        equal(null, shell.intercept(PROD, page(PROD + "/")));
+
+        // Losing either answer is enough.
+        for (String request : new String[] {head, list}) {
+            World world = new World(SYNC_MS);
+            world.serve(plain, PAGE, assets());
+            world.replies.remove(request);
+            denied(world.load(plain));
+            equal(0, world.stored.size());
+        }
+
+        // So is running out of time.
+        CountDownLatch never = new CountDownLatch(1);
+        WebShell slow = new WebShell(apk, apk, (method, url, headers) -> {
+            try {
+                never.await();
+            } catch (InterruptedException stopped) {
+                throw new IOException(stopped);
+            }
+            throw new IOException("offline");
+        }, SHORT_SYNC_MS);
+        denied(slow.intercept(plain, page(plain + "/")));
+        never.countDown();
+
+        // A non-200 HEAD must still fail closed when the concurrent manifest transport failed.
+        CountDownLatch manifestLost = new CountDownLatch(1);
+        WebShell mixed = new WebShell(apk, apk, (method, url, headers) -> {
+            if ("GET".equals(method)) {
+                manifestLost.countDown();
+                throw new IOException("VPN dropped during manifest fetch");
+            }
+            try {
+                manifestLost.await(SYNC_MS, TimeUnit.MILLISECONDS);
+                Thread.sleep(20);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+            return reply(404, "");
+        }, SYNC_MS);
+        denied(mixed.intercept(plain, page(plain + "/")));
+
+        // A server that answered, such as one without a manifest, still loads through WebView.
+        World older = new World(SYNC_MS);
+        older.serve(plain, PAGE, assets());
+        older.replies.put(list, reply(404, ""));
+        equal(null, older.load(plain));
+        older.serve(plain, PAGE, assets());
+        equal(PAGE, body(older.load(plain)));
+    }
+
+    private static void denied(WebShell.Served served) throws IOException {
+        if (served == null) throw new AssertionError("left to the WebView network");
+        equal(503, served.status);
+        equal("Service Unavailable", served.reason);
+        equal("no-store", served.headers.get("Cache-Control"));
+        equal("", body(served));
     }
 
     private static Map<String, String> assets() {

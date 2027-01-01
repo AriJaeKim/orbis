@@ -260,7 +260,10 @@ impl DedupeStore {
 
     /// Forgets `id` so a failed delivery can be retried.
     pub fn release(&mut self, id: &str) {
-        self.expiry.remove(id);
+        if self.expiry.remove(id).is_some() {
+            // A kept queue slot would pile up on every retry until the TTL passes.
+            self.order.retain(|(queued, _)| queued != id);
+        }
     }
 }
 
@@ -1085,6 +1088,23 @@ mod tests {
         store.release("a");
         assert!(!store.contains("a", 1));
         assert_eq!(store.check_and_insert("a", 1), DedupeOutcome::Fresh);
+    }
+
+    #[test]
+    fn dedupe_repeated_release_keeps_the_queue_bounded() {
+        let mut store = DedupeStore::new(DEFAULT_DEDUPE_TTL_MS, 3);
+        store.check_and_insert("live-a", 0);
+        store.check_and_insert("live-b", 0);
+        for now_ms in 1..=100 {
+            assert_eq!(
+                store.check_and_insert("retry", now_ms),
+                DedupeOutcome::Fresh
+            );
+            store.release("retry");
+            assert_eq!(store.order.len(), 2);
+        }
+        assert!(store.contains("live-a", 101) && store.contains("live-b", 101));
+        assert_eq!(store.len(), 2);
     }
 
     // --- Filters ---

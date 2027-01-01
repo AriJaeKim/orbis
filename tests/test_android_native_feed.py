@@ -351,6 +351,16 @@ public class FeedProbe implements NativeShellView.Actions {
             return false;
         }
     }
+    static boolean opensUrl(String url) {
+        try {
+            java.net.HttpURLConnection request=NativeTransport.openUrl(c,url);
+            assert request.getURL().toString().equals(url) : request.getURL();
+            request.disconnect();
+            return true;
+        } catch (java.io.IOException closed) {
+            return false;
+        }
+    }
     static void bound() throws Exception {
         pair();
         // Every request with a credential used the VPN network itself, also when it is not the default.
@@ -373,9 +383,13 @@ public class FeedProbe implements NativeShellView.Actions {
         // HTTPS needs no VPN and stays on the default network.
         Network.bound.set(0);
         assert opens("https://example.test") && !opens("http://example.test");
+        // The dashboard transport follows the same rule for absolute URLs.
+        assert opensUrl("https://example.test/assets/a.js") && !opensUrl("http://example.test/");
+        assert Network.bound.get()==0 && !opensUrl(HOST+"/") && !opensUrl("not a url");
         ConnectivityManager.vpn=true;
         assert opens("https://example.test") && !opens("http://example.test") && Network.bound.get()==0;
         assert opens(HOST) && Network.bound.get()==1;
+        assert opensUrl(HOST+"/assets/manifest.json") && Network.bound.get()==2;
     }
     static void moved() throws Exception {
         subscribed();

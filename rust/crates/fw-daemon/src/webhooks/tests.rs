@@ -14,28 +14,61 @@ fn headers() -> String {
 fn raw_bytes_rotation_clock_boundaries_and_replay() {
     let seen = Mutex::new(DedupeStore::default());
     let raw = headers();
-    let check =
-        |body: &[u8], now| receive("a", Some(&test_secret()), raw.as_bytes(), body, now, &seen);
+    let check = |body: &[u8], now| {
+        receive("a", Some(&test_secret()), raw.as_bytes(), body, now, &seen).is_some()
+    };
     assert!(!check(b"{ }", NOW));
     assert!(!check(b"{}", NOW - 301_000));
     assert!(!check(b"{}", NOW + 301_000));
     assert!(check(b"{}", NOW - 300_000));
     assert!(!check(b"{}", NOW));
-    assert!(receive(
-        "b",
-        Some(&test_secret()),
-        raw.as_bytes(),
-        b"{}",
-        NOW + 300_000,
-        &seen
-    ));
+    assert!(
+        receive(
+            "b",
+            Some(&test_secret()),
+            raw.as_bytes(),
+            b"{}",
+            NOW + 300_000,
+            &seen
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn release_frees_only_the_released_delivery() {
+    let seen = Mutex::new(DedupeStore::default());
+    let raw = headers();
+    let send = |schedule| {
+        receive(
+            schedule,
+            Some(&test_secret()),
+            raw.as_bytes(),
+            b"{}",
+            NOW,
+            &seen,
+        )
+    };
+    let first = send("a").expect("fresh");
+    let _other = send("b").expect("fresh for another schedule");
+    first.release_from(&seen);
+    let _retry = send("a").expect("released ID is accepted again");
+    assert!(send("a").is_none(), "the accepted retry blocks replays");
+    assert!(send("b").is_none(), "other schedules keep their IDs");
+
+    // An unsigned run has no ID to release.
+    receive("a", None, b"", b"{}", NOW, &seen)
+        .unwrap()
+        .release_from(&seen);
+    assert!(send("a").is_none());
 }
 
 #[test]
 fn no_unsigned_downgrade_or_ambiguous_metadata() {
     let seen = Mutex::new(DedupeStore::default());
-    let check =
-        |secret: Option<&str>, raw: &str| receive("a", secret, raw.as_bytes(), b"{}", NOW, &seen);
+    let check = |secret: Option<&str>, raw: &str| {
+        receive("a", secret, raw.as_bytes(), b"{}", NOW, &seen).is_some()
+    };
     assert!(check(None, ""));
     assert!(!check(None, &headers()));
     for secret in [
@@ -70,12 +103,15 @@ fn outbound_headers_verify_on_exact_payload() {
         assert!(!value.contains(&test_secret()));
         raw.push_str(&format!("{name}: {value}\r\n"));
     }
-    assert!(receive(
-        "a",
-        Some(&test_secret()),
-        raw.as_bytes(),
-        body,
-        chrono::Utc::now().timestamp_millis(),
-        &Mutex::new(DedupeStore::default())
-    ));
+    assert!(
+        receive(
+            "a",
+            Some(&test_secret()),
+            raw.as_bytes(),
+            body,
+            chrono::Utc::now().timestamp_millis(),
+            &Mutex::new(DedupeStore::default())
+        )
+        .is_some()
+    );
 }

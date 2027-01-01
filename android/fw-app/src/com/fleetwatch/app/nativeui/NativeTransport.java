@@ -147,6 +147,16 @@ public final class NativeTransport {
         }
     }
 
+    /** Opens an absolute URL under the same rule as {@link #open}. */
+    public static HttpURLConnection openUrl(Context context, String url) throws IOException {
+        try {
+            URI target = URI.create(url);
+            return open(context, target.getScheme() + "://" + target.getRawAuthority(), url);
+        } catch (RuntimeException invalid) {
+            throw new IOException("Transport not available");
+        }
+    }
+
     /** GET, or POST when there is a JSON body. Errors never carry the URL, token or reply. */
     static Reply request(Context context, String origin, String path, byte[] token, String json)
             throws IOException {

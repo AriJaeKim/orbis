@@ -17,6 +17,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 
+import com.fleetwatch.app.nativeui.NativeTransport;
+
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -136,7 +138,8 @@ public final class WebDashboardActivity extends Activity {
             }
             int limit = WebShell.MANIFEST_PATH.equals(path)
                     ? WebShell.MAX_MANIFEST_BYTES : WebShellDiskCache.MAX_FILE_BYTES;
-            WebShell.Reply reply = WebShell.http(method, url, request, limit);
+            WebShell.Reply reply = WebShell.http(target -> NativeTransport.openUrl(WebDashboardActivity.this, target),
+                    method, url, request, limit);
             if (!active()) throw new IOException("Dashboard closed");
             if (document && reply.status == 200) {
                 for (String cookie : reply.all("Set-Cookie")) CookieManager.getInstance().setCookie(entry, cookie);
