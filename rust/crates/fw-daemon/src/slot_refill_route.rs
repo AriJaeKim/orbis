@@ -502,6 +502,7 @@ mod tests {
     #[test]
     fn sqlite_classification_survives_a_cold_planner_and_rejects_changed_inputs() {
         let root = crate::storage::tests::TempDir::new("refill-cold-cache");
+        crate::backlog::Ledger::open(root.path()).unwrap();
         let store = AutoPolicyStore::new(root.path());
         let mut policy = AutoPolicy::default();
         let item = ("id", "revision", "docs");

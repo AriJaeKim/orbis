@@ -7,6 +7,18 @@ use std::collections::BTreeMap;
 const FILE: &str = "backlog-queue.json";
 
 impl Ledger {
+    // Queue traversal already has a reader on an initialized database. Never
+    // run migrations, create a missing backlog or wait for a competing writer.
+    pub(crate) fn open_refill_cache(dir: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(
+            validate_ledger_dir(dir)?,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        Ok(Self(db, None))
+    }
+
     // Derived data only. A missing table, lock contention, or bad payload is a
     // cache miss. The claim still uses fresh policy and classification.
     pub(crate) fn refill_classification(&self, key: &[u8; 32]) -> Option<Vec<u8>> {

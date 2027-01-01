@@ -1,7 +1,7 @@
 use super::{
     MAX_THREAD_RAG_DELEGATES, RAG_STAGE_WORKER_THREAD_NAME, RagEngineKind, RagHitItem,
     RagRetrievalOutcome, RagRetriever, RagStageTimings, RagVectorProvider,
-    VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch, elapsed_ms,
+    VectorFallbackReason, VectorMode, VectorSearch, elapsed_ms,
     intent::fuse_for_query,
     retrieval::rank_hits,
     tokenize::extract_query_terms,
@@ -36,7 +36,7 @@ pub struct CompositeLocalRagRetriever {
     thread_workers: Arc<AtomicUsize>,
     vector_workers: Arc<AtomicUsize>,
     #[cfg(test)]
-    vector_stage_timeout: Duration,
+    vector_stage_timeout: Option<Duration>,
     federated: Option<Arc<dyn RagRetriever>>,
 }
 
@@ -64,7 +64,7 @@ impl CompositeLocalRagRetriever {
             thread_workers: Default::default(),
             vector_workers: Default::default(),
             #[cfg(test)]
-            vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
+            vector_stage_timeout: None,
             federated: None,
         }
     }
@@ -103,7 +103,7 @@ impl CompositeLocalRagRetriever {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_vector_stage_timeout(mut self, timeout: Duration) -> Self {
-        self.vector_stage_timeout = timeout;
+        self.vector_stage_timeout = Some(timeout);
         self
     }
 
@@ -376,10 +376,9 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
                 if let Some(provider) = &self.vectors {
                     let vector_start = Instant::now();
-                    #[cfg(not(test))]
-                    let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
+                    let cap = provider.vector_budget();
                     #[cfg(test)]
-                    let cap = self.vector_stage_timeout;
+                    let cap = self.vector_stage_timeout.unwrap_or(cap);
                     let budget = cap.min((timeout * 9 / 10).saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
                     let result = run_vector_stage(

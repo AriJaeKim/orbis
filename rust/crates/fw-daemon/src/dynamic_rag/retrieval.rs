@@ -33,6 +33,11 @@ pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<Ra
 /// A project-scoped compact index and its row-aligned, policy-safe previews.
 /// Providers return None when no matching query embedding is available.
 pub trait RagVectorProvider: Send + Sync {
+    /// Nonblocking hint checked before the vector worker starts.
+    fn vector_budget(&self) -> Duration {
+        Duration::from_millis(super::VECTOR_STAGE_TIMEOUT_MS)
+    }
+
     fn query(&self, text: &str, project: Option<&str>, metadata_only: bool)
     -> Option<CompactQuery>;
 

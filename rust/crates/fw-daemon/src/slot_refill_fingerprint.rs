@@ -51,7 +51,8 @@ fn fingerprint(dir: &Path) -> Option<BTreeSet<String>> {
 
 #[derive(Default)]
 pub(super) struct IdlePlan {
-    validated: Option<(BTreeSet<String>, Instant)>,
+    validated: Option<(BTreeSet<String>, Instant, usize)>,
+    diverged_at: Option<Instant>,
     probe: Option<BTreeSet<String>>,
     hit: bool,
     disabled: bool,
@@ -64,9 +65,24 @@ pub(super) struct IdlePlan {
 }
 
 impl IdlePlan {
+    // A missing meter or unreadable queue may abort before plan(). Keep the
+    // backoff and disable state even if the in-flight probe is discarded.
+    pub(super) fn take_for_tick(&mut self) -> Self {
+        let fallback = Self {
+            disabled: self.disabled,
+            diverged_at: self.diverged_at,
+            ..Default::default()
+        };
+        std::mem::replace(self, fallback)
+    }
+
     pub(super) fn probe(&mut self, dir: &Path, input: &mut Input) -> bool {
         self.hit = false;
-        if self.disabled {
+        if self.disabled
+            || self
+                .diverged_at
+                .is_some_and(|at| at.elapsed() < VALIDATE_EVERY)
+        {
             return false;
         }
         self.probe = fingerprint(dir);
@@ -75,11 +91,14 @@ impl IdlePlan {
             self.probe = Some(Default::default());
         }
         if let Some(keys) = &self.probe
-            && let Some((saved, at)) = &self.validated
+            && let Some((saved, at, heavy)) = &self.validated
             && keys == saved
             && at.elapsed() < VALIDATE_EVERY
         {
             input.snapshot.active_conflict_keys.clone_from(keys);
+            // No candidate can use this count. Refresh the process census
+            // on validation and before planning any nonempty queue.
+            input.snapshot.active_heavy_local = *heavy;
             self.hit = true;
         }
         self.hit
@@ -112,11 +131,12 @@ impl IdlePlan {
                 && full.is_empty()
                 && snapshot.active_conflict_keys == keys
             {
-                self.validated = Some((keys, Instant::now()));
+                self.diverged_at = None;
+                self.validated = Some((keys, Instant::now(), snapshot.active_heavy_local));
             } else {
-                // Includes a concurrent enqueue between probe and scan. Use
-                // the full result immediately and fail closed on subsequent ticks.
-                self.disabled = true;
+                // One enqueue between probe and scan can race validation.
+                // Use full plans for a period, then require a clean validation.
+                self.disabled = self.diverged_at.replace(Instant::now()).is_some();
                 eprintln!("refill idle validation diverged; using full scans");
             }
         }

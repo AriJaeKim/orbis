@@ -92,52 +92,71 @@ fn optional_file(
     prior: Option<Fingerprint>,
     bytes: &mut Vec<u8>,
 ) -> io::Result<(Option<Fingerprint>, u64)> {
-    bytes.clear();
-    let (mut file, meta) = match regular(path, OpenOptions::new().read(true)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, 0)),
-        other => other?,
-    };
-    let size = meta.len();
-    if size > MAX_LEDGER_BYTES as u64 {
-        return Err(crate::storage::invalid("ledger exceeds size limit"));
-    }
-    let identity = file_identity(&file, &meta);
-    let modified = meta.modified().ok();
-    let changed = change_time(&file, &meta);
-    let mut start = 0;
-    let mut hasher = blake3::Hasher::new();
-    if let Some(old) = prior.filter(|old| identity.is_some() && identity == old.identity) {
-        if size == old.offset
-            && modified == old.modified
-            && changed.is_some()
-            && changed == old.changed
-        {
-            return Ok((prior, size));
+    read_stable(prior, bytes, || {
+        regular(path, OpenOptions::new().read(true))
+    })
+}
+
+fn read_stable(
+    prior: Option<Fingerprint>,
+    bytes: &mut Vec<u8>,
+    mut open: impl FnMut() -> io::Result<(std::fs::File, std::fs::Metadata)>,
+) -> io::Result<(Option<Fingerprint>, u64)> {
+    let mut retry = true;
+    loop {
+        bytes.clear();
+        let (mut file, meta) = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, 0)),
+            other => other?,
+        };
+        let size = meta.len();
+        if size > MAX_LEDGER_BYTES as u64 {
+            return Err(crate::storage::invalid("ledger exceeds size limit"));
         }
-        if size > old.offset && old.complete {
-            if io::copy(&mut (&mut file).take(old.offset), &mut hasher)? == old.offset
-                && hasher.finalize() == old.digest
+        let identity = file_identity(&file, &meta);
+        let modified = meta.modified().ok();
+        let changed = change_time(&file, &meta);
+        let mut start = 0;
+        let mut hasher = blake3::Hasher::new();
+        if let Some(old) = prior.filter(|old| identity.is_some() && identity == old.identity) {
+            if size == old.offset
+                && modified == old.modified
+                && changed.is_some()
+                && changed == old.changed
             {
-                start = old.offset;
-            } else {
-                file.rewind()?;
-                hasher.reset();
+                return Ok((prior, size));
+            }
+            if size > old.offset && old.complete {
+                if io::copy(&mut (&mut file).take(old.offset), &mut hasher)? == old.offset
+                    && hasher.finalize() == old.digest
+                {
+                    start = old.offset;
+                } else {
+                    file.rewind()?;
+                    hasher.reset();
+                }
             }
         }
+        (&mut file).take(size - start + 1).read_to_end(bytes)?;
+        if bytes.len() as u64 != size - start || change_time(&file, &file.metadata()?) != changed {
+            if retry {
+                // Never promote the raced bytes to a prefix. Reopen and verify
+                // the last committed offset again, including rewrite detection.
+                retry = false;
+                continue;
+            }
+            return Err(io::Error::other("ledger changed during read"));
+        }
+        let fingerprint = Fingerprint {
+            identity,
+            modified,
+            changed,
+            offset: size,
+            digest: hasher.update(bytes).finalize(),
+            complete: size == 0 || bytes.ends_with(b"\n"),
+        };
+        return Ok((Some(fingerprint), start));
     }
-    (&mut file).take(size - start + 1).read_to_end(bytes)?;
-    if bytes.len() as u64 != size - start || change_time(&file, &file.metadata()?) != changed {
-        return Err(io::Error::other("ledger changed during read"));
-    }
-    let fingerprint = Fingerprint {
-        identity,
-        modified,
-        changed,
-        offset: size,
-        digest: hasher.update(bytes).finalize(),
-        complete: size == 0 || bytes.ends_with(b"\n"),
-    };
-    Ok((Some(fingerprint), start))
 }
 
 /// One worker owns a fixed pair of ledger paths and a fixed parsing zone.
@@ -472,6 +491,44 @@ mod tests {
         assert!(cache.refresh().is_err());
         fs::remove_file(path).unwrap();
         assert!(poll(&mut cache, now).readings.is_empty());
+    }
+
+    #[test]
+    fn raced_append_retries_once_from_the_last_verified_prefix() {
+        let dir = TempDir::new("ledger-append");
+        let path = dir.path().join("readings.csv");
+        fs::write(&path, FIRST).unwrap();
+        let mut bytes = Vec::new();
+        let (prior, _) = optional_file(&path, None, &mut bytes).unwrap();
+        let append = || {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(SECOND.as_bytes())
+                .unwrap()
+        };
+        append();
+        for always_race in [false, true] {
+            let mut attempts = 0;
+            let result = read_stable(prior, &mut bytes, || {
+                let snapshot = regular(&path, OpenOptions::new().read(true))?;
+                attempts += 1;
+                if always_race || attempts == 1 {
+                    append();
+                }
+                Ok(snapshot)
+            });
+            assert_eq!(attempts, 2);
+            if always_race {
+                assert!(result.is_err());
+            } else {
+                let (key, start) = result.unwrap();
+                assert_eq!(start, FIRST.len() as u64);
+                assert_eq!(bytes, SECOND.repeat(2).as_bytes());
+                assert_eq!(key.unwrap().offset, start + bytes.len() as u64);
+            }
+        }
     }
 
     #[test]

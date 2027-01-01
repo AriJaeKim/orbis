@@ -3,6 +3,9 @@
 use super::*;
 use crate::backlog::Ledger;
 
+// Bump when static rules or projection semantics change between releases.
+const CLASSIFIER_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Projection {
     is_high_risk: bool,
@@ -43,7 +46,8 @@ impl Classifications {
             self.entries.clear();
             self.policy = Some(policy.clone());
             let mut namespace = blake3::Hasher::new();
-            namespace.update(b"refill-route-v1");
+            namespace.update(b"refill-route");
+            namespace.update(&CLASSIFIER_SCHEMA_VERSION.to_le_bytes());
             namespace.update(env!("CARGO_PKG_VERSION").as_bytes());
             namespace.update(&[cfg!(feature = "onnx-decision") as u8]);
             // Configured model weights and margins can change across restarts.
@@ -77,7 +81,7 @@ impl Classifications {
             return Some(hit.clone().route(policy));
         }
         if self.db.is_none() {
-            self.db = Ledger::open(store.state_dir()).ok();
+            self.db = Ledger::open_refill_cache(store.state_dir()).ok();
         }
         if let Some(db) = &self.db
             && let Some(bytes) = db.refill_classification(&key)

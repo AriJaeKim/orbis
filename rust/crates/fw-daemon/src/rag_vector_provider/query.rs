@@ -1,4 +1,10 @@
 impl RagVectorProvider for CompactCollectionVectorProvider {
+    fn vector_budget(&self) -> Duration {
+        use crate::dynamic_rag::{VECTOR_RELOAD_ALLOWANCE_MS, VECTOR_STAGE_TIMEOUT_MS};
+        let extra = if self.embedder.needs_reload() { VECTOR_RELOAD_ALLOWANCE_MS } else { 0 };
+        Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS + extra)
+    }
+
     /// The live provider streams shards instead of materialising an in-memory index.
     fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
         None
@@ -16,7 +22,7 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             project,
             _metadata_only,
             top_k,
-            Instant::now() + Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
+            Instant::now() + self.vector_budget(),
         )
     }
 
@@ -36,7 +42,7 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
         let text = clean.as_str();
         let embedding = match self.embedder.embed(
             text,
-            left.min(Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)),
+            left.min(self.vector_budget()),
         ) {
             Ok(embedding) => embedding,
             Err(EmbedError::Unavailable) => {

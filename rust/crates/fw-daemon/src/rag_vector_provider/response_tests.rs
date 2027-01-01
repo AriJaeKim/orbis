@@ -303,6 +303,41 @@ fn dynamic_rag_excludes_stale_embeddings_and_reports_remaining_matches() {
 }
 
 #[test]
+fn cold_vector_reload_can_outlast_the_warm_budget_and_still_return_hits() {
+    struct Evicted(AtomicBool);
+    impl QueryEmbedder for Evicted {
+        fn needs_reload(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn embed(&self, _: &str, budget: Duration) -> Result<QueryEmbedding, EmbedError> {
+            let warm = Duration::from_millis(crate::dynamic_rag::VECTOR_STAGE_TIMEOUT_MS);
+            if self.0.swap(false, Ordering::Relaxed) {
+                let reload = warm + Duration::from_millis(75);
+                assert!(budget > reload && budget <= warm + Duration::from_secs(1));
+                thread::sleep(reload);
+            } else {
+                assert!(budget <= warm);
+            }
+            Ok(QueryEmbedding { scope: MODEL.into(), vector: vec![1., 0., 0., 0.] })
+        }
+    }
+    let root = temp_root("cold-vector");
+    fixture(&root);
+    let provider = CompactCollectionVectorProvider::for_fw_dir(
+        &root, Arc::new(Evicted(AtomicBool::new(true))), Some(&root.join("symbols.sqlite3")),
+    ).unwrap();
+    let retriever = CompositeLocalRagRetriever::new().with_vectors(Arc::new(provider));
+    for _ in 0..2 {
+        let (outcome, times) = retriever.retrieve_timed(
+            RagEngineKind::Hybrid, QUERY, Some(PROJECT), 5, false, Duration::from_millis(1500),
+        );
+        assert_eq!(times.vector_mode, Some(VectorMode::HybridRrf));
+        let RagRetrievalOutcome::Hits(hits) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(hits[0].path_or_id, "docs/auth.md");
+    }
+}
+
+#[test]
 fn loopback_embedder_drives_an_end_to_end_hybrid_rrf_trace() {
     let fw_dir = temp_root("local-embedder-e2e");
     fixture(&fw_dir);

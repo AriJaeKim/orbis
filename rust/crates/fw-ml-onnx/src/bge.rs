@@ -113,6 +113,10 @@ pub mod onnx_impl {
             Some(Self { tokenizer, session })
         }
 
+        pub fn needs_reload(&self) -> bool {
+            self.session.needs_reload()
+        }
+
         pub fn embed_text(&self, text: &str, budget: Duration) -> Result<Vec<f32>, EmbedError> {
             if budget.is_zero() {
                 return Err(EmbedError::Timeout);

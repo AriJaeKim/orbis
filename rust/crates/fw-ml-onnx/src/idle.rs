@@ -32,6 +32,12 @@ impl<T: Send + 'static> Idle<T> {
         Some(this)
     }
 
+    // Budget checks run outside the bounded worker. Never wait on a model
+    // already in inference or being reloaded by another request.
+    pub(crate) fn needs_reload(&self) -> bool {
+        self.slot.try_lock().is_ok_and(|slot| slot.is_none())
+    }
+
     pub(crate) fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut slot = self.slot.lock().ok()?;
         if slot.is_none() {

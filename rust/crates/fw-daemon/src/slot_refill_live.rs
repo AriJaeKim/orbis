@@ -343,7 +343,7 @@ fn local(
             active_slots_per_host: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             current_ram_pct: ram,
             current_cpu_pct: cpu,
-            active_heavy_local: (routes.sample_heavy)()?,
+            active_heavy_local: 0,
             provider_gates: streams.gates,
             burn_mode_providers: streams.parallel,
             serial_providers: streams.serial,
@@ -357,6 +357,7 @@ fn local(
         routes.empty_backlog = true;
         return Some(input);
     }
+    input.snapshot.active_heavy_local = (routes.sample_heavy)()?;
     routes.seed_burn_assigned();
     if automatic_refill(t)
         && let Some(policy) = policy.as_ref().filter(|p| p.elastic)
@@ -489,8 +490,8 @@ pub(crate) fn tick(
         routes.checks.repos = runtime.repos.clone();
     }
     routes.cursor = runtime.cursor.take();
-    routes.idle = std::mem::take(&mut runtime.idle);
-    let open_prs = live_open_prs_count(runtime.pr_snapshot.as_ref(), dir);
+    routes.idle = runtime.idle.take_for_tick();
+    let open_prs = policy.max_open_prs.and_then(|_| live_open_prs_count(runtime.pr_snapshot.as_ref(), dir));
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
         .flatten()

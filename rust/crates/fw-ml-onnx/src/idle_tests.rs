@@ -20,7 +20,9 @@ fn expires_without_another_request_and_retries_a_failed_cold_load() {
         (n != 1).then(|| Model(n, tx.clone()))
     })
     .unwrap();
+    assert!(!idle.needs_reload());
     idle.with(|m| {
+        assert!(!idle.needs_reload());
         std::thread::sleep(Duration::from_millis(55));
         assert_eq!(m.0, 0);
         assert!(rx.try_recv().is_err());
@@ -28,6 +30,10 @@ fn expires_without_another_request_and_retries_a_failed_cold_load() {
     .unwrap();
     assert_eq!(idle.with(|m| m.0), Some(0));
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    // Drop sends while the eviction thread still holds the lock.
+    drop(idle.slot.lock().unwrap());
+    assert!(idle.needs_reload());
     assert_eq!(idle.with(|m| m.0), None);
+    assert!(idle.needs_reload());
     assert_eq!(idle.with(|m| m.0), Some(2));
 }

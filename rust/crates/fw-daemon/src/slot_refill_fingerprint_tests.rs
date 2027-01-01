@@ -85,20 +85,114 @@ impl Fixture {
             })
             .unwrap();
     }
+}
 
-    fn running(&mut self) -> (Connection, String) {
-        self.enqueue();
-        assert_eq!(self.tick(40.)["launched"], 1);
-        let db = Connection::open(self.dir.join("backlog.sqlite3")).unwrap();
-        // The persisted delegate still owns its checkout. Remove just the
-        // backlog path so settlement leaves the idle fingerprint unchanged.
-        db.execute("UPDATE backlog_items SET worktree=NULL", [])
+// IDs and checkout paths belong to separate state directories. Compare
+// ordered dispatch decisions and the resulting durable delegate states.
+fn tick_pair(cached: &mut Fixture, full: &mut Fixture, ram: f64) -> Value {
+    let actual = cached.tick(ram);
+    assert_eq!(actual, full.tick(ram));
+    let dispatches = |f: &Fixture| {
+        f.runner
+            .recorded_runs()
+            .into_iter()
+            .map(|run| {
+                let delegate = f.svc.get_delegate(&run.run_id).unwrap();
+                (
+                    run.provider,
+                    run.model,
+                    run.plan.program,
+                    run.state,
+                    delegate.state,
+                    run.summary,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dispatches(cached), dispatches(full));
+    let recovery = |f: &Fixture| {
+        let db = Connection::open(f.dir.join("backlog.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT (SELECT status FROM backlog_items), (SELECT count(*) FROM refill_claims),
+                    (SELECT count(*) FROM refill_launching)",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(recovery(cached), recovery(full));
+    assert_eq!(cached.rt.peers.len(), full.rt.peers.len());
+    assert_eq!(full.rt.idle.hits, 0);
+    actual
+}
+
+fn running_pair() -> [Fixture; 2] {
+    let mut cached = Fixture::new(false);
+    let mut full = Fixture::new(true);
+    cached.enqueue();
+    full.enqueue();
+    assert_eq!(tick_pair(&mut cached, &mut full, 40.)["launched"], 1);
+    for f in [&cached, &full] {
+        // The delegate retains its checkout. Settlement now leaves the
+        // conflict fingerprint unchanged.
+        Connection::open(f.dir.join("backlog.sqlite3"))
+            .unwrap()
+            .execute("UPDATE backlog_items SET worktree=NULL", [])
             .unwrap();
-        self.tick(40.);
-        self.tick(40.);
-        assert_eq!(self.rt.idle.hits, 1);
-        (db, self.runner.recorded_runs()[0].run_id.clone())
     }
+    tick_pair(&mut cached, &mut full, 40.);
+    tick_pair(&mut cached, &mut full, 40.);
+    assert_eq!(cached.rt.idle.hits, 1);
+    [cached, full]
+}
+
+#[test]
+fn classification_miss_does_not_wait_for_a_held_backlog_writer() {
+    let mut f = Fixture::new(false);
+    f.enqueue();
+    let db = Connection::open(f.dir.join("backlog.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = Instant::now();
+    // Run planning without a session executor so no claim or recovery
+    // transaction competes for the intentionally held lock.
+    tick(
+        &mut f.rt,
+        &f.status,
+        Some(epoch_now()),
+        || Some(0),
+        None,
+        || Some(40.),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(f.dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+    assert_eq!(doc["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["summary"]["dispatch_status"], "executor_unavailable");
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(f.tick(40.)["launched"], 1);
+}
+
+#[test]
+fn idle_hits_skip_the_process_census_but_enqueue_samples_again() {
+    let mut f = Fixture::new(false);
+    f.tick(40.);
+    f.rt.sample_heavy = || panic!("unexpected process census");
+    f.tick(40.);
+    f.enqueue();
+    f.rt.sample_heavy = || Some(100);
+    assert_eq!(f.tick(40.)["launched"], 0);
+    f.rt.sample_heavy = || Some(0);
+    assert_eq!(f.tick(40.)["launched"], 1);
 }
 
 #[test]
@@ -111,21 +205,7 @@ fn idle_and_enqueue_match_forced_full_plans_with_no_missed_dispatches() {
             full.enqueue();
         }
         let ram = if i == 7 || i == 3 { 90. } else { 40. };
-        let actual = cached.tick(ram);
-        let expected = full.tick(ram);
-        for field in [
-            "planned_refills",
-            "launched",
-            "dispatch_status",
-            "active_slots",
-            "open_slots",
-        ] {
-            assert_eq!(actual[field], expected[field], "{field} at tick {i}");
-        }
-        assert_eq!(
-            cached.runner.recorded_runs().len(),
-            full.runner.recorded_runs().len()
-        );
+        tick_pair(&mut cached, &mut full, ram);
     }
     assert_eq!(cached.runner.recorded_runs().len(), 1);
     assert!(cached.rt.idle.hits >= 6);
@@ -134,48 +214,55 @@ fn idle_and_enqueue_match_forced_full_plans_with_no_missed_dispatches() {
 
 #[test]
 fn unchanged_idle_input_still_stops_an_overloaded_build() {
-    let mut f = Fixture::new(false);
-    let (_db, id) = f.running();
-    f.tick(99.);
-    assert_eq!(
-        f.svc.get_delegate(&id).unwrap().state,
-        DelegateState::Cancelled
-    );
-    assert_eq!(f.rt.idle.hits, 2);
+    let [mut cached, mut full] = running_pair();
+    tick_pair(&mut cached, &mut full, 99.);
+    for f in [&cached, &full] {
+        let id = &f.runner.recorded_runs()[0].run_id;
+        assert_eq!(
+            f.svc.get_delegate(id).unwrap().state,
+            DelegateState::Cancelled
+        );
+    }
+    assert_eq!(cached.rt.idle.hits, 2);
 }
 
 #[test]
 fn unchanged_idle_input_still_recovers_interrupted_launch() {
-    let mut f = Fixture::new(false);
-    let (db, id) = f.running();
-    db.execute_batch(
-        "UPDATE refill_claims SET owner_start=1;
-        INSERT OR IGNORE INTO refill_launching SELECT run_id FROM refill_claims;",
-    )
-    .unwrap();
-    f.tick(40.);
-    assert_eq!(
-        f.svc.get_delegate(&id).unwrap().state,
-        DelegateState::Failed
-    );
-    assert_eq!(
-        db.query_row("SELECT status FROM backlog_items", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "blocked"
-    );
-    assert_eq!(f.rt.idle.hits, 2);
+    let [mut cached, mut full] = running_pair();
+    for f in [&cached, &full] {
+        Connection::open(f.dir.join("backlog.sqlite3"))
+            .unwrap()
+            .execute_batch(
+                "UPDATE refill_claims SET owner_start=1;
+             INSERT OR IGNORE INTO refill_launching SELECT run_id FROM refill_claims;",
+            )
+            .unwrap();
+    }
+    tick_pair(&mut cached, &mut full, 40.);
+    for f in [&cached, &full] {
+        let id = &f.runner.recorded_runs()[0].run_id;
+        assert_eq!(f.svc.get_delegate(id).unwrap().state, DelegateState::Failed);
+        let db = Connection::open(f.dir.join("backlog.sqlite3")).unwrap();
+        let status: String = db
+            .query_row("SELECT status FROM backlog_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "blocked");
+    }
+    assert_eq!(cached.rt.idle.hits, 2);
 }
 
 #[test]
 fn peer_whose_claim_disappeared_is_removed_before_reusing_idle_input() {
-    let mut f = Fixture::new(false);
-    f.tick(40.);
-    f.rt.peers.track("finished", "peer", "parent", "codex");
-    assert_eq!(f.rt.peers.len(), 1);
-    assert_eq!(f.tick(40.)["active_slots"], 0);
-    assert_eq!(f.rt.peers.len(), 0);
-    assert_eq!(f.rt.idle.hits, 1);
+    let mut cached = Fixture::new(false);
+    let mut full = Fixture::new(true);
+    tick_pair(&mut cached, &mut full, 40.);
+    for f in [&mut cached, &mut full] {
+        f.rt.peers.track("finished", "peer", "parent", "codex");
+        assert_eq!(f.rt.peers.len(), 1);
+    }
+    assert_eq!(tick_pair(&mut cached, &mut full, 40.)["active_slots"], 0);
+    assert_eq!(cached.rt.peers.len(), 0);
+    assert_eq!(cached.rt.idle.hits, 1);
 }
 
 #[test]
@@ -189,8 +276,30 @@ fn periodic_full_validation_uses_the_real_dispatch_on_drift() {
     f.rt.idle.stale_probe = true;
     assert_eq!(f.tick(40.)["launched"], 1);
     assert_eq!(f.rt.idle.validations, 2);
-    assert!(f.rt.idle.disabled);
+    assert!(!f.rt.idle.disabled);
     assert_eq!(f.runner.recorded_runs().len(), 1);
+    f.rt.idle.stale_probe = false;
+    f.tick(40.);
+    assert_eq!(f.rt.idle.validations, 2);
+    *f.rt.idle.diverged_at.as_mut().unwrap() -= VALIDATE_EVERY;
+    f.tick(40.);
+    assert!(f.rt.idle.diverged_at.is_none());
+    f.tick(40.);
+    assert_eq!((f.rt.idle.validations, f.rt.idle.hits), (3, 2));
+}
+
+#[test]
+fn repeated_divergence_disables_reuse_after_backoff() {
+    let mut f = Fixture::new(false);
+    f.enqueue();
+    f.rt.idle.stale_probe = true;
+    f.tick(99.);
+    assert!(!f.rt.idle.disabled);
+    *f.rt.idle.diverged_at.as_mut().unwrap() -= VALIDATE_EVERY;
+    f.tick(99.);
+    assert!(f.rt.idle.disabled);
+    assert_eq!(f.tick(40.)["launched"], 1);
+    assert_eq!(f.rt.idle.validations, 2);
 }
 
 #[test]
@@ -229,7 +338,8 @@ fn idle_daemon_resource_sample() {
         status["snapshot_at"] = now.clone();
         status["meters"]["codex"]["as_of"] = now;
         Ok(status)
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(outcome, crate::runtime::RunOutcome::Finished);
     let doc: Value = serde_json::from_slice(&fs::read(f.dir.join(OUTPUT_FILE)).unwrap()).unwrap();
     assert_eq!(doc["summary"]["source"], "daemon_live");
