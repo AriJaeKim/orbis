@@ -1,12 +1,17 @@
 """Run the native home feed and push sync against an in-process daemon, with small SDK doubles."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from tests.android_view_doubles import VIEW_DOUBLES
-from tests.test_android_push_receiver import DOUBLES, SOURCES
-from tests.test_fw_android_app import FW_APP, JDK, NO_WINDOW
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.android_view_doubles import VIEW_DOUBLES  # noqa: E402
+from tests.test_android_push_receiver import DOUBLES, SOURCES  # noqa: E402
+from tests.test_fw_android_app import FW_APP, JDK, NO_WINDOW  # noqa: E402
 
 NATIVE = FW_APP / "src/com/fleetwatch/app/nativeui"
 REAL = [NATIVE / f"{name}.java" for name in (
@@ -117,10 +122,17 @@ public class FeedProbe implements NativeShellView.Actions {
         assert Arrays.equals(token,new byte[token.length]) : "pairing token must be wiped";
         calls.clear();
     }
-    static String text(String field) throws Exception {
+    static TextView widget(String field) throws Exception {
         java.lang.reflect.Field f=NativeShellView.class.getDeclaredField(field);
         f.setAccessible(true);
-        return ((TextView) f.get(shell)).text;
+        return (TextView) f.get(shell);
+    }
+    static String text(String field) throws Exception { return widget(field).text; }
+    @SuppressWarnings("unchecked")
+    static void selectTab(StateBootSnapshot.Surface surface) throws Exception {
+        java.lang.reflect.Field f=NativeShellView.class.getDeclaredField("tabs");
+        f.setAccessible(true);
+        ((Map<StateBootSnapshot.Surface, android.widget.Button>) f.get(shell)).get(surface).performClick();
     }
     static void shows(String status, String approvals, String summary) throws Exception {
         assert text("status").equals(status) : text("status");
@@ -438,6 +450,73 @@ public class FeedProbe implements NativeShellView.Actions {
         online();
         assert text("status").equals("Live") && daysLeft()==90;
     }
+    static void batchedHydrate() throws Exception {
+        String scope=NativePairing.scope(HOST);
+        new StateBootSnapshot(scope, 100L, 1, "boot-now").write(c.getNoBackupFilesDir().toPath());
+        SQLiteDatabase.ROWS.clear();
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "NOW", 200L, 2, "db-now"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "CHAT", 200L, 2, "db-chat"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "WORK", 200L, 2, "db-work"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "SYSTEM", 200L, 2, "db-system"});
+        View.UI.clear();
+        shell=new NativeShellView(c, scope, HOST, new FeedProbe());
+        TextView sum=widget("summary"), app=widget("approvals"), st=widget("status");
+        sum.textWrites=0; app.textWrites=0; st.textWrites=0; st.colorWrites=0;
+        shell.hydrate(worker, db);
+        settle();
+        assert View.UI.size()==2 : "expected 1 boot post + 1 batched DB post, got " + View.UI.size();
+        // 1 early NOW draw before DB rows are applied.
+        View.UI.poll().run();
+        assert sum.text.equals("boot-now") && sum.textWrites==1 && app.textWrites==1 && st.textWrites==1;
+        // <=1 additional draw across all 4 newer cached surfaces.
+        View.UI.poll().run();
+        assert sum.text.equals("db-now") && sum.textWrites==2 && app.textWrites==2 && st.textWrites==1
+                : sum.textWrites + "/" + app.textWrites + "/" + st.textWrites;
+        // Hidden-only newer cached rows trigger 0 draws while still populating hidden tabs.
+        SQLiteDatabase.ROWS.clear();
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "NOW", 200L, 2, "db-now"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "CHAT", 300L, 2, "db-chat-v2"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "WORK", 300L, 2, "db-work-v2"});
+        SQLiteDatabase.ROWS.add(new Object[] {scope, "SYSTEM", 300L, 2, "db-system-v2"});
+        int sw=sum.textWrites, aw=app.textWrites, stw=st.textWrites, scw=st.colorWrites;
+        shell.hydrate(worker, db);
+        done();
+        assert sum.textWrites==sw && app.textWrites==aw && st.textWrites==stw && st.colorWrites==scw
+                : "hidden-only DB rows caused draw";
+        selectTab(StateBootSnapshot.Surface.CHAT);
+        assert sum.text.equals("db-chat-v2") : sum.text;
+    }
+    static void identicalUpdates() throws Exception {
+        String scope=NativePairing.scope(HOST);
+        shell.validated(scope, StateBootSnapshot.Surface.NOW, 500L, "steady", 4, false);
+        TextView sum=widget("summary"), app=widget("approvals"), st=widget("status");
+        int sw=sum.textWrites, aw=app.textWrites, stw=st.textWrites, scw=st.colorWrites;
+        for (int i=1; i<=100; i++) {
+            shell.validated(scope, StateBootSnapshot.Surface.NOW, 500L + i, "steady", 4, false);
+        }
+        assert sum.textWrites==sw && app.textWrites==aw && st.textWrites==stw && st.colorWrites==scw
+                : "identical updates wrote text/color";
+        // Hidden surface live update still updates global ESTOP status immediately.
+        selectTab(StateBootSnapshot.Surface.CHAT);
+        shell.validated(scope, StateBootSnapshot.Surface.NOW, 700L, "live-now", 9, true);
+        assert st.text.startsWith("ESTOP active") : st.text;
+        selectTab(StateBootSnapshot.Surface.NOW);
+        shows("ESTOP active · Live", "9 (T3 not included)", "live-now");
+    }
+    static void pairingCommitOffMainThread() throws Exception {
+        SharedPreferences.commitThreads.clear();
+        boolean[] durableBeforeCallback = new boolean[1];
+        feed.pair(PAIRING.getBytes(StandardCharsets.UTF_8), () -> {
+            durableBeforeCallback[0] = HOST.equals(NativePairing.origin(c)) && NativePairing.ready(c);
+        });
+        done();
+        assert durableBeforeCallback[0] : "pairing durability must complete before callback";
+        assert !SharedPreferences.commitThreads.isEmpty();
+        for (String name : SharedPreferences.commitThreads) {
+            assert !name.equals("main") : "SharedPreferences.commit ran on main thread";
+        }
+        assert SharedPreferences.commitThreads.contains("orbis-pairing-prefs") : SharedPreferences.commitThreads;
+    }
     public static void main(String[] args) throws Exception {
         int code=1;
         try {
@@ -515,6 +594,15 @@ class NativeFeedTests(unittest.TestCase):
 
     def test_accepted_calls_extend_the_key_and_local_expiry_is_announced(self):
         self.probe("expiry")
+
+    def test_batched_db_hydrate_and_zero_hidden_cached_draws(self):
+        self.probe("batchedHydrate")
+
+    def test_identical_updates_write_zero_text_and_preserve_global_live_status(self):
+        self.probe("identicalUpdates")
+
+    def test_pairing_commits_preferences_off_main_thread(self):
+        self.probe("pairingCommitOffMainThread")
 
 
 class NativeWiringTests(unittest.TestCase):

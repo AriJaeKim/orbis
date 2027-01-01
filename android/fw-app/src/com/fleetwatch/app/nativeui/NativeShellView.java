@@ -66,6 +66,10 @@ public final class NativeShellView extends LinearLayout {
     private boolean reachable;
     private boolean offline;
     private boolean stopped;
+    private String lastSummary;
+    private String lastApprovals;
+    private String lastStatus;
+    private int lastStatusColor = TEXT;
 
     public NativeShellView(Context context, String scope, String hostLabel, Actions actions) {
         super(context);
@@ -118,19 +122,32 @@ public final class NativeShellView extends LinearLayout {
             if (boot != null) post(() -> cached(Surface.NOW, boot));
             try {
                 Map<Surface, StateBootSnapshot> rows = database.read(scope);
-                post(() -> rows.forEach(this::cached));
+                if (!rows.isEmpty()) post(() -> applyCachedBatch(rows));
             } catch (SQLiteException unavailable) {
                 // Boot and live data remain usable if the optional projection cache fails.
             }
         });
     }
 
-    private void cached(Surface surface, StateBootSnapshot value) {
+    private boolean storeCached(Surface surface, StateBootSnapshot value) {
+        if (surface == null || value == null) return false;
         StateBootSnapshot previous = cache.get(surface);
         if (!scope.equals(value.scope) || live.contains(surface)
-                || (previous != null && previous.observedAtMs >= value.observedAtMs)) return;
+                || (previous != null && previous.observedAtMs >= value.observedAtMs)) return false;
         cache.put(surface, value);
-        render();
+        return surface == current;
+    }
+
+    private void cached(Surface surface, StateBootSnapshot value) {
+        if (storeCached(surface, value)) render();
+    }
+
+    private void applyCachedBatch(Map<Surface, StateBootSnapshot> rows) {
+        boolean visibleChanged = false;
+        for (Map.Entry<Surface, StateBootSnapshot> entry : rows.entrySet()) {
+            if (storeCached(entry.getKey(), entry.getValue())) visibleChanged = true;
+        }
+        if (visibleChanged) render();
     }
 
     /** Supply only validated daemon data. No cached type can signal live connectivity. */
@@ -173,17 +190,32 @@ public final class NativeShellView extends LinearLayout {
         StateBootSnapshot saved = cache.get(current);
         boolean fresh = live.contains(current);
         String message = saved == null ? null : saved.summary;
-        summary.setText(TextUtils.isEmpty(message) ? "No readings available" : message);
+        String nextSummary = TextUtils.isEmpty(message) ? "No readings available" : message;
+        if (!nextSummary.equals(lastSummary)) {
+            lastSummary = nextSummary;
+            summary.setText(nextSummary);
+        }
         int count = fresh ? pending : saved == null ? StateBootSnapshot.UNKNOWN : saved.pendingApprovals;
-        approvals.setText("Pending approvals · " + (count < 0 ? "Unknown"
+        String nextApprovals = "Pending approvals · " + (count < 0 ? "Unknown"
                 // A device key cannot read approvals that wait in T3.
-                : count + " (T3 not included)"));
+                : count + " (T3 not included)");
+        if (!nextApprovals.equals(lastApprovals)) {
+            lastApprovals = nextApprovals;
+            approvals.setText(nextApprovals);
+        }
         String state = fresh ? "Live" : saved != null ? "Stale · cached"
                 : offline ? "No recent data" : reachable ? "Host online · No live readings" : "Waiting for live data";
         if (offline) state = "Offline · " + state;
         if (stopped) state = (live.isEmpty() ? "Last known ESTOP" : "ESTOP active") + " · " + state;
-        status.setTextColor(stopped ? ALERT : ACCENT);
-        status.setText(state);
+        int nextStatusColor = stopped ? ALERT : ACCENT;
+        if (nextStatusColor != lastStatusColor) {
+            lastStatusColor = nextStatusColor;
+            status.setTextColor(nextStatusColor);
+        }
+        if (!state.equals(lastStatus)) {
+            lastStatus = state;
+            status.setText(state);
+        }
     }
 
     private void select(Surface surface) {

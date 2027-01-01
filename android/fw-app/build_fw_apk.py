@@ -301,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
             JAVA_RELEASE,
             "-encoding",
             "UTF-8",
+            "-Xlint:all,-options",
+            "-Werror",
             "-classpath",
             android_jar,
             "-d",

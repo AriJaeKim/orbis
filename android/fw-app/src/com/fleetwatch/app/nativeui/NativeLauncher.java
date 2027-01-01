@@ -192,6 +192,14 @@ public final class NativeLauncher implements NativeShellView.Actions {
         }
     }
 
+    // API 26-29 fallback before WindowInsets.Type.systemBars() was added in API 30 (minSdk 26).
+    @SuppressWarnings("deprecation")
+    private static WindowInsets applyLegacySystemWindowInsets(View view, WindowInsets insets) {
+        view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        return insets.consumeSystemWindowInsets();
+    }
+
     public static void insets(View root) {
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -200,9 +208,7 @@ public final class NativeLauncher implements NativeShellView.Actions {
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return WindowInsets.CONSUMED;
             }
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
-            return insets.consumeSystemWindowInsets();
+            return applyLegacySystemWindowInsets(view, insets);
         });
     }
 

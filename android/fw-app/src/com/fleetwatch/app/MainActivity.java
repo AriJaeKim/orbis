@@ -172,13 +172,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DebugStrictMode.enableIfDebuggable(this);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(CANVAS_BG_COLOR);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            getWindow().setDecorFitsSystemWindows(false);
-            getWindow().setNavigationBarContrastEnforced(false);
-        }
+        DebugStrictMode.configureEdgeToEdgeWindow(this);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback = this::onBackPressed;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -1220,6 +1218,8 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    // API 26-32 back dispatch and API 33+ OnBackInvokedCallback target (minSdk 26).
+    @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
         if (errorOverlay.getVisibility() == View.VISIBLE) {
@@ -1282,7 +1282,6 @@ public class MainActivity extends Activity {
             settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
-            settings.setDatabaseEnabled(true);
             settings.setLoadsImagesAutomatically(true);
             settings.setUseWideViewPort(true);
             settings.setLoadWithOverviewMode(true);
