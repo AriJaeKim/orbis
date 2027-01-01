@@ -201,21 +201,21 @@ fn fragmented_socket_reads_refresh_the_remaining_timeout() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut peer, _) = listener.accept().unwrap();
-    let mut stream = DeadlineTcpStream::new(
-        socket.try_clone().unwrap(),
-        Instant::now() + Duration::from_secs(5),
-    );
+    let mut stream = DeadlineTcpStream {
+        stream: socket,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
     let mut fragment = [0; 2];
     peer.write_all(&[0x16, 0x03]).unwrap();
     stream.read_exact(&mut fragment).unwrap();
     assert_eq!(fragment, [0x16, 0x03]);
-    let first = socket.read_timeout().unwrap().unwrap();
+    let first = stream.stream.read_timeout().unwrap().unwrap();
 
     thread::sleep(Duration::from_millis(25));
     peer.write_all(&[0x03, 0x00]).unwrap();
     stream.read_exact(&mut fragment).unwrap();
     assert_eq!(fragment, [0x03, 0x00]);
-    assert!(socket.read_timeout().unwrap().unwrap() < first);
+    assert!(stream.stream.read_timeout().unwrap().unwrap() < first);
 }
 
 #[test]

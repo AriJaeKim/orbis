@@ -8,7 +8,6 @@
 //! bounded timeouts, and bounded response sizes.
 #![forbid(unsafe_code)]
 
-use crate::preview_routes::fetch::DeadlineTcpStream;
 use crate::{
     browser_url_policy::{EgressPolicy, UrlResolveError},
     ports::retrieval::RawRagProbeHit,
@@ -213,6 +212,36 @@ fn time_left(deadline: Instant) -> Result<Duration, ExternalRagError> {
         .ok_or(ExternalRagError::Timeout)
 }
 
+struct DeadlineTcpStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        time_left(self.deadline).map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.flush()
+    }
+}
+
 fn map_io_err(err: io::Error) -> ExternalRagError {
     match err.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ExternalRagError::Timeout,
@@ -326,7 +355,10 @@ fn send_http_request(
         }
     }
     // A single rustls read can perform multiple socket reads for a fragmented record.
-    let mut stream = DeadlineTcpStream::new(tcp.ok_or(last_err)?, deadline);
+    let mut stream = DeadlineTcpStream {
+        stream: tcp.ok_or(last_err)?,
+        deadline,
+    };
 
     let req_path = if path.starts_with('/') {
         path.to_owned()
