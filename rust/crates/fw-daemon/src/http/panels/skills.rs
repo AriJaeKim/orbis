@@ -1,7 +1,7 @@
 //! Authenticated whole-list skill preferences, fail-closed guard scanning, and discovery.
 use super::{Head, Path, Response, SCHEMA_VERSION, error, json_response};
 use crate::shared_skills::{
-    PutError, catalog, load, load_for_put, parse_for_put, save, skill_index_summary,
+    PutError, catalog_and_index, discovery_dirs, load, load_for_put, parse_for_put, save,
     verify_before_save,
 };
 use serde_json::json;
@@ -30,10 +30,16 @@ fn blocked_response(blocked: crate::shared_skills::GuardBlocked) -> Response {
     )
 }
 
-pub(super) fn respond(dir: Option<&Path>, head: &Head, dirs: &[PathBuf]) -> Response {
+pub(super) fn respond(
+    dir: Option<&Path>,
+    head: &Head,
+    dirs: &[PathBuf],
+    repo: Option<&Path>,
+) -> Response {
     let Some(dir) = dir else {
         return error(503, "endpoint_unavailable");
     };
+    let dirs = discovery_dirs(dirs, repo);
     let path = dir.join("skills.json");
     let unavailable = || error(503, "skills_store_unavailable");
     let settings = if head.method == "PUT" {
@@ -69,7 +75,7 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head, dirs: &[PathBuf]) -> Resp
         if !previous.keep_external(&mut next) {
             return error(400, "invalid_skills");
         }
-        if let Err(err) = verify_before_save(dirs, &mut next, previous.settings.as_ref()) {
+        if let Err(err) = verify_before_save(&dirs, &mut next, previous.settings.as_ref()) {
             return match err {
                 PutError::Invalid => error(400, "invalid_skills"),
                 PutError::GuardBlocked(blocked) => blocked_response(*blocked),
@@ -89,17 +95,18 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head, dirs: &[PathBuf]) -> Resp
         }
     };
     let isolate = crate::toggles::ml_isolation_enabled(dir);
+    let (catalog, index) = catalog_and_index(&dirs, settings.as_ref(), isolate, repo);
     json_response(
         200,
         &json!({
             "schema_version": SCHEMA_VERSION,
             "ok": true,
             "configured": settings.is_some(),
-            "catalog": catalog(dirs, settings.as_ref(), isolate),
-            "index": skill_index_summary(dirs, settings.as_ref()),
+            "catalog": catalog,
+            "index": index,
             "instructions": settings.as_ref().and_then(|s| s.instructions.as_ref()).cloned().unwrap_or_default(),
             "provenance": settings.as_ref().and_then(|s| s.provenance.as_ref()).cloned().unwrap_or_default(),
-            "skills": settings.map(|s| s.skills).unwrap_or_default(),
+            "skills": settings.map(|s| s.into_api_skills()).unwrap_or_default(),
         }),
     )
 }
@@ -138,7 +145,7 @@ mod tests {
             body_start: 0,
             body: &bytes,
         };
-        let resp = respond(Some(dir), &head, &[]);
+        let resp = respond(Some(dir), &head, &[], None);
         let json: Value = serde_json::from_slice(&resp.body).unwrap();
         (resp.status, json)
     }

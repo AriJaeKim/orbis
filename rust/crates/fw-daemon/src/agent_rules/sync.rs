@@ -116,17 +116,21 @@ fn matches_valid_projection(
     full_prefix: &str,
     tier0_prefix: Option<&str>,
 ) -> bool {
-    let has_prefix = (bytes.starts_with(full_prefix.as_bytes()) && bytes.len() > full_prefix.len())
-        || tier0_prefix.is_some_and(|prefix| {
-            bytes.starts_with(prefix.as_bytes()) && bytes.len() > prefix.len()
-        });
-    if !has_prefix {
+    if std::str::from_utf8(bytes).is_err() {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    tier0::verify_projection_preserves_tier0(source_rules, text).is_complete()
+    // The full prefix is already an exact copy of the source. Audit only
+    // the projected body, never the generated header or a harness footer.
+    if bytes.starts_with(full_prefix.as_bytes()) && bytes.len() > full_prefix.len() {
+        return true;
+    }
+    tier0_prefix.is_some_and(|prefix| {
+        bytes.starts_with(prefix.as_bytes())
+            && bytes.len() > prefix.len()
+            && prefix.split_once("\n\n").is_some_and(|(_, body)| {
+                tier0::verify_projection_preserves_tier0(source_rules, body).is_complete()
+            })
+    })
 }
 
 // Invoke the installed renderer as a module, never its file-writing CLI. Both

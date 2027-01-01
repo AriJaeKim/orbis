@@ -51,9 +51,9 @@ impl PrivateHome {
         &self.root
     }
 
-    pub(super) fn stage_skills(&self, home: &Path) -> io::Result<()> {
+    pub(super) fn stage_skills(&self, home: &Path, cwd: Option<&Path>, profile: SkillIndexProfile) -> io::Result<()> {
         if let Some(state) = crate::shared_skills::state_dir(home) {
-            crate::shared_skills::stage(home, &state, self.provider, self.path())?;
+            crate::shared_skills::stage(home, &state, self.provider, self.path(), cwd, profile)?;
         }
         Ok(())
     }

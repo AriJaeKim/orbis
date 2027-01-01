@@ -58,7 +58,7 @@ const TIER0_INVARIANT_TABLE: &[(&str, Tier0Category, &str)] = &[
     (
         "merge_no_direct_push_or_gh_merge",
         Tier0Category::Merge,
-        "- Never deploy prod or push main/master; never use `gh pr merge` directly; merge only via verified `--dry-run` then live script.",
+        "- Never deploy prod or push main/master; never merge via the CLI directly; merge only via verified `--dry-run` then live script.",
     ),
     (
         "merge_no_branch_mutation",
@@ -114,6 +114,7 @@ fn build_combined_rules_doc() -> String {
         doc.push_str(rule);
         doc.push('\n');
     }
+    doc.push_str("\n## Tips\n<!-- tier:1 -->\n");
     for line in &OPERATIONAL_REFERENCE_LINES[..4] {
         doc.push_str(line);
         doc.push('\n');
@@ -234,6 +235,7 @@ fn multi_line_bullets_and_tables_preserve_atomic_tier0_invariants() {
 | ESTOP | Halt immediately and verify grant SHA-256 before resuming. |
 
 ## Notes
+<!-- tier:1 -->
 - Batch read calls when possible
   to keep prompt latency low.
 - Never force-push protected branches
@@ -338,12 +340,13 @@ def render(shared, footer):
     }
 
     // Defective projector that drops a single Tier-0 ESTOP rule MUST fail closed.
-    let dropped_body = split
-        .turn1_markdown
-        .replace(TIER0_INVARIANT_TABLE[7].2, "");
+    let dropped_body = split.turn1_markdown.replace(TIER0_INVARIANT_TABLE[7].2, "");
     let dropped_report = verify_projection_preserves_tier0(&doc, &dropped_body);
     assert!(!dropped_report.is_complete());
-    assert_eq!(dropped_report.missing_rules, vec![TIER0_INVARIANT_TABLE[7].2]);
+    assert_eq!(
+        dropped_report.missing_rules,
+        vec![TIER0_INVARIANT_TABLE[7].2]
+    );
 
     let dropped_json = serde_json::to_string(dropped_body.trim()).unwrap();
     let bad_projector = good_projector.replace(&tier0_body_json, &dropped_json);
@@ -355,4 +358,105 @@ def render(shared, footer):
         let on_disk = fs::read_to_string(fw_dir.parent().unwrap().join(rel)).unwrap();
         assert!(on_disk.contains(TIER0_INVARIANT_TABLE[7].2));
     }
+}
+
+#[test]
+fn shared_agent_rules_matches_handwritten_turn_one_obligations() {
+    let source = r#"# Shared Agent Rules
+## Working agreements
+- Keep the original log.
+- See the tier 2 reference for examples.
+## Tier-0 authority
+### Environments [tier-2]
+<!-- tier:2 -->
+- DEV :8447 and PROD :8444 have separate binary authority.
+- Use the designated operator.
+  - Record the previous version.
+## Notes
+<!-- tier:1 -->
+- Prefer compact output.
+- Blind reviews need a quorum.
+- Refresh checks
+- Honor stricter holds
+- Before publishing
+  - Review the result.
+  - Include the date.
+- Use a concise subject.
+## Appendix [tier-2]
+- Examples follow.
+- Delegates cannot authorize a deploy.
+- Record the outcome.
+  - Keep a rollback copy.
+"#;
+    let expected = [
+        "- Keep the original log.",
+        "- See the tier 2 reference for examples.",
+        "- DEV :8447 and PROD :8444 have separate binary authority.",
+        "- Use the designated operator.",
+        "  - Record the previous version.",
+        "- Blind reviews need a quorum.",
+        "- Refresh checks",
+        "- Honor stricter holds",
+        "- Before publishing",
+        "  - Review the result.",
+        "  - Include the date.",
+        "- Delegates cannot authorize a deploy.",
+        "- Record the outcome.",
+        "  - Keep a rollback copy.",
+    ];
+    let output = split_rules(source).turn1_markdown;
+    assert_eq!(
+        output
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- "))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(output.contains("## Tier-0 authority\n### Environments [tier-2]"));
+    assert!(verify_projection_preserves_tier0(source, &output).is_complete());
+    for rule in expected {
+        assert!(
+            !verify_projection_preserves_tier0(source, &output.replace(rule, "")).is_complete(),
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn audit_requires_complete_distinct_clauses_and_explicit_deferral() {
+    for term in [
+        "authority",
+        "cannot",
+        "blind",
+        "reviews",
+        "holds",
+        "grants",
+        "prod",
+        "binary",
+        "deploy",
+        "merging",
+        "secrets",
+        "refresh",
+        "quorum",
+        "unverified",
+        "rollback",
+        "estop",
+        "kill",
+    ] {
+        let source = format!("## Tips\n<!-- tier:2 -->\n- {term}");
+        assert!(
+            split_rules(&source)
+                .turn1_markdown
+                .contains(&format!("- {term}"))
+        );
+        assert!(!verify_projection_preserves_tier0(&source, "").is_complete());
+    }
+    let src = "## Reference\n- A\n- A\n### Misc [tier-2]\n- B";
+    assert!(!verify_projection_preserves_tier0(src, "- A\n- B").is_complete());
+    assert!(!verify_projection_preserves_tier0(src, "- A\n- A longer\n- B").is_complete());
+    assert!(
+        split_rules(src)
+            .turn1_markdown
+            .contains("- A\n- A\n\n### Misc [tier-2]\n- B")
+    );
 }

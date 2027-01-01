@@ -3,9 +3,9 @@
 //! zero duplicate listings across roots, and 100% exact tool/skill & mandatory
 //! trigger recall.
 use super::index::{
-    GLOBAL_INDEX_MAX_BYTES, MAX_SUMMARY_CHARS, SKILL_INDEX_FILE, SkillIndexItem,
-    SkillIndexProfile, WORKER_INDEX_MAX_BYTES, canonical_root, extract_repo_scope,
-    is_mandatory_trigger, item_from_skill, render_index, repo_skills_dir, summarize_trigger,
+    GLOBAL_INDEX_MAX_BYTES, MAX_SUMMARY_CHARS, SKILL_INDEX_FILE, SkillIndexItem, SkillIndexProfile,
+    WORKER_INDEX_MAX_BYTES, canonical_root, extract_repo_scope, is_mandatory_trigger,
+    item_from_skill, render_index, repo_skills_dir, summarize_trigger,
 };
 use super::*;
 use crate::{
@@ -58,13 +58,17 @@ fn summaries_enforce_120_char_cap_and_preserve_exact_tools_and_triggers() {
     let unicode_desc = format!("{} `check_gate`", "🚀 ".repeat(60));
     let unicode_summary = summarize_trigger("unicode-skill", &unicode_desc, MAX_SUMMARY_CHARS);
     assert!(unicode_summary.chars().count() <= MAX_SUMMARY_CHARS);
-    assert!(unicode_summary.contains("`check_gate`"), "{unicode_summary}");
+    assert!(
+        unicode_summary.contains("`check_gate`"),
+        "{unicode_summary}"
+    );
 
     // Secret-bearing descriptions are redacted fail-closed within the 120-char cap.
-    let secret_desc = "Run `check_gate` with bearer=ghp_1234567890abcdef1234567890abcdef123456";
-    let redacted = summarize_trigger("secret-skill", secret_desc, MAX_SUMMARY_CHARS);
+    let token = format!("ghp_{}", "a1b2c3".repeat(6));
+    let secret_desc = format!("Run `check_gate` with bearer={token}");
+    let redacted = summarize_trigger("secret-skill", &secret_desc, MAX_SUMMARY_CHARS);
     assert!(redacted.chars().count() <= MAX_SUMMARY_CHARS);
-    assert!(!redacted.contains("ghp_1234567890abcdef"));
+    assert!(!redacted.contains(&token[..16]));
 
     // Empty descriptions get a concise exact-name fallback.
     let empty = summarize_trigger("audit-check", "   \n\t ", MAX_SUMMARY_CHARS);
@@ -119,8 +123,8 @@ fn global_and_worker_indexes_stay_within_byte_caps_with_100pct_mandatory_recall(
         items.push(item_from_skill(&name, &desc, None));
     }
 
-    let global = render_index(&items, "skills", SkillIndexProfile::Global, None, 2);
-    let worker = render_index(&items, "skills", SkillIndexProfile::Worker, None, 2);
+    let global = render_index(&items, "skills", SkillIndexProfile::Global, None, 2).unwrap();
+    let worker = render_index(&items, "skills", SkillIndexProfile::Worker, None, 2).unwrap();
 
     assert!(
         global.bytes <= GLOBAL_INDEX_MAX_BYTES,
@@ -167,17 +171,40 @@ fn global_and_worker_indexes_stay_within_byte_caps_with_100pct_mandatory_recall(
 
 #[test]
 fn repo_scoping_includes_matching_repo_and_excludes_unrelated_repos() {
-    assert_eq!(extract_repo_scope("[repo:orbis] Check daemon"), Some("orbis".into()));
-    assert_eq!(extract_repo_scope("Use for repo:other-app builds"), Some("other-app".into()));
+    assert_eq!(
+        extract_repo_scope("[repo:orbis] Check daemon"),
+        Some("orbis".into())
+    );
+    assert_eq!(
+        extract_repo_scope("Use for repo:other-app builds"),
+        Some("other-app".into())
+    );
     assert_eq!(extract_repo_scope("General skill"), None);
 
     let items = vec![
         item_from_skill("global-gate", "MUST run `gate_check`", None),
-        item_from_skill("orbis-lint", "[repo:orbis] Run `orbis_lint` checks", Some("orbis")),
+        item_from_skill(
+            "orbis-lint",
+            "[repo:orbis] Run `orbis_lint` checks",
+            Some("orbis"),
+        ),
         item_from_skill("other-deploy", "[repo:other-app] Deploy other app", None),
     ];
 
-    let scoped = render_index(&items, "skills", SkillIndexProfile::Worker, Some("orbis"), 2);
+    let unscoped = render_index(&items, "skills", SkillIndexProfile::Global, None, 2).unwrap();
+    assert_eq!(unscoped.included, ["global-gate"]);
+    assert_eq!(
+        summarize_trigger("lint", "[RePo:Orbis] Run lint", 120),
+        "Run lint"
+    );
+    let scoped = render_index(
+        &items,
+        "skills",
+        SkillIndexProfile::Worker,
+        Some("orbis"),
+        2,
+    )
+    .unwrap();
     assert!(scoped.bytes <= WORKER_INDEX_MAX_BYTES);
     assert_eq!(scoped.repo.as_deref(), Some("orbis"));
     assert!(scoped.included.contains(&"global-gate".to_owned()));
@@ -218,11 +245,18 @@ fn stage_scoped_writes_single_canonical_root_with_repo_skills_and_rejects_symlin
         "Run foreign tool.",
     );
 
+    install_with_desc(
+        &dirs[0],
+        "configured-scope",
+        "Run a local check.",
+        "Check the docs.",
+    );
     let mut scan_dirs = vec![repo_skills.clone()];
     scan_dirs.extend(dirs);
     let payload = json!({
         "skills": [
             pref_with_desc("shared-check", "MUST run `shared_check` before merging changes."),
+            pref_with_desc("configured-scope", "[REPO:other-repo] Local check"),
             pref_with_desc("repo-only", "Run `repo_only_tool` inside demo-repo."),
             pref_with_desc("foreign-repo", "[repo:other-repo] Run tool for other repo."),
         ]
@@ -231,11 +265,33 @@ fn stage_scoped_writes_single_canonical_root_with_repo_skills_and_rejects_symlin
     verify_before_save(&scan_dirs, &mut settings, None).unwrap();
     save(&state, &settings).unwrap();
 
+    let (catalog, index) = catalog_and_index(&scan_dirs, Some(&settings), false, Some(&repo));
+    assert_eq!(
+        index["worker"]["included"],
+        json!(["shared-check", "repo-only"])
+    );
+    assert!(catalog.iter().all(|item| item["root"] == "skills"));
+    assert_eq!(
+        catalog
+            .iter()
+            .find(|s| s["name"] == "configured-scope")
+            .unwrap()["providers"],
+        json!([])
+    );
+
     for (provider, expected_root, shadow_roots) in [
         ("codex", "skills", [".agents/skills", ".codex/skills"]),
         ("claude", "skills", [".agents/skills", ".claude/skills"]),
-        ("gemini", ".gemini/skills", [".agents/skills", ".gemini/config/skills"]),
-        ("agy", ".gemini/skills", [".agents/skills", ".gemini/config/skills"]),
+        (
+            "gemini",
+            ".gemini/skills",
+            [".agents/skills", ".gemini/config/skills"],
+        ),
+        (
+            "agy",
+            ".gemini/skills",
+            [".agents/skills", ".gemini/config/skills"],
+        ),
     ] {
         assert_eq!(canonical_root(provider), Some(expected_root));
         let guard = PrivateHome::create(home, provider).unwrap();
@@ -258,6 +314,7 @@ fn stage_scoped_writes_single_canonical_root_with_repo_skills_and_rejects_symlin
         assert!(root_dir.join("shared-check/SKILL.md").is_file());
         assert!(root_dir.join("repo-only/SKILL.md").is_file());
         assert!(!root_dir.join("foreign-repo").exists());
+        assert!(!root_dir.join("configured-scope").exists());
         let index_text = fs::read_to_string(root_dir.join(SKILL_INDEX_FILE)).unwrap();
         assert_eq!(index_text, rendered.markdown);
         assert_eq!(index_text.matches("`shared-check`").count(), 1);
@@ -282,4 +339,83 @@ fn stage_scoped_writes_single_canonical_root_with_repo_skills_and_rejects_symlin
     let resolved = repo_skills_dir(&link_repo);
     remove_dir_redirect(&link_path);
     assert!(resolved.is_none());
+
+    let linked = home.join("linked-parent");
+    fs::create_dir_all(&linked).unwrap();
+    let agents = linked.join(".agents");
+    // The Windows junction helper passes this path to mklink, which
+    // interprets forward slashes in a mixed-separator path as switches.
+    let target: PathBuf = repo.join(".agents").components().collect();
+    create_dir_redirect(&agents, &target).unwrap();
+    let resolved = repo_skills_dir(&linked);
+    remove_dir_redirect(&agents);
+    assert!(resolved.is_none());
+}
+
+#[test]
+fn mandatory_names_and_nonempty_cues_precede_optional_work_or_fail_closed() {
+    for profile in [SkillIndexProfile::Worker, SkillIndexProfile::Global] {
+        let count = if profile == SkillIndexProfile::Worker {
+            36
+        } else {
+            100
+        };
+        let mut items: Vec<_> = (0..count)
+            .map(|i| {
+                item_from_skill(
+                    &format!("check-{i:03}"),
+                    &format!("MUST {}", "確認".repeat(55)),
+                    None,
+                )
+            })
+            .collect();
+        items.insert(0, item_from_skill("check-000", "optional alias", None));
+        let index = render_index(&items, "skills", profile, None, 2).unwrap();
+        assert_eq!(index.mandatory_included, count);
+        assert_eq!(index.markdown.matches("[mandatory]: MUST").count(), count);
+        assert!(index.markdown.len() <= profile.max_bytes());
+        items[1].summary.clear();
+        assert!(render_index(&items, "skills", profile, None, 2).is_err());
+        items[1].summary = "MUST".into();
+        for i in 0..128 {
+            items.push(item_from_skill(
+                &format!("long-mandatory-name-{i:03}"),
+                "MUST run",
+                None,
+            ));
+        }
+        assert!(render_index(&items, "skills", profile, None, 2).is_err());
+    }
+}
+
+#[test]
+fn worker_overflow_rejects_staging_before_any_publication() {
+    let tmp = TempDir::new("skills-overflow");
+    let home = tmp.path();
+    let state = home.join("fw/daemon");
+    let names: Vec<_> = (0..50).map(|i| format!("release-check-{i:02}")).collect();
+    let skills: Vec<_> = names
+        .iter()
+        .map(|name| pref_with_desc(name, "MUST run checks"))
+        .collect();
+    let instructions: BTreeMap<_, _> = names.iter().map(|name| (name, "Read the notes.")).collect();
+    let payload = json!({"skills":skills, "instructions":instructions});
+    let mut settings = parse_for_put(payload.to_string().as_bytes()).unwrap();
+    verify_before_save(&[], &mut settings, None).unwrap();
+    save(&state, &settings).unwrap();
+    let guard = PrivateHome::create(home, "codex").unwrap();
+    let error = stage(
+        home,
+        &state,
+        "codex",
+        guard.path(),
+        None,
+        SkillIndexProfile::Worker,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!guard.path().join("skills").exists());
+    let (_, summary) = catalog_and_index(&[], Some(&settings), false, None);
+    assert_eq!(summary["worker"]["error"], "mandatory_skill_index_overflow");
+    assert_eq!(summary["global"]["mandatory_included"], 50);
 }

@@ -16,7 +16,7 @@ function parseSkills(items: unknown): SkillEntry[] {
         !isSkillTrustTier(trustTier) ||
         typeof id !== "string" || !identifier.test(id) || ids.has(id) ||
         typeof name !== "string" || !identifier.test(name) || names.has(name.toLowerCase()) ||
-        typeof path !== "string" || path !== `.agents/skills/${name}/SKILL.md` || typeof enabled !== "boolean" ||
+        typeof path !== "string" || (path !== `skills/${name}/SKILL.md` && path !== `.agents/skills/${name}/SKILL.md`) || typeof enabled !== "boolean" ||
         typeof triggerDescription !== "string" || [...triggerDescription].length > 1024 || /[\x00-\x1f\x7f-\x9f]/.test(triggerDescription)) {
       throw new Error("Invalid skill");
     }
@@ -43,7 +43,7 @@ export async function applySkills(draft: SkillEntry[], read = s4Json) {
   const skills = parseSkills(draft);
   const saved = snapshot(await read("PUT", V1_ROUTES.putSkills, { skills }));
   // The daemon omits the default trust tier on readback.
-  const canonical = (skill: SkillEntry) => ({ ...skill, trustTier: skill.trustTier ?? "trusted_local" });
+  const canonical = (skill: SkillEntry) => ({ ...skill, path: `skills/${skill.name}/SKILL.md`, trustTier: skill.trustTier ?? "trusted_local" });
   return { ok: saved !== null && JSON.stringify(saved.map(canonical)) === JSON.stringify(skills.map(canonical)) };
 }
 

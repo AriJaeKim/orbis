@@ -120,7 +120,9 @@ pub(crate) fn repo_skills_dir(repo_root: &Path) -> Option<PathBuf> {
     let abs_repo = std::path::absolute(repo_root).ok()?;
     storage::verify_local_path(&abs_repo, false).ok()?;
     storage::verify_dir_no_reparse(&abs_repo).ok()?;
-    let skills_dir = abs_repo.join(".agents").join("skills");
+    let agents = abs_repo.join(".agents");
+    storage::verify_dir_no_reparse(&agents).ok()?;
+    let skills_dir = agents.join("skills");
     storage::verify_local_path(&skills_dir, false).ok()?;
     storage::verify_dir_no_reparse(&skills_dir).ok()?;
     skills_dir.is_dir().then_some(skills_dir)
@@ -128,6 +130,11 @@ pub(crate) fn repo_skills_dir(repo_root: &Path) -> Option<PathBuf> {
 
 /// Derive a normalized repo slug from a repo directory path.
 pub(crate) fn repo_slug_from_path(repo_root: &Path) -> Option<String> {
+    storage::verify_local_path(repo_root, false).ok()?;
+    storage::verify_dir_no_reparse(repo_root).ok()?;
+    if !repo_root.is_dir() {
+        return None;
+    }
     let raw = repo_root.file_name()?.to_str()?;
     normalize_repo_slug(raw)
 }
@@ -236,10 +243,12 @@ fn sanitize_single_line(raw: &str) -> String {
 }
 
 fn strip_repo_bracket_prefix(text: &str) -> &str {
-    if let Some(rest) = text.strip_prefix("[repo:")
-        && let Some(end) = rest.find(']')
+    if text
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("[repo:"))
+        && let Some(end) = text.find(']')
     {
-        return rest[end + 1..].trim_start_matches([' ', ':', '-', '—']);
+        return text[end + 1..].trim_start_matches([' ', ':', '-', '—']);
     }
     text
 }
@@ -378,7 +387,9 @@ fn omitted_footer(omitted: usize, canonical_root: &str) -> String {
     if omitted == 0 {
         String::new()
     } else {
-        format!("<!-- +{omitted} more skills in {canonical_root}; read <name>/SKILL.md on demand -->\n")
+        format!(
+            "<!-- +{omitted} more skills in {canonical_root}; read <name>/SKILL.md on demand -->\n"
+        )
     }
 }
 
@@ -390,7 +401,7 @@ pub(crate) fn render_index(
     profile: SkillIndexProfile,
     repo: Option<&str>,
     suppressed_roots: usize,
-) -> RenderedSkillIndex {
+) -> std::io::Result<RenderedSkillIndex> {
     let target_repo = repo.and_then(normalize_repo_slug);
     let mut deduped: BTreeMap<String, SkillIndexItem> = BTreeMap::new();
     for item in items {
@@ -398,12 +409,19 @@ pub(crate) fn render_index(
         let eligible = match (&item.repo_scope, &target_repo) {
             (None, _) => true,
             (Some(scope), Some(target)) => scope == target,
-            (Some(_), None) => true,
+            (Some(_), None) => false,
         };
         if !eligible {
             continue;
         }
-        deduped.entry(key).or_insert_with(|| item.clone());
+        deduped
+            .entry(key)
+            .and_modify(|existing| {
+                if item.mandatory_trigger && !existing.mandatory_trigger {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert_with(|| item.clone());
     }
 
     let mut ordered: Vec<SkillIndexItem> = deduped.into_values().collect();
@@ -427,64 +445,76 @@ pub(crate) fn render_index(
             profile.as_str()
         ),
     };
-    let mut markdown = if header.len() <= max_bytes {
-        header
-    } else {
-        truncate_chars_clean(&header, max_bytes.min(120))
-    };
-
+    let mut markdown = header;
     let total_candidates = ordered.len();
-    let mandatory_count = ordered.iter().filter(|i| i.mandatory_trigger).count();
+    let mandatory_count = ordered
+        .iter()
+        .take_while(|item| item.mandatory_trigger)
+        .count();
+    let mandatory = &ordered[..mandatory_count];
+    let overflow = || storage::invalid("mandatory skill index exceeds profile budget");
+    // Reserve every complete name and tag before spending a single byte on
+    // summaries. Each mandatory line also needs a useful minimum trigger cue.
+    let names: usize = mandatory
+        .iter()
+        .map(|item| format_line(item, "").len())
+        .sum();
+    let mut spare = max_bytes
+        .checked_sub(markdown.len() + names)
+        .ok_or_else(overflow)?;
+    let mut cues = Vec::with_capacity(mandatory_count);
+    for item in mandatory {
+        let lower = item.summary.to_ascii_lowercase();
+        let cue = MANDATORY_PHRASES
+            .iter()
+            .find(|p| contains_phrase(&lower, p))
+            .and_then(|p| lower.find(p).map(|i| &item.summary[i..i + p.len()]))
+            .or_else(|| item.summary.split_whitespace().next())
+            .ok_or_else(overflow)?;
+        spare = spare.checked_sub(2 + cue.len()).ok_or_else(overflow)?;
+        cues.push(cue);
+    }
+
     let mut included = Vec::new();
-    let mut mandatory_included = 0usize;
+    let mut mandatory_included = 0;
     let mut max_seen_summary = 0usize;
-
     for (idx, item) in ordered.iter().enumerate() {
-        let remaining_after = total_candidates.saturating_sub(idx + 1);
-        let footer_reserve = if remaining_after > 0 {
-            omitted_footer(remaining_after, canonical_root).len()
-        } else {
-            0
-        };
-        let summary_cap = MAX_SUMMARY_CHARS;
-        let full_summary = truncate_chars_clean(&item.summary, summary_cap);
-        let mut chosen_line = format_line(item, &full_summary);
-        let mut chosen_summary_chars = full_summary.chars().count();
-
-        if markdown.len() + chosen_line.len() + footer_reserve > max_bytes {
-            if item.mandatory_trigger {
-                // Tighten mandatory summaries progressively so 100% of mandatory
-                // triggers stay present even under tight worker budgets.
-                let mut fitted = None;
-                for cap in [64usize, 32, 16, 0] {
-                    let compact = if cap == 0 {
-                        String::new()
-                    } else {
-                        summarize_trigger(&item.name, &item.summary, cap)
-                    };
-                    let candidate = format_line(item, &compact);
-                    if markdown.len() + candidate.len() + footer_reserve <= max_bytes {
-                        fitted = Some((candidate, compact.chars().count()));
-                        break;
-                    }
-                }
-                match fitted {
-                    Some((line, chars)) => {
-                        chosen_line = line;
-                        chosen_summary_chars = chars;
-                    }
-                    None => continue,
-                }
+        let full = truncate_chars_clean(&item.summary, MAX_SUMMARY_CHARS);
+        let summary = if item.mandatory_trigger {
+            let cue = cues[idx];
+            let allowance = cue.len() + spare / (mandatory_count - idx);
+            let chosen = if full.len() <= allowance {
+                full
             } else {
-                continue;
+                // Bound by UTF-8 bytes as well as characters. Keep the cue
+                // verbatim even when it occurs near the end of a long trigger.
+                let prefix =
+                    fw_core::prompt_compiler::canonical::truncate_utf8_bytes(&full, allowance);
+                if prefix.contains(cue) {
+                    prefix.trim_end().to_owned()
+                } else {
+                    cue.to_owned()
+                }
+            };
+            spare -= chosen.len() - cue.len();
+            chosen
+        } else {
+            full
+        };
+        let line = format_line(item, &summary);
+        if markdown.len() + line.len() > max_bytes {
+            if item.mandatory_trigger {
+                return Err(overflow());
             }
+            continue;
         }
-        markdown.push_str(&chosen_line);
-        max_seen_summary = max_seen_summary.max(chosen_summary_chars);
+        markdown.push_str(&line);
+        max_seen_summary = max_seen_summary.max(summary.chars().count());
         included.push(item.name.clone());
-        if item.mandatory_trigger {
-            mandatory_included += 1;
-        }
+        mandatory_included += usize::from(item.mandatory_trigger);
+    }
+    if mandatory_included < mandatory_count {
+        return Err(overflow());
     }
 
     let omitted = total_candidates.saturating_sub(included.len());
@@ -497,7 +527,7 @@ pub(crate) fn render_index(
 
     debug_assert!(markdown.len() <= max_bytes);
     debug_assert!(max_seen_summary <= MAX_SUMMARY_CHARS);
-    RenderedSkillIndex {
+    Ok(RenderedSkillIndex {
         profile,
         canonical_root: canonical_root.to_owned(),
         repo: target_repo,
@@ -510,5 +540,5 @@ pub(crate) fn render_index(
         mandatory_count,
         mandatory_included,
         duplicate_roots_suppressed: suppressed_roots,
-    }
+    })
 }

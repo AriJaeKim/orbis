@@ -245,7 +245,7 @@ fn refuse_ambiguous_wrong_disabled_or_api_instances() {
         &source,
         br#"{"OPENAI_API_KEY":"fixture","tokens":{"access_token":"fixture"}}"#,
     );
-    assert!(select("two").unwrap().stage().is_err());
+    assert!(select("two").unwrap().stage(None, SkillIndexProfile::Global).is_err());
     put(
         &home.join(".t3/caches/two.json"),
         br#"{"instanceId":"two","enabled":false}"#,
@@ -288,13 +288,13 @@ fn reject_redirected_ancestors_instances_nested_dirs_and_replaced_files() {
     let auth = find(home, "agy").unwrap();
     fs::remove_file(&source).unwrap();
     fs::hard_link(target.path().join(AGY_TOKEN), &source).unwrap();
-    assert!(auth.stage().is_err());
+    assert!(auth.stage(None, SkillIndexProfile::Global).is_err());
     #[cfg(unix)]
     {
         fs::remove_file(&source).unwrap();
         std::os::unix::fs::symlink(target.path().join(AGY_TOKEN), &source).unwrap();
         assert!(find(home, "agy").is_none());
-        assert!(auth.stage().is_err());
+        assert!(auth.stage(None, SkillIndexProfile::Global).is_err());
     }
 }
 
@@ -437,7 +437,7 @@ fn only_subscriptions_are_ready_for_probes_and_staging() {
     ] {
         put(&file, bytes);
         assert!(!auth.oauth_ready());
-        assert!(auth.stage().is_err());
+        assert!(auth.stage(None, SkillIndexProfile::Global).is_err());
     }
 }
 
@@ -620,16 +620,26 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     let home = tmp.path();
     let state = home.join("fw/daemon");
     let _scope = crate::shared_skills::bind_state_dir(home, &state).unwrap();
+    let repo = home.join("project");
+    let local_skills = repo.join(".agents/skills");
+    put(&local_skills.join("repo-check/SKILL.md"),
+        b"---\nname: repo-check\ndescription: Local checks\n---\nRead the instructions.\n");
     let skills = json!({
         "skills": [{
+            "id": "local", "name": "repo-check", "path": "skills/repo-check/SKILL.md",
+            "triggerDescription": "Local checks", "enabled": true
+        }, {
+            "id": "only", "name": "only", "path": "skills/only/SKILL.md",
+            "triggerDescription": "[Repo:project] Check project", "enabled": true
+        }, {
             "id": "release", "name": "release", "path": ".agents/skills/release/SKILL.md",
             "triggerDescription": "Check releases", "enabled": true
         }],
-        "instructions": {"release": "Read the checklist."}
+        "instructions": {"release": "Read the checklist.", "only": "Read the project notes."}
     });
     let mut settings =
         crate::shared_skills::parse_for_put(skills.to_string().as_bytes()).unwrap();
-    crate::shared_skills::verify_before_save(&[], &mut settings, None).unwrap();
+    crate::shared_skills::verify_before_save(&[local_skills], &mut settings, None).unwrap();
     crate::shared_skills::save(&state, &settings).unwrap();
     put(
         &home.join(".claude.json"),
@@ -661,14 +671,17 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(!claude_staged.contains("paused-srv"));
     assert!(!claude_staged.contains("unrelated"));
     assert!(claude_guard.path().join("skills/release/SKILL.md").is_file());
+    assert!(!claude_guard.path().join("skills/only").exists());
+    assert!(!claude_guard.path().join("skills/repo-check").exists());
     drop(claude_guard);
 
     let codex_dir = home.join(".t3/userdata/providers/codex/one");
     put(&codex_dir.join("auth.json"), CODEX);
     let mut codex_cmd = Command::new("codex");
+    codex_cmd.current_dir(&repo);
     let codex_guard = find(home, "codex")
         .unwrap()
-        .configure(&mut codex_cmd)
+        .configure_profile(&mut codex_cmd, SkillIndexProfile::Worker)
         .unwrap()
         .unwrap();
     let codex_staged = fs::read_to_string(codex_guard.path().join("config.toml")).unwrap();
@@ -676,6 +689,11 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(!codex_staged.contains("paused-srv"));
     assert!(!codex_staged.contains("model"));
     assert!(codex_guard.path().join("skills/release/SKILL.md").is_file());
+    let index = fs::read_to_string(codex_guard.path().join("skills/SKILL_INDEX.md")).unwrap();
+    assert!(index.contains("profile: worker, repo: project"));
+    assert!(index.contains("repo-check") && index.contains("only"));
+    assert!(codex_guard.path().join("skills/only/SKILL.md").is_file());
+    assert!(codex_guard.path().join("skills/repo-check/SKILL.md").is_file());
     drop(codex_guard);
 
     let agy_dir = home.join(".t3/userdata/providers/antigravity/antigravity/antigravity-acp");

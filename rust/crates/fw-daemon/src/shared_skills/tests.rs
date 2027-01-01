@@ -44,7 +44,7 @@ fn discovery_prefers_shared_aliases_and_labels_all_sources() {
         assert_eq!(items[i]["source"], *source);
         assert_eq!(items[i]["enabled"], false);
     }
-    assert_eq!(items[7]["root"], "Documents/.agents/skills");
+    assert_eq!(items[7]["root"], "skills");
     assert_eq!(items[7]["desc"], "Shared heading");
 }
 
@@ -107,7 +107,7 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
         let skill = items.iter().find(|s| s["name"] == "notes").unwrap();
         assert_eq!(skill["providers"].as_array().unwrap().contains(&json!("Claude")), phase == "off");
         let guard = PrivateHome::create(home, "claude").unwrap();
-        stage(home, &state, "claude", guard.path()).unwrap();
+        stage(home, &state, "claude", guard.path(), None, SkillIndexProfile::Global).unwrap();
         assert_eq!(
             guard.path().join("skills/notes/SKILL.md").exists(),
             phase == "off"
@@ -121,7 +121,7 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
         ("claude", "skills", [".agents/skills", ".claude/skills"]),
     ] {
         let guard = PrivateHome::create(home, provider).unwrap();
-        stage(home, &state, provider, guard.path()).unwrap();
+        stage(home, &state, provider, guard.path(), None, SkillIndexProfile::Global).unwrap();
         for shadow in suppressed {
             assert!(
                 !guard.path().join(shadow).exists(),
@@ -194,7 +194,7 @@ fn no_follow_no_traversal_and_no_partial_copy_on_rejection() {
         &json!({"skills":prefs}).to_string(),
     );
     let guard = PrivateHome::create(home, "codex").unwrap();
-    let result = stage(home, &state, "codex", guard.path());
+    let result = stage(home, &state, "codex", guard.path(), None, SkillIndexProfile::Global);
     remove_dir_redirect(&link);
     result.unwrap();
     assert!(!guard.path().join(".agents").exists());
@@ -287,7 +287,7 @@ fn verify_before_save_blocks_malicious_skills_and_records_provenance_digests() {
         json!(["Codex", "Gemini", "Claude"])
     );
     let pre_guard = PrivateHome::create(home, "codex").unwrap();
-    stage(home, &state, "codex", pre_guard.path()).unwrap();
+    stage(home, &state, "codex", pre_guard.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(
         pre_guard
             .path()
@@ -303,7 +303,7 @@ fn verify_before_save_blocks_malicious_skills_and_records_provenance_digests() {
     assert_eq!(good_item["providers"], json!([]));
     assert_eq!(good_item["guard"]["verdict"], json!("allow"));
     let post_guard = PrivateHome::create(home, "codex").unwrap();
-    stage(home, &state, "codex", post_guard.path()).unwrap();
+    stage(home, &state, "codex", post_guard.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(
         !post_guard
             .path()
@@ -379,7 +379,7 @@ fn saved_custom_skills_are_quarantined_individually() {
     let settings = load(&path).unwrap().unwrap();
     assert_eq!(settings.skills.len(), 2);
     let private = PrivateHome::create(temp.path(), "codex").unwrap();
-    stage(temp.path(), &state, "codex", private.path()).unwrap();
+    stage(temp.path(), &state, "codex", private.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(
         private
             .path()
@@ -441,7 +441,7 @@ fn invalid_frontmatter_skill_does_not_shadow_valid_skill_with_same_name() {
     assert_eq!(docs_item["providers"], json!(["Codex", "Gemini", "Claude"]));
 
     let guard = PrivateHome::create(home, "codex").unwrap();
-    stage(home, &state, "codex", guard.path()).unwrap();
+    stage(home, &state, "codex", guard.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(
         fs::read_to_string(guard.path().join("skills/docs/SKILL.md"))
             .unwrap()
@@ -469,7 +469,7 @@ fn non_stageable_companion_with_space_is_skipped_consistently() {
     assert_eq!(item["providers"], json!(["Codex", "Gemini", "Claude"]));
 
     let guard = PrivateHome::create(home, "codex").unwrap();
-    stage(home, &state, "codex", guard.path()).unwrap();
+    stage(home, &state, "codex", guard.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(guard.path().join("skills/guide/SKILL.md").is_file());
     assert!(guard.path().join("skills/guide/notes.md").is_file());
     assert!(
@@ -660,7 +660,7 @@ fn skills_json_rollback_compatibility_and_sibling_provenance_fail_closed() {
         assert_eq!(item["providers"], json!([]));
     }
     let guard = PrivateHome::create(home, "codex").unwrap();
-    stage(home, &state, "codex", guard.path()).unwrap();
+    stage(home, &state, "codex", guard.path(), None, SkillIndexProfile::Global).unwrap();
     assert!(!guard.path().join(".agents").exists());
 
     // 5. Corrupt sibling `skills_provenance.json` fails closed on load.

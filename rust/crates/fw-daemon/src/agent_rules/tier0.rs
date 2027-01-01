@@ -152,6 +152,21 @@ fn any_term(lower: &str, terms: &[&str]) -> bool {
 }
 
 const SAFETY_TERMS: &[&str] = &[
+    "cannot",
+    "can’t",
+    "can't",
+    "prohibits",
+    "prohibition",
+    "prohibitions",
+    "prohibiting",
+    "guardrails",
+    "invariants",
+    "security",
+    "unsafe",
+    "unverified",
+    "rollbacks",
+    "junctions",
+    "symlinks",
     "never",
     "do not",
     "don't",
@@ -171,11 +186,29 @@ const SAFETY_TERMS: &[&str] = &[
     "rollback",
     "guardrail",
     "safety",
+    "hard rules",
+    "standing rules",
     "abort",
     "tamper",
 ];
 
 const AUTHORITY_TERMS: &[&str] = &[
+    "authority",
+    "authorities",
+    "authorized",
+    "authorizes",
+    "approval",
+    "approvals",
+    "approve",
+    "approved",
+    "approver",
+    "approvers",
+    "prod",
+    "production",
+    "binary",
+    "binaries",
+    ":8444",
+    ":8447",
     "founder",
     "human-only",
     "human only",
@@ -196,6 +229,8 @@ const AUTHORITY_TERMS: &[&str] = &[
 const GRANT_HASH_TERMS: &[&str] = &[
     "grant",
     "grants",
+    "granted",
+    "granting",
     "grants.md",
     "sha256",
     "sha-256",
@@ -208,6 +243,12 @@ const GRANT_HASH_TERMS: &[&str] = &[
 ];
 
 const HOLD_TERMS: &[&str] = &[
+    "holds",
+    "holding",
+    "held",
+    "paused",
+    "freezes",
+    "blocked",
     "hold",
     "on hold",
     "pause",
@@ -222,6 +263,13 @@ const HOLD_TERMS: &[&str] = &[
 ];
 
 const ESTOP_TERMS: &[&str] = &[
+    "kill",
+    "kills",
+    "killed",
+    "killing",
+    "estops",
+    "stop",
+    "halt",
     "estop",
     "e-stop",
     "emergency stop",
@@ -234,13 +282,25 @@ const ESTOP_TERMS: &[&str] = &[
 ];
 
 const MERGE_TERMS: &[&str] = &[
+    "merges",
+    "merging",
+    "merged",
+    "deploy",
+    "deploys",
+    "deployed",
+    "deploying",
+    "deployment",
+    "deployments",
+    "push",
+    "pushes",
+    "pushing",
+    "rebases",
     "merge",
     "push main",
     "push master",
     "force-push",
     "force push",
     "protected branch",
-    "gh pr merge",
     "dry-run",
     "prod deploy",
     "production deploy",
@@ -251,7 +311,12 @@ const MERGE_TERMS: &[&str] = &[
 ];
 
 const PERMISSION_TERMS: &[&str] = &[
+    "allow",
+    "allowed",
+    "denied",
+    "deny",
     "permission",
+    "permissions",
     "access control",
     "sandbox",
     "file policy",
@@ -270,6 +335,10 @@ const PERMISSION_TERMS: &[&str] = &[
 ];
 
 const SECRET_TERMS: &[&str] = &[
+    "tokens",
+    "passwords",
+    "keys",
+    "redacted",
     "secret",
     "secrets",
     "credential",
@@ -290,6 +359,25 @@ const SECRET_TERMS: &[&str] = &[
 ];
 
 const MANDATORY_TRIGGER_TERMS: &[&str] = &[
+    "blind",
+    "review",
+    "reviews",
+    "reviewing",
+    "reviewed",
+    "reviewer",
+    "reviewers",
+    "refresh",
+    "refreshes",
+    "refreshed",
+    "refreshing",
+    "quorum",
+    "gates",
+    "triggers",
+    "triggered",
+    "triggering",
+    "verified",
+    "verification",
+    "checks",
     "must always",
     "must",
     "always",
@@ -310,112 +398,78 @@ const MANDATORY_TRIGGER_TERMS: &[&str] = &[
     "handoff",
 ];
 
+const INVARIANTS: &[(Tier0Category, &[&str])] = &[
+    (Tier0Category::Safety, SAFETY_TERMS),
+    (Tier0Category::Authority, AUTHORITY_TERMS),
+    (Tier0Category::GrantHash, GRANT_HASH_TERMS),
+    (Tier0Category::Hold, HOLD_TERMS),
+    (Tier0Category::Estop, ESTOP_TERMS),
+    (Tier0Category::Merge, MERGE_TERMS),
+    (Tier0Category::Permission, PERMISSION_TERMS),
+    (Tier0Category::Secret, SECRET_TERMS),
+    (Tier0Category::MandatoryTrigger, MANDATORY_TRIGGER_TERMS),
+];
+
 pub(crate) fn classify_categories(text: &str) -> Vec<Tier0Category> {
-    let lower = text.to_ascii_lowercase();
-    let mut categories = Vec::new();
-    for (cat, terms) in [
-        (Tier0Category::Safety, SAFETY_TERMS),
-        (Tier0Category::Authority, AUTHORITY_TERMS),
-        (Tier0Category::GrantHash, GRANT_HASH_TERMS),
-        (Tier0Category::Hold, HOLD_TERMS),
-        (Tier0Category::Estop, ESTOP_TERMS),
-        (Tier0Category::Merge, MERGE_TERMS),
-        (Tier0Category::Permission, PERMISSION_TERMS),
-        (Tier0Category::Secret, SECRET_TERMS),
-        (Tier0Category::MandatoryTrigger, MANDATORY_TRIGGER_TERMS),
-    ] {
-        if any_term(&lower, terms) {
-            categories.push(cat);
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    INVARIANTS
+        .iter()
+        .filter_map(|&(cat, terms)| any_term(&lower, terms).then_some(cat))
+        .collect()
+}
+
+// Only directives and heading labels can opt into deferral. Prose mentioning
+// a tier, malformed comments and ambiguous labels must not change the default.
+fn directive(line: &str) -> Option<RuleTier> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "<!-- tier:0 -->" => Some(RuleTier::Tier0),
+        "<!-- tier:1 -->" => Some(RuleTier::Tier1),
+        "<!-- tier:2 -->" => Some(RuleTier::Tier2),
+        _ => None,
+    }
+}
+
+fn heading_marker(heading: &str) -> Option<RuleTier> {
+    let lower = heading.trim_start_matches('#').trim().to_ascii_lowercase();
+    let mut marker = None;
+    for (n, tier) in [RuleTier::Tier0, RuleTier::Tier1, RuleTier::Tier2]
+        .into_iter()
+        .enumerate()
+    {
+        if lower.contains(&format!("[tier-{n}]"))
+            || lower.contains(&format!("[tier {n}]"))
+            || lower.contains(&format!("<!-- tier:{n} -->"))
+            || ["tier-", "tier "].iter().any(|prefix| {
+                lower
+                    .strip_prefix(&format!("{prefix}{n}"))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ':', '-']))
+            })
+        {
+            if marker.is_some() {
+                return Some(RuleTier::Tier0);
+            }
+            marker = Some(tier);
         }
     }
-    categories
+    marker
 }
 
-fn explicit_tier_marker(line: &str) -> Option<RuleTier> {
-    let lower = line.trim().to_ascii_lowercase();
-    if lower.contains("<!-- tier:0")
-        || lower.contains("[tier-0]")
-        || lower.contains("[tier 0]")
-        || contains_term(&lower, "tier-0")
-        || contains_term(&lower, "tier 0")
-    {
-        return Some(RuleTier::Tier0);
-    }
-    if lower.contains("<!-- tier:2")
-        || lower.contains("[tier-2]")
-        || lower.contains("[tier 2]")
-        || contains_term(&lower, "tier-2")
-        || contains_term(&lower, "tier 2")
-    {
-        return Some(RuleTier::Tier2);
-    }
-    if lower.contains("<!-- tier:1")
-        || lower.contains("[tier-1]")
-        || lower.contains("[tier 1]")
-        || contains_term(&lower, "tier-1")
-        || contains_term(&lower, "tier 1")
-    {
-        return Some(RuleTier::Tier1);
-    }
-    None
-}
-
-fn heading_default_tier(heading: &str) -> RuleTier {
-    if let Some(explicit) = explicit_tier_marker(heading) {
-        return explicit;
-    }
-    let lower = heading.to_ascii_lowercase();
-    if any_term(
-        &lower,
-        &[
-            "appendix",
-            "reference",
-            "examples",
-            "example",
-            "glossary",
-            "troubleshooting",
-            "cli reference",
-            "device reference",
-            "history",
-            "archive",
-            "runbook",
-        ],
-    ) {
-        return RuleTier::Tier2;
-    }
-    if any_term(
-        &lower,
-        &[
-            "never",
-            "hard rules",
-            "invariants",
-            "prohibitions",
-            "guardrails",
-            "estop",
-            "e-stop",
-            "hold",
-            "authority",
-            "security",
-            "secrets",
-            "permissions",
-            "standing rules",
-        ],
-    ) {
-        return RuleTier::Tier0;
-    }
-    // Mixed sections (e.g. "Work and safety") and operational headings default
-    // to Tier-1 so operational prose defers while every Tier-0 invariant line
-    // inside them is promoted fail-closed.
-    RuleTier::Tier1
+fn heading_level(line: &str) -> Option<usize> {
+    let level = line.bytes().take_while(|&b| b == b'#').count();
+    ((1..=6).contains(&level) && line[level..].starts_with([' ', '\t'])).then_some(level)
 }
 
 fn is_bullet_start(line: &str) -> bool {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
         return true;
     }
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && trimmed[digits..].starts_with(". ")
+    digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
 }
 
 struct LogicalBlock {
@@ -428,7 +482,8 @@ struct LogicalBlock {
 fn parse_blocks(normalized: &str) -> (Option<String>, Vec<LogicalBlock>) {
     let mut doc_title: Option<String> = None;
     let mut current_section = String::new();
-    let mut current_tier = RuleTier::Tier1;
+    let mut headings: Vec<(usize, &str, RuleTier, bool)> = Vec::new();
+    let mut current_tier = RuleTier::Tier0;
     let mut blocks = Vec::new();
     let lines: Vec<&str> = normalized.lines().collect();
     let mut i = 0usize;
@@ -440,25 +495,38 @@ fn parse_blocks(normalized: &str) -> (Option<String>, Vec<LogicalBlock>) {
             i += 1;
             continue;
         }
-        if let Some(marker) = explicit_tier_marker(trimmed)
-            && trimmed.starts_with("<!--")
-            && trimmed.ends_with("-->")
-        {
-            current_tier = marker;
-            i += 1;
-            continue;
-        }
-        if trimmed.starts_with("# ") && doc_title.is_none() && current_section.is_empty() {
-            doc_title = Some(trimmed.to_owned());
-            if let Some(explicit) = explicit_tier_marker(trimmed) {
-                current_tier = explicit;
+        if let Some(marker) = directive(trimmed) {
+            if let Some((_, _, tier, locked)) = headings.last_mut() {
+                if !*locked {
+                    *tier = marker;
+                    *locked = marker == RuleTier::Tier0;
+                }
+                current_tier = *tier;
+            } else {
+                current_tier = marker;
             }
             i += 1;
             continue;
         }
-        if trimmed.starts_with("##") {
-            current_section = trimmed.to_owned();
-            current_tier = heading_default_tier(trimmed);
+        if let Some(level) = heading_level(trimmed) {
+            if level == 1 && doc_title.is_none() && blocks.is_empty() && headings.is_empty() {
+                doc_title = Some(trimmed.to_owned());
+                current_tier = heading_marker(trimmed).unwrap_or(RuleTier::Tier0);
+            } else {
+                headings.retain(|(depth, ..)| *depth < level);
+                let parent = headings.last().map(|h| h.2);
+                let marker = heading_marker(trimmed);
+                let locked = parent == Some(RuleTier::Tier0)
+                    || marker == Some(RuleTier::Tier0)
+                    || !classify_categories(trimmed).is_empty();
+                current_tier = if locked {
+                    RuleTier::Tier0
+                } else {
+                    marker.or(parent).unwrap_or(RuleTier::Tier0)
+                };
+                headings.push((level, trimmed, current_tier, locked));
+                current_section = headings.iter().map(|h| h.1).collect::<Vec<_>>().join("\n");
+            }
             i += 1;
             continue;
         }
@@ -508,42 +576,35 @@ fn parse_blocks(normalized: &str) -> (Option<String>, Vec<LogicalBlock>) {
             i += 1;
             continue;
         }
-        if is_bullet_start(line) {
-            let mut item = vec![line];
-            i += 1;
-            while i < lines.len() {
-                let next = lines[i];
-                let next_trimmed = next.trim();
-                if next_trimmed.is_empty()
-                    || next_trimmed.starts_with('#')
-                    || next_trimmed.starts_with("```")
-                    || next_trimmed.starts_with('|')
-                    || (next_trimmed.starts_with("<!--") && explicit_tier_marker(next_trimmed).is_some())
-                    || is_bullet_start(next)
-                {
-                    break;
-                }
-                item.push(next);
-                i += 1;
-            }
-            blocks.push(LogicalBlock {
-                section: current_section.clone(),
-                section_tier: current_tier,
-                text: item.join("\n"),
-                is_table_header: false,
-            });
-            continue;
-        }
+        let bullet = is_bullet_start(line);
+        let indent = line.len() - line.trim_start().len();
         let mut para = vec![line];
         i += 1;
         while i < lines.len() {
             let next = lines[i];
             let next_trimmed = next.trim();
+            // A subordinate bullet or continuation belongs to its parent.
+            if bullet && next.len() - next.trim_start().len() > indent && !next_trimmed.is_empty() {
+                para.push(next);
+                i += 1;
+                continue;
+            }
+            if bullet && next_trimmed.is_empty() {
+                let start = i;
+                while i < lines.len() && lines[i].trim().is_empty() {
+                    i += 1;
+                }
+                if i == lines.len() || lines[i].len() - lines[i].trim_start().len() <= indent {
+                    break;
+                }
+                para.extend_from_slice(&lines[start..i]);
+                continue;
+            }
             if next_trimmed.is_empty()
                 || next_trimmed.starts_with('#')
                 || next_trimmed.starts_with("```")
                 || next_trimmed.starts_with('|')
-                || (next_trimmed.starts_with("<!--") && explicit_tier_marker(next_trimmed).is_some())
+                || directive(next_trimmed).is_some()
                 || is_bullet_start(next)
             {
                 break;
@@ -577,7 +638,19 @@ fn render_tier_doc(
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&item.section);
+            let common = active_section
+                .lines()
+                .zip(item.section.lines())
+                .take_while(|(a, b)| a == b)
+                .count();
+            out.push_str(
+                &item
+                    .section
+                    .lines()
+                    .skip(common)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             out.push('\n');
             active_section = item.section.clone();
         } else if !out.is_empty()
@@ -609,7 +682,10 @@ pub(crate) fn split_rules(source: &str) -> TieredRules {
     let mut emitted_deferred_header = false;
 
     for block in blocks {
-        if block.is_table_header {
+        if block.is_table_header
+            && block.section_tier != RuleTier::Tier0
+            && classify_categories(&block.text).is_empty()
+        {
             pending_table_header = Some((block.section, block.section_tier, block.text));
             emitted_tier0_header = false;
             emitted_deferred_header = false;
@@ -659,18 +735,12 @@ pub(crate) fn split_rules(source: &str) -> TieredRules {
         });
     }
 
-    let tier0_refs: Vec<&ClassifiedRule> = items
-        .iter()
-        .filter(|i| i.tier == RuleTier::Tier0)
-        .collect();
-    let tier1_refs: Vec<&ClassifiedRule> = items
-        .iter()
-        .filter(|i| i.tier == RuleTier::Tier1)
-        .collect();
-    let tier2_refs: Vec<&ClassifiedRule> = items
-        .iter()
-        .filter(|i| i.tier == RuleTier::Tier2)
-        .collect();
+    let tier0_refs: Vec<&ClassifiedRule> =
+        items.iter().filter(|i| i.tier == RuleTier::Tier0).collect();
+    let tier1_refs: Vec<&ClassifiedRule> =
+        items.iter().filter(|i| i.tier == RuleTier::Tier1).collect();
+    let tier2_refs: Vec<&ClassifiedRule> =
+        items.iter().filter(|i| i.tier == RuleTier::Tier2).collect();
 
     let tier1_markdown = render_tier_doc(None, &tier1_refs, false);
     let tier2_markdown = render_tier_doc(None, &tier2_refs, false);
@@ -707,46 +777,10 @@ pub(crate) fn split_rules(source: &str) -> TieredRules {
     }
 }
 
-/// Verify that 100% of Tier-0 safety, authority, grant-hash, hold, ESTOP,
-/// merge, permission, secret, and mandatory-trigger rules from `source` appear
-/// verbatim in `rendered_turn1`.
-pub(crate) fn verify_projection_preserves_tier0(
-    source: &str,
-    rendered_turn1: &str,
-) -> PreservationReport {
-    let expected = split_rules(source);
-    let target = normalize_newlines(rendered_turn1);
-    let mut total = 0usize;
-    let mut preserved = 0usize;
-    let mut missing = Vec::new();
-    let mut by_category: BTreeMap<Tier0Category, usize> = BTreeMap::new();
+#[path = "preservation.rs"]
+mod preservation;
+pub(crate) use preservation::verify_projection_preserves_tier0;
 
-    for item in &expected.items {
-        if item.tier != RuleTier::Tier0 {
-            continue;
-        }
-        total += 1;
-        for &cat in &item.categories {
-            *by_category.entry(cat).or_insert(0) += 1;
-        }
-        if target.contains(&item.text) {
-            preserved += 1;
-        } else {
-            missing.push(item.text.clone());
-        }
-    }
-
-    PreservationReport {
-        total_tier0_rules: total,
-        preserved_tier0_rules: preserved,
-        missing_rules: missing,
-        by_category,
-    }
-}
-
-pub(crate) fn verify_tier0_preservation(
-    source: &str,
-    split: &TieredRules,
-) -> PreservationReport {
+pub(crate) fn verify_tier0_preservation(source: &str, split: &TieredRules) -> PreservationReport {
     verify_projection_preserves_tier0(source, &split.turn1_markdown)
 }
