@@ -668,3 +668,103 @@ fn estop_closes_t3_sessions_once_per_engage_and_repeats_only_the_stop_action() {
     assert_eq!(closed(), before + 1);
     clear(&dir).unwrap();
 }
+
+#[test]
+fn estop_poller_wakes_on_external_sentinel_latch_and_coexists_with_engage_clear() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let tmp = storage::tests::TempDir::new("estop-poller");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let bus = crate::sse::EventBus::new();
+    let actions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&actions);
+    on_active(&bus, move || { count.fetch_add(1, Ordering::SeqCst); });
+
+    let mut poller = Poller::new(&dir);
+    // Prime watch while inactive; repeated idle polls must keep working and
+    // must not block direct active()/engage()/clear() checks.
+    poller.poll(&bus);
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 0);
+    assert!(!active(&dir));
+
+    // External process drops ESTOP file directly.
+    fs::write(dir.join(NAME), b"{}").unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+    assert!(active(&dir));
+
+    // Explicit clear works while Poller exists, and subsequent poll clears bus state.
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+
+    // Engage via API path while Poller holds watch, then clear cleanly.
+    engage(&dir, Some("poller-test".into()), Utc::now()).unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 2);
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+
+    // External sibling latch creation wakes the watcher immediately.
+    fs::write(estop_latch_path(&dir).unwrap(), LATCH).unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 3);
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    drop(poller);
+}
+
+#[test]
+fn estop_poller_follows_a_renamed_and_recreated_state_dir() {
+    let tmp = storage::tests::TempDir::new("estop-poller-swap");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let bus = crate::sse::EventBus::new();
+    let mut poller = Poller::new(&dir);
+    poller.poll(&bus);
+    poller.poll(&bus);
+
+    fs::rename(&dir, tmp.path().join("daemon-old")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    // The state watch alone must see the new directory. A file created there can also
+    // touch the parent, which would hide a watch still bound to the old directory.
+    #[cfg(windows)]
+    {
+        let (_, state_watch) = poller.watches.as_mut().unwrap();
+        fs::write(dir.join("probe"), b"").unwrap();
+        assert!(state_watch.poll_changed().unwrap());
+    }
+
+    fs::write(dir.join(NAME), b"{}").unwrap();
+    poller.poll(&bus);
+    assert!(*bus.last_estop.lock().unwrap());
+}
+
+#[test]
+fn estop_check_fails_closed_when_an_ancestor_is_replaced_during_the_check() {
+    let tmp = storage::tests::TempDir::new("estop-ancestor-swap");
+    let ancestor = tmp.path().join("home");
+    let dir = ancestor.join("state").join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(!active(&dir));
+
+    let mut swapped = false;
+    let blocked = check_with_hook(&dir, None, || {
+        swapped = fs::rename(&ancestor, tmp.path().join("home-old")).is_ok();
+        if swapped {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(NAME), b"{}").unwrap();
+        }
+    });
+    // Windows refuses the rename while the check holds its ancestors open.
+    assert_eq!(swapped, cfg!(unix));
+    assert_eq!(blocked.unwrap(), swapped);
+    assert_eq!(active(&dir), swapped);
+}

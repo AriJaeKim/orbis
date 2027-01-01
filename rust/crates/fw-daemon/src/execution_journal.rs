@@ -378,6 +378,20 @@ fn mutate<T>(
 const LOOP_ORPHAN_GRACE_MS: i64 =
     crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
 
+/// Cheap check whether any journal file, unknown-archive DB, or (when requested)
+/// legacy overflow spill exists on disk, avoiding lock acquisition and `read_dir`
+/// when the daemon is completely idle.
+pub(crate) fn has_outstanding_work(dir: &Path, check_legacy_spills: bool) -> io::Result<bool> {
+    if journal_exists(dir)? {
+        return Ok(true);
+    }
+    if check_legacy_spills && dir.is_dir() {
+        storage::verify_dir_no_reparse(dir)?;
+        return archive::has_legacy_spills(dir);
+    }
+    Ok(false)
+}
+
 pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
     if dir.is_dir() {
         let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;

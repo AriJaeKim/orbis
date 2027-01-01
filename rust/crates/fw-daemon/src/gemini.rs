@@ -241,9 +241,10 @@ impl Cli for SystemCli {
         let mut command = agy_command(exe);
         command.args(["usage", "--output-format", "json"]);
         let (started, stderr) = (Instant::now(), StderrTail::default());
-        let result = crate::t3_provider::configure(&mut command, "agy", self.quota.as_ref())
-            .map_err(|_| MeterError::Unavailable)
-            .and_then(|_home| run_usage(command, now, &stderr));
+        let result =
+            crate::t3_provider::configure_auth_only(&mut command, "agy", self.quota.as_ref())
+                .map_err(|_| MeterError::Unavailable)
+                .and_then(|_home| run_usage(command, now, &stderr));
         self.diagnostics = result
             .as_ref()
             .err()

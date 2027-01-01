@@ -744,3 +744,83 @@ fn restored_or_superseded_bookmark_cannot_restart() {
     advanced.runtime.generation += 1;
     assert!(matches!(classify(&advanced), BookmarkStatus::Stale { .. }));
 }
+
+#[test]
+fn spawn_tick_if_due_skips_only_when_t3_runtime_is_absent() {
+    let fix = Fixture::new("runtime-absent-skip");
+    let runtime_file = fix.userdata_dir.path().join("server-runtime.json");
+    let saved_runtime = std::fs::read(&runtime_file).unwrap();
+    std::fs::remove_file(&runtime_file).unwrap();
+
+    let watchdog = StuckTurnWatchdog::with_config(WatchdogConfig {
+        tick_interval: Duration::from_secs(60),
+        ..WatchdogConfig::default()
+    });
+    // Without server-runtime.json, no worker thread is spawned.
+    assert!(!watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    assert!(!watchdog.running.load(Ordering::Acquire));
+
+    // Restoring server-runtime.json with a fresh due window allows spawning again.
+    std::fs::write(&runtime_file, saved_runtime).unwrap();
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    // Wait briefly for the spawned pass to finish before dropping TempDirs.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watchdog.running.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!watchdog.running.load(Ordering::Acquire));
+
+    // Empty WAL database caches the completed scan; a WAL commit invalidates it immediately.
+    let wal_db = fix.db();
+    wal_db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    // The first write creates the WAL index. Its header makes the stamp exact at once.
+    wal_db.pragma_update(None, "user_version", 1).unwrap();
+    assert!(scan::db_wal_stamp(fix.userdata_dir.path()).is_some());
+    *watchdog.empty_cache.lock().unwrap() = scan::db_wal_stamp(fix.userdata_dir.path());
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(!watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    fix.insert_run("run-wal", 1, "queued", BASE_NOW_SECS, json!({"freshContext": true}));
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watchdog.running.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn failed_scan_never_reports_an_empty_queue() {
+    let fix = Fixture::new("scan-step-error");
+    let db = fix.db();
+    let scan = |db: &Connection| {
+        scan::collect_candidates_counted(db, fix.live.daemon_dir.as_deref().unwrap(), &mut None).1
+    };
+    assert_eq!(scan(&db), 0);
+    // The statement prepares, then fails on its first step.
+    db.execute_batch(
+        "DROP TABLE orchestration_v2_projection_runs;
+         CREATE VIEW orchestration_v2_projection_runs AS
+         SELECT 'run-1' AS run_id, thread_id, 1 AS ordinal, 'queued' AS status,
+                abs(-9223372036854775807 - 1) AS requested_at, NULL AS completed_at,
+                '{\"freshContext\":true}' AS payload_json
+         FROM orchestration_v2_projection_threads;",
+    )
+    .unwrap();
+    assert_eq!(scan(&db), 1);
+}
+
+#[test]
+fn stamp_without_a_wal_index_needs_a_settled_database() {
+    let fix = Fixture::new("stamp-settled");
+    let userdata = fix.userdata_dir.path();
+    let set_age = |secs| {
+        std::fs::OpenOptions::new().write(true).open(&fix.db_path).unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    };
+    assert!(!userdata.join("statev2.sqlite-shm").exists());
+    set_age(0);
+    assert!(scan::db_wal_stamp(userdata).is_none());
+    set_age(60);
+    assert!(scan::db_wal_stamp(userdata).is_some());
+}

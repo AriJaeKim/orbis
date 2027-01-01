@@ -394,3 +394,15 @@ fn seen_lists_stay_bounded() {
     assert_eq!(list[0], "1");
     assert_eq!(list.last().unwrap(), "new");
 }
+
+#[test]
+fn spawn_tick_if_due_skips_thread_when_unconfigured() {
+    let tmp = TempDir::new("fw-x-watch-unconfigured-spawn");
+    let fw = tmp.path().join(".fleet-watch");
+    fs::create_dir_all(&fw).unwrap();
+    let inbox = Arc::new(WakeInbox::open(tmp.path()).unwrap());
+    let watcher = XWatcher::new(fw.clone(), Arc::new(FakeFetch::default()));
+    assert!(!watcher.spawn_tick_if_due(&inbox, ()));
+    assert!(!watcher.running.load(Ordering::Acquire));
+    assert!(!fw.join(CONFIG_FILE).exists());
+}

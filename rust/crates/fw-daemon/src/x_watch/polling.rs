@@ -304,6 +304,14 @@ impl XWatcher {
             if last.is_some_and(|at| at.elapsed() < TICK_CHECK_INTERVAL) {
                 return false;
             }
+            // No config means nothing to watch; avoid spawning a throwaway OS thread every 60s.
+            if matches!(
+                regular_exists_no_follow(&config_path(&self.fw_dir)),
+                Ok(false)
+            ) {
+                *last = Some(Instant::now());
+                return false;
+            }
             if self.running.swap(true, Ordering::AcqRel) {
                 return false;
             }

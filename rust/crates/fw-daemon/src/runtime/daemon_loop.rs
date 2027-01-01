@@ -5,7 +5,7 @@ use super::{
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     shutdown,
-    signals::stop_check_due,
+    signals::{estop_poll_due, stop_check_due},
     status::{empty_status, schedule_cloud_snapshot},
 };
 use crate::{
@@ -657,7 +657,7 @@ where
         .with_background(background);
     let stuck_turn_watchdog = crate::t3_chat::StuckTurnWatchdog::from_env();
     let mut status_observed_at = None;
-    let mut stop_check = next;
+    let (mut stop_check, mut estop_check, mut estop_poller) = (next, next, crate::estop::Poller::new(dir));
     let mut restarting = false;
     let mut probe_ready = true;
     let _hygiene = (!options.shared_state).then(|| {
@@ -667,11 +667,10 @@ where
     heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {
         heartbeat.tick();
-        if stop_check_due(&mut stop_check, Instant::now()) {
-            if regular_exists_no_follow(&stopped)? { break; }
-            if let Some(server) = &http {
-                crate::estop::poll(dir, server.event_bus());
-            }
+        if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? { break; }
+        let slow_tick = estop_poll_due(&mut estop_check, Instant::now());
+        if slow_tick && let Some(server) = &http {
+            estop_poller.poll(server.event_bus());
         }
         if restart.poll(dir, || {
             shutdown::census(&restart, http.as_ref(), sessions.as_ref(), journal.as_ref())
@@ -769,7 +768,7 @@ where
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         if probe_ready { api.serve_one(&status)?; }
-        if !options.shared_state && let Ok(permit) = gate.try_enter(WorkKind::Watch) {
+        if slow_tick && !options.shared_state && let Ok(permit) = gate.try_enter(WorkKind::Watch) {
             // Each started thread keeps its own permit until it ends.
             db_maintenance.spawn_tick_if_due(permit.clone());
             if let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher()) {
@@ -789,7 +788,7 @@ where
         if let Some(dispatch) = &mut dispatch {
             dispatch.check()?;
         }
-        let mut deadline = next.min(stop_check).min(next_cancel_poll);
+        let mut deadline = next.min(stop_check).min(estop_check).min(next_cancel_poll);
         if !options.shared_state { deadline = deadline.min(next_refill).min(next_lease_poll); }
         probe_ready = api.wait_until(deadline);
     }

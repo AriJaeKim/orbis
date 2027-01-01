@@ -21,7 +21,7 @@ mod scan;
 
 use self::{
     ledger::{SettleOutcome, reserve_attempt, settle_attempt},
-    scan::collect_candidates,
+    scan::collect_candidates_counted,
 };
 use super::{
     DeliveryError, DeliveryMode, LiveServices, MAX_BODY, bridge, cache, local_runtime, mcp, open,
@@ -221,6 +221,7 @@ pub(crate) struct PassReport {
 pub(crate) struct StuckTurnWatchdog {
     config: WatchdogConfig,
     cursor: Arc<Mutex<scan::Cursor>>,
+    empty_cache: Arc<Mutex<Option<scan::DbWalStamp>>>,
     running: Arc<AtomicBool>,
     next_due: Arc<Mutex<Option<Instant>>>,
 }
@@ -252,6 +253,7 @@ impl StuckTurnWatchdog {
         Self {
             config,
             cursor: Arc::default(),
+            empty_cache: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             next_due: Arc::new(Mutex::new(None)),
         }
@@ -265,15 +267,34 @@ impl StuckTurnWatchdog {
         threads: Arc<Mutex<ThreadStore>>,
         permit: impl Send + 'static,
     ) -> bool {
-        if live.daemon_dir.is_none() || live.bridge_userdata.is_none() {
+        let (Some(_), Some(userdata)) = (live.daemon_dir.as_deref(), live.bridge_userdata.as_deref()) else {
+            return false;
+        };
+        let now = Instant::now();
+        if self.next_due.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|due| now < due) {
+            return false;
+        }
+        if matches!(crate::storage::regular_exists_no_follow(&userdata.join("server-runtime.json")), Ok(false)) {
+            cache::forget(userdata);
+            *self.empty_cache.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            *self.next_due.lock().unwrap_or_else(PoisonError::into_inner) = Some(now + self.config.tick_interval);
+            return false;
+        }
+        // Only skip when a completed full-cursor pass proved zero queued fresh-context rows AND
+        // main DB + `-wal` + `-shm` header are all unchanged. Any non-empty queue or WAL write rescans.
+        let cached = self.empty_cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(stamp) = cached && scan::db_wal_stamp(userdata).as_ref() == Some(&stamp) {
+            *self.next_due.lock().unwrap_or_else(PoisonError::into_inner) = Some(now + self.config.tick_interval);
             return false;
         }
         let live = live.clone();
         let config = self.config;
         let cursor = Arc::clone(&self.cursor);
+        let empty_cache = Arc::clone(&self.empty_cache);
         self.spawn_worker_if_due(permit, move || {
-            let _ = run_page_with(
+            let _ = run_page_with_cache(
                 &live, &threads, config, || chrono::Utc::now().timestamp_millis(), &cursor,
+                Some(&empty_cache),
                 |userdata, port, plan, recheck| {
                     mcp::send_watchdog(
                         userdata, port, &plan.thread_id, &plan.message,
@@ -438,12 +459,28 @@ where
     run_page_with(live, threads, config, || now_ms, &Mutex::default(), send)
 }
 
+#[cfg(test)]
 fn run_page_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
     clock: impl Fn() -> i64,
     cursor: &Mutex<scan::Cursor>,
+    send: F,
+) -> PassReport
+where
+    F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
+{
+    run_page_with_cache(live, threads, config, clock, cursor, None, send)
+}
+
+fn run_page_with_cache<F>(
+    live: &LiveServices,
+    threads: &Mutex<ThreadStore>,
+    config: WatchdogConfig,
+    clock: impl Fn() -> i64,
+    cursor: &Mutex<scan::Cursor>,
+    empty_cache: Option<&Mutex<Option<scan::DbWalStamp>>>,
     mut send: F,
 ) -> PassReport
 where
@@ -467,13 +504,24 @@ where
     if !local_runtime(userdata, service.port) {
         return report;
     }
-    let candidates = {
+    let stamp_before = empty_cache.and_then(|_| scan::db_wal_stamp(userdata));
+    let (candidates, raw_queued, completed_full_pass) = {
         let Ok(db) = open(userdata) else {
             return report;
         };
         let mut cursor = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-        collect_candidates(&db, daemon_dir, &mut cursor)
+        let started_at_beginning = cursor.is_none();
+        let (candidates, raw_queued) = collect_candidates_counted(&db, daemon_dir, &mut cursor);
+        (candidates, raw_queued, started_at_beginning && cursor.is_none())
     };
+    if let Some(slot) = empty_cache {
+        let next_cache = if completed_full_pass && raw_queued == 0 {
+            stamp_before.filter(|before| scan::db_wal_stamp(userdata).as_ref() == Some(before))
+        } else {
+            None
+        };
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = next_cache;
+    }
     report.scanned = candidates.len();
     let ml_isolation = crate::toggles::ml_isolation_enabled(daemon_dir);
     for candidate in candidates {

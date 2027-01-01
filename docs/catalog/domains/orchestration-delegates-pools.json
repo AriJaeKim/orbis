@@ -124,7 +124,7 @@
         ],
         [
           "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-          "crate::estop::poll("
+          "estop_poller.poll("
         ],
         [
           "rust/crates/fw-daemon/src/hook_timers/store.rs",

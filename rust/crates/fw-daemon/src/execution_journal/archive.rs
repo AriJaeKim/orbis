@@ -64,6 +64,10 @@ fn import(dir: &Path, db: &Connection, fresh: bool) -> state_store::Result<()> {
     Ok(())
 }
 
+pub(super) fn has_legacy_spills(dir: &Path) -> io::Result<bool> {
+    Ok(keys(dir)?.next().transpose()?.is_some())
+}
+
 pub(super) fn migrate(dir: &Path) -> io::Result<()> {
     storage::verify_dir_no_reparse(dir)?;
     if !storage::regular_exists_no_follow(&dir.join(DB))?

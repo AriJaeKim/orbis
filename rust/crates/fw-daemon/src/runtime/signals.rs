@@ -42,11 +42,21 @@ pub fn install_signals() -> io::Result<()> {
     Ok(())
 }
 
+pub(super) const ESTOP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 pub(super) fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
     if now < *deadline {
         return false;
     }
     *deadline = now + Duration::from_millis(250);
+    true
+}
+
+pub(super) fn estop_poll_due(deadline: &mut Instant, now: Instant) -> bool {
+    if now < *deadline {
+        return false;
+    }
+    *deadline = now + ESTOP_POLL_INTERVAL;
     true
 }
 
@@ -61,4 +71,24 @@ fn stop_checks_are_throttled_independently_of_api_ticks() {
             .count(),
         4
     );
+}
+
+#[test]
+fn estop_poll_is_decoupled_from_stop_checks_at_two_second_cadence() {
+    let start = Instant::now();
+    let mut stop_deadline = start;
+    let mut estop_deadline = start;
+    let ticks: Vec<Instant> = (0..24)
+        .map(|i| start + Duration::from_millis(i * 250))
+        .collect();
+    let stop_fires = ticks
+        .iter()
+        .filter(|&&at| stop_check_due(&mut stop_deadline, at))
+        .count();
+    let estop_fires = ticks
+        .iter()
+        .filter(|&&at| estop_poll_due(&mut estop_deadline, at))
+        .count();
+    assert_eq!(stop_fires, 24);
+    assert_eq!(estop_fires, 3);
 }

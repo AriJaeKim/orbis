@@ -1,22 +1,40 @@
 impl AnalyticsStore {
+    fn with_tx_on<T>(
+        &self,
+        slot: &mut Option<Connection>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, AnalyticsError>,
+    ) -> Result<T, AnalyticsError> {
+        if slot.is_none() {
+            *slot = Some(self.open_rw()?);
+        }
+        let conn = slot.as_mut().expect("rw connection initialized");
+        let res = (|| {
+            let tx = sqlite_pool::write_transaction(conn, SCHEMA_VERSION)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })();
+        if res.is_err() {
+            *slot = None;
+        }
+        res
+    }
+
     fn with_tx<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, AnalyticsError>,
     ) -> Result<T, AnalyticsError> {
-        let mut conn = self.open_rw()?;
-        let tx = sqlite_pool::write_transaction(&mut conn, SCHEMA_VERSION)?;
-        let res = f(&tx)?;
-        tx.commit()?;
-        Ok(res)
+        let mut conn = None;
+        self.with_tx_on(&mut conn, f)
     }
 
-    fn apply_event_fail_open(&self, event: &AnalyticsEvent) {
+    fn apply_event_fail_open_on(&self, conn: &mut Option<Connection>, event: &AnalyticsEvent) {
         let _ = match event {
-            AnalyticsEvent::OpMetric(f) => self.record_op_metric(f),
-            AnalyticsEvent::DailyUsage(f) => self.record_daily_usage(f),
-            AnalyticsEvent::ReviewOutcome(f) => self.record_review_outcome(f),
-            AnalyticsEvent::PrOutcome(f) => self.record_pr_outcome(f),
-            AnalyticsEvent::HostSample(f) => self.record_host_sample(f),
+            AnalyticsEvent::OpMetric(f) => self.record_op_metric_on(conn, f),
+            AnalyticsEvent::DailyUsage(f) => self.record_daily_usage_on(conn, f),
+            AnalyticsEvent::ReviewOutcome(f) => self.record_review_outcome_on(conn, f),
+            AnalyticsEvent::PrOutcome(f) => self.record_pr_outcome_on(conn, f),
+            AnalyticsEvent::HostSample(f) => self.record_host_sample_on(conn, f),
         };
     }
 
@@ -32,10 +50,19 @@ impl AnalyticsStore {
     }
 
     pub fn record_op_metric(&self, f: &OpMetricFact) -> Result<(), AnalyticsError> {
+        let mut conn = None;
+        self.record_op_metric_on(&mut conn, f)
+    }
+
+    fn record_op_metric_on(
+        &self,
+        conn: &mut Option<Connection>,
+        f: &OpMetricFact,
+    ) -> Result<(), AnalyticsError> {
         if f.ts_ms < 0 {
             return Err(AnalyticsError::InvalidInput);
         }
-        self.with_tx(|tx| {
+        self.with_tx_on(conn, |tx| {
             let (prov, model, repo, task, node) = (
                 intern_dim(tx, DimKind::Provider, &f.provider)?, intern_dim(tx, DimKind::Model, &f.model)?,
                 intern_dim(tx, DimKind::Repo, &f.repo)?, intern_dim(tx, DimKind::TaskClass, &f.task_class)?,
@@ -93,10 +120,19 @@ impl AnalyticsStore {
     }
 
     pub fn record_daily_usage(&self, f: &DailyUsageFact) -> Result<(), AnalyticsError> {
+        let mut conn = None;
+        self.record_daily_usage_on(&mut conn, f)
+    }
+
+    fn record_daily_usage_on(
+        &self,
+        conn: &mut Option<Connection>,
+        f: &DailyUsageFact,
+    ) -> Result<(), AnalyticsError> {
         if yyyymmdd_to_naive_date(f.day_utc).is_none() {
             return Err(AnalyticsError::InvalidInput);
         }
-        self.with_tx(|tx| {
+        self.with_tx_on(conn, |tx| {
             let d = intern_daily_dims(tx, &f.repo, &f.wave, &f.provider, &f.model, &f.task_class)?;
             let mut v = [0i64; METRICS];
             v[2] = f.tokens_in;
@@ -112,10 +148,19 @@ impl AnalyticsStore {
     }
 
     pub fn record_review_outcome(&self, f: &ReviewOutcomeFact) -> Result<(), AnalyticsError> {
+        let mut conn = None;
+        self.record_review_outcome_on(&mut conn, f)
+    }
+
+    fn record_review_outcome_on(
+        &self,
+        conn: &mut Option<Connection>,
+        f: &ReviewOutcomeFact,
+    ) -> Result<(), AnalyticsError> {
         if f.review_id.is_empty() || f.ts_ms < 0 {
             return Err(AnalyticsError::InvalidInput);
         }
-        self.with_tx(|tx| {
+        self.with_tx_on(conn, |tx| {
             let day = day_utc_from_ms(f.ts_ms);
             let d = intern_daily_dims(tx, &f.repo, &f.wave, &f.author_provider, &f.author_model, &f.task_class)?;
             let rev_fam = intern_dim(tx, DimKind::Provider, &f.reviewer_family)?;
@@ -142,11 +187,20 @@ impl AnalyticsStore {
     }
 
     pub fn record_pr_outcome(&self, f: &PrOutcomeFact) -> Result<(), AnalyticsError> {
+        let mut conn = None;
+        self.record_pr_outcome_on(&mut conn, f)
+    }
+
+    fn record_pr_outcome_on(
+        &self,
+        conn: &mut Option<Connection>,
+        f: &PrOutcomeFact,
+    ) -> Result<(), AnalyticsError> {
         if f.pr_number == 0 || f.closed_ms < 0 || f.opened_ms.is_some_and(|ms| ms < 0) {
             return Err(AnalyticsError::InvalidInput);
         }
         let pr = i64::try_from(f.pr_number).map_err(|_| AnalyticsError::InvalidInput)?;
-        self.with_tx(|tx| {
+        self.with_tx_on(conn, |tx| {
             let day = day_utc_from_ms(f.closed_ms);
             let d = intern_daily_dims(tx, &f.repo, &f.wave, &f.author_provider, &f.author_model, &f.task_class)?;
             let rework = i64::from(f.rework_commits_72h.unwrap_or_default());
@@ -193,10 +247,19 @@ impl AnalyticsStore {
     }
 
     pub fn record_host_sample(&self, f: &HostSampleFact) -> Result<(), AnalyticsError> {
+        let mut conn = None;
+        self.record_host_sample_on(&mut conn, f)
+    }
+
+    fn record_host_sample_on(
+        &self,
+        conn: &mut Option<Connection>,
+        f: &HostSampleFact,
+    ) -> Result<(), AnalyticsError> {
         if f.ts_ms < 0 || !f.ram_pct.is_finite() || !f.cpu_pct.is_finite() {
             return Err(AnalyticsError::InvalidInput);
         }
-        self.with_tx(|tx| {
+        self.with_tx_on(conn, |tx| {
             let node = intern_dim(tx, DimKind::Node, &f.node)?;
             let hour_ms = (f.ts_ms / BUCKET_1H_MS) * BUCKET_1H_MS;
             let (ram_bp, cpu_bp) = ((f.ram_pct.clamp(0.0, 100.0) * 100.0).round() as i64, (f.cpu_pct.clamp(0.0, 100.0) * 100.0).round() as i64);

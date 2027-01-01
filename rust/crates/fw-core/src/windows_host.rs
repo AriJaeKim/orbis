@@ -127,7 +127,269 @@ pub fn curl_program() -> PathBuf {
 }
 
 #[cfg(windows)]
+pub use dir_watch::DirChangeWatch;
+#[cfg(windows)]
+pub use process_stats::{ProcessHandle, ProcessTimesAndMemory};
+#[cfg(windows)]
 pub use socket_wake::SocketWake;
+
+#[cfg(windows)]
+mod dir_watch {
+    use std::{
+        fmt, io,
+        os::windows::ffi::OsStrExt,
+        path::Path,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification,
+            FindFirstChangeNotificationW, FindNextChangeNotification,
+        },
+        System::Threading::WaitForSingleObject,
+    };
+
+    const SUBTREE_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_CREATION;
+    const NAME_OR_ATTR_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES
+        | FILE_NOTIFY_CHANGE_CREATION;
+    const MAX_DRAIN_NOTIFICATIONS: usize = 64;
+
+    /// Non-blocking Windows subtree change watcher backed by `FindFirstChangeNotificationW`.
+    pub struct DirChangeWatch {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Windows change-notification handles are kernel objects without thread
+    // affinity, and `DirChangeWatch` holds sole ownership until `Drop`.
+    unsafe impl Send for DirChangeWatch {}
+
+    impl fmt::Debug for DirChangeWatch {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("DirChangeWatch").finish_non_exhaustive()
+        }
+    }
+
+    impl DirChangeWatch {
+        fn open(path: &Path, subtree: bool, filter: u32) -> io::Result<Self> {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.is_empty() || wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid watch directory path",
+                ));
+            }
+            wide.push(0);
+            // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the synchronous Win32 call.
+            let handle =
+                unsafe { FindFirstChangeNotificationW(wide.as_ptr(), i32::from(subtree), filter) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+
+        /// Arm a subtree watch on `path`. Call before walking so changes during
+        /// the initial scan signal the handle for the subsequent poll.
+        pub fn new_subtree(path: &Path) -> io::Result<Self> {
+            Self::open(path, true, SUBTREE_FILTER)
+        }
+
+        /// Arm a non-recursive watch on `path` covering creates, deletes, renames,
+        /// attribute changes, and writes to direct children.
+        pub fn new_shallow(path: &Path) -> io::Result<Self> {
+            Self::open(path, false, SUBTREE_FILTER)
+        }
+
+        /// Arm a non-recursive watch on `path` covering name, creation, and attribute
+        /// changes while ignoring in-place data writes to already-existing files (e.g. SQLite WAL).
+        pub fn new_shallow_name_or_attr(path: &Path) -> io::Result<Self> {
+            Self::open(path, false, NAME_OR_ATTR_FILTER)
+        }
+
+        /// Returns `Ok(false)` when no change has been signaled, `Ok(true)` after
+        /// draining and re-arming one or more signaled notifications, or `Err` if
+        /// the watch handle failed or overflowed (caller must drop and rescan).
+        pub fn poll_changed(&mut self) -> io::Result<bool> {
+            let mut changed = false;
+            for _ in 0..MAX_DRAIN_NOTIFICATIONS {
+                // SAFETY: `self.handle` is a valid change-notification handle owned by `self`.
+                match unsafe { WaitForSingleObject(self.handle, 0) } {
+                    WAIT_TIMEOUT => return Ok(changed),
+                    WAIT_OBJECT_0 => {
+                        changed = true;
+                        // SAFETY: `self.handle` is a valid change-notification handle owned by `self`.
+                        if unsafe { FindNextChangeNotification(self.handle) } == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+            Err(io::Error::other("directory change notification backlog"))
+        }
+    }
+
+    impl Drop for DirChangeWatch {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` was created by `FindFirstChangeNotificationW` and is closed once.
+            unsafe {
+                FindCloseChangeNotification(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod process_stats {
+    use std::{
+        io,
+        mem::size_of,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    const FILETIME_TICKS_PER_S: u64 = 10_000_000;
+    const FILETIME_UNIX_EPOCH_S: u64 = 11_644_473_600;
+    const MS_PER_SECOND: u64 = 1_000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    // The pinned windows-sys features omit Win32_System_ProcessStatus; kernel32 exports K32GetProcessMemoryInfo.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: HANDLE,
+            ppsmemcounters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    /// Direct per-process CPU time and resident memory reading without a process snapshot walk.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProcessTimesAndMemory {
+        /// Unix epoch milliseconds at 1-second resolution (matching sysinfo).
+        pub start_time_ms: u64,
+        /// Cumulative kernel + user CPU time in 100-nanosecond ticks.
+        pub cpu_ticks_100ns: u64,
+        /// Resident working set size in bytes.
+        pub resident_bytes: u64,
+        /// True while the process has no exit time and its exit code is `STILL_ACTIVE`.
+        pub alive: bool,
+    }
+
+    /// Pinned limited-query handle to one Windows process.
+    pub struct ProcessHandle(OwnedHandle);
+
+    impl ProcessHandle {
+        pub fn open(pid: u32) -> io::Result<Self> {
+            // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` returns a new
+            // non-inheritable handle owned by the caller, or null on failure.
+            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `OpenProcess` succeeded and transferred sole ownership of `raw`.
+            Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+        }
+
+        pub fn query(&self) -> io::Result<ProcessTimesAndMemory> {
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: `self.0` owns a live handle with `PROCESS_QUERY_LIMITED_INFORMATION`,
+            // and all four `FILETIME` pointers point to initialized stack storage.
+            let ok = unsafe {
+                GetProcessTimes(
+                    self.0.as_raw_handle(),
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let to_ticks = |ft: FILETIME| {
+                (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+            };
+            let start_time_s = (to_ticks(created) / FILETIME_TICKS_PER_S)
+                .checked_sub(FILETIME_UNIX_EPOCH_S)
+                .filter(|&s| s > 0)
+                .ok_or_else(|| io::Error::other("invalid process creation time"))?;
+            let start_time_ms = start_time_s
+                .checked_mul(MS_PER_SECOND)
+                .ok_or_else(|| io::Error::other("process start time overflow"))?;
+            let cpu_ticks_100ns = to_ticks(kernel).saturating_add(to_ticks(user));
+
+            let mut exit_code: u32 = 0;
+            // SAFETY: `self.0` owns a live handle with `PROCESS_QUERY_LIMITED_INFORMATION`,
+            // and `&mut exit_code` points to writable stack storage.
+            let exit_ok = unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &mut exit_code) };
+            if exit_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut counters = ProcessMemoryCounters {
+                cb: size_of::<ProcessMemoryCounters>() as u32,
+                page_fault_count: 0,
+                peak_working_set_size: 0,
+                working_set_size: 0,
+                quota_peak_paged_pool_usage: 0,
+                quota_paged_pool_usage: 0,
+                quota_peak_non_paged_pool_usage: 0,
+                quota_non_paged_pool_usage: 0,
+                pagefile_usage: 0,
+                peak_pagefile_usage: 0,
+            };
+            // SAFETY: `self.0` owns a live handle with `PROCESS_QUERY_LIMITED_INFORMATION`,
+            // `ProcessMemoryCounters` matches the Win32 `PROCESS_MEMORY_COUNTERS` ABI layout,
+            // and `counters.cb` equals its exact byte size.
+            let mem_ok = unsafe {
+                K32GetProcessMemoryInfo(self.0.as_raw_handle(), &mut counters, counters.cb)
+            };
+            if mem_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(ProcessTimesAndMemory {
+                start_time_ms,
+                cpu_ticks_100ns,
+                resident_bytes: counters.working_set_size as u64,
+                // A process can also exit with code 259, but only an exited one has an exit time.
+                alive: to_ticks(exited) == 0 && exit_code == STILL_ACTIVE,
+            })
+        }
+    }
+}
 
 #[cfg(windows)]
 mod socket_wake {
@@ -362,6 +624,53 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains(&format!("resolved={}", expected.display())), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dir_change_watch_signals_on_subtree_write_and_resets() {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-dir-watch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut watch = DirChangeWatch::new_subtree(&dir).unwrap();
+        assert!(!watch.poll_changed().unwrap());
+        std::fs::write(sub.join("entry.jsonl"), b"hello\n").unwrap();
+        assert!(watch.poll_changed().unwrap());
+        assert!(!watch.poll_changed().unwrap());
+        drop(watch);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_handle_queries_self_times_and_memory() {
+        let handle = ProcessHandle::open(std::process::id()).unwrap();
+        let first = handle.query().unwrap();
+        assert!(first.alive);
+        assert!(first.start_time_ms > 0);
+        assert!(first.resident_bytes > 0);
+        let second = handle.query().unwrap();
+        assert_eq!(second.start_time_ms, first.start_time_ms);
+        assert!(second.cpu_ticks_100ns >= first.cpu_ticks_100ns);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_handle_reports_an_exit_code_of_still_active_as_dead() {
+        let mut child = std::process::Command::new(system_tool("cmd.exe").unwrap())
+            .args(["/d", "/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let handle = ProcessHandle::open(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(259));
+        assert!(!handle.query().unwrap().alive);
     }
 
     #[cfg(not(windows))]

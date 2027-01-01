@@ -645,6 +645,18 @@ impl PrWatcher {
                 return false;
             }
             *last = Some(Instant::now());
+            // Skip spawning a throwaway OS thread when no watches are loaded and
+            // no persisted watch file exists. Use try_lock so the daemon loop never
+            // blocks behind an HTTP handler holding `self.watches`.
+            if let Ok(live) = self.watches.try_lock()
+                && live.watches.is_empty()
+                && self
+                    .dir
+                    .as_ref()
+                    .is_none_or(|dir| matches!(dir.regular_exists(STATE_FILE), Ok(false)))
+            {
+                return false;
+            }
             if self.running.swap(true, Ordering::AcqRel) {
                 return false;
             }

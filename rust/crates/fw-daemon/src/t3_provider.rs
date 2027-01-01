@@ -312,6 +312,21 @@ impl Auth {
         }
     }
 
+    pub(crate) fn configure_auth_only(&self, cmd: &mut Command) -> io::Result<Option<PrivateHome>> {
+        match self {
+            Self::ExplicitAgy => Ok(None),
+            Self::StandaloneAgy(home) => {
+                cmd.env("HOME", home).env("USERPROFILE", home);
+                Ok(None)
+            }
+            Self::T3 { .. } => {
+                let guard = self.stage_auth_only()?;
+                guard.configure(cmd);
+                Ok(Some(guard))
+            }
+        }
+    }
+
     pub(crate) fn oauth_ready(&self) -> bool {
         self.credential().is_ok()
     }
@@ -331,7 +346,7 @@ impl Auth {
             .ok_or_else(|| storage::invalid("unavailable provider subscription"))
     }
 
-    fn stage(&self, cwd: Option<&Path>, profile: SkillIndexProfile) -> io::Result<PrivateHome> {
+    fn stage_auth_only(&self) -> io::Result<PrivateHome> {
         let Self::T3 {
             home,
             source,
@@ -363,7 +378,15 @@ impl Auth {
             _ => return Err(storage::invalid("unknown provider")),
         };
         storage::atomic_private_local(&target, &bytes)?;
-        crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
+        Ok(guard)
+    }
+
+    fn stage(&self, cwd: Option<&Path>, profile: SkillIndexProfile) -> io::Result<PrivateHome> {
+        let Self::T3 { home, provider, .. } = self else {
+            return Err(storage::invalid("missing provider profile"));
+        };
+        let guard = self.stage_auth_only()?;
+        crate::mcp_manager::stage_enabled_for_provider(home, provider, guard.path())?;
         guard.stage_skills(home, cwd, profile)?;
         Ok(guard)
     }
@@ -371,7 +394,7 @@ impl Auth {
 
 pub(crate) fn codex_home(quota: Option<&T3QuotaConfig>) -> io::Result<Option<PrivateHome>> {
     discover("codex", quota)?
-        .map(|auth| auth.stage(None, SkillIndexProfile::Global))
+        .map(|auth| auth.stage_auth_only())
         .transpose()
 }
 
@@ -435,6 +458,17 @@ pub(crate) fn configure(
 ) -> io::Result<Option<PrivateHome>> {
     match discover(program, quota)? {
         Some(auth) => auth.configure(cmd),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn configure_auth_only(
+    cmd: &mut Command,
+    program: &str,
+    quota: Option<&T3QuotaConfig>,
+) -> io::Result<Option<PrivateHome>> {
+    match discover(program, quota)? {
+        Some(auth) => auth.configure_auth_only(cmd),
         None => Ok(None),
     }
 }

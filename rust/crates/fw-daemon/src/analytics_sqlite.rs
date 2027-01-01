@@ -189,9 +189,10 @@ impl AnalyticsWorker {
         let stop_flag = Arc::clone(&stop);
         let store = AnalyticsStore::for_state_dir(&state_dir);
         let handle = thread::Builder::new().name("fw-analytics-writer".into()).spawn(move || {
+            let mut rw_conn: Option<Connection> = None;
             while !stop_flag.load(Ordering::Acquire) {
                 match rx.recv() {
-                    Ok(EmitterCommand::Event(ev)) => store.apply_event_fail_open(&ev),
+                    Ok(EmitterCommand::Event(ev)) => store.apply_event_fail_open_on(&mut rw_conn, &ev),
                     #[cfg(test)]
                     Ok(EmitterCommand::Flush(ack)) => { let _ = ack.send(()); }
                     Ok(EmitterCommand::Shutdown) | Err(_) => break,

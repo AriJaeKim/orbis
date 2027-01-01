@@ -221,7 +221,7 @@ mod slot_refill_dispatch;
 pub(crate) use slot_refill_dispatch::{PeerEnd, refill_prompt, retry_allowed};
 mod refill_claims;
 pub(crate) use refill_claims::{
-    begin_refill_launch, record_refill_worker, reconcile_refills,
+    begin_refill_launch, has_refill_work, record_refill_worker, reconcile_refills,
 };
 impl Ledger {
     fn open_validated(path: &Path) -> Result<Self> {

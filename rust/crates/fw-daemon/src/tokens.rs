@@ -470,12 +470,28 @@ fn walk(dir: &Path, since: SystemTime, out: &mut Vec<PathBuf>, depth: usize) -> 
 
 pub(crate) type Events = Arc<[(f64, f64)]>;
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct WatchState {
+    watcher: fw_core::windows_host::DirChangeWatch,
+    root_id: (u64, u64),
+    chain_ids: Vec<(u64, u64)>,
+}
+
 /// Incremental reader of every transcript under one projects folder.
 #[derive(Debug)]
 pub(crate) struct Scanner {
     root: PathBuf,
     files: HashMap<PathBuf, FileState>,
     events: Option<(f64, Events)>,
+    #[cfg(windows)]
+    watch: Option<WatchState>,
+    #[cfg(test)]
+    full_scans: usize,
+    #[cfg(test)]
+    fail_next_watch_poll: bool,
+    #[cfg(all(test, windows))]
+    fail_next_root_check: bool,
 }
 
 impl Scanner {
@@ -484,7 +500,29 @@ impl Scanner {
             root,
             files: HashMap::new(),
             events: None,
+            #[cfg(windows)]
+            watch: None,
+            #[cfg(test)]
+            full_scans: 0,
+            #[cfg(test)]
+            fail_next_watch_poll: false,
+            #[cfg(all(test, windows))]
+            fail_next_root_check: false,
         }
+    }
+
+    fn reuse_cached(&mut self, cutoff: f64, events: Events) -> Events {
+        let expired = events.partition_point(|(at, _)| *at < cutoff);
+        let events = if expired == 0 {
+            events
+        } else {
+            for state in self.files.values_mut() {
+                state.prune_before(cutoff);
+            }
+            Events::from(&events[expired..])
+        };
+        self.events = Some((cutoff, Arc::clone(&events)));
+        events
     }
 
     /// `(unix seconds, weighted tokens)` of every counted message at or after
@@ -494,10 +532,73 @@ impl Scanner {
         let since = UNIX_EPOCH
             .checked_add(Duration::try_from_secs_f64(cutoff.max(0.0)).map_err(|e| e.to_string())?)
             .ok_or("transcript cutoff out of range")?;
+        // The closure releases `VerifiedDir`'s non-delete-sharing handles before a directory
+        // change watch is armed, so `FindFirstChangeNotificationW` never hits a sharing violation.
+        #[cfg(windows)]
+        let (root_id, chain_ids) = fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
+            .map_err(|e| {
+                self.watch = None;
+                format!("transcripts unavailable: {e}")
+            })?;
+        #[cfg(windows)]
+        {
+            if let Some(ref mut ws) = self.watch {
+                let identity_matches = ws.root_id == root_id && ws.chain_ids == chain_ids;
+                #[cfg(test)]
+                let injected = std::mem::take(&mut self.fail_next_watch_poll);
+                #[cfg(not(test))]
+                let injected = false;
+                let poll = if !identity_matches {
+                    None
+                } else if injected {
+                    Some(Err(io::Error::other("injected watch poll failure")))
+                } else {
+                    Some(ws.watcher.poll_changed())
+                };
+                match poll {
+                    Some(Ok(false)) => {
+                        if let Some((since_cached, ref events)) = self.events
+                            && since_cached <= cutoff
+                        {
+                            let events = Arc::clone(events);
+                            return Ok(self.reuse_cached(cutoff, events));
+                        }
+                    }
+                    Some(Ok(true)) => {}
+                    None | Some(Err(_)) => {
+                        self.watch = None;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.full_scans += 1;
+        }
+        // Arm a fresh watcher BEFORE walking so changes during the scan signal the next poll.
+        #[cfg(windows)]
+        let armed_watch = if self.watch.is_some() {
+            None
+        } else {
+            fw_core::windows_host::DirChangeWatch::new_subtree(&self.root)
+                .ok()
+                .map(|watcher| WatchState {
+                    watcher,
+                    root_id,
+                    chain_ids: chain_ids.clone(),
+                })
+        };
         let mut paths = Vec::new();
         crate::storage::verify_dir_no_reparse(&self.root)
             .and_then(|()| walk(&self.root, since, &mut paths, 0))
-            .map_err(|e| format!("transcripts unavailable: {e}"))?;
+            .map_err(|e| {
+                #[cfg(windows)]
+                {
+                    self.watch = None;
+                }
+                format!("transcripts unavailable: {e}")
+            })?;
         // Never reuse an aggregate after a partial scan, even if the next
         // directory walk happens to match the partially updated file set.
         let prior = self.events.take();
@@ -507,27 +608,38 @@ impl Scanner {
             let cached = previous
                 .remove(&path)
                 .filter(|state| state.pruned_before.is_none_or(|p| cutoff >= p));
-            let state = scan_file(&path, cached, &mut changed)
-                .map_err(|e| format!("transcript unreadable: {e}"))?;
+            let state = scan_file(&path, cached, &mut changed).map_err(|e| {
+                #[cfg(windows)]
+                {
+                    self.watch = None;
+                }
+                format!("transcript unreadable: {e}")
+            })?;
             self.files.insert(path, state);
+        }
+        #[cfg(windows)]
+        let root_unchanged = fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
+            .unwrap_or(false);
+        #[cfg(all(test, windows))]
+        let root_unchanged = root_unchanged && !std::mem::take(&mut self.fail_next_root_check);
+        #[cfg(windows)]
+        if !root_unchanged {
+            // These files may belong to another tree. `events` is already taken, so dropping
+            // the parsed files leaves nothing for the next load to reuse.
+            self.watch = None;
+            self.files.clear();
+            return Err("transcripts unavailable: folder replaced during scan".to_owned());
+        }
+        #[cfg(windows)]
+        if let Some(ws) = armed_watch {
+            self.watch = Some(ws);
         }
         if !changed && previous.is_empty()
             && let Some((since, events)) = prior
             && since <= cutoff
         {
-            // The same files with a later cutoff retain the same duplicate
-            // precedence. Only rebuild the slice when an event actually expires.
-            let expired = events.partition_point(|(at, _)| *at < cutoff);
-            let events = if expired == 0 {
-                events
-            } else {
-                for state in self.files.values_mut() {
-                    state.prune_before(cutoff);
-                }
-                Events::from(&events[expired..])
-            };
-            self.events = Some((cutoff, Arc::clone(&events)));
-            return Ok(events);
+            return Ok(self.reuse_cached(cutoff, events));
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
         let mut events = Vec::new();
@@ -569,6 +681,10 @@ impl Scanner {
             state.prune_before(cutoff);
         }
         if let Some(reason) = failure {
+            #[cfg(windows)]
+            {
+                self.watch = None;
+            }
             return Err(reason.to_owned());
         }
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -577,6 +693,10 @@ impl Scanner {
         Ok(events)
     }
 }
+
+#[cfg(test)]
+#[path = "tokens_watch_tests.rs"]
+mod watch_tests;
 
 #[cfg(test)]
 mod tests {
