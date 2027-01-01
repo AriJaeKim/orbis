@@ -588,7 +588,7 @@ fn a_pending_handover_keeps_the_parent_thread() {
         .create_delegate(
             NewDelegate {
                 id: Some("del-1".into()),
-                parent_thread_id: parent.id.clone(),
+                parent_thread_id: parent.id,
                 provider: "codex".into(),
                 model: "gpt-5.3-codex".into(),
                 worktree: None,

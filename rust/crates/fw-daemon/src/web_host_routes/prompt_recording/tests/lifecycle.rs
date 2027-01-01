@@ -654,7 +654,7 @@ fn mixed_native_and_recorded_web_restores_share_thread_reservation() {
     assert_eq!(web_fail.join().unwrap().status, 502);
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
 
-    let (cfg3, wr3) = (Arc::clone(&web_cfg), web_req.clone());
+    let (cfg3, wr3) = (Arc::clone(&web_cfg), web_req);
     let web_ok = std::thread::spawn(move || post_web(&cfg3, &wr3));
     web_entered_rx.recv().unwrap();
     let blocked_native2 = post_native(&native_service, &sessions, &native_req);
@@ -740,7 +740,7 @@ fn cross_process_stale_restore_only_projection_is_rejected_without_writing_or_re
         .unwrap()
         .save_bookmark(&key, save.into(), now)
         .unwrap();
-    let sha = saved.bookmark.content_sha256.clone();
+    let sha = saved.bookmark.content_sha256;
 
     // Daemon A holds `.restore.lock` while delivering bookmark A.
     let lock_a = store_a

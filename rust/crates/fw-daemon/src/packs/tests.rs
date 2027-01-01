@@ -165,7 +165,7 @@ fn loop_polymath_prompt_reads_enabled_packs_from_the_store() {
     for starter in starters() {
         let mut off = json!(starter);
         off["enabled"] = json!(false);
-        let id = starter.id.clone();
+        let id = starter.id;
         let r = respond(Some(&store), "PUT", Some(&id), off.to_string().as_bytes());
         assert_eq!(r.status, 200);
     }

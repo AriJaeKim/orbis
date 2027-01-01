@@ -402,7 +402,7 @@ mod tests {
 
         let c = Arc::clone(&coord);
         let e = Arc::clone(&entered_turn);
-        let child_clone = child.clone();
+        let child_clone = child;
         let t = thread::spawn(move || {
             c.with_turn_start(&child_clone, || {
                 e.store(1, Ordering::SeqCst);

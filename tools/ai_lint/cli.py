@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
+import traceback
 
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -213,6 +214,15 @@ def _collect_diagnostics(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Exit 0 when clean, 1 on policy violations and 2 when the lint could not run."""
+    try:
+        return _run(argv)
+    except Exception:  # an uncaught error would exit 1 and read as a violation
+        traceback.print_exc()
+        return 2
+
+
+def _run(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-sha", default=None, help="Base git commit/ref to compare against.")
     parser.add_argument("--head", default=None, help="Optional head git commit/ref.")

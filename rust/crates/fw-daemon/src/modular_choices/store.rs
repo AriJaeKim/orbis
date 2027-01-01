@@ -187,7 +187,7 @@ impl ModularChoicesStore {
             normalized_bge_dir
         } else if engine == RagEngineType::ExternalHttp && send_local_bge_query_vector {
             if update.bge_model_dir.is_none() && same_external_destination {
-                existing.bge_model_dir.clone()
+                existing.bge_model_dir
             } else {
                 normalized_bge_dir
             }

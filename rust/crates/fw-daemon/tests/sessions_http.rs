@@ -498,7 +498,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
     let dir = state.0.clone();
     let flag = stop.clone();
     let runner_arg = stub.clone();
-    let opts = options.clone();
+    let opts = options;
     let daemon = thread::spawn(move || {
         run_with_options_and_runner(
             &dir,
@@ -634,7 +634,7 @@ fn default_runtime_fails_closed_on_delegates_with_501_and_no_phantom_run() {
 
     let dir = state.0.clone();
     let flag = stop.clone();
-    let opts = options.clone();
+    let opts = options;
     let daemon = thread::spawn(move || {
         run_with_options(
             &dir,

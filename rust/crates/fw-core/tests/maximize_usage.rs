@@ -310,7 +310,7 @@ fn end_of_window_burn_dual_trigger_idle_5h_and_partial_unknown() {
     // 5h expiring, 7d at 99% reserve -> Hold.
     let weekly_hold = MaximizeSnapshot {
         weekly: Some(win(99.0, 2.0 * 86_400.0, WEEKLY_WINDOW_MINUTES)),
-        ..dual_snap.clone()
+        ..dual_snap
     };
     assert_eq!(
         evaluate_maximize_plan(&weekly_hold, &cfg)

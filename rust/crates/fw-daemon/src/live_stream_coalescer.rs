@@ -256,18 +256,17 @@ impl TextDeltaCoalescer {
 
     /// Release all unfinished items in a turn, including previously flushed text.
     pub fn finish_turn(&mut self, turn: &str) -> Vec<TextUpdate> {
-        let keys: Vec<_> = self
-            .text
-            .keys()
-            .filter(|key| key.turn == turn)
-            .cloned()
-            .collect();
+        let (finished, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.text)
+            .into_iter()
+            .partition(|(key, _)| key.turn == turn);
+        self.text = rest;
         if self.dirty.as_ref().is_some_and(|key| key.turn == turn) {
             self.dirty = None;
         }
-        keys.into_iter()
-            .map(|key| TextUpdate {
-                text: self.text.remove(&key).expect("collected unfinished key"),
+        finished
+            .into_iter()
+            .map(|(key, text)| TextUpdate {
+                text,
                 key,
                 completed: true,
             })
@@ -425,7 +424,7 @@ mod tests {
             assert!(text.append(b.clone(), "").is_none());
             assert!(text.append(a.clone(), "lo").is_none());
             assert_eq!(
-                text.append(b.clone(), "x"),
+                text.append(b, "x"),
                 Some(TextUpdate {
                     key: a.clone(),
                     text: "hello".into(),

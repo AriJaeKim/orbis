@@ -82,8 +82,8 @@ pub fn parse_pr_url(url: &str) -> Result<PrRef, PrWatchError> {
         return Err(invalid());
     }
     let number = parts.next().ok_or_else(invalid)?;
-    let tail: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
-    if tail.len() > 1 || !valid_host(&host) || !valid_segment(owner) || !valid_segment(repo) {
+    let tail = parts.filter(|p| !p.is_empty()).count();
+    if tail > 1 || !valid_host(&host) || !valid_segment(owner) || !valid_segment(repo) {
         return Err(invalid());
     }
     if number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit()) {

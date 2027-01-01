@@ -268,7 +268,7 @@ fn feature_requests_loopback_crud_corrupt_503_and_conflict() {
     };
     let server = LoopbackServer::bind(0, Some(bearer()))
         .unwrap()
-        .with_rw_options(daemon.clone(), skill.clone());
+        .with_rw_options(daemon.clone(), skill);
 
     let exchange = |request: Vec<u8>| {
         let addr = server.local_addr().unwrap();

@@ -450,7 +450,7 @@ fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
         (report.succeeded, report.failed, report.deferred_ram),
         (1, 0, 1)
     );
-    assert_eq!(dispatcher.ids(), vec![due.clone(), manual]);
+    assert_eq!(dispatcher.ids(), vec![due, manual]);
     assert_eq!(service.store().count_due(120_000), 1);
 }
 

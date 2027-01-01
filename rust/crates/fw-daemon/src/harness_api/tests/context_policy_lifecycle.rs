@@ -296,7 +296,7 @@ fn fallback_path_compaction_does_not_trigger_false_blocked_in_doctor() {
         &upstream.base_url,
         IO_TIMEOUT,
     )));
-    let sessions2 = SessionService::without_runner(store2.clone());
+    let sessions2 = SessionService::without_runner(store2);
     let resp2 = post_with_sessions(&service2, Some(&sessions2), &req);
     assert_eq!(resp2.status, 200, "{}", String::from_utf8_lossy(&resp2.body));
     let paths2 = ContextPrecedencePaths::discover(Some(&dir2), Some(&state2), Some(&home2), true);

@@ -353,7 +353,7 @@ fn truncated_nul_bearing_and_oversized_ledger_lines_never_return_partial_totals(
             );
         }
     }
-    let mut exact = good.clone().into_bytes();
+    let mut exact = good.into_bytes();
     exact.resize(MAX_RECORD_BYTES - 1, b' ');
     exact.push(b'\n');
     let ledger = read_ledger(exact.as_slice(), LedgerFormat::Codex).unwrap();

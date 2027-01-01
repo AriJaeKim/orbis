@@ -1015,13 +1015,6 @@ mod tests {
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "degraded");
         assert_eq!(doc["error"], UNICODE_ERROR);
-        let names: Vec<&str> = doc["meters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|m| m["source"].as_str())
-            .collect();
-        assert!(names.contains(&"\u{fc}berwatch"));
         let uber = doc["meters"]
             .as_array()
             .unwrap()

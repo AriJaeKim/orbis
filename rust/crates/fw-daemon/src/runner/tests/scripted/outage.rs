@@ -150,7 +150,7 @@ fn a_slot_is_passed_on_before_the_ending_unless_there_was_an_outage() {
     let sink = OutageSink::new(
         inner.clone(),
         CancelWatch::new(svc.thread_store(), Arc::default(), svc.admission.clone()),
-        svc.outages.clone().unwrap(),
+        svc.outages.unwrap(),
         Replay { runner: runner.clone(), request, plan, may_run: Arc::new(|_| true) },
     );
     sink.keep_slot(runner.reserve_capacity().unwrap());

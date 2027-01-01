@@ -119,7 +119,7 @@ fn cli_and_state_paths_follow_the_python_collector() {
         let path = env::join_paths([Path::new("."), &dir]).unwrap();
         assert_eq!(
             cli_path_from(None, os(&dir.join("missing")), Some(path)),
-            Some(exe.clone())
+            Some(exe)
         );
     } else {
         assert_eq!(found, None);

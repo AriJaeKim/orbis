@@ -27,11 +27,12 @@ const toPosix = (p) => p.replace(/\\/g, "/");
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 function parseArgs(argv) {
-  const opts = { all: false, baseSha: null, jsonl: null, repoRoot: DEFAULT_ROOT, eslintDir: null };
+  const opts = { all: false, baseSha: null, head: null, jsonl: null, repoRoot: DEFAULT_ROOT, eslintDir: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--all") opts.all = true;
     else if (a === "--base-sha") opts.baseSha = argv[++i] ?? "";
+    else if (a === "--head") opts.head = argv[++i] ?? "";
     else if (a === "--repo-root") opts.repoRoot = path.resolve(argv[++i] ?? "");
     else if (a === "--eslint-dir") opts.eslintDir = path.resolve(argv[++i] ?? "");
     else if (a === "--desktop-root") opts.eslintDir = path.resolve(argv[++i] ?? "");
@@ -84,8 +85,8 @@ function listFiles(dir, root, exts) {
   return out.sort((a, b) => cmp(toPosix(path.relative(root, a)), toPosix(path.relative(root, b))));
 }
 
-function resolveBaseCommit(repoRoot, rev) {
-  if (!rev) throw new Error("empty --base-sha");
+function resolveCommit(repoRoot, rev, flag) {
+  if (!rev) throw new Error(`empty ${flag}`);
   try {
     const sha = execFileSync("git", ["rev-parse", "--verify", `${rev}^{commit}`], {
       cwd: repoRoot, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"],
@@ -93,14 +94,27 @@ function resolveBaseCommit(repoRoot, rev) {
     if (sha.length !== 40) throw new Error(`invalid commit SHA: ${sha}`);
     return sha;
   } catch (err) {
-    throw new Error(`missing or invalid --base-sha ${rev}: ${err.message}`);
+    throw new Error(`missing or invalid ${flag} ${rev}: ${err.message}`);
   }
 }
 
-function changedFiles(repoRoot, baseSha) {
-  const out = execFileSync("git", ["diff", "--name-only", "--no-renames", baseSha], {
+function diffNames(repoRoot, ...revs) {
+  return execFileSync("git", ["diff", "--name-only", "--no-renames", ...revs, "--"], {
     cwd: repoRoot, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"],
   });
+}
+
+/** Sources are read from disk, so --head is only valid for a clean checkout of that commit. */
+function requireCheckedOut(repoRoot, head) {
+  const headSha = resolveCommit(repoRoot, head, "--head");
+  const checkedOut = resolveCommit(repoRoot, "HEAD", "HEAD");
+  if (headSha !== checkedOut) throw new Error(`--head ${headSha} is not the checked-out commit ${checkedOut}`);
+  if (diffNames(repoRoot, headSha).trim()) throw new Error("--head requires a checkout without uncommitted changes");
+  return headSha;
+}
+
+function changedFiles(repoRoot, baseSha, headSha) {
+  const out = diffNames(repoRoot, baseSha, ...(headSha ? [headSha] : []));
   return new Set(normLf(out).split("\n").map((s) => s.trim()).filter(Boolean).map(toPosix));
 }
 
@@ -197,9 +211,10 @@ function runLint(opts) {
   const { Linter, tsParser } = loadEslintTools(opts.eslintDir);
   const linter = new Linter({ configType: "flat", cwd: opts.repoRoot });
   let filterSet = null;
+  const headSha = opts.head === null ? null : requireCheckedOut(opts.repoRoot, opts.head);
   if (opts.baseSha) {
-    const sha = resolveBaseCommit(opts.repoRoot, opts.baseSha);
-    if (!opts.all) filterSet = changedFiles(opts.repoRoot, sha);
+    const sha = resolveCommit(opts.repoRoot, opts.baseSha, "--base-sha");
+    if (!opts.all) filterSet = changedFiles(opts.repoRoot, sha, headSha);
   } else if (!opts.all) {
     throw new Error("pass either --all or --base-sha <SHA>");
   }

@@ -8,7 +8,7 @@ fn patch_settings_toggles_always_active_fail_closed() {
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
-    let ctrl: Arc<dyn ColabController> = mock.clone();
+    let ctrl: Arc<dyn ColabController> = mock;
     let tok = test_token();
     let auth = format!("Bearer {TEST_TOKEN}");
 
@@ -89,7 +89,7 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
-    let ctrl: Arc<dyn ColabController> = mock.clone();
+    let ctrl: Arc<dyn ColabController> = mock;
     let tok = test_token();
     let auth = format!("Bearer {TEST_TOKEN}");
 

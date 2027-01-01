@@ -67,7 +67,7 @@
             .create_delegate(
                 NewDelegate {
                     id: Some("del-1".into()),
-                    parent_thread_id: t1.id.clone(),
+                    parent_thread_id: t1.id,
                     provider: "claude".into(),
                     model: "claude-opus-5-5".into(),
                     worktree: None,

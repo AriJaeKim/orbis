@@ -772,7 +772,7 @@ mod tests {
         );
         assert_eq!(rows[0]["remote_id"], "same");
         assert_eq!(b.views()[0]["capacity"]["active_heavy_jobs"], 1);
-        b.cache().observe(z.clone(), None);
+        b.cache().observe(z, None);
         assert!(matches!(decision(),BalanceDecision::Selected{node_id,..} if node_id==a.name));
         b.cache().observe(a.clone(), Some((401, vec![])));
         b.cache().observe(a, sample(1.0));

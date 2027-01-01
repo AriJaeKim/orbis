@@ -662,7 +662,7 @@ pub(super) fn inspect_hardline(
                                     depth + 1,
                                     inner_ps,
                                     inner_whatif,
-                                    here.clone(),
+                                    here,
                                 ));
                             }
                         }

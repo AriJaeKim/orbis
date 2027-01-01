@@ -291,7 +291,7 @@ mod status_recovery_tests {
         crate::estop::poll(dir, &bus);
         confirm(true);
         crate::estop::clear(dir).unwrap();
-        crate::estop::notify(&bus.clone(), false);
+        crate::estop::notify(&bus, false);
         confirm(false);
         crate::estop::engage(dir, None, chrono::Utc::now()).unwrap();
         crate::estop::poll(dir, &bus);

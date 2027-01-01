@@ -199,7 +199,7 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile_during_estop() {
         assert_eq!(row["phase"], "confirmed", "{row}");
     }
     crate::estop::clear(&dir).unwrap();
-    let mut conflicting = completed.clone();
+    let mut conflicting = completed;
     conflicting["outcome"]["accepted"] = json!(false);
     assert_eq!(send(&conflicting).status, 409);
     request["evaluation"]["prompt"] = json!("different work");
@@ -512,7 +512,7 @@ fn guarded_dispatch(path: &str, guards: Value, ram: f64, cpu: Option<f64>, link:
     };
     fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
     std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(dir.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(dir);
     if link {
         balancer.simulated_link();
     }

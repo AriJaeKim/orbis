@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { RagDirectoryPanel, RagDirectoryPanelView } from "./RagDirectoryPanel";
 import {
   buildRagDirectoryTree,
   containsAbsoluteHostPath,
@@ -11,15 +12,13 @@ import {
   formatCount,
   formatStatusLabel,
   isFolderExpanded,
-  RagDirectoryPanel,
-  RagDirectoryPanelView,
   ragDirectoryReducer,
   sanitizeDisplayText,
   sanitizeRelativePath,
   UNAVAILABLE_TEXT,
   UNKNOWN_COUNT_DISPLAY,
   type RagDocumentInput,
-} from "./index";
+} from "./ragDirectoryModel";
 
 const SAMPLE_DOCS: RagDocumentInput[] = [
   {

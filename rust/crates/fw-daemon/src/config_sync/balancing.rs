@@ -297,7 +297,7 @@ mod etag_tests {
         let epoch = {
             let mut live = locked(&b.config_sync.live);
             live.peer_etags
-                .insert("main.example.org".into(), (tag.clone(), wire));
+                .insert("main.example.org".into(), (tag, wire));
             live.epoch
         };
         assert!(

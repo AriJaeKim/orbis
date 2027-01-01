@@ -1218,7 +1218,7 @@ mod tests {
                 format!("{format}_invalid_cursor_stale_generation"),
                 call(dir, json!({"cursor": stale, "limit": 4, "format": format})),
             ));
-            let mut tampered = token.clone();
+            let mut tampered = token;
             let last = tampered.pop().unwrap();
             tampered.push(if last == '0' { '1' } else { '0' });
             cases.push((

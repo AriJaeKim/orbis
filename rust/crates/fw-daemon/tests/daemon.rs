@@ -482,7 +482,7 @@ fn stopped_marker_and_service_receipt_fail_closed_on_redirect_or_dir() {
     // Live and dangling redirect at stopped.json both fail closed.
     let target = d.0.join("stop-target");
     fs::create_dir(&target).unwrap();
-    let stopped_guard = RedirectGuard::new(stopped.clone(), &target);
+    let stopped_guard = RedirectGuard::new(stopped, &target);
     assert!(run_with_poll(&d.0, Duration::from_secs(1), &stop, || Ok(json!({}))).is_err());
     fs::remove_dir(&target).unwrap();
     assert!(run_with_poll(&d.0, Duration::from_secs(1), &stop, || Ok(json!({}))).is_err());

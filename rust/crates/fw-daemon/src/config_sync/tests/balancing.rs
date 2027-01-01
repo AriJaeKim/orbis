@@ -64,7 +64,7 @@ fn stale_sync_cycle_never_clobbers_same_revision_receive_config() {
     let cycle = spawn_sync_and_wait(backup);
 
     // Re-deliver the exact same revision while sync_config is blocked on Main.
-    backup.receive_config(MAIN, current.clone()).unwrap();
+    backup.receive_config(MAIN, current).unwrap();
     std::fs::write(main.config_sync.root.join(FILE), b"{damaged").unwrap();
     drop(held);
     cycle.join().unwrap();

@@ -484,7 +484,7 @@ fn compact_default_switch_and_metadata_omission_through_tools_call() {
     let legacy = CompactOptions {
         compact_default: false,
         omit_empty_metadata: false,
-        ..defaults.clone()
+        ..defaults
     };
     assert_eq!(call(legacy.clone(), json!({})), full);
     let parity_compact = call(legacy, json!({"format": "compact"}));
@@ -647,7 +647,7 @@ fn measured_byte_reduction_versus_python_default_wire() {
     let mut totals = [0usize; 4];
     for (tool, args) in [
         ("queue_status", json!({})),
-        ("usage_history", history_args.clone()),
+        ("usage_history", history_args),
         ("usage_status", json!({})),
     ] {
         // (a) Python default: full answer, `", "` / `": "` frame separators.

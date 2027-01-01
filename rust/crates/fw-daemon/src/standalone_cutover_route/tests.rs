@@ -215,7 +215,7 @@
             providers: &providers_val,
         };
         let paths = StandaloneCutoverPaths {
-            home_dir: Some(home.clone()),
+            home_dir: Some(home),
             schedules_path: Some(schedules_path),
             web_ui_index_path: Some(web_ui),
         };

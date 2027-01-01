@@ -220,9 +220,11 @@ fn doctor_flags_every_planted_hook_in_every_client() {
         windows, 3,
         "commandWindows: dead guard (missing + ephemeral) and ephemeral lane"
     );
-    let groups: Vec<_> = report.findings.iter().filter_map(|f| f.loc.group.as_deref()).collect();
     assert!(
-        groups.contains(&"fleet-watch:guard_protected_branches"),
+        report
+            .findings
+            .iter()
+            .any(|f| f.loc.group.as_deref() == Some("fleet-watch:guard_protected_branches")),
         "nested Antigravity hooks"
     );
     assert!(report.findings.iter().any(|f| f.loc.event == PRE_INVOCATION_EVENT));

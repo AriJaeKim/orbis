@@ -438,7 +438,7 @@ fn auto_effort_qwen_bonsai_routing_codex_quota_and_schedule_dispatcher_work() {
     let err = dispatcher.dispatch(&run).unwrap_err();
     assert!(err.contains(NO_TOOL_CAPABLE_PROVIDER), "{err}");
     assert!(stub.recorded.lock().unwrap().is_empty());
-    let mut pinned = run.clone();
+    let mut pinned = run;
     pinned.provider = Some("claude".into());
     assert_eq!(dispatcher.dispatch(&pinned).unwrap_err(), "schedule_snapshot_unavailable");
     let dispatcher = dispatcher.with_schedule_test_memory().with_cloud_fallback_snapshot(cloud_snapshot_for_test()).with_now_fn(fixed_now);

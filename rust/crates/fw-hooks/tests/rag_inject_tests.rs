@@ -328,7 +328,7 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
 
     let secret_owned = leaked_secret.to_owned();
     let home_owned = leaked_home.to_owned();
-    let auth_owned = expected_auth.clone();
+    let auth_owned = expected_auth;
     // Only the document changes between the two substantive prompts.
     let doc_lines = AtomicUsize::new(95);
     let (port, seen, handle) = spawn_mock_daemon(4, Duration::ZERO, move |route, auth| {

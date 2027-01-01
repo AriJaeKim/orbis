@@ -138,7 +138,7 @@ fn unusable_requests_create_nothing() {
         (id.clone(), json!({"save_to_backlog":true}), "create_thread_conflict"),
         (id.clone(), json!({"delivery_mode":"steer"}), "create_thread_conflict"),
         (id.clone(), json!({"delivery_mode":"interrupt"}), "create_thread_conflict"),
-        (id.clone(), json!({"target_node":"auto","read_only":true}), "create_thread_conflict"),
+        (id, json!({"target_node":"auto","read_only":true}), "create_thread_conflict"),
         (json!({"id":"thr_new","initial_message":"x"}), json!({"record_in_thread":true}), "create_thread_conflict"),
         (json!({"id":"sched-1"}), json!({}), "reserved_thread_id"),
         (json!({"id":"main-console"}), json!({}), "reserved_thread_id"),

@@ -41,3 +41,6 @@ libc = { version = "0.2.191" }
 libc = { version = "0.2.191" }
 
 ### END HAKARI SECTION
+
+[lints]
+workspace = true

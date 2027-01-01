@@ -171,7 +171,7 @@ fn byok_https_targets_work_via_pluggable_transport_and_fail_closed_when_key_miss
     assert!(*transport.captured_has_bearer.lock().unwrap());
 
     // Missing env var fails closed with MissingSecret when origin is operator-approved.
-    let runner_with_openrouter = NativeHarnessRunner::new(transport.clone(), secrets)
+    let runner_with_openrouter = NativeHarnessRunner::new(transport, secrets)
         .with_allowed_origins(["https://openrouter.ai"]);
     let missing_err = runner_with_openrouter
         .complete(&NativeChatRequest::new(

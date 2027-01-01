@@ -143,7 +143,7 @@ fn tuf_rejects_mix_and_match_of_individually_valid_files() {
     let old = Repo::default().build();
     let new = Repo { versions: [6, 5, 4], ..Repo::default() }.build();
     let snapshot = MetadataSet { snapshot: old.snapshot.clone(), ..new.clone() };
-    let targets = MetadataSet { targets: old.targets.clone(), ..new };
+    let targets = MetadataSet { targets: old.targets, ..new };
     for (set, role) in [(snapshot, Role::Snapshot), (targets, Role::Targets)] {
         let error = check(&set, TrustedVersions::default()).unwrap_err();
         assert_eq!(error, TufError::Mismatch { role, reason: "sha256" });

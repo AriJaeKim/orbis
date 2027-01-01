@@ -138,7 +138,7 @@ pub fn extract_query_terms(prompt: &str) -> Vec<String> {
             return;
         }
         if primary.len() < MAX_QUERY_TERMS && seen.insert(lower.clone()) {
-            primary.push(lower.clone());
+            primary.push(lower);
         }
         // Preserve `::` segments first when qualified, then camelCase/snake_case sub-tokens.
         if let Some((qualifiers, tail)) = split_qualified_path(trimmed_raw) {

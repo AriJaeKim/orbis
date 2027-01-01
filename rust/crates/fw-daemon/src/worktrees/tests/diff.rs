@@ -622,7 +622,7 @@ fn service_diff_cache_skips_git_phases_and_refreshes_on_index_change_or_expiry()
     BEFORE_DIFF_PHASE_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|| panic!("cache hit launched Git diff phases")));
     });
-    assert_eq!(service.clone().diff(id, None).unwrap(), first);
+    assert_eq!(service.diff(id, None).unwrap(), first);
     BEFORE_DIFF_PHASE_HOOK.with(|slot| slot.borrow_mut().take());
 
     run_test_git(&target, &["add", "README.md"]);

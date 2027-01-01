@@ -15,7 +15,7 @@ fn ml_prefers_astra_then_helium_and_permits_current_claude() {
     context.prompt_context = Some("format the Colab README".into());
     let mut explicit = base.clone();
     explicit.touches_ml = Some(true);
-    let mut prompt = base.clone();
+    let mut prompt = base;
     prompt.inspect_prompt("Review Qwen4 logs");
     for r in [path, context, explicit, prompt] {
         let d = decide(&r);

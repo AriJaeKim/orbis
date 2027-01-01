@@ -671,10 +671,10 @@ mod persistence_tests {
         let created = file_store
             .create(base_create_req("clean", "git"), TEST_NOW_MS)
             .unwrap();
-        let mut tampered = created.clone();
+        let mut tampered = created;
         tampered
             .env
-            .insert("HOOK_LABEL".to_owned(), fake_sk.clone());
+            .insert("HOOK_LABEL".to_owned(), fake_sk);
         let persisted = PersistedHookTimers {
             version: HOOK_TIMERS_FILE_VERSION,
             items: vec![tampered.clone()],

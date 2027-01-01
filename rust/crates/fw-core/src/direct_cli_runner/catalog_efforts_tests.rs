@@ -349,7 +349,7 @@ fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
     assert!(
         read_json_bounded(&caches_link.join("claudeAgent.json"), MAX_CATALOG_FILE_BYTES).is_none()
     );
-    let env_parent = make_env(&[("T3CODE_HOME", t3_redirect.clone())]);
+    let env_parent = make_env(&[("T3CODE_HOME", t3_redirect)]);
     assert!(
         discover_catalog_efforts(
             Provider::Claude,
@@ -402,7 +402,7 @@ fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
     assert_eq!(oversized.len(), MAX_CATALOG_FILE_BYTES + 1);
     fs::write(&oversize_path, &oversized).unwrap();
     assert!(read_json_bounded(&oversize_path, MAX_CATALOG_FILE_BYTES).is_none());
-    let env_codex = make_env(&[("CODEX_HOME", codex_dir.clone())]);
+    let env_codex = make_env(&[("CODEX_HOME", codex_dir)]);
     assert!(
         discover_catalog_efforts(
             Provider::Codex,

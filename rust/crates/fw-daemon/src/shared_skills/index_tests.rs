@@ -272,7 +272,7 @@ fn stage_scoped_writes_single_canonical_root_with_repo_skills_and_rejects_symlin
         "Run a local check.",
         "Check the docs.",
     );
-    let mut scan_dirs = vec![repo_skills.clone()];
+    let mut scan_dirs = vec![repo_skills];
     scan_dirs.extend(dirs);
     let payload = json!({
         "skills": [

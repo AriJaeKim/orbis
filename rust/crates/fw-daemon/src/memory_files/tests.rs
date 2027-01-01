@@ -60,7 +60,7 @@ fn enforces_create_only_and_mandatory_sha256_cas_with_crlf_preservation() {
     let created = store.save(&slot, "hello\r\n", None, true, 1000).unwrap();
     assert!(!created.backup_created);
     assert_eq!(created.memory_file.content, "hello\r\n");
-    let sha1 = created.memory_file.sha256.clone().unwrap();
+    let sha1 = created.memory_file.sha256.unwrap();
 
     // Second create_only fails with 409 carrying current SHA
     assert!(matches!(
@@ -156,7 +156,7 @@ fn rejects_oversized_content_and_redirected_roots() {
 #[test]
 fn list_exposes_redacted_curated_memory_snapshot_revisions() {
     let root = temp_root("fw-mem-curated");
-    let store = MemoryFileStore::new(root.clone());
+    let store = MemoryFileStore::new(root);
     let list = || {
         let raw = b"GET /v1/memory-files HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let head = crate::http::parse_head(raw).unwrap();

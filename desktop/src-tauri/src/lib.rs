@@ -33,20 +33,21 @@ use contract::{DashboardSnapshot, DiagnosticsExport, LicenseStatus, ProviderConf
 use providers::{PacingMode, ProviderRegistryEnvelopeV1, ProvidersPacingView};
 use runner::{process_env, skill_dir};
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &Metadata) -> bool {
+    false
+}
+
 pub(crate) fn is_regular_non_reparse(meta: &Metadata) -> bool {
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    !ft.is_symlink() && ft.is_file() && !is_reparse_point(meta)
 }
 
 pub(crate) fn is_dir_non_reparse(path: &Path) -> bool {
@@ -54,18 +55,7 @@ pub(crate) fn is_dir_non_reparse(path: &Path) -> bool {
         return false;
     };
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_dir() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    !ft.is_symlink() && ft.is_dir() && !is_reparse_point(&meta)
 }
 
 pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<File> {

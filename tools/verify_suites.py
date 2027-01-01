@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 from runpy import run_path
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,8 +32,10 @@ if os.name == "nt":
 
 
 CORE = ("rust", "desktop_rust", "desktop_frontend", "docs", "python", "web_node")
+# CORE as focused suites, for a request that mixes it with others.
+SPLIT_CORE = ("rust", "desktop", "docs", "python", "web")
 # Python tests invoke Cargo and depend on binaries built by the Rust checks.
-CARGO_GROUP = ("rust", "desktop_rust", "python")
+CARGO_GROUP = ("rust", "desktop_rust", "rust_clippy", "desktop_clippy", "python")
 SUITES = {
     "core": CORE,
     "rust": ("rust",),
@@ -43,7 +46,30 @@ SUITES = {
     "python": ("python",),
     "web": ("web_node",),
     "mobile": ("mobile",),
+    # Opt-in suites outside CORE.
+    "clippy": ("rust_clippy", "desktop_clippy"),
+    "typecheck": ("desktop_typecheck",),
+    "android": ("android",),
+    "quality": ("quality_rules", "quality_sources"),
 }
+NON_TESTS = frozenset({
+    "docs", "desktop_npm_ci", "mobile_npm_ci", "mobile_typecheck", "mobile_android_export",
+    "rust_clippy", "desktop_clippy", "desktop_typecheck", "android", "quality_rules", "quality_sources",
+})
+
+
+def opt_in_commands(python, npm, base):
+    """Commands for the clippy, typecheck, android and quality suites."""
+    clippy = ["--locked", "--all-targets", "--", "-D", "warnings"]
+    return {
+        "rust_clippy": ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--workspace", *clippy],
+        "desktop_clippy": ["cargo", "clippy", "--manifest-path", "desktop/src-tauri/Cargo.toml", *clippy],
+        "desktop_typecheck": [npm, "--prefix", "desktop", "run", "typecheck"],
+        "android": [*python, "android/fw-app/build_fw_apk.py", "--unsigned"],
+        # Without --head both tools also cover uncommitted changes.
+        "quality_rules": [*python, "tools/ai_lint/cli.py", "--base-sha", base, "--jsonl"],
+        "quality_sources": [shutil.which("node") or "node", "tools/lint_sources.mjs", "--base-sha", base, "--jsonl"],
+    }
 
 
 def positive_int(value):
@@ -62,18 +88,25 @@ def select_suites(parser, flags):
         return ["core"]
     # A mixed request remains focused even when its union covers every check.
     if "core" in requested:
-        requested = {"rust", "desktop", "docs", "python", "web"}
+        requested = (requested - {"core"}) | set(SPLIT_CORE)
     if "desktop" in requested:
         requested.difference_update(SUITES["desktop"])
     return [name for name in SUITES if name in requested]
 
 
-def impact_suites(plan):
-    """A package-filtered run can never attest full CORE, even with every check."""
+def impact_suites(plan, requested=()):
+    """A package-filtered run can never attest full CORE, even with every check.
+
+    Change filtering narrows CORE only. A requested suite outside CORE always runs."""
+    chosen = {suite for suite in requested if set(SUITES[suite]).isdisjoint(CORE)}
     if plan["full"]:
-        return ["core"]
-    return [suite for suite, checks in SUITES.items()
-            if len(checks) == 1 and checks[0] in plan["selected_suites"]]
+        if not chosen:
+            return ["core"]
+        chosen.update(SPLIT_CORE)
+    else:
+        chosen.update(suite for suite, checks in SUITES.items()
+                      if len(checks) == 1 and checks[0] in plan["selected_suites"])
+    return [suite for suite in SUITES if suite in chosen]
 
 
 def safe_print(line):
@@ -269,8 +302,7 @@ def run(name, argv, launch, *, emit=safe_print, deadline=None, abort=None):
         code = 1
     if name in ("web_node", "mobile_test"):
         ran, failed, skipped = node_counts(node_summary)
-    non_tests = {"docs", "desktop_npm_ci", "mobile_npm_ci", "mobile_typecheck", "mobile_android_export"}
-    if failed or (name not in non_tests and ran <= skipped):
+    if failed or (name not in NON_TESTS and ran <= skipped):
         code = code or 1
     result = dict(name=name, argv=argv, returncode=code, seconds=round(time.monotonic()-start, 3),
                   ran=ran, skipped=skipped, failed=failed or int(bool(code)))

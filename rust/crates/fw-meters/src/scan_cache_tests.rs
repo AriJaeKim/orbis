@@ -622,7 +622,7 @@ fn rewrite_inside_the_compacted_tail_window_triggers_a_full_rescan() {
         cache.scan_file(&path, LedgerFormat::Claude).unwrap();
 
         // Same length, one byte changed in the newest window, past the prefix.
-        let mut edited = original.clone().into_bytes();
+        let mut edited = original.into_bytes();
         let at = edited.len() - TAIL_HASH_WINDOW_BYTES / 2;
         assert!(at > TAIL_HASH_WINDOW_BYTES);
         let target = at + edited[at..].iter().position(|&b| b == b'x').unwrap();

@@ -579,7 +579,7 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
         history[0].content.clone()
     };
     let mut web = WebHostConfig::new()
-        .with_prompt_threads(handle.clone())
+        .with_prompt_threads(handle)
         .with_prompt_executor(Arc::new(StaticOkReply("ok\n")));
     web.task_routing_toggles = Some(toggles.clone());
     let providers = json!({

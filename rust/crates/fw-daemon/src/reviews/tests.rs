@@ -33,7 +33,7 @@ fn identical_commits_in_distinct_repositories_do_not_share_review_claims() {
     let head = head.trim();
     let svc = WorktreeService::with_allowed_repos(
         fix.worktree_root.clone(),
-        vec![fix.repo.clone(), other.clone()],
+        vec![fix.repo.clone(), other],
         Some(fix.repo.clone()),
     )
     .unwrap();

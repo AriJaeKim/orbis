@@ -652,7 +652,7 @@ fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
             "GET /v1/worktrees",
             Value::Null,
             200,
-            json!({"worktrees":[row.clone()]}),
+            json!({"worktrees":[row]}),
         ),
         exchange(
             "POST /v1/worktrees",

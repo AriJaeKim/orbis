@@ -144,6 +144,32 @@ test("Q202 exits 2 on malformed syntax and missing base-sha", { skip: !ESLINT_DI
   });
 });
 
+test("Q202 --head checks the committed diff of the checked-out commit only", { skip: !ESLINT_DIR }, () => {
+  withTemp((root) => {
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    const dead = "export function f() {\n  return 1;\n  const dead = 2;\n}\n";
+    git("init", "-q");
+    write(root, "desktop/src/old.ts", dead);
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const base = git("rev-parse", "HEAD");
+    write(root, "desktop/src/new.ts", dead);
+    git("add", ".");
+    git("commit", "-qm", "head");
+    const args = ["--base-sha", base, "--jsonl", "--repo-root", root];
+
+    const res = runLint([...args, "--head", "HEAD"]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.deepEqual(res.stdout.trim().split("\n").map((l) => JSON.parse(l).path), ["desktop/src/new.ts"]);
+
+    for (const head of [base, "", "no-such-ref"]) assert.equal(runLint([...args, "--head", head]).status, 2);
+    write(root, "desktop/src/old.ts", "export const ok = 1;\n");
+    const dirty = runLint([...args, "--head", "HEAD"]);
+    assert.equal(dirty.status, 2);
+    assert.match(dirty.stderr, /uncommitted changes/);
+  });
+});
+
 test("Q202 CRLF and LF produce byte-identical JSONL output", { skip: !ESLINT_DIR }, () => {
   const src = "export function f() {\n  return 1;\n  const dead = 2;\n}\n";
   withTemp((r1) => withTemp((r2) => {

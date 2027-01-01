@@ -615,7 +615,7 @@ fn read_git_state(cwd: &str, roots: &[PathBuf], ref_limit: usize) -> Option<(Str
     }
     let start = abspath(Path::new(cwd));
     let _ = most_specific_root(&start, roots)?;
-    let mut folder = start.clone();
+    let mut folder = start;
     let mut dot_git: Option<PathBuf> = None;
     for _ in 0..GIT_SEARCH_DEPTH {
         let candidate = folder.join(".git");

@@ -145,6 +145,7 @@ mod rag_fts_merge_bench;
 mod rag_golden_eval;
 mod rag_indexer;
 mod rag_rebuild;
+#[allow(clippy::redundant_clone, reason = "one test-only hit, left for the change that splits this file")]
 pub mod rag_sqlite;
 pub mod rag_telemetry;
 pub mod rag_vector_provider;

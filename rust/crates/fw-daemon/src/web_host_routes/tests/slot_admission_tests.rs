@@ -90,12 +90,12 @@ fn single_slot_local_and_colab_fail_fast_auto_skip_status_and_raii_release() {
             vec![
                 LoopbackPromptEndpoint::new(
                     "qwen4",
-                    local_gated_url.clone(),
+                    local_gated_url,
                     DEFAULT_QWEN4_LOCAL_MODEL,
                 ),
                 LoopbackPromptEndpoint::new(
                     "colab",
-                    colab_gated_url.clone(),
+                    colab_gated_url,
                     DEFAULT_QWEN4_COLAB_T4_MODEL,
                 ),
             ],
@@ -446,12 +446,12 @@ fn auto_mode_local_model_hint_falls_back_when_local_slot_busy() {
             vec![
                 LoopbackPromptEndpoint::new(
                     "qwen4",
-                    local_url.clone(),
+                    local_url,
                     DEFAULT_QWEN4_LOCAL_MODEL,
                 ),
                 LoopbackPromptEndpoint::new(
                     "colab",
-                    colab_url.clone(),
+                    colab_url,
                     DEFAULT_QWEN4_COLAB_T4_MODEL,
                 ),
             ],

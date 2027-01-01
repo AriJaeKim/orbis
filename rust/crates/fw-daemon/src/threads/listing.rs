@@ -557,7 +557,9 @@ mod tests {
         };
         create("alpha");
         let first = store.list_threads().unwrap();
-        assert_eq!(store.clone().list_threads().unwrap(), first);
+        // A clone shares the cache.
+        let clone = || store.clone();
+        assert_eq!(clone().list_threads().unwrap(), first);
         assert_eq!(store.listing.lock().unwrap().hits, 1);
         let before = store.logs.lock().unwrap().parsed;
         let summary = store.list_summaries(None, None).unwrap();

@@ -213,7 +213,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let daemon_dir = daemon.clone();
-    let opts = options.clone();
+    let opts = options;
     let handle = thread::spawn(move || {
         run_with_options(
             &daemon_dir,

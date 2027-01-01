@@ -125,7 +125,7 @@ fn scheduled_auto_skips_online_bonsai_and_fails_closed_without_tool_capable_cli(
     }
 
     // Only bonsai eligible: fail closed, never touching the executor.
-    let snapshot_status = status.clone();
+    let snapshot_status = status;
     let bonsai_only: Arc<ScheduleCloudSnapshot> =
         Arc::new(move || Some((snapshot_status.clone(), only_bonsai.clone())));
     let none_eligible = PromptExecutorScheduleDispatcher::new(Arc::clone(&exec) as Arc<dyn PromptExecutor>)
@@ -250,7 +250,7 @@ fn project_feed_records_turn_with_selected_model() {
     std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
     let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
     let auto = Snapshot { status: &status, providers: &providers };
-    let mut auto_request = payload.clone();
+    let mut auto_request = payload;
     auto_request["provider"] = json!("auto");
     let auto_raw = http_post("/v1/prompt", auto_request.to_string().as_bytes(), &auth);
     let result = route_with_web_host(&auto_raw, &auto, &config, Some(&token), fixed_now());
@@ -298,7 +298,7 @@ fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassign
     let feed = store.lock().unwrap().ensure_project_thread("demo", None).unwrap();
     let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
     let config = WebHostConfig::new()
-        .with_prompt_threads(store.clone())
+        .with_prompt_threads(store)
         .with_prompt_executor(exec.clone());
     let token_value = "0123456789abcdef0123456789abcdef";
     let token = BearerToken::new(token_value).unwrap();
@@ -329,7 +329,7 @@ fn whitespace_padded_project_cannot_bypass_assigned_providers() {
     let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
     let exec = Arc::new(ModelRecordingExecutor { calls: Mutex::new(vec![]), missing: vec![] });
     let config = WebHostConfig::new()
-        .with_prompt_threads(store.clone())
+        .with_prompt_threads(store)
         .with_prompt_executor(exec.clone());
     let token_value = "0123456789abcdef0123456789abcdef";
     let token = BearerToken::new(token_value).unwrap();
@@ -526,7 +526,7 @@ fn post_api_prompt_backend_error_reports_sanitized_reason_without_leaking_stderr
     assert_eq!(body["error"]["reason"], "cli_failed");
     assert_eq!(body["error"]["detail"], "authentication");
     assert_eq!(body["error"]["message"], BackendFailure::CliFailed.message());
-    let raw_body = String::from_utf8(resp.body.clone()).unwrap();
+    let raw_body = String::from_utf8(resp.body).unwrap();
     assert!(!raw_body.contains("SECRET"), "{raw_body}");
     assert!(!raw_body.contains("example"), "{raw_body}");
     assert!(!raw_body.contains("Summarize"), "{raw_body}");

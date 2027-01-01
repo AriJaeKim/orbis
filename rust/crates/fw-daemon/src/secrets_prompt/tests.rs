@@ -80,7 +80,7 @@ fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
         Utc::now(),
     );
     assert_eq!(submit_resp.status, 200);
-    let submit_raw = String::from_utf8(submit_resp.body.clone()).unwrap();
+    let submit_raw = String::from_utf8(submit_resp.body).unwrap();
     assert!(!submit_raw.contains(secret_val));
     assert!(!submit_raw.contains("file_path"));
 

@@ -194,7 +194,7 @@ fn auto_delegate_placement_honors_disabled_ml_isolation_even_without_toggle_arg(
     let dir = TempDir::new("delegate-auto-ml-off");
     let store = ThreadStore::open(dir.path()).unwrap();
     let stub = Arc::new(StubAgentRunner::new());
-    let svc = SessionService::new(store, stub.clone());
+    let svc = SessionService::new(store, stub);
     let toggles = ToggleStore::new(dir.path());
     toggles
         .apply_patch(

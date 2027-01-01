@@ -62,7 +62,7 @@ fn setup_rejects_other_paths_queries_methods_and_bodies() {
         refused(json!({"method":"POST","route":route}));
         refused(json!({"method":"PUT","route":route,"body":body}));
         refused(json!({"method":"POST","route":format!("{route}?force=1"),"body":body}));
-        let mut extra = body.clone();
+        let mut extra = body;
         extra["force"] = json!(true);
         refused(json!({"method":"POST","route":route,"body":extra}));
     }

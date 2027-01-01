@@ -88,7 +88,7 @@ pub(super) fn find_installed_skill_folders(dirs: &[PathBuf]) -> BTreeMap<String,
                             entry.file_name().as_os_str(),
                         ) && safe_name(&name)
                         {
-                            record_valid(&mut folders, name.to_ascii_lowercase(), sub_dir.clone());
+                            record_valid(&mut folders, name.to_ascii_lowercase(), sub_dir);
                         }
                     }
                     Err(_) => {

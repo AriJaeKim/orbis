@@ -417,7 +417,7 @@ fn a_legacy_unwitnessed_exclusion_cannot_be_renewed_alone() {
     let (a, b) = pair([None, None]);
     link(&a, &b, false);
     let old = a.lease();
-    let mut legacy = old.clone();
+    let mut legacy = old;
     legacy.epoch += 1;
     legacy.excluded = Some(b.id.clone());
     let f = &a.b.fence;

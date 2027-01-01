@@ -417,7 +417,7 @@ mod tests {
         );
 
         // If an attacker updates body_sha256 to match tampered body, signature fails.
-        let mut tampered = env.clone();
+        let mut tampered = env;
         tampered.body_sha256 = sha256_raw(compact.raw_body);
         assert_eq!(
             tampered.verify(compact, "peer-beta", &pk),
@@ -480,7 +480,7 @@ mod tests {
             Err(PeerEnvelopeError::BadSignature)
         );
 
-        let mut bad_ts = env.clone();
+        let mut bad_ts = env;
         bad_ts.timestamp_secs += 1;
         assert_eq!(
             bad_ts.verify(req, "peer-beta", &pk),

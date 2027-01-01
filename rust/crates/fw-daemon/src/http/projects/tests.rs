@@ -17,7 +17,7 @@ fn patch_accepts_unchanged_legacy_full_path_workspace_and_canonical_roots() {
     let forbidden_path = forbidden_dir.to_string_lossy().replace('\\', "/");
 
     let mut roots = WorkspaceRoots::new();
-    roots.insert("claude-usage-watch", allowed_dir.clone());
+    roots.insert("claude-usage-watch", allowed_dir);
     roots.insert("orbis", other_allowed.clone());
 
     let docs = DesignDocStore::new(root);

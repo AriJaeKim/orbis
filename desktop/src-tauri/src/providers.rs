@@ -1143,12 +1143,12 @@ mod tests {
             assert_eq!(codes(&env), ["invalid_provider_id"], "{bad}");
             assert_eq!(env.errors[0].path, "providers.?");
         }
-        let env = validate_providers(&json!({"providers": {"schema_version": entry.clone()}}), &no_env, None);
+        let env = validate_providers(&json!({"providers": {"schema_version": entry}}), &no_env, None);
         assert_eq!(env.errors[0].path, "providers.schema_version");
-        let env = validate_providers(&json!({"providers": {"sk-abcdefghijklmnop": entry.clone()}}), &no_env, None);
+        let env = validate_providers(&json!({"providers": {"sk-abcdefghijklmnop": entry}}), &no_env, None);
         assert_eq!(codes(&env), ["embedded_secret"]);
         assert_eq!(env.errors[0].path, "providers.<redacted>");
-        assert!(validate_providers(&json!({"providers": {"a": entry.clone(), "0-x_y": entry}}), &no_env, None).ok);
+        assert!(validate_providers(&json!({"providers": {"a": entry, "0-x_y": entry}}), &no_env, None).ok);
     }
 
     #[test]
@@ -1283,7 +1283,7 @@ mod tests {
         let secret_label = provider(json!({"auth_mode": "subscription", "protocol": "cli", "display_name": "Bearer abc"}));
         assert_eq!(codes(&secret_label), ["embedded_secret"]);
 
-        let legacy = json!({"burn_mode": {"p1": true, "p2": "yes"}, "providers": {"p1": base.clone(), "p2": base.clone()}});
+        let legacy = json!({"burn_mode": {"p1": true, "p2": "yes"}, "providers": {"p1": base, "p2": base}});
         let env = validate_providers(&legacy, &no_env, None);
         assert!(env.providers["p1"].burn_mode, "legacy top-level burn_mode boolean is inherited");
         assert!(!env.providers["p2"].burn_mode, "only a literal boolean is inherited");

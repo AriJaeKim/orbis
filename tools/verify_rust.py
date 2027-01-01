@@ -73,8 +73,10 @@ def affected(paths, owners, reverse):
             # fw-core's child_env integration test scans every crate's sources.
             if prefix.startswith("rust/crates/") and path.startswith(prefix + "src/"):
                 core_tests = True
-        elif path.startswith("tools/") and path.endswith(".py"):
+        elif (path.startswith("tools/") and path.endswith(".py")) or path.startswith("tools/ai_lint/"):
             checks.update(("python", "docs"))
+        elif path == "tools/lint_sources.mjs":
+            checks.update(("python", "web_node"))
         elif path.startswith("tests/") and path.endswith(".py"):
             checks.add("python")
         elif path.startswith("tests/") and path.endswith((".test.js", ".test.cjs", ".test.mjs")):

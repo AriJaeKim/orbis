@@ -653,7 +653,7 @@ fn scan_installed_skills_extracts_frontmatter_deduplicates_sorts_and_fails_close
     };
     let token = BearerToken::new(TOKEN).unwrap();
     let services = LiveServices::new()
-        .with_skills_dirs(vec![dir1.clone(), dir2.clone()])
+        .with_skills_dirs(vec![dir1, dir2])
         .with_service_prober(Arc::new(StubServiceProber));
     let resp = route_with_live_services(
         &http_get(LIVE_PATH, &auth_hdr()),

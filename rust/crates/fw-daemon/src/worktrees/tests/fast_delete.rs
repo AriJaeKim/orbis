@@ -449,7 +449,7 @@ fn case_insensitive_admin_marker_rejected_and_per_worktree_ref_cached() {
     fs::remove_file(&marker).unwrap();
 
     // Per-worktree ref namespace (`refs/worktree/*`) resolves from git_dir (not common_dir).
-    let head_sha = info.head_sha.clone();
+    let head_sha = info.head_sha;
     let wt_ref_dir = admin.join("refs").join("worktree");
     fs::create_dir_all(&wt_ref_dir).unwrap();
     fs::write(wt_ref_dir.join("local-head"), format!("{head_sha}\n")).unwrap();

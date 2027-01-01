@@ -296,7 +296,7 @@ pub(super) fn execution_response(
             if let Some(preview) = rag_trace_payload.and_then(|trace| trace.retrieved_context) {
                 body_obj.insert(
                     "rag_context_preview".to_owned(),
-                    Value::String(preview.clone()),
+                    Value::String(preview),
                 );
             }
             json_response(200, &Value::Object(body_obj))
@@ -602,7 +602,7 @@ mod tests {
         let mut cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::clone(&store))
             .with_prompt_executor(Arc::new(EvidenceThenPass(Mutex::new(0))));
-        cfg.core_dir = Some(dir.clone());
+        cfg.core_dir = Some(dir);
         let body = serde_json::to_vec(&json!({
             "prompt": "verify",
             "thread_id": "thr_restore",

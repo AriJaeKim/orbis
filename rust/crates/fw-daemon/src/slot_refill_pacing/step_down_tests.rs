@@ -712,7 +712,7 @@ fn step_down_rebuild_keeps_steady_holds_across_peer_writes() {
         }
         assert_eq!(local.observe(83.0, 2), HardHold);
         let mut peer = Process::start(&path);
-        peer.0.update(Some(path.clone()), Utc::now(), |ladder| {
+        peer.0.update(Some(path), Utc::now(), |ladder| {
             ladder.observe(Codex, 86.0, None)
         });
         assert_eq!(local.observe(83.0, 4), HardHold);

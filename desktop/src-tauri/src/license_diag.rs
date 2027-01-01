@@ -439,8 +439,14 @@ pub fn license_details_in(skill: &Path) -> Result<LicenseDetails, ShellError> {
             let doc: Option<Value> = serde_json::from_slice(&raw).ok().filter(Value::is_object);
             let fields = doc.as_ref().map(license_fields).unwrap_or_default();
             // When policy already enforces, the status *is* the forced check; skip the second run.
-            let forced = if status.enforced { status.clone() } else { forced_check(skill, &license_path)? };
-            (true, fields, forced.mode == LicenseMode::Licensed, reason_of(&forced))
+            let checked;
+            let forced = if status.enforced {
+                &status
+            } else {
+                checked = forced_check(skill, &license_path)?;
+                &checked
+            };
+            (true, fields, forced.mode == LicenseMode::Licensed, reason_of(forced))
         }
     };
     Ok(LicenseDetails { status, present, verified, verification_reason, fields, key_fingerprint })

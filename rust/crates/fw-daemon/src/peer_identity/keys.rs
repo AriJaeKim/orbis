@@ -559,7 +559,7 @@ impl HostKeyStore {
                 if existing.peer_id != peer_id {
                     return Err(KeyStoreError::PeerIdMismatch);
                 }
-                Some(existing.key_id.clone())
+                Some(existing.key_id)
             }
             None => None,
         };

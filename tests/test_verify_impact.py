@@ -70,6 +70,12 @@ class Impact(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertCountEqual(self.plan(path)["selected_suites"], ["docs", "python"])
 
+    def test_lint_tools(self):
+        for path in ("tools/ai_lint/baseline.json", "tools/ai_lint/cli.py"):
+            with self.subTest(path=path):
+                self.assertCountEqual(self.plan(path)["selected_suites"], ["docs", "python"])
+        self.assertCountEqual(self.plan("tools/lint_sources.mjs")["selected_suites"], ["python", "web_node"])
+
     def test_fallback_is_workspace_wide(self):
         for path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/crates/fw-core/Cargo.toml",
                      "desktop/src-tauri/Cargo.lock", "rust/.cargo/config.toml",

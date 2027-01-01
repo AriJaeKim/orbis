@@ -354,7 +354,7 @@ fn known_quota_exhausted_survives_missing_or_unusable_companion_window() {
         }
     });
     assert!(!known_quota_exhausted(&partial_healthy, ProviderKind::Claude, at));
-    let mut stale = limited.clone();
+    let mut stale = limited;
     stale["meters"]["claude"]["stale"] = json!(true);
     assert!(!known_quota_exhausted(&stale, ProviderKind::Claude, at));
 }

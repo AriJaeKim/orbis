@@ -388,19 +388,18 @@ fn create_threads(
     };
     let results = std::thread::scope(|scope| {
         let client = &client;
-        let workers: Vec<_> = launches
-            .into_iter()
-            .map(|fields| {
-                let parent = fw_core::trace_context::current();
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _trace = fw_core::trace_context::WorkerContext::enter(parent);
-                    match launch(client, fields) {
-                        Ok(created) => json!({"ok":true,"thread_id":created["thread"]["id"]}),
-                        Err(error) => error.payload,
-                    }
-                })
-            })
-            .collect();
+        // Start every launch before joining the first.
+        let mut workers = Vec::new();
+        for fields in launches {
+            let parent = fw_core::trace_context::current();
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _trace = fw_core::trace_context::WorkerContext::enter(parent);
+                match launch(client, fields) {
+                    Ok(created) => json!({"ok":true,"thread_id":created["thread"]["id"]}),
+                    Err(error) => error.payload,
+                }
+            }));
+        }
         workers
             .into_iter()
             .map(|worker| match worker {

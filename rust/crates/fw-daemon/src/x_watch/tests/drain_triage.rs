@@ -182,7 +182,7 @@ fn a_full_backlog_with_long_context_still_fits_one_prompt() {
     assert!(inbox.push_account_batch(&batch, DEFAULT_TARGET_THREAD, &now().to_rfc3339(), items));
     let exec = RecordingExecutor::always_ok();
     let mut ctx = healthy_context(&store, &inbox, exec.clone());
-    ctx.fw_dir = Some(fw.clone());
+    ctx.fw_dir = Some(fw);
     let outcome = AccountWatchDrainer::new().drain_thread_sync(
         DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, Instant::now(),
     );

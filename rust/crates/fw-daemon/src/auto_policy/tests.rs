@@ -384,7 +384,7 @@ mod calibration;
             action: RiskAction::EscalateAndConfirm,
         });
 
-        let mut categories = initial.categories.clone();
+        let mut categories = initial.categories;
         categories.push(TaskCategory {
             id: "firmware_ops".into(),
             label: "Firmware Ops".into(),

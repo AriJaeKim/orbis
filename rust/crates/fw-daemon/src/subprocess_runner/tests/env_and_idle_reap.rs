@@ -572,7 +572,7 @@ fn monitor_idle_reaps_resumable_session_at_two_minutes_and_non_resumable_at_thir
         .start(&resumable_req, &resumable_plan, sink.clone())
         .unwrap();
     runner
-        .start(&no_session_req, &no_session_plan, sink.clone())
+        .start(&no_session_req, &no_session_plan, sink)
         .unwrap();
 
     // Wait for both hung helpers to emit READY so initial stdout updates last_activity.

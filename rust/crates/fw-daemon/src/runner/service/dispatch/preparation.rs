@@ -213,7 +213,7 @@ pub(super) fn authorized_mode(
             thread_id: thread_id.clone(),
         }];
         let modes = HashMap::from([(
-            thread_id.clone(),
+            thread_id,
             permission_mode.dispatch_modes().runtime_mode,
         )]);
         if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {

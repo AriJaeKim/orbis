@@ -755,7 +755,7 @@ mod hook_modes {
                 group(custom.clone()),
             ],
             vec![
-                group(custom.clone()),
+                group(custom),
                 group(legacy_command("guard_paths", &skill)),
             ],
         ] {

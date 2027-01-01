@@ -236,7 +236,7 @@
         assert_eq!(fetched.id, "hello_script");
 
         // Update name and disable script.
-        let mut perms = fetched.permissions.clone();
+        let mut perms = fetched.permissions;
         perms.enabled = false;
         let updated = reloaded
             .update(

@@ -80,7 +80,7 @@ fn temporary_vote_loss_retries_completed_manual_run_in_original_term() {
     let file = schedule_output::output_path(&dir.path().join(SCHEDULES_FILE_NAME), &job.id, id).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "completed once");
     fs::write(&file, "awaiting publication").unwrap();
-    dev.lock_retries().pending_outputs.push((job.id.clone(), id.clone(), output));
+    dev.lock_retries().pending_outputs.push((job.id, id.clone(), output));
     lose_vote(&a);
     dev.flush_pending_commits(&mut ScheduleTickReport::default());
     assert_eq!(dev.lock_retries().pending_outputs.len(), 1);
@@ -293,7 +293,7 @@ fn vote_recovering_before_the_writer_check_still_defers() {
     let job = create_oneshot_schedule(dev.store(), "recovered", ExecutionMode::Direct, now);
     dev.request_manual_run(&job.id, now + 1).unwrap();
     armed.store(true, Ordering::SeqCst);
-    let voter = a.clone();
+    let voter = a;
     ScheduleService::before_writer_check(move || poll(&voter).unwrap());
     let report = dev.drain_manual(now + 2);
     assert_eq!((report.deferred_busy, report.failed), (1, 0));
@@ -349,7 +349,7 @@ fn a_renewal_between_the_ownership_look_and_the_reservation_does_not_spend_a_ret
     assert_eq!(dev.lock_retries().lease_reserved.len(), 1);
     // The retry sees no vote, and the renewal lands before it asks to reserve.
     armed.store(true, Ordering::SeqCst);
-    let voter = a.clone();
+    let voter = a;
     ScheduleService::before_reservation(move || poll(&voter).unwrap());
     let report = dev.drain_manual(now + 3);
     assert_eq!((report.succeeded, report.failed), (1, 0), "{report:?}");
@@ -377,7 +377,7 @@ fn a_stopping_scheduler_waits_for_a_renewal_before_its_last_flush() {
             dir.path(), Box::new(LoseVote(a.clone(), ran)),
         );
         let access = if manual_only { access.into_edit_only() } else { access };
-        access.bind_failover(a.clone());
+        access.bind_failover(a);
         let service = access.service().or_else(|| access.manual_run_service()).unwrap().clone();
         let now = chrono::Utc::now().timestamp_millis();
         let job = create_oneshot_schedule(service.store(), "flush", ExecutionMode::Direct, now);
@@ -452,7 +452,7 @@ fn pairing_during_a_batch_keeps_every_standalone_run() {
         dir.path(), Box::new(PairDuringDispatch(a.clone(), Mutex::new(true))),
     )
     .into_edit_only();
-    access.bind_failover(a.clone());
+    access.bind_failover(a);
     let dev = access.manual_run_service().unwrap();
     let now = OUTCOME_TEST_START_MS;
     let jobs = ["first", "second"]
@@ -480,7 +480,7 @@ fn pairing_before_the_launch_guard_retries_the_run_in_the_first_term() {
     let now = OUTCOME_TEST_START_MS;
     let job = create_oneshot_schedule(dev.store(), "late-pair", ExecutionMode::Direct, now);
     dev.request_manual_run(&job.id, now + 1).unwrap();
-    let pairing = a.clone();
+    let pairing = a;
     ScheduleService::before_launch_guard(move || std::mem::forget(join(&pairing)));
     let report = dev.drain_manual(now + 2);
     assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
@@ -527,7 +527,7 @@ fn pairing_before_the_reservation_retries_the_run_in_the_first_term() {
     let now = OUTCOME_TEST_START_MS;
     let job = create_oneshot_schedule(dev.store(), "racing-pair", ExecutionMode::Direct, now);
     dev.request_manual_run(&job.id, now + 1).unwrap();
-    let pairing = a.clone();
+    let pairing = a;
     ScheduleService::before_reservation(move || std::mem::forget(join(&pairing)));
     let report = dev.drain_manual(now + 2);
     assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");

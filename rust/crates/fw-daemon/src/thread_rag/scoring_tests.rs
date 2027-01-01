@@ -35,7 +35,7 @@ fn streaming_trigram_and_token_scoring_handles_unicode_compound_and_delegates() 
         .create_delegate(
             NewDelegate {
                 id: Some("del-1".into()),
-                parent_thread_id: t1.id.clone(),
+                parent_thread_id: t1.id,
                 provider: "codex".into(),
                 model: "gpt-5".into(),
                 worktree: None,

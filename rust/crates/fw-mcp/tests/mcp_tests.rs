@@ -771,7 +771,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
 
     let mut cfg2 = ServerConfig::eager(tmp.path.clone());
     cfg2.fixed_now = Some(FIXED_NOW);
-    cfg2.queue_file = Some(queue_path.clone());
+    cfg2.queue_file = Some(queue_path);
     let mut server2 = McpServer::new(cfg2);
 
     let res = run_frames(
@@ -1065,13 +1065,8 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"team_gate","arguments":{}}}"#,
         ],
     );
-    let names: Vec<&str> = off_res[0]["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(!names.contains(&"team_gate"));
+    let mut off_tools = off_res[0]["result"]["tools"].as_array().unwrap().iter();
+    assert!(off_tools.all(|t| t["name"].as_str().unwrap() != "team_gate"));
     assert_eq!(off_res[1]["result"]["isError"], true);
     let disabled = tool_payload(&off_res[1]["result"]);
     assert_eq!(disabled["state"], "hold");

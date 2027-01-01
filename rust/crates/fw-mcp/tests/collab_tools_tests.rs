@@ -1591,7 +1591,7 @@ fn roster_status_reports_defaults_and_evaluates_mai_reports() {
     let mut cfg = ServerConfig::eager(fx2.tmp.path.clone());
     // 2026-12-01 10:05 +0000 = 1796119500 (5 min after report at 1796119200)
     cfg.fixed_now = Some(1_796_119_500.0);
-    cfg.collab_file = Some(fx2.channel.clone());
+    cfg.collab_file = Some(fx2.channel);
     let mut server2 = McpServer::new(cfg);
 
     let d = doc(&mut server2, "roster_status", json!({}));

@@ -399,7 +399,7 @@ fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle(
     const ACTIVE_HEARTBEAT_IDLE_WINDOW: Duration = Duration::from_millis(300);
     let active_bus = EventBus::new();
     let mut active_sub = active_bus.subscribe(None).unwrap();
-    let producer_bus = active_bus.clone();
+    let producer_bus = active_bus;
     let producer = thread::spawn(move || {
         for i in 1..=6 {
             producer_bus.publish(LiveEvent::ThreadMessageDelta {
@@ -439,7 +439,7 @@ fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle(
     // 2. Truly idle stream emits unsequenced keepalive heartbeats after idle window.
     let idle_bus = EventBus::new();
     let mut idle_sub = idle_bus.subscribe(None).unwrap();
-    let closer_bus = idle_bus.clone();
+    let closer_bus = idle_bus;
     let closer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(130));
         closer_bus.close();

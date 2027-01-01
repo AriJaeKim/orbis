@@ -163,7 +163,6 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                     return Err(invalid("duplicate proposed event for lesson"));
                 }
                 let proposer = actor
-                    .clone()
                     .ok_or_else(|| invalid("proposed event missing actor"))?;
                 let raw_claim = payload
                     .get("claim")

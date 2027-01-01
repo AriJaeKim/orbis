@@ -368,7 +368,7 @@ fn shutdown_waits_out_a_slow_renewal_and_still_hands_the_lease_off() {
     let (stop, gate) = (AtomicBool::new(true), AdmissionGate::default());
     let exit = Exit {
         dir: &dir, stop: &stop, restarting: false, gate: &gate,
-        sessions: None, http: None, handoff: Some(a.clone()),
+        sessions: None, http: None, handoff: Some(a),
     };
     finish(exit, (), workers());
     assert!(draining(&b), "the daemon would have exited before the peer got the drain");

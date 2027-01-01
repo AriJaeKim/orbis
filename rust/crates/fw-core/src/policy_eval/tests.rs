@@ -478,7 +478,7 @@ fn invalid_config_and_input_are_rejected() {
         assert_eq!(evaluate(&config, &base).unwrap_err(), expected);
     }
     let config = PolicyConfig::default();
-    let mut over = base.clone();
+    let mut over = base;
     over.host.ram_pct = Reading::Known(101);
     assert_eq!(
         evaluate(&config, &over).unwrap_err(),

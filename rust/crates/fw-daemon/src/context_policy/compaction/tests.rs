@@ -96,7 +96,7 @@ fn window_profiles_validate_resolve_and_suppress_compaction_at_clear() {
     // With auto_clear disabled, compaction fires at the compact backstop.
     let compact_only = ContextPolicy {
         auto_clear_enabled: false,
-        ..effective.clone()
+        ..effective
     };
     let mut input = compaction_input(&[]);
     input.used_tokens = Some(compact);

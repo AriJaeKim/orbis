@@ -407,7 +407,7 @@ fn staging_failure_aborts_receipt_commit_and_cleans_partial_staged_files() {
     let outcomes = vec![
         DispatchedOccurrenceOutcome {
             schedule_id: id.clone(),
-            occurrence_id: run1.occurrence_id.clone(),
+            occurrence_id: run1.occurrence_id,
             status: OccurrenceStatus::Succeeded,
             finished_at_ms: 4,
             outcome: "ok-1".into(),
@@ -416,7 +416,7 @@ fn staging_failure_aborts_receipt_commit_and_cleans_partial_staged_files() {
         },
         DispatchedOccurrenceOutcome {
             schedule_id: id.clone(),
-            occurrence_id: run2.occurrence_id.clone(),
+            occurrence_id: run2.occurrence_id,
             status: OccurrenceStatus::Succeeded,
             finished_at_ms: 5,
             outcome: "ok-2".into(),

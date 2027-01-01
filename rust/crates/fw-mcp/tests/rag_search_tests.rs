@@ -316,7 +316,7 @@ fn rag_search_queries_loopback_daemon_redacts_and_reports_provenance() {
     let leaked_secret = concat!("sk-", "synthetic_test_secret_0123456789abcdef");
     let leaked_home_path = concat!("/Users/", "example", "/workspace/secret.rs");
 
-    let auth_clone = expected_auth.clone();
+    let auth_clone = expected_auth;
     let secret_str = leaked_secret.to_owned();
     let home_str = leaked_home_path.to_owned();
     let (port, handle) = spawn_mock_daemon(3, move |route, auth, _req| {

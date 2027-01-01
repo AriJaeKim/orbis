@@ -179,7 +179,7 @@ fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
     let (root, mut svc, stub) = session_harness();
     let store = ToggleStore::new(&root);
     let policy = AutoPolicyStore::new(&root);
-    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let local_live = delegate_guards::healthy();
     let mut live = delegate_guards::healthy();
     live.fleet_peers = balancer.simulated_peer().fleet_peers;

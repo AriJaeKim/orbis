@@ -578,7 +578,7 @@ fn codex_forwarding_covers_only_the_projects_codex_loads() {
     let back = |home: &Home| format!("{}\n", home.0.join("work/repo/.git").display());
     let elsewhere = |home: &Home| format!("{}\n", home.0.join("work/other/.git").display());
     for (gitdir, commondir, expected) in [
-        (Some(true), Some("../.."), both.clone()),
+        (Some(true), Some("../.."), both),
         (None, Some("../.."), Vec::new()),
         (Some(false), Some("../.."), Vec::new()),
         (Some(true), None, Vec::new()),

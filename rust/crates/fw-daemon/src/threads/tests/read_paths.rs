@@ -139,7 +139,9 @@ fn cached_delegates_match_uncached_order_and_refresh_modified_files() {
     }
     let expected = store.list_delegates().unwrap();
     assert_eq!(store.latest_delegates(2).unwrap(), expected);
-    assert_eq!(store.clone().latest_delegates(2).unwrap(), expected);
+    // A clone shares the cache.
+    let clone = || store.clone();
+    assert_eq!(clone().latest_delegates(2).unwrap(), expected);
     assert_eq!(store.delegate_cache.lock().unwrap().hits, 2);
 
     let changed = store.transition_delegate(

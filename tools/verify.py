@@ -404,9 +404,10 @@ def main(argv=None):
     start = time.monotonic()
     deadline = start + args.core_timeout if args.core_timeout else None
     extra = [n for s in selected for n in suites.SUITES[s]] if selected != ["core"] else []
-    plan = verify_rust.impact(args, ROOT, suites.CORE, extra) if not args.guardrails_only else None
+    available = tuple(dict.fromkeys((*suites.CORE, *extra)))
+    plan = verify_rust.impact(args, ROOT, available, extra) if not args.guardrails_only else None
     if plan:
-        selected = suites.impact_suites(plan)
+        selected = suites.impact_suites(plan, selected)
         verify_rust.print_impact(plan)
     names = [name for suite in selected for name in suites.SUITES[suite]]
     desktop = ROOT / "desktop"
@@ -417,6 +418,7 @@ def main(argv=None):
         "desktop_frontend": [npm, "test"],
         "docs": [*PYTHON, "tools/check_docs_links.py"],
         "python": [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
+        **suites.opt_in_commands(PYTHON, npm, args.base_sha or "origin/dev"),
     }
 
     if plan and not plan["full"]:
@@ -443,7 +445,8 @@ def main(argv=None):
     # Web tests import jsdom via desktop/package.json. Python's generated-client
     # test uses the same installation for tsc and otherwise may silently skip.
     dependencies = desktop / "node_modules"
-    if (("desktop_frontend" in names and not (dependencies / ".bin" / "vitest").exists())
+    if (({"desktop_frontend", "desktop_typecheck", "quality_sources"} & set(names)
+         and not (dependencies / ".bin" / "vitest").exists())
             or ("web_node" in names and not (dependencies / "jsdom" / "package.json").is_file())
             or ("python" in names and not (dependencies / "typescript" / "bin" / "tsc").is_file())):
         preflight = run("desktop_npm_ci", [npm, "ci", "--no-audit", "--no-fund"], desktop,
