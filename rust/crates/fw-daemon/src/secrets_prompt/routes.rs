@@ -1,6 +1,7 @@
 /// Dispatch from an owning HTTP buffer after preflight. Wipe headers and
 /// body even on malformed input, authorization failure or early return.
 /// The legacy borrowed Head interface cannot clear its caller's allocation.
+/// Test-only: compiled under `cfg(test)`.
 #[cfg(test)]
 pub(crate) fn with_secret_head(
     raw: &mut Vec<u8>,
@@ -52,6 +53,7 @@ pub(crate) fn authorize_requester(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn respond_request(
     head: &Head<'_>,
     store: &SecretPromptStore,

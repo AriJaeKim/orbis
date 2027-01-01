@@ -601,14 +601,26 @@ fn monitor_idle_reaps_resumable_session_at_two_minutes_and_non_resumable_at_thir
     };
 
     // Below 120s: the monitor polls both runs many times and reaps neither.
-    assert!(backdate("run-idle-resumable", RESUMABLE_IDLE_REAP_SECS / 2));
-    assert!(backdate("run-idle-no-session", RESUMABLE_IDLE_REAP_SECS / 2));
+    if !backdate("run-idle-resumable", RESUMABLE_IDLE_REAP_SECS / 2)
+        || !backdate("run-idle-no-session", RESUMABLE_IDLE_REAP_SECS / 2)
+    {
+        eprintln!("skipping the idle reap steps: this machine booted less than 60 seconds ago");
+        runner.cancel("run-idle-resumable").unwrap();
+        runner.cancel("run-idle-no-session").unwrap();
+        return;
+    }
     assert!(rx.recv_timeout(POLL_INTERVAL * 20).is_err());
     assert_eq!(runner.active_count(), 2);
 
     // At 120s: only the resumable run with a persisted session ID is reaped.
-    assert!(backdate("run-idle-no-session", RESUMABLE_IDLE_REAP_SECS));
-    assert!(backdate("run-idle-resumable", RESUMABLE_IDLE_REAP_SECS));
+    if !backdate("run-idle-no-session", RESUMABLE_IDLE_REAP_SECS)
+        || !backdate("run-idle-resumable", RESUMABLE_IDLE_REAP_SECS)
+    {
+        eprintln!("skipping the 120s step: this machine booted less than 2 minutes ago");
+        runner.cancel("run-idle-resumable").unwrap();
+        runner.cancel("run-idle-no-session").unwrap();
+        return;
+    }
     let ev1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(ev1.run_id, "run-idle-resumable");
     assert_eq!(ev1.state, DelegateState::Cancelled);
