@@ -16,7 +16,7 @@ use super::{
     resolve_skill_dir_for_state_dir,
     restart::RestartControl,
     shutdown,
-    signals::{estop_poll_due, stop_check_due},
+    signals::{StopProbe, estop_poll_due, stop_check_due},
     status::{empty_status, schedule_cloud_snapshot},
 };
 use crate::{
@@ -525,6 +525,7 @@ where
     };
     let mut status_observed_at = None;
     let mut estop_poller = crate::estop::Poller::new(dir);
+    let mut stop_probe = StopProbe::new(dir, stopped, Instant::now());
     let mut restarting = false;
     let mut probe_ready = true;
     let _hygiene = (!options.shared_state).then(|| {
@@ -539,7 +540,7 @@ where
     heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {
         heartbeat.tick();
-        if stop_check_due(&mut due.stop_check, Instant::now()) && regular_exists_no_follow(stopped)? { break; }
+        if stop_check_due(&mut due.stop_check, Instant::now()) && stop_probe.stopped(Instant::now())? { break; }
         let slow_tick = estop_poll_due(&mut due.estop_check, Instant::now());
         if slow_tick && let Some(server) = &http {
             estop_poller.poll(server.event_bus());

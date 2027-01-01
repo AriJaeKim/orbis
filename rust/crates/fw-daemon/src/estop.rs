@@ -284,60 +284,119 @@ fn check_with_hook(
 }
 
 pub(crate) fn status(dir: &Path) -> EstopStatus {
-    let mut status = EstopStatus {
-        active: active(dir),
+    if !active(dir) {
+        return inactive_status();
+    }
+    match storage::read(&dir.join(NAME), MAX_SENTINEL_BYTES) {
+        Ok(bytes) => active_status(Some(&bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !active(dir) => inactive_status(),
+        Err(_) => active_status(None),
+    }
+}
+
+fn inactive_status() -> EstopStatus {
+    EstopStatus {
+        active: false,
         corrupt: false,
         reason: None,
         activated_at: None,
         activated_by: None,
         scope: "global".into(),
-    };
-    if status.active {
-        let sentinel = match storage::read(&dir.join(NAME), MAX_SENTINEL_BYTES) {
-            Ok(bytes) => {
-                let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-                serde_json::from_slice::<Sentinel>(json).ok()
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !active(dir) => {
-                status.active = false;
-                return status;
-            }
-            Err(_) => None,
-        };
-        match sentinel {
-            Some(s) if s.scope == "global" => {
-                if let Some(actor) = clean_text(s.activated_by) {
-                    status.reason = s.reason.as_deref().and_then(crate::audit_text::clean_reason);
-                    status.activated_at = Some(s.activated_at.to_rfc3339());
-                    status.activated_by = Some(actor);
-                } else {
-                    status.corrupt = true;
-                    status.reason = Some("ESTOP corrupt or unreadable (fail-closed)".into());
-                }
-            }
-            _ => {
-                status.corrupt = true;
-                status.reason = Some("ESTOP corrupt or unreadable (fail-closed)".into());
-            }
-        }
+    }
+}
+
+/// Describe an active stop from its sentinel bytes. Missing or invalid bytes never release it.
+fn active_status(bytes: Option<&[u8]>) -> EstopStatus {
+    let committed = bytes
+        .and_then(|bytes| {
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            serde_json::from_slice::<Sentinel>(json).ok()
+        })
+        .filter(|s| s.scope == "global")
+        .and_then(|s| Some((clean_text(s.activated_by)?, s.activated_at, s.reason)));
+    let mut status = EstopStatus { active: true, ..inactive_status() };
+    if let Some((actor, at, reason)) = committed {
+        status.reason = reason.as_deref().and_then(crate::audit_text::clean_reason);
+        status.activated_at = Some(at.to_rfc3339());
+        status.activated_by = Some(actor);
+    } else {
+        status.corrupt = true;
+        status.reason = Some("ESTOP corrupt or unreadable (fail-closed)".into());
     }
     status
+}
+
+/// The state directory and its parent, walked once without following redirects. An engage
+/// pins them under the ESTOP lock and uses these handles for the prior status, the write
+/// and the audit record. Admission checks never use a pin.
+struct Pinned {
+    paths: SiblingPaths,
+    parent: VerifiedDir,
+    state: VerifiedDir,
+}
+
+impl Pinned {
+    fn open(dir: &Path) -> io::Result<Self> {
+        let paths = resolve_siblings_path(dir)?;
+        let parent = VerifiedDir::strict(&paths.parent)?;
+        let state = parent.open_subdir(&paths.dir_name)?;
+        Ok(Self { paths, parent, state })
+    }
+
+    /// The path must still name the pinned directory. Windows keeps every ancestor open, so
+    /// only the last component can change. Unix handles allow that, so walk the path again.
+    fn verify(&self) -> io::Result<()> {
+        self.parent.verify_subdir(&self.paths.dir_name, &self.state)?;
+        #[cfg(unix)]
+        if VerifiedDir::strict(&self.paths.absolute)?.dir_id()? != self.state.dir_id()? {
+            return Err(storage::invalid("ESTOP state directory changed"));
+        }
+        Ok(())
+    }
+
+    /// The sentinel is on disk in the directory the path names now. Memory is not consulted.
+    fn holds_sentinel(&self) -> bool {
+        matches!(self.state.regular_exists(NAME), Ok(true)) && self.verify().is_ok()
+    }
+
+    /// Same answer as `status`. Anything unusual takes that full path.
+    fn status(&self) -> EstopStatus {
+        if self.idle().unwrap_or(false) {
+            return inactive_status();
+        }
+        match self.state.bounded_read(NAME, MAX_SENTINEL_BYTES) {
+            Ok(bytes) if self.verify().is_ok() => active_status(Some(&bytes)),
+            _ => status(&self.paths.absolute),
+        }
+    }
+
+    fn idle(&self) -> io::Result<bool> {
+        let slot = pause_slot(&self.paths.absolute)?;
+        let paused = slot.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+        read_clear_gen(&self.parent, &self.paths.gen_name)?;
+        let idle = paused.is_none()
+            && !self.state.regular_exists(NAME)?
+            && !self.parent.estop_latch_present(&self.paths.latch_name)?;
+        self.verify()?;
+        Ok(idle)
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> io::Result<()> {
     storage::ensure_dir_no_reparse(dir)?;
     let lock = storage::store_lock(&resolve_siblings(dir)?.lock_path);
-    let result = engage_locked(dir, reason, now, lock.is_ok(), "local_api");
+    let result = engage_locked(dir, reason, now, lock.is_ok(), "local_api", None);
     drop(lock?);
-    result
+    result.map(drop)
 }
 
-/// Every local engage ends here, with or without an event bus.
+/// Every local engage ends here, with or without an event bus. Returns the committed stop.
 fn engage_locked(
     dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
-) -> io::Result<()> {
-    let result = write_pause(dir, reason, now, locked, actor);
+    pin: Option<&Pinned>,
+) -> io::Result<EstopStatus> {
+    let result = write_pause(dir, reason, now, locked, actor, pin);
     // Close after the pause is written. A failed write can still have paused this process.
     crate::t3_chat::close_sessions();
     result
@@ -345,40 +404,47 @@ fn engage_locked(
 
 fn write_pause(
     dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
-) -> io::Result<()> {
+    pin: Option<&Pinned>,
+) -> io::Result<EstopStatus> {
     let bytes = serde_json::to_vec(&Sentinel {
         reason: reason.as_deref().and_then(crate::audit_text::clean_reason),
         activated_at: now,
         activated_by: actor.into(),
         scope: "global".into(),
     })?;
-    storage::ensure_dir_no_reparse(dir)?;
-    let paths = resolve_siblings(dir)?;
-    let dir = paths.absolute.as_path();
-    let slot = pause_slot(dir)?;
-    storage::regular_exists_no_follow(&dir.join(NAME))?;
+    if pin.is_none() {
+        storage::ensure_dir_no_reparse(dir)?;
+    }
+    let slot = pause_slot(&resolve_siblings_path(dir)?.absolute)?;
     {
         let mut paused = slot
             .lock()
             .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
-        storage::ensure_dir_no_reparse(dir)?;
-        let parent_vdir = VerifiedDir::strict(&paths.parent)?;
-        let state_vdir = VerifiedDir::strict(dir)?;
-        parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+        // Waiting for the slot can take time. Walk again unless the pin is still current.
+        let fresh;
+        let Pinned { paths, parent: parent_vdir, state: state_vdir } = match pin {
+            Some(pin) if pin.verify().is_ok() => pin,
+            _ => {
+                storage::ensure_dir_no_reparse(dir)?;
+                fresh = Pinned::open(dir)?;
+                fresh.verify()?;
+                &fresh
+            }
+        };
         state_vdir.regular_exists(NAME)?;
-        let gen_res = read_clear_gen(&parent_vdir, &paths.gen_name);
+        let gen_res = read_clear_gen(parent_vdir, &paths.gen_name);
         let clear_gen = gen_res.as_ref().copied().unwrap_or(u64::MAX);
-        let current = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?;
+        let current = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, state_vdir)?)?;
         *paused = Some(PauseRecord { handle: current, clear_gen });
         // Write the durable pause first via handle-bound replace. Still block work
         // in the state directory if its parent is read-only, and surface the failure.
         let latched = if locked {
             parent_vdir
                 .atomic_replace_checked(&paths.latch_name, LATCH, || {
-                    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
-                    verify_latch_in(&parent_vdir, &paths.latch_name)
+                    parent_vdir.verify_subdir(&paths.dir_name, state_vdir)?;
+                    verify_latch_in(parent_vdir, &paths.latch_name)
                 })
-                .and_then(|()| sync_verified_dir(&parent_vdir))
+                .and_then(|()| sync_verified_dir(parent_vdir))
         } else {
             Ok(())
         };
@@ -387,18 +453,24 @@ fn write_pause(
         } else {
             state_vdir
                 .atomic_replace_checked(NAME, &bytes, || {
-                    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)
+                    parent_vdir.verify_subdir(&paths.dir_name, state_vdir)
                 })
-                .and_then(|()| sync_verified_dir(&state_vdir))
+                .and_then(|()| sync_verified_dir(state_vdir))
         };
-        if result.is_err() && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok() {
+        if result.is_err() && parent_vdir.verify_subdir(&paths.dir_name, state_vdir).is_ok() {
             // Never truncate a previous pause or follow a redirect on the fallback path.
             if state_vdir.create_empty_if_absent(NAME).is_ok() {
-                let _ = sync_verified_dir(&state_vdir);
+                let _ = sync_verified_dir(state_vdir);
             }
         }
-        result.and(latched).and(gen_res.map(|_| ()))
+        result.and(latched).and(gen_res).map(|_| active_status(Some(&bytes)))
     }
+}
+
+/// Drop this process's remembered pause, as a restart does.
+#[cfg(test)]
+fn forget(dir: &Path) {
+    PAUSED.lock().unwrap().remove(&pause_key(&std::path::absolute(dir).unwrap()));
 }
 
 #[cfg(test)]

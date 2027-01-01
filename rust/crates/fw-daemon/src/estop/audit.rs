@@ -1,6 +1,7 @@
 //! Durable append-only JSONL audit trail for Global ESTOP mutations.
 #![forbid(unsafe_code)]
 
+use super::Pinned;
 use crate::storage;
 use fw_core::storage::VerifiedDir;
 use serde::{Deserialize, Serialize};
@@ -59,22 +60,24 @@ thread_local! { pub(crate) static FAIL_APPEND: std::cell::Cell<bool> = const { s
 
 /// Append one sanitized ESTOP mutation record to `<state_dir>/estop-audit.jsonl`
 /// using directory-handle-relative rotating append serialized under the ESTOP lock.
-fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
-    let paths = super::resolve_siblings(dir)?;
+fn append_locked(dir: &Path, record: EstopAuditRecord) -> io::Result<()> {
+    storage::verify_dir_no_reparse(dir)?;
+    append_pinned(&Pinned::open(dir)?, record)
+}
+
+/// The chain itself is never cached. Every append reads and verifies it again.
+fn append_pinned(pin: &Pinned, mut record: EstopAuditRecord) -> io::Result<()> {
     record.actor = super::clean_text(record.actor).unwrap_or_else(|| "unknown".into());
     record.reason = sanitize_field(record.reason);
     record.prior_activated_by = sanitize_field(record.prior_activated_by);
     record.error = sanitize_field(record.error);
-    storage::verify_dir_no_reparse(&paths.absolute)?;
-    let parent_vdir = VerifiedDir::strict(&paths.parent)?;
-    let state_vdir = VerifiedDir::strict(&paths.absolute)?;
-    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+    pin.verify()?;
     #[cfg(test)]
     if FAIL_APPEND.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    LOG.append_locked(&state_vdir, &record)?;
-    super::sync_verified_dir(&state_vdir)
+    LOG.append_locked(&pin.state, &record)?;
+    super::sync_verified_dir(&pin.state)
 }
 
 pub(crate) fn mutate(
@@ -128,12 +131,15 @@ fn mutate_as(
         Err(err) => {
             // Even when locking fails, POST must attempt the state-directory pause.
             if engage && (actor == "local_api" || !super::active(dir)) {
-                super::engage_locked(dir, reason, now, false, actor)?;
+                super::engage_locked(dir, reason, now, false, actor, None)?;
             }
             return Err(err);
         }
     };
-    let prior = super::status(dir);
+    // Pin only after taking the lock, which can wait while the directory is replaced. If it
+    // cannot be pinned, every step below walks the path itself and fails closed.
+    let pin = if engage { Pinned::open(dir).ok() } else { None };
+    let prior = pin.as_ref().map_or_else(|| super::status(dir), Pinned::status);
     // Compare under the same OS lock that protects the intent and the clear.
     if let Some((at, by)) = expected
         && (!prior.active || prior.corrupt
@@ -156,20 +162,34 @@ fn mutate_as(
     };
     // A peer may request a stop, never replace a committed stop's attribution.
     let result = if engage && actor != "local_api" && prior.active && !prior.corrupt {
-        Ok(())
+        Ok(None)
     } else if engage {
-        super::engage_locked(dir, reason, now, true, actor)
+        super::engage_locked(dir, reason, now, true, actor, pin.as_ref()).map(Some)
     } else {
         preflight_audit(dir)?;
         append_locked(dir, record.clone())?;
-        super::clear_locked(dir, || {})
+        super::clear_locked(dir, || {}).map(|()| None)
     };
-    let status = super::status(dir);
+    // Memory alone never confirms the write. The sentinel must be on disk at this path.
+    let pin = pin.filter(Pinned::holds_sentinel);
+    let (committed, result) = match result {
+        Ok(committed) => (committed, Ok(())),
+        Err(err) => (None, Err(err)),
+    };
+    let status = match committed {
+        // Parsed from the bytes just flushed and renamed. A peer receipt reads them back.
+        Some(committed) if pin.is_some() && actor == "local_api" => committed,
+        _ => super::status(dir),
+    };
     record.active = status.active;
     record.corrupt = status.corrupt;
     record.outcome = if result.is_ok() { "ok" } else { "error" }.into();
     record.error = result.as_ref().err().map(|_| "estop_store_error".into());
-    if let Err(err) = append_locked(dir, record) {
+    let appended = match &pin {
+        Some(pin) => append_pinned(pin, record),
+        None => append_locked(dir, record),
+    };
+    if let Err(err) = appended {
         // A committed clear already has a durable intent. Never report it as refused.
         eprintln!("orbis: estop audit completion failed: {err}");
         if engage {
@@ -205,6 +225,74 @@ mod tests {
                 assert!(!clear.unwrap().active);
                 assert_eq!(chain_status(dir), "verified");
             }
+        }
+    }
+
+    #[test]
+    fn estop_local_engage_reports_the_committed_sentinel() {
+        let tmp = storage::tests::TempDir::new("estop-engage-committed");
+        let dir = &tmp.path().join("daemon");
+        let first = chrono::Utc::now();
+        // The second engage starts from an active stop and replaces its reason.
+        for (n, reason) in [Some(" first\tstop\n"), Some("second"), Some(" \t "), None].into_iter().enumerate() {
+            let now = first + chrono::Duration::seconds(n as i64);
+            let engaged = mutate(dir, true, reason.map(str::to_owned), now).unwrap();
+            assert!(engaged.active && !engaged.corrupt);
+            assert_eq!(engaged.activated_at.as_deref(), Some(now.to_rfc3339().as_str()));
+            assert_eq!(engaged.activated_by.as_deref(), Some("local_api"));
+            // A full read of the directory gives exactly the same answer.
+            assert_eq!(serde_json::json!(engaged), serde_json::json!(crate::estop::status(dir)));
+        }
+        let raw = std::fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        let records: Vec<EstopAuditRecord> =
+            raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().all(|r| r.outcome == "ok" && r.active && !r.corrupt));
+        assert_eq!(records[0].prior_activated_at, None);
+        assert_eq!(records[1].prior_activated_at, Some(first.to_rfc3339()));
+        assert_eq!(records[1].prior_activated_by.as_deref(), Some("local_api"));
+        assert_eq!(chain_status(dir), "verified");
+        // The stop survives the loss of this process's memory.
+        crate::estop::forget(dir);
+        assert!(crate::estop::active(dir));
+        assert!(!mutate(dir, false, None, first).unwrap().active);
+    }
+
+    #[test]
+    fn estop_engage_rejects_a_tampered_or_redirected_audit_and_stays_active() {
+        for redirect in [false, true] {
+            let tmp = storage::tests::TempDir::new("estop-engage-tamper");
+            let dir = &tmp.path().join("daemon");
+            mutate(dir, true, Some("one".into()), chrono::Utc::now()).unwrap();
+            mutate(dir, true, Some("two".into()), chrono::Utc::now()).unwrap();
+            let log = dir.join(AUDIT_FILE);
+            let victim = tmp.path().join("victim");
+            let raw = std::fs::read_to_string(&log).unwrap();
+            // Same length and same file, so a tip cached by file ID or length would miss it.
+            let tampered = raw.replacen("one", "ONE", 1);
+            assert_ne!(raw, tampered);
+            let guard = if redirect {
+                std::fs::remove_file(&log).unwrap();
+                std::fs::write(&victim, b"keep").unwrap();
+                Some(storage::tests::RedirectGuard::new(log.clone(), &victim))
+            } else {
+                std::fs::write(&log, &tampered).unwrap();
+                None
+            };
+            assert!(mutate(dir, true, Some("three".into()), chrono::Utc::now()).is_err());
+            // The stop itself was committed before the audit failed.
+            let status = crate::estop::status(dir);
+            assert!(status.active && !status.corrupt);
+            assert_eq!(status.reason.as_deref(), Some("three"));
+            assert!(mutate(dir, false, None, chrono::Utc::now()).is_err());
+            crate::estop::forget(dir);
+            assert!(crate::estop::active(dir));
+            if redirect {
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            } else {
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), tampered);
+            }
+            drop(guard);
         }
     }
 
