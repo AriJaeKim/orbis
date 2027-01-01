@@ -24,6 +24,11 @@ function applyHudDelta(base: HudFrame | undefined, delta: Json): HudFrame {
   return frame as HudFrame;
 }
 
+const pct = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+const finiteNumber = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
 // The hosted transport still reads the full daemon contract. Never forward free text to the HUD.
 function hostedHud(hud: Json): Json {
   if (!Array.isArray(hud.providers)) throw new Error("HUD unavailable");
@@ -31,14 +36,14 @@ function hostedHud(hud: Json): Json {
   const alert = hud.nextApprovalAlert;
   const frame: Json = {
     streams: count(hud.activeStreams),
-    ram: hud.ramVerified === true ? hud.ramHeadroomPct ?? null : null,
-    disk: hud.diskVerified === true ? hud.diskHeadroomGb ?? null : null,
+    ram: hud.ramVerified === true ? pct(hud.ramHeadroomPct) : null,
+    disk: hud.diskVerified === true ? finiteNumber(hud.diskHeadroomGb) : null,
     pending: hud.approvalsVerified !== true ? null : alert === null ? false :
       typeof alert === "string" && alert.trim() ? true : null,
   };
   for (const name of hudProviders) {
     const matches = providers.filter(p => p.provider === name);
-    frame[name] = matches.length === 1 && matches[0].verified === true ? matches[0].usedPct ?? null : null;
+    frame[name] = matches.length === 1 && matches[0].verified === true ? pct(matches[0].usedPct) : null;
   }
   return frame;
 }

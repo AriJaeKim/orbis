@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "../generated/v1-client";
 import { createHudLoader, loadHud, mapBacklog, mapContextPolicy, mapProviderAuth, mapRagContents } from "./panelFeeds";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -108,6 +109,38 @@ describe("loadHud", () => {
     vi.mocked(invoke).mockResolvedValue({ providers: [], diskHeadroomGb: -2, diskVerified: true });
     expect((await loadHud()).diskHeadroomGb).toBe(-2);
   });
+
+  it("degrades out-of-range percentages and non-finite disk headroom to unknown without failing other readings", async () => {
+    const load = createHudLoader();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      activeStreams: 2,
+      ramVerified: true,
+      ramHeadroomPct: 105,
+      diskVerified: true,
+      diskHeadroomGb: Number.POSITIVE_INFINITY,
+      approvalsVerified: true,
+      nextApprovalAlert: null,
+      providers: [
+        { provider: "Claude", verified: true, usedPct: -1 },
+        { provider: "Codex", verified: true, usedPct: 42 },
+        { provider: "Gemini", verified: true, usedPct: Number.NaN },
+      ],
+    });
+    expect(await load()).toEqual({
+      activeStreams: 2,
+      ramHeadroomPct: null,
+      ramVerified: false,
+      diskHeadroomGb: null,
+      diskVerified: false,
+      nextApprovalAlert: null,
+      approvalsVerified: true,
+      providers: [
+        { provider: "Claude", usedPct: null, verified: false, statusLabel: "Unknown" },
+        { provider: "Codex", usedPct: 42, verified: true, statusLabel: "Verified" },
+        { provider: "Gemini", usedPct: null, verified: false, statusLabel: "Unknown" },
+      ],
+    });
+  });
 });
 
 describe("native glasses feed", () => {
@@ -120,7 +153,7 @@ describe("native glasses feed", () => {
     await expect(load()).rejects.toThrow("lost");
     const changed = await load();
     expect(invoke).toHaveBeenLastCalledWith("daemon_panel_request", { request: {
-      method: "GET", route: "/v1/glasses/hud", previous_hud: full,
+      method: "GET", route: V1_ROUTES.getGlassesHud, previous_hud: full,
     } });
     expect(changed).toMatchObject({ ramHeadroomPct: null, ramVerified: false, diskHeadroomGb: -2,
       nextApprovalAlert: null, approvalsVerified: false });

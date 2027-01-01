@@ -26,10 +26,14 @@ pub fn allowed(url: &Url) -> bool {
     matches_origin(url, cfg!(debug_assertions) && tauri::is_dev())
 }
 
+pub fn navigation_allowed(url: &Url) -> bool {
+    allowed(url) || url.as_str() == "about:srcdoc"
+}
+
 pub fn create_main(app: &App) -> tauri::Result<()> {
     let window = &app.config().app.windows[0];
     WebviewWindowBuilder::from_config(app, window)?
-        .on_navigation(allowed)
+        .on_navigation(navigation_allowed)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
     Ok(())
@@ -68,9 +72,20 @@ mod tests {
             "http://user@localhost:1420", "http://tauri.localhost:9999", "https://tauri.localhost",
             "tauri://localhost:1234", "tauri://localhost.evil.test", "https://example.org",
             "orbis-media://localhost", "file:///tmp/page", "data:text/html,hello", "about:blank",
+            "about:srcdoc",
         ] {
             assert!(!check(url, true), "{url}");
         }
+    }
+
+    #[test]
+    fn navigation_allows_about_srcdoc_only_for_iframe_navigation() {
+        let srcdoc = Url::parse("about:srcdoc").unwrap();
+        assert!(navigation_allowed(&srcdoc));
+        assert!(!allowed(&srcdoc));
+        assert!(!navigation_allowed(&Url::parse("about:blank").unwrap()));
+        assert!(!navigation_allowed(&Url::parse("https://example.org").unwrap()));
+        assert!(navigation_allowed(&Url::parse(&format!("{APP}/index.html")).unwrap()));
     }
 
     #[test]
