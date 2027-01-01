@@ -83,8 +83,8 @@ pub(super) fn probe_git_conflict<'a>(
     let policy = file_scope::ConflictPolicy::trusted_policy();
     for holder in active.iter().filter(|h| h.id != candidate_id) {
         let Some(holder_ref) = holder.git.git_ref() else { continue };
-        let (repo_dir, base_ref, cand_ref) = match explicit_probe {
-            Some(ctx) => (ctx.repo_path, ctx.base_ref.to_owned(), ctx.candidate_ref),
+        let (repo_dir, explicit_base, cand_ref) = match explicit_probe {
+            Some(ctx) => (ctx.repo_path, Some(ctx.base_ref), ctx.candidate_ref),
             None => {
                 let Some(cand_ref) = candidate_git.git_ref() else { continue };
                 let Some(repo_dir) = resolve_repo_path(
@@ -98,19 +98,31 @@ pub(super) fn probe_git_conflict<'a>(
                     }
                     continue;
                 };
-                let base = match file_scope::resolve_merge_base_by(repo_dir, holder_ref, cand_ref, deadline) {
-                    Ok(base) => base,
-                    Err(err) => {
-                        eprintln!("fw-daemon: merge-base probe failed for {candidate_id} vs {}: {err:?}", holder.id);
-                        // Another host's unpushed commit is normal. Any other failure hides a conflict.
-                        if err == Mpe::RefNotFound {
-                            continue;
-                        }
-                        return Err(Error::Unavailable);
-                    }
-                };
-                (repo_dir, base, cand_ref)
+                (repo_dir, None, cand_ref)
             }
+        };
+        // This claim's own refs fail closed. A holder's stored bad ref must not block every other claim.
+        if [Some(cand_ref), explicit_base].into_iter().flatten().any(|r| file_scope::validate_git_ref(r).is_err()) {
+            eprintln!("fw-daemon: invalid git ref for the merge-tree probe of {candidate_id}");
+            return Err(Error::Unavailable);
+        }
+        if file_scope::validate_git_ref(holder_ref).is_err() {
+            eprintln!("fw-daemon: skipping merge-tree probe for {candidate_id} vs {}: invalid holder git ref", holder.id);
+            continue;
+        }
+        let base_ref = match explicit_base {
+            Some(base) => base.to_owned(),
+            None => match file_scope::resolve_merge_base_by(repo_dir, holder_ref, cand_ref, deadline) {
+                Ok(base) => base,
+                Err(err) => {
+                    eprintln!("fw-daemon: merge-base probe failed for {candidate_id} vs {}: {err:?}", holder.id);
+                    // Another host's unpushed commit is normal. Any other failure hides a conflict.
+                    if err == Mpe::RefNotFound {
+                        continue;
+                    }
+                    return Err(Error::Unavailable);
+                }
+            },
         };
         match file_scope::probe_merge_tree_conflicts_by(repo_dir, &base_ref, holder_ref, cand_ref, policy, deadline) {
             Ok(Mtp::Conflict { blocking, .. }) if !blocking.is_empty() => return Ok(Some((holder, blocking))),

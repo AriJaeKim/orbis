@@ -488,6 +488,46 @@ fn a_missing_commit_allows_a_claim_but_a_broken_repo_does_not() {
 }
 
 #[test]
+fn a_holder_with_an_invalid_ref_does_not_block_other_claims() {
+    use crate::merge_train::test_repo::{TempDir as GitTempDir, commit_branch_change, init_base_repo};
+
+    let git_dir = GitTempDir::new().unwrap();
+    let base = init_base_repo(git_dir.path());
+    let change = |branch: &str, text: &str| commit_branch_change(git_dir.path(), &base, branch, "shared.txt", text);
+    let (one, two) = (change("one", "one\n"), change("two", "two\n"));
+    let db_dir = TempDir::new("claim-invalid-holder-ref");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let [bad_holder, valid, overlapping, bad_candidate] = {
+        let mut db = shared.lock().unwrap();
+        [
+            ("bad holder", None, Some("fix(foo)")),
+            ("valid", Some(one.as_str()), None),
+            ("overlapping", Some(two.as_str()), None),
+            ("bad candidate", None, Some("fix(bar)")),
+        ]
+        .map(|(title, sha, branch)| add_scoped_git_entry(&mut db, title, &[], Some(git_dir.path()), sha, branch))
+    };
+    let claim = |id: &str, host: &str| {
+        execute(&shared, Op::Claim, Some(id), by(host), Caller::Local, &|| at(0))
+    };
+    assert_eq!(claim(&bad_holder, "pc-a").unwrap().0, 200);
+
+    // The claim's own refs still fail closed, even when the only holder would be skipped.
+    assert!(matches!(claim(&bad_candidate, "pc-b"), Err(Error::Unavailable)));
+    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60), &()).unwrap();
+    for (base_ref, candidate_ref) in [("fix(base)", one.as_str()), (base.as_str(), "fix(bar)")] {
+        let probe = GitProbeContext { repo_path: git_dir.path(), base_ref, candidate_ref };
+        let reply = claim_with_probe_access(&mut &shared, &valid, &worker, &Caller::Local, &|| at(0), Some(&probe));
+        assert_eq!(reply, Err(Error::Unavailable));
+    }
+
+    assert_eq!(claim(&valid, "pc-b").unwrap().0, 200);
+    // Later holders are still probed after the bad one is skipped.
+    let rejected = claim(&overlapping, "pc-c").unwrap();
+    assert_eq!((rejected.0, &rejected.1["id"]), (409, &json!(valid)));
+}
+
+#[test]
 fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_explicit_probe_errors() {
     use crate::merge_train::test_repo::{
         TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,

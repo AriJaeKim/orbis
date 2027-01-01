@@ -538,6 +538,54 @@ fn bracketed_spill_directory_is_never_cut_into_a_partial_path() {
 }
 
 #[test]
+fn retention_reaches_every_old_spill_across_capped_passes() {
+    const SCAN_CAP: usize = 4;
+    let base = temp_spill_root("retention-cursor");
+    let put = |session: &str, index: usize, age_secs: u64| {
+        let path = base.join(session).join(format!("{index:0width$x}.txt", width = SPILL_HEX_LEN));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "spill").unwrap();
+        let modified = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        path
+    };
+    let expired_secs = retention::DEFAULT_LIMITS.max_age_secs + 60;
+    let limits = |max_scan_entries| retention::Limits { max_scan_entries, ..retention::DEFAULT_LIMITS };
+    let pass = |cap| retention::prune(&base, "live", SystemTime::now(), &limits(cap));
+    // Recent spills fill the first passes, within one session and across many.
+    let recent: Vec<_> = (0..10).map(|i| put("a", i, 60)).chain((0..5).map(|i| put(&format!("b{i}"), 0, 60))).collect();
+    let old = [put("a", 10, expired_secs), put("z", 0, expired_secs)];
+    let cursor = base.join(retention::CURSOR_FILE);
+
+    pass(SCAN_CAP);
+    assert!(old.iter().all(|path| path.exists()) && cursor.exists());
+    for _ in 0..20 {
+        pass(SCAN_CAP);
+    }
+    assert!(old.iter().all(|path| !path.exists()));
+
+    // The rotation wraps: a spill behind the cursor expires and is found too.
+    let wrapped = put("a", 0, expired_secs);
+    for _ in 0..20 {
+        pass(SCAN_CAP);
+    }
+    assert!(!wrapped.exists() && recent[1..].iter().all(|path| path.exists()));
+
+    // One pass from a mid-way or damaged cursor covers everything when it fits, then drops the cursor.
+    for damaged in [false, true] {
+        let late = [put("a", 0, expired_secs), put("z", 0, expired_secs)];
+        pass(SCAN_CAP);
+        if damaged {
+            fs::write(&cursor, "{").unwrap();
+        }
+        pass(1_000);
+        assert!(late.iter().all(|path| !path.exists()));
+        assert!(!cursor.exists());
+    }
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
 fn retention_prunes_old_spills_but_keeps_the_current_session_and_foreign_files() {
     let dir = temp_spill_root("retention");
     let base = dir.join("spills");
@@ -574,7 +622,7 @@ fn retention_prunes_old_spills_but_keeps_the_current_session_and_foreign_files()
     // Over a limit, the oldest spill goes first.
     for (max_files, max_total_bytes) in [(1, u64::MAX), (usize::MAX, 5)] {
         put("recent", &name("c"), 120);
-        let limits = retention::Limits { max_age_secs: 3_600, max_total_bytes, max_files };
+        let limits = retention::Limits { max_age_secs: 3_600, max_total_bytes, max_files, ..retention::DEFAULT_LIMITS };
         retention::prune(&base, "live", SystemTime::now(), &limits);
         assert!(!recent.exists() && newest.exists() && current.exists());
     }

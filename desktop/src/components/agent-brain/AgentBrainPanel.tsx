@@ -1,6 +1,6 @@
 import { useEffect, useId, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./agent-brain.css";
-import { useAgentFileSettings, type AgentFileBaselines, type LoadAgentFiles } from "./agentFileSettings";
+import { useAgentFileSettings, type AgentFileBaselines, type AgentFileConflict, type LoadAgentFiles } from "./agentFileSettings";
 import { useSkillSettings, type loadSkills } from "./skillSettings";
 import { mcpApplyCaveat } from "./mcpServerKey";
 import {
@@ -60,6 +60,8 @@ export interface AgentBrainPanelViewProps {
   onApplyDraft?: () => void;
   applyMessage?: string;
   agentNotice?: string;
+  agentConflicts?: AgentFileConflict[];
+  onSettleConflict?: (conflict: AgentFileConflict, keep: "draft" | "host") => void;
   skillNotice?: string;
   applying?: boolean;
   applied?: boolean;
@@ -481,6 +483,29 @@ function PersonalitySubView({
         <pre className="ab-preview">{buildPersonalityPreview(personality)}</pre>
       </section>
     </div>
+  );
+}
+
+function AgentFileConflicts({ conflicts, onSettle }: {
+  conflicts: AgentFileConflict[];
+  onSettle?: AgentBrainPanelViewProps["onSettleConflict"];
+}) {
+  return (
+    <>
+      {conflicts.map((conflict) => (
+        <section key={conflict.host.id} className="ab-card" aria-label={`Conflict: ${conflict.host.name}`}>
+          <p>Your draft of {conflict.host.name} differs from the host file. Choose one before applying.</p>
+          <details>
+            <summary>Host file</summary>
+            <pre className="ab-preview">{conflict.content}</pre>
+          </details>
+          <div className="ab-actions">
+            <button type="button" className="ab-btn" onClick={() => onSettle?.(conflict, "draft")}>Keep my draft</button>
+            <button type="button" className="ab-btn ab-btn-danger" onClick={() => onSettle?.(conflict, "host")}>Discard draft and load host file</button>
+          </div>
+        </section>
+      ))}
+    </>
   );
 }
 
@@ -1146,6 +1171,8 @@ export function AgentBrainPanelView({
   onApplyDraft,
   applyMessage,
   agentNotice,
+  agentConflicts,
+  onSettleConflict,
   skillNotice,
   applying,
   applied,
@@ -1229,6 +1256,7 @@ export function AgentBrainPanelView({
         )}
         {activeTab === "rules" && <RulesSubView rules={state.rules} dispatch={dispatch} />}
         {activeTab === "personality" && <PersonalitySubView personality={state.personality} dispatch={dispatch} />}
+        {activeTab === "agents" && agentConflicts && <AgentFileConflicts conflicts={agentConflicts} onSettle={onSettleConflict} />}
         {activeTab === "agents" && !agentNotice && <AgentFilesSubView agentFiles={state.agentFiles} dispatch={dispatch} />}
         {activeTab === "skills" && (
           <SkillsMemorySubView
@@ -1259,12 +1287,13 @@ export function AgentBrainPanel({
   const [applying, setApplying] = useState(false);
   const [applyMessage, setApplyMessage] = useState<{ section: ApplySection; text: string }>();
   const [appliedFiles, setAppliedFiles] = useState<AgentFileEntry[]>();
-  const { baselines, agentNotice } = useAgentFileSettings(loadAgentFiles, state.agentFiles, dispatch);
+  const { baselines, agentNotice, conflicts, settleConflict } = useAgentFileSettings(loadAgentFiles, state.agentFiles, dispatch);
   const { appliedSkills, setAppliedSkills, skillNotice } = useSkillSettings(loadSkills, dispatch);
   const [appliedMcp, setAppliedMcp] = useState<{ snapshot: McpServerEntry[]; statuses: McpStatusById }>();
 
   const mcpStatuses = appliedMcp?.snapshot === state.mcpServers ? appliedMcp.statuses : undefined;
   const notice = activeTab === "agents" ? agentNotice : activeTab === "skills" ? skillNotice : undefined;
+  const unsettled = activeTab === "agents" && conflicts.length > 0;
   const applied = activeTab === "agents" ? appliedFiles === state.agentFiles
     : activeTab === "skills" ? appliedSkills === state.skills
     : activeTab === "mcp" && mcpStatuses !== undefined &&
@@ -1310,21 +1339,35 @@ export function AgentBrainPanel({
 
   function dispatchDraft(action: AgentBrainAction) {
     // A later agent can reuse this id, and must not inherit the right to replace the old file.
-    if (action.type === "remove_agent_file") baselines.delete(action.id);
+    if (action.type === "remove_agent_file") {
+      baselines.delete(action.id);
+      settleConflict(action.id);
+    }
     dispatch(action);
+  }
+
+  function settle({ host }: AgentFileConflict, keep: "draft" | "host") {
+    if (keep === "host") {
+      const enabled = state.agentFiles.find(({ id }) => id === host.id)?.enabled ?? host.enabled;
+      dispatch({ type: "load_agent_files", files: [{ ...host, enabled }] });
+    }
+    settleConflict(host.id);
   }
 
   return (
     <AgentBrainPanelView
       state={state}
       agentNotice={agentNotice}
+      agentConflicts={conflicts}
+      onSettleConflict={settle}
       skillNotice={skillNotice}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       dispatch={dispatchDraft}
-      onApplyDraft={onApplyDraft && !notice && (activeTab === "agents" || activeTab === "skills" || activeTab === "mcp")
+      onApplyDraft={onApplyDraft && !notice && !unsettled && (activeTab === "agents" || activeTab === "skills" || activeTab === "mcp")
         ? () => void applyDraft(activeTab) : undefined}
-      applyMessage={notice ?? (applyMessage?.section === activeTab ? applyMessage.text : undefined)}
+      applyMessage={notice ?? (unsettled ? "Resolve the conflicts below before applying."
+        : applyMessage?.section === activeTab ? applyMessage.text : undefined)}
       applying={applying}
       applied={applied}
       mcpStatuses={mcpStatuses}

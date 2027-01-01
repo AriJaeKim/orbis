@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentBrainPanel } from "./AgentBrainPanel";
 import type { LoadAgentFiles } from "./agentFileSettings";
-import { TAB_META, createDefaultAgentBrainState, type StorageLike } from "./agentBrainState";
+import { TAB_META, createDefaultAgentBrainState, loadAgentBrainState, saveAgentBrainState, type StorageLike } from "./agentBrainState";
 
 function createMemoryStorage(): StorageLike {
   const store = new Map<string, string>();
@@ -138,9 +138,33 @@ describe("host agent files", () => {
     expect(screen.queryByRole("button", { name: "Apply agent files" })?.hasAttribute("disabled") ?? true).toBe(true);
     expect(screen.getByText("Reading daemon agent files...")).toBeTruthy();
     const live = files.map((file) => ({ ...file, instructions: "Live." }));
-    await act(async () => finish({ files: live, baselines }));
+    await act(async () => finish({ files: live, baselines, conflicts: [] }));
     fireEvent.click(screen.getByRole("button", { name: "Apply agent files" }));
     expect(onApplyDraft).toHaveBeenCalledWith({ section: "agents", files: live, baselines });
+  });
+
+  it.each(["draft", "host"] as const)("keeps a divergent unsaved draft on mount until the user picks the %s version", async (keep) => {
+    const storage = createMemoryStorage();
+    const draft = { ...files[0], instructions: "My unsaved edit.", enabled: false };
+    const host = { ...files[0], instructions: "Host." };
+    saveAgentBrainState({ ...createDefaultAgentBrainState(), agentFiles: [draft] }, storage);
+    const baselines = new Map([[draft.id, { sha256: "a".repeat(64), rendered: "host" }]]);
+    const load: LoadAgentFiles = async (local) => ({ files: [...local], baselines, conflicts: [{ host, content: "raw host file" }] });
+    const onApplyDraft = vi.fn(async () => ({ ok: true as const }));
+    render(<AgentBrainPanel initialTab="agents" storage={storage} loadAgentFiles={load} onApplyDraft={onApplyDraft} />);
+
+    expect(await screen.findByText("raw host file")).toBeTruthy();
+    const apply = screen.getByRole("button", { name: "Apply agent files" });
+    expect(apply.hasAttribute("disabled")).toBe(true);
+    expect(loadAgentBrainState(storage).agentFiles).toEqual([draft]);
+
+    fireEvent.click(screen.getByRole("button", { name: keep === "draft" ? "Keep my draft" : "Discard draft and load host file" }));
+    expect(screen.queryByText("raw host file")).toBeNull();
+    const kept = keep === "draft" ? draft : { ...host, enabled: false };
+    expect(loadAgentBrainState(storage).agentFiles).toEqual([kept]);
+    fireEvent.click(apply);
+    expect(onApplyDraft).toHaveBeenCalledWith({ section: "agents", files: [kept], baselines });
+    await act(async () => {});
   });
 
   it("stays blocked when the live files cannot be read", async () => {

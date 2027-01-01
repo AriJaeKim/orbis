@@ -1,6 +1,6 @@
 import type { AgentBrainApplyResult } from "./components/agent-brain/AgentBrainPanel";
 import { createDefaultAgentBrainState, WORKSPACE_MODES, type AgentFileEntry } from "./components/agent-brain/agentBrainState";
-import type { AgentFileBaselines } from "./components/agent-brain/agentFileSettings";
+import type { AgentFileBaselines, AgentFileConflict } from "./components/agent-brain/agentFileSettings";
 import type { ConnectorConfig } from "./components/connectors/connectorsModel";
 import type { ProSafetyConfig } from "./components/operator-controls/proSafetyState";
 import type { HostSweeperPruneRequest } from "./components/pro-power/ProPowerPanel";
@@ -68,9 +68,12 @@ function parseAgentFile(draft: AgentFileEntry, content: string): AgentFileEntry 
     : { ...draft, instructions: content.trim() };
 }
 
-/// Reads every agent's slot. Live memory replaces the local draft, and its hash guards the later save.
+/// Reads every agent's slot, whose hash guards the later save. Live memory replaces an untouched sample. Any other
+/// draft that differs may hold unsaved edits, so it is kept and reported as a conflict.
 export async function loadAgentFiles(files: readonly AgentFileEntry[], read: Read = s4Json) {
+  const samples = new Set(createDefaultAgentBrainState().agentFiles.map(renderAgentFile));
   const baselines: AgentFileBaselines = new Map();
+  const conflicts: AgentFileConflict[] = [];
   const loaded = await Promise.all(files.map(async (draft) => {
     const slot = agentMemorySlot(draft.id);
     if (!slot) return draft;
@@ -82,10 +85,14 @@ export async function loadAgentFiles(files: readonly AgentFileEntry[], read: Rea
     }
     if (typeof live.content !== "string" || typeof live.sha256 !== "string") throw new Error("Invalid memory file");
     const file = parseAgentFile(draft, live.content);
-    baselines.set(draft.id, { sha256: live.sha256, rendered: renderAgentFile(file) });
-    return file;
+    const rendered = renderAgentFile(file);
+    baselines.set(draft.id, { sha256: live.sha256, rendered });
+    const local = renderAgentFile(draft);
+    if (local === rendered || samples.has(local)) return file;
+    conflicts.push({ host: file, content: live.content });
+    return draft;
   }));
-  return { files: loaded, baselines };
+  return { files: loaded, baselines, conflicts };
 }
 
 /// Saves each edited, enabled agent against the hash read when the panel loaded, so a concurrent edit is reported
@@ -94,7 +101,6 @@ export async function loadAgentFiles(files: readonly AgentFileEntry[], read: Rea
 export async function applyAgentFiles(
   files: readonly AgentFileEntry[], baselines: AgentFileBaselines, read: Read = s4Json,
 ): Promise<AgentBrainApplyResult> {
-  const samples = new Set(createDefaultAgentBrainState().agentFiles.map(renderAgentFile));
   const conflicts: string[] = [];
   try {
     for (const agent of files.filter((entry) => entry.enabled)) {
@@ -104,10 +110,6 @@ export async function applyAgentFiles(
       if (!slot || bytes.byteLength > MAX_MEMORY_FILE_BYTES) return { ok: false };
       const { sha256, rendered } = baselines.get(agent.id) ?? { sha256: null, rendered: null };
       if (rendered === content) continue;
-      if (sha256 !== null && samples.has(content)) {
-        conflicts.push(agent.name);
-        continue;
-      }
       const body: Json = sha256 === null ? { content, create_only: true } : { content, expected_sha256: sha256 };
       let reply: Json;
       try {
@@ -128,7 +130,7 @@ export async function applyAgentFiles(
   return conflicts.length === 0 ? { ok: true } : {
     ok: false,
     message: `Not saved, because the host has a different file: ${conflicts.join(", ")}. `
-      + "Copy your draft, then reopen the panel to load the host version.",
+      + "Your draft is kept; reopen the panel to choose a version.",
   };
 }
 

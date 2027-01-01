@@ -62,10 +62,38 @@ describe("applyAgentFiles", () => {
       const { files, baselines } = await loadAgentFiles([agent], read);
       expect(content === mine ? renderAgentFile(files[0]) : files[0].instructions).toBe(content);
       expect(await applyAgentFiles(files, baselines, read)).toEqual({ ok: true });
-      // A sample restored over the loaded file is refused as well.
-      expect(await applyAgentFiles([agent], baselines, read)).toMatchObject({ ok: false, message: expect.stringContaining(agent.name) });
       expect(calls.map(([method]) => method)).toEqual(["GET"]);
     }
+  });
+
+  it("keeps an unsaved draft that differs from the host file and reports the conflict", async () => {
+    const content = renderAgentFile({ ...agent, instructions: "Host." });
+    const draft = { ...agent, instructions: "My unsaved edit." };
+    const { read } = fakeDaemon({ [`GET ${route}`]: [file(content, liveSha)] });
+    const loaded = await loadAgentFiles([draft], read);
+    expect(loaded.files).toEqual([draft]);
+    expect(loaded.conflicts).toEqual([{ host: { ...agent, instructions: "Host." }, content }]);
+    expect(loaded.baselines.get(agent.id)).toEqual({ sha256: liveSha, rendered: content });
+    // An untouched sample and a draft that already matches are not conflicts.
+    for (const same of [agent, { ...agent, instructions: "Host." }]) {
+      expect(await loadAgentFiles([same], read)).toMatchObject({ files: [{ instructions: "Host." }], conflicts: [] });
+    }
+  });
+
+  it("saves the retired sample pin changed to inherit against the loaded hash", async () => {
+    const reviewer = createDefaultAgentBrainState().agentFiles.find(({ id }) => id === "agent-reviewer")!;
+    const reviewerSlot = agentMemorySlot(reviewer.id)!;
+    const reviewerRoute = WIRING_ROUTES.memoryFile(reviewerSlot);
+    const old = renderAgentFile({ ...reviewer, modelPin: "claude-opus-4-6" });
+    const content = renderAgentFile(reviewer);
+    const { read, calls } = fakeDaemon({
+      [`GET ${reviewerRoute}`]: [{ memory_file: { slot_key: reviewerSlot, exists: true, content: old, sha256: liveSha } }],
+      [`PUT ${reviewerRoute}`]: [{ ok: true, memory_file: { slot_key: reviewerSlot, sha256: await sha256Hex(encode(content)) } }],
+    });
+    const { files, baselines, conflicts } = await loadAgentFiles([reviewer], read);
+    expect([files[0].modelPin, conflicts]).toEqual(["claude-opus-4-6", []]);
+    expect(await applyAgentFiles([{ ...files[0], modelPin: "inherit" }], baselines, read)).toEqual({ ok: true });
+    expect(calls.slice(1)).toEqual([["PUT", reviewerRoute, { content, expected_sha256: liveSha }]]);
   });
 
   it("reports a concurrent change and keeps the load-time hash", async () => {
