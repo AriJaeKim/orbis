@@ -178,7 +178,7 @@ fn is_same_path(left: &Path, right: &Path) -> bool {
 ///
 /// A linked worktree counts only when its Git directory points back to it and to the main
 /// checkout's `.git`, so a hand-written `.git` file cannot borrow another project's trust.
-fn main_checkout(cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn main_checkout(cwd: &Path) -> Option<PathBuf> {
     let root = cwd.ancestors().find(|dir| is_git_checkout(dir))?;
     let git_file = root.join(".git");
     if !git_file.is_file() {

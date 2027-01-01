@@ -67,27 +67,31 @@ pub(crate) fn verify_projection_preserves_tier0(
         }
         let title = first && trimmed.starts_with("# ");
         first = false;
-        if let Some(level) = heading_level(trimmed) {
+        let heading = heading_level(trimmed);
+        if let Some(level) = heading {
             let label = heading_marker(trimmed);
+            let invariant = !obligations(trimmed).is_empty();
             if title {
                 deferred = label.is_some_and(|t| t != RuleTier::Tier0);
+            } else {
+                while sections.last().is_some_and(|&(depth, _)| depth >= level) {
+                    sections.pop();
+                }
+                let inherited = sections.last().map(|&(_, defer)| defer);
+                locked = inherited == Some(false) || label == Some(RuleTier::Tier0) || invariant;
+                deferred =
+                    !locked && label.map_or(inherited.unwrap_or(false), |t| t != RuleTier::Tier0);
+                sections.push((level, deferred));
+            }
+            if !invariant {
                 continue;
             }
-            while sections.last().is_some_and(|&(depth, _)| depth >= level) {
-                sections.pop();
-            }
-            let inherited = sections.last().map(|&(_, defer)| defer);
-            locked = inherited == Some(false)
-                || label == Some(RuleTier::Tier0)
-                || !obligations(trimmed).is_empty();
-            deferred =
-                !locked && label.map_or(inherited.unwrap_or(false), |t| t != RuleTier::Tier0);
-            sections.push((level, deferred));
-            continue;
         }
 
         let mut clause = line.to_owned();
-        if trimmed.starts_with("```") {
+        if heading.is_some() {
+            clause = trimmed.to_owned();
+        } else if trimmed.starts_with("```") {
             for next in lines.by_ref() {
                 clause.push('\n');
                 clause.push_str(next);

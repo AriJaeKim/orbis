@@ -102,6 +102,9 @@ const OPERATIONAL_REFERENCE_LINES: &[&str] = &[
     "- Historical migration notes: legacy JSON snapshots live under the archive folder.",
 ];
 
+// The "Never" and "Work and safety" headings are obligations too.
+const COMBINED_RULE_COUNT: usize = TIER0_INVARIANT_TABLE.len() + 2;
+
 fn build_combined_rules_doc() -> String {
     let mut doc = String::from("# Shared Agent Rules\n\n## Never\n");
     for &(id, _, rule) in &TIER0_INVARIANT_TABLE[..5] {
@@ -152,8 +155,8 @@ fn explicit_invariant_table_preserves_100pct_of_tier0_rules_even_under_adversari
         "missing Tier-0 rules: {:?}",
         report.missing_rules
     );
-    assert_eq!(report.total_tier0_rules, TIER0_INVARIANT_TABLE.len());
-    assert_eq!(report.preserved_tier0_rules, TIER0_INVARIANT_TABLE.len());
+    assert_eq!(report.total_tier0_rules, COMBINED_RULE_COUNT);
+    assert_eq!(report.preserved_tier0_rules, COMBINED_RULE_COUNT);
 
     // Every single row in the explicit invariant table must match its category
     // and appear verbatim in Turn-1 output.
@@ -294,10 +297,7 @@ fn http_api_exposes_tier_metrics_and_sync_accepts_tier0_or_fails_closed_on_dropp
     assert_eq!(get_resp.status, 200);
     let body: Value = serde_json::from_slice(&get_resp.body).unwrap();
     assert_eq!(body["tiers"]["preservation_ok"], true);
-    assert_eq!(
-        body["tiers"]["tier0_rule_count"],
-        TIER0_INVARIANT_TABLE.len()
-    );
+    assert_eq!(body["tiers"]["tier0_rule_count"], COMBINED_RULE_COUNT);
     assert!(body["tiers"]["turn1_bytes"].as_u64().unwrap() < body["bytes"].as_u64().unwrap());
 
     // Valid Tier-0 split projection passes sync verification and reports in_sync.
@@ -459,4 +459,23 @@ fn audit_requires_complete_distinct_clauses_and_explicit_deferral() {
             .turn1_markdown
             .contains("- A\n- A\n\n### Misc [tier-2]\n- B")
     );
+}
+
+#[test]
+fn invariant_headings_and_deferred_permission_rules_are_obligations() {
+    let source = "## Never deploy to production\n\n## Tips\n<!-- tier:1 -->\n- No unapproved installs\n- Ask before spending\n- Install packages locally\n- Use short names\n## Never merge";
+    let output = split_rules(source).turn1_markdown;
+    assert!(!output.contains("Use short names"));
+    assert!(verify_projection_preserves_tier0(source, &output).is_complete());
+    for rule in [
+        "## Never deploy to production",
+        "- No unapproved installs",
+        "- Ask before spending",
+        "- Install packages locally",
+        "## Never merge",
+    ] {
+        assert_eq!(output.matches(rule).count(), 1);
+        let report = verify_projection_preserves_tier0(source, &output.replace(rule, ""));
+        assert_eq!(report.missing_rules, [rule]);
+    }
 }

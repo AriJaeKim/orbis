@@ -135,7 +135,13 @@ pub(crate) fn repo_slug_from_path(repo_root: &Path) -> Option<String> {
     if !repo_root.is_dir() {
         return None;
     }
-    let raw = repo_root.file_name()?.to_str()?;
+    let checkout = repo_root
+        .join(".git")
+        .is_file()
+        .then(|| crate::mcp_manager::main_checkout(repo_root))
+        .flatten();
+    let root = checkout.as_deref().unwrap_or(repo_root);
+    let raw = root.file_name()?.to_str()?;
     normalize_repo_slug(raw)
 }
 

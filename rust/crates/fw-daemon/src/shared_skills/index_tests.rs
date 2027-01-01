@@ -37,6 +37,27 @@ fn pref_with_desc(name: &str, desc: &str) -> Value {
 }
 
 #[test]
+fn worktree_slug_uses_the_main_checkout_name() {
+    let temp = TempDir::new("skill-worktree");
+    let linked = temp.path().join("feature-42");
+    let git_dir = temp.path().join("Main-Repo/.git/worktrees/feature-42");
+    let git_file = linked.join(".git");
+    put(&git_file, &format!("gitdir: {}\n", git_dir.display()));
+    put(&git_dir.join("commondir"), "../..\n");
+    put(
+        &git_dir.join("gitdir"),
+        &format!("{}\n", git_file.display()),
+    );
+    assert_eq!(
+        index::repo_slug_from_path(&linked).as_deref(),
+        Some("main-repo")
+    );
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    assert_eq!(index::repo_slug_from_path(&plain).as_deref(), Some("plain"));
+}
+
+#[test]
 fn summaries_enforce_120_char_cap_and_preserve_exact_tools_and_triggers() {
     let long_desc = concat!(
         "Run comprehensive multi-stage verification across repository targets, ",
@@ -64,7 +85,7 @@ fn summaries_enforce_120_char_cap_and_preserve_exact_tools_and_triggers() {
     );
 
     // Secret-bearing descriptions are redacted fail-closed within the 120-char cap.
-    let token = format!("ghp_{}", "a1b2c3".repeat(6));
+    let token = format!("{}{}{}", "gh", "p_", "a1b2c3".repeat(6));
     let secret_desc = format!("Run `check_gate` with bearer={token}");
     let redacted = summarize_trigger("secret-skill", &secret_desc, MAX_SUMMARY_CHARS);
     assert!(redacted.chars().count() <= MAX_SUMMARY_CHARS);

@@ -311,6 +311,9 @@ const MERGE_TERMS: &[&str] = &[
 ];
 
 const PERMISSION_TERMS: &[&str] = &[
+    "unapproved",
+    "install",
+    "spending",
     "allow",
     "allowed",
     "denied",
@@ -516,14 +519,22 @@ fn parse_blocks(normalized: &str) -> (Option<String>, Vec<LogicalBlock>) {
                 headings.retain(|(depth, ..)| *depth < level);
                 let parent = headings.last().map(|h| h.2);
                 let marker = heading_marker(trimmed);
-                let locked = parent == Some(RuleTier::Tier0)
-                    || marker == Some(RuleTier::Tier0)
-                    || !classify_categories(trimmed).is_empty();
+                let invariant = !classify_categories(trimmed).is_empty();
+                let locked =
+                    parent == Some(RuleTier::Tier0) || marker == Some(RuleTier::Tier0) || invariant;
                 current_tier = if locked {
                     RuleTier::Tier0
                 } else {
                     marker.or(parent).unwrap_or(RuleTier::Tier0)
                 };
+                if invariant {
+                    blocks.push(LogicalBlock {
+                        section: headings.iter().map(|h| h.1).collect::<Vec<_>>().join("\n"),
+                        section_tier: current_tier,
+                        text: trimmed.to_owned(),
+                        is_table_header: false,
+                    });
+                }
                 headings.push((level, trimmed, current_tier, locked));
                 current_section = headings.iter().map(|h| h.1).collect::<Vec<_>>().join("\n");
             }
@@ -633,9 +644,10 @@ fn render_tier_doc(
         out.push('\n');
     }
     let mut active_section = String::new();
+    let mut after_heading = false;
     for item in items {
         if !item.section.is_empty() && item.section != active_section {
-            if !out.is_empty() {
+            if !after_heading && !out.is_empty() {
                 out.push('\n');
             }
             let common = active_section
@@ -653,13 +665,17 @@ fn render_tier_doc(
             );
             out.push('\n');
             active_section = item.section.clone();
-        } else if !out.is_empty()
+        } else if !after_heading
+            && !out.is_empty()
             && !out.ends_with("\n\n")
-            && !item.text.trim_start().starts_with('|')
-            && !item.text.trim_start().starts_with('-')
-            && !item.text.trim_start().starts_with('*')
+            && !item.text.trim_start().starts_with(['|', '-', '*'])
         {
             out.push('\n');
+        }
+        after_heading = heading_level(&item.text).is_some();
+        if after_heading {
+            let path = [&item.section[..], &item.text];
+            active_section = path.join("\n").trim_start().to_owned();
         }
         out.push_str(&item.text);
         out.push('\n');
@@ -667,10 +683,7 @@ fn render_tier_doc(
     out
 }
 
-/// Split `SHARED_AGENT_RULES.md` into always-on Tier-0 Turn-1 rules and
-/// on-demand Tier-1 / Tier-2 reference documents, preserving 100% of Tier-0
-/// safety, authority, grant-hash, hold, ESTOP, merge, permission, secret, and
-/// mandatory-trigger invariants.
+/// Split shared rules into always-on Tier-0 invariants and on-demand references.
 pub(crate) fn split_rules(source: &str) -> TieredRules {
     let normalized = normalize_newlines(source);
     let source_bytes = normalized.len();
