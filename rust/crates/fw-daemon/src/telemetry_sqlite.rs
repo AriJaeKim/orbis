@@ -18,6 +18,8 @@ const QUEUED_HEARTBEATS: usize = 128;
 /// How long the writer collects heartbeats into one commit.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const DAY_MS: i64 = 86_400_000;
+/// Width of one rollup bucket.
+const BUCKET_MS: i64 = 10_000;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS spans (
  trace INTEGER NOT NULL, id INTEGER NOT NULL, parent INTEGER,
@@ -223,7 +225,7 @@ impl Store {
                     s.failed,
                     s.tokens
                 ])?;
-                buckets.insert(s.start_ms / 10000 * 10000);
+                buckets.insert(s.start_ms / BUCKET_MS * BUCKET_MS);
             }
         }
         // Keep 24h relative to the earlier of wall-clock now and the newest event
@@ -231,7 +233,7 @@ impl Store {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let latest: i64 = tx.query_row("SELECT max(start_ms) FROM spans", [], |r| r.get(0))?;
         let anchor = latest.min(now_ms);
-        let cutoff = anchor / 10000 * 10000 - DAY_MS + 10000;
+        let cutoff = anchor / BUCKET_MS * BUCKET_MS - DAY_MS + BUCKET_MS;
         tx.execute("DELETE FROM spans WHERE start_ms < ?", [cutoff])?;
         tx.execute("DELETE FROM rollups WHERE bucket_ms < ?", [cutoff])?;
         {
@@ -244,10 +246,11 @@ impl Store {
                 buckets.insert(bucket?);
             }
         }
-        for bucket in buckets {
-            tx.execute("DELETE FROM rollups WHERE bucket_ms=?", [bucket])?;
+        // Both statements must be finalized before the commit.
+        {
+            let mut clear = tx.prepare("DELETE FROM rollups WHERE bucket_ms=?")?;
             // Nearest-rank percentiles. Use inclusive upper bound to avoid overflow.
-            tx.execute(
+            let mut refresh = tx.prepare(
                 "INSERT INTO rollups
                 SELECT ?1,op,provider,count(*),sum(failed),
                   max(duration_ms) FILTER (WHERE rank=(n+1)/2),
@@ -258,8 +261,11 @@ impl Store {
                       FROM spans WHERE start_ms BETWEEN ?1 AND ?2
                       WINDOW w AS (PARTITION BY op,provider ORDER BY duration_ms))
                 GROUP BY op,provider",
-                [bucket, bucket.saturating_add(9999)],
             )?;
+            for bucket in buckets {
+                clear.execute([bucket])?;
+                refresh.execute([bucket, bucket.saturating_add(BUCKET_MS - 1)])?;
+            }
         }
         tx.commit()?;
         self.pending.clear();
@@ -430,6 +436,45 @@ mod tests {
         assert_eq!(count(&s, "spans"), CAPACITY as i64);
         s.flush().unwrap();
         assert_eq!(count(&s, "spans"), CAPACITY as i64 + 1);
+    }
+
+    #[test]
+    fn a_late_bucket_failure_rolls_back_every_bucket_and_retries() {
+        let rollups = |s: &Store| -> Vec<[i64; 3]> {
+            s.db.prepare("SELECT bucket_ms,count,max_ms FROM rollups ORDER BY bucket_ms")
+                .unwrap()
+                .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap()
+        };
+        let at = |id, start_ms| Span { start_ms, ..span(id) };
+        let mut s = store();
+        s.record(at(1, 0)).unwrap();
+        s.flush().unwrap();
+        // Each bucket includes its first and last millisecond.
+        for (id, start_ms) in [(2, 9_999), (3, 10_000), (4, 19_999), (5, 20_000)] {
+            s.record(at(id, start_ms)).unwrap();
+        }
+        s.db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON rollups WHEN NEW.bucket_ms=20000
+             BEGIN SELECT RAISE(ABORT,'busy'); END;",
+        )
+        .unwrap();
+        assert!(s.flush().is_err());
+        assert!(s.db.is_autocommit());
+        assert_eq!(s.pending.len(), 4);
+        assert_eq!(count(&s, "spans"), 1);
+        assert_eq!(rollups(&s), [[0, 1, 1]]);
+        s.db.execute_batch("DROP TRIGGER fail").unwrap();
+        s.flush().unwrap();
+        assert!(s.pending.is_empty());
+        assert_eq!(rollups(&s), [[0, 2, 2], [10_000, 2, 4], [20_000, 1, 5]]);
+        // The end of the last representable bucket saturates. Its span also moves
+        // the cutoff to the wall clock, which expires the earlier buckets.
+        s.record(at(6, i64::MAX)).unwrap();
+        s.flush().unwrap();
+        assert_eq!(rollups(&s), [[i64::MAX / 10_000 * 10_000, 1, 6]]);
     }
 
     #[test]

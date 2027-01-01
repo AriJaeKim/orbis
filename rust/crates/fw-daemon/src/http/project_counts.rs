@@ -7,7 +7,9 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    cell::LazyCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Deref,
     path::Path,
     sync::Mutex,
 };
@@ -232,15 +234,61 @@ fn build_matcher(
     })
 }
 
-fn match_thread_to_project(thread: &ThreadMetadata, matchers: &[ProjectMatcher]) -> Option<usize> {
-    if let Some(pid) = thread.project_id.as_deref()
-        && let Some(idx) = matchers.iter().position(|m| m.id == pid)
-    {
-        return Some(idx);
+/// First matcher index per project ID and per lead thread ID.
+struct MatcherIndex<'a> {
+    by_id: HashMap<&'a str, usize>,
+    by_lead: HashMap<&'a str, usize>,
+}
+
+impl<'a> MatcherIndex<'a> {
+    fn new(matchers: &'a [ProjectMatcher]) -> Self {
+        let mut by_id = HashMap::with_capacity(matchers.len());
+        let mut by_lead = HashMap::with_capacity(matchers.len());
+        for (idx, m) in matchers.iter().enumerate() {
+            by_id.entry(m.id.as_str()).or_insert(idx);
+            if let Some(lead) = m.main_thread_id.as_deref() {
+                by_lead.entry(lead).or_insert(idx);
+            }
+        }
+        Self { by_id, by_lead }
     }
-    if let Some(idx) = matchers
-        .iter()
-        .position(|m| m.main_thread_id.as_deref() == Some(thread.id.as_str()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectMatch {
+    None,
+    Unique(usize),
+    Ambiguous,
+}
+
+impl ProjectMatch {
+    fn find(matchers: &[ProjectMatcher], mut hit: impl FnMut(&ProjectMatcher) -> bool) -> Self {
+        let mut hits = (0..matchers.len()).filter(|&idx| hit(&matchers[idx]));
+        match (hits.next(), hits.next()) {
+            (None, _) => Self::None,
+            (Some(idx), None) => Self::Unique(idx),
+            (Some(_), Some(_)) => Self::Ambiguous,
+        }
+    }
+
+    fn unique(self) -> Option<usize> {
+        match self {
+            Self::Unique(idx) => Some(idx),
+            Self::None | Self::Ambiguous => None,
+        }
+    }
+}
+
+fn match_thread_to_project(
+    thread: &ThreadMetadata,
+    matchers: &[ProjectMatcher],
+    index: &MatcherIndex<'_>,
+) -> Option<usize> {
+    if let Some(&idx) = thread
+        .project_id
+        .as_deref()
+        .and_then(|pid| index.by_id.get(pid))
+        .or_else(|| index.by_lead.get(thread.id.as_str()))
     {
         return Some(idx);
     }
@@ -248,24 +296,21 @@ fn match_thread_to_project(thread: &ThreadMetadata, matchers: &[ProjectMatcher])
         return None;
     }
     let haystack = format!("{} {}", thread.id, thread.title).to_ascii_lowercase();
-    let mut matched = None;
-    for (idx, m) in matchers.iter().enumerate() {
-        let hit = m
-            .exact_keys
+    ProjectMatch::find(matchers, |m| {
+        m.exact_keys
             .iter()
-            .chain(m.name_terms.iter())
-            .any(|term| term.len() >= 3 && haystack.contains(term.as_str()));
-        if hit {
-            if matched.is_some() {
-                return None;
-            }
-            matched = Some(idx);
-        }
-    }
-    matched
+            .chain(&m.name_terms)
+            .any(|term| term.len() >= 3 && haystack.contains(term.as_str()))
+    })
+    .unique()
 }
 
-fn match_backlog_to_project(item: &ActiveBacklogRow, matchers: &[ProjectMatcher]) -> Option<usize> {
+/// `title_low` is the lowercase item title. It is built only if the title is needed.
+fn match_backlog_to_project(
+    item: &ActiveBacklogRow,
+    matchers: &[ProjectMatcher],
+    title_low: &impl Deref<Target = String>,
+) -> Option<usize> {
     let repo_low = item.repo.trim().to_ascii_lowercase();
     let repo_leaf = repo_low
         .rsplit_once('/')
@@ -273,17 +318,11 @@ fn match_backlog_to_project(item: &ActiveBacklogRow, matchers: &[ProjectMatcher]
         .unwrap_or(repo_low.as_str());
 
     if !repo_low.is_empty() {
-        let mut exact = None;
-        for (idx, m) in matchers.iter().enumerate() {
-            if m.exact_keys.contains(&repo_low) || m.exact_keys.contains(repo_leaf) {
-                if exact.is_some() {
-                    return None;
-                }
-                exact = Some(idx);
-            }
-        }
-        if exact.is_some() {
-            return exact;
+        let repo_match = ProjectMatch::find(matchers, |m| {
+            m.exact_keys.contains(&repo_low) || m.exact_keys.contains(repo_leaf)
+        });
+        if repo_match != ProjectMatch::None {
+            return repo_match.unique();
         }
     }
 
@@ -294,34 +333,20 @@ fn match_backlog_to_project(item: &ActiveBacklogRow, matchers: &[ProjectMatcher]
             .map(str::trim)
             .filter(|s| s.len() >= 2)
             .collect();
-        let mut wt_match = None;
-        for (idx, m) in matchers.iter().enumerate() {
-            if m.exact_keys.iter().any(|k| segments.contains(k.as_str())) {
-                if wt_match.is_some() {
-                    return None;
-                }
-                wt_match = Some(idx);
-            }
-        }
-        if wt_match.is_some() {
-            return wt_match;
+        let worktree_match = ProjectMatch::find(matchers, |m| {
+            m.exact_keys.iter().any(|k| segments.contains(k.as_str()))
+        });
+        if worktree_match != ProjectMatch::None {
+            return worktree_match.unique();
         }
     }
 
-    let title_low = item.title.to_ascii_lowercase();
-    let mut title_match = None;
-    for (idx, m) in matchers.iter().enumerate() {
-        if m.name_terms
+    ProjectMatch::find(matchers, |m| {
+        m.name_terms
             .iter()
             .any(|term| term.len() >= 3 && title_low.contains(term.as_str()))
-        {
-            if title_match.is_some() {
-                return None;
-            }
-            title_match = Some(idx);
-        }
-    }
-    title_match
+    })
+    .unique()
 }
 
 fn read_active_backlog_rows(dir: &Path) -> Result<Vec<ActiveBacklogRow>, &'static str> {
@@ -408,8 +433,9 @@ fn compute_with_metadata(
         .collect();
 
     if let Some(threads) = threads {
+        let index = MatcherIndex::new(&matchers);
         for thread in threads.iter().filter(|t| !t.archived) {
-            if let Some(idx) = match_thread_to_project(thread, &matchers) {
+            if let Some(idx) = match_thread_to_project(thread, &matchers, &index) {
                 counts[idx].daemon_threads += 1;
                 if !matchers[idx].linked_thread_ids.contains(&thread.id) {
                     counts[idx].threads += 1;
@@ -420,13 +446,13 @@ fn compute_with_metadata(
 
     if let Some(items) = backlog_rows {
         for item in items {
-            if let Some(idx) = match_backlog_to_project(&item, &matchers) {
+            let title_low = LazyCell::new(|| item.title.to_ascii_lowercase());
+            if let Some(idx) = match_backlog_to_project(&item, &matchers, &title_low) {
                 if let Some(count) = counts[idx].backlog_items.as_mut() {
                     *count += 1;
                 }
-                let title_low = item.title.trim().to_ascii_lowercase();
                 if !matchers[idx].manual_queue_ids.contains(&item.id)
-                    && !matchers[idx].manual_queue_titles.contains(&title_low)
+                    && !matchers[idx].manual_queue_titles.contains(title_low.trim())
                 {
                     counts[idx].queue += 1;
                 }

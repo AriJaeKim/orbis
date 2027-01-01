@@ -76,6 +76,16 @@ impl EventBus {
         event: LiveEvent,
         truncate: bool,
     ) -> Result<SequencedEvent, PublishError> {
+        // Parse before taking the bus lock. Ordering is still decided under it.
+        let mut reading = match &event {
+            LiveEvent::LocalReadingUpdated {
+                snapshot,
+                updated_at,
+            } if snapshot.is_object() && !is_truncated_status(snapshot) => {
+                SseStatusRecovery::parse_timestamp(snapshot, updated_at.as_deref())
+            }
+            _ => None,
+        };
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let domain = event.domain();
         let mut sequenced = SequencedEvent {
@@ -95,6 +105,8 @@ impl EventBus {
         let broadcast = match Broadcast::encode(&sequenced, retain) {
             Err(_) if truncate => {
                 sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
+                // A truncation marker is not a complete snapshot.
+                reading = None;
                 Broadcast::encode(&sequenced, retain)?
             }
             result => result?,
@@ -107,15 +119,6 @@ impl EventBus {
         let Some(broadcast) = broadcast else {
             state.replay.reset(sequenced.id);
             return Ok(sequenced);
-        };
-        let reading = match &sequenced.event {
-            LiveEvent::LocalReadingUpdated {
-                snapshot,
-                updated_at,
-            } if snapshot.is_object() && !is_truncated_status(snapshot) => {
-                SseStatusRecovery::parse_timestamp(snapshot, updated_at.as_deref())
-            }
-            _ => None,
         };
         if !live {
             state.replay.push(broadcast, reading);

@@ -67,8 +67,9 @@ impl<'a> Policy<'a> {
 
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
     // Queue only changed files. prune_vectors rechecks shared and restored digests.
-    tx.execute("INSERT OR IGNORE INTO rag_pending_vector_purge(project,digest)
-        SELECT repo,embed_digest FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=? AND embed_digest<>''",params![repo,file])?;
+    tx.prepare_cached("INSERT OR IGNORE INTO rag_pending_vector_purge(project,digest)
+        SELECT repo,embed_digest FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=? AND embed_digest<>''")?
+        .execute(params![repo, file])?;
     // An older index may lose its last Markdown file before its first native doc sync.
     if language(Path::new(file)) == Some("markdown") && tx.table_exists(None, "fw_doc_files")? {
         super::documents::remove(tx, repo, file)?;
@@ -78,10 +79,10 @@ pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) 
         "DELETE FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
         "DELETE FROM files WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
     ] {
-        tx.prepare(sql)?.execute([repo, file])?;
+        tx.prepare_cached(sql)?.execute([repo, file])?;
     }
     if edges {
-        tx.prepare("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
+        tx.prepare_cached("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
             .execute([repo, file])?;
     }
     Ok(())

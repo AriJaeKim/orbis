@@ -46,7 +46,7 @@ pub(super) fn current(
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
     let id: Option<i64> = tx
-        .prepare("SELECT id FROM fw_doc_files WHERE repo=? AND file=?")?
+        .prepare_cached("SELECT id FROM fw_doc_files WHERE repo=? AND file=?")?
         .query_row([repo, file], |r| r.get(0))
         .optional()?;
     let Some(id) = id else { return Ok(()) };
@@ -58,7 +58,7 @@ pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str) -> Result<()>
         "DELETE FROM fw_doc_headings WHERE file_id=?",
         "DELETE FROM fw_doc_files WHERE id=?",
     ] {
-        tx.prepare(sql)?.execute([id])?;
+        tx.prepare_cached(sql)?.execute([id])?;
     }
     Ok(())
 }
@@ -73,15 +73,15 @@ pub(super) fn index(
 ) -> Result<Vec<Symbol>> {
     let sections = markdown::sections(text, remaining.min(MAX_SECTIONS))?;
     let file_id = tx
-        .prepare("INSERT INTO fw_doc_files(repo,file,version,sha,body) VALUES(?,?,?,?,?)")?
+        .prepare_cached("INSERT INTO fw_doc_files(repo,file,version,sha,body) VALUES(?,?,?,?,?)")?
         .insert(params![repo, file, VERSION, sha, text.as_bytes()])?;
-    let mut heading = tx.prepare(
+    let mut heading = tx.prepare_cached(
         "INSERT INTO fw_doc_headings(file_id,ordinal,level,breadcrumb,start_line,end_line,start_byte,end_byte)
          VALUES(?,?,?,?,?,?,?,?)",
     )?;
     let mut chunk =
-        tx.prepare("INSERT INTO fw_doc_chunks(heading_id,start_byte,end_byte) VALUES(?,?,?)")?;
-    let mut fts = tx.prepare("INSERT INTO fw_doc_fts(rowid,breadcrumb,body) VALUES(?,?,?)")?;
+        tx.prepare_cached("INSERT INTO fw_doc_chunks(heading_id,start_byte,end_byte) VALUES(?,?,?)")?;
+    let mut fts = tx.prepare_cached("INSERT INTO fw_doc_fts(rowid,breadcrumb,body) VALUES(?,?,?)")?;
     let mut symbols = Vec::new();
     let mut parents: Vec<(usize, String)> = Vec::new();
     let filename = clean(file.rsplit('/').next().unwrap_or(file));
