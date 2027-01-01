@@ -52,7 +52,16 @@ impl Daemon {
         let port = self.endpoint()["port"].as_u64().unwrap() as u16;
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        writeln!(c, "{req}").unwrap();
+        let payload = format!("{req}\n");
+        match c.write_all(payload.as_bytes()) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => panic!("raw request write failed: {e}"),
+        }
         let mut reply = Vec::new();
         let _ = c.read_to_end(&mut reply);
         reply
