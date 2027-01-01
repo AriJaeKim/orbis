@@ -16,7 +16,6 @@ pub(super) struct Job {
     pub pending: PendingPeer,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn local(
     mut input: CreateDelegateBody,
     svc: &SessionService,

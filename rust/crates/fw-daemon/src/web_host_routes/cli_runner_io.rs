@@ -166,13 +166,15 @@ impl StdCliPromptRunner {
 
     /// Override the working directory applied to spawned CLI child processes.
     #[must_use]
-    pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.workspace_dir_override = Some(dir.into());
         self
     }
 
     #[must_use]
-    pub fn with_trace_store(mut self, store: Arc<PromptTraceStore>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_trace_store(mut self, store: Arc<PromptTraceStore>) -> Self {
         self.trace_store = Some(store);
         self
     }

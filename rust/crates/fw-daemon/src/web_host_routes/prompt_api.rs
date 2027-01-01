@@ -52,7 +52,10 @@ pub(super) struct PromptServices<'a> {
     pub(super) now: DateTime<Utc>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "held prompts and the public entry points pass each store separately"
+)]
 pub(super) fn respond_api_prompt_inner<'a>(
     query: Option<&str>,
     body: &[u8],
@@ -598,10 +601,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
         &resolved, auto_route_policy.as_ref().is_some_and(|p| p.task_routing_applied),
     );
     let mut deferred = None;
+    let record = prompt_recording::PromptRecord {
+        admission: &admission, thread_id: thread_id.as_deref(), raw_prompt: &raw_prompt,
+        has_harness: harness.is_some(), cli_arguments, ml_isolation: ml_isolation_override,
+        config, now, recovery,
+    };
     let user_message = match prompt_recording::record_prompt(
-        &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), cli_arguments, ml_isolation_override, config, now, recovery, turn,
-        explicit.as_mut(), Some(&mut deferred),
+        record, &mut resolved, core, turn, explicit.as_mut(), Some(&mut deferred),
     ) {
         Ok(message) => message,
         Err(response) => return response,

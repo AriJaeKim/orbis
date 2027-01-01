@@ -52,7 +52,10 @@ pub(super) struct LiveSnapshotFingerprint {
     rag_policy_stamp: FileStatStamp,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input to the cache key"
+)]
 pub(super) fn build_live_snapshot_fingerprint(
     effective_daemon_dir: Option<&Path>,
     effective_skill_dir: Option<&Path>,
@@ -433,7 +436,8 @@ impl LiveServices {
         (guard.hits, guard.misses)
     }
 
-    pub fn with_provider_tester(mut self, tester: Arc<dyn ProviderTestBackend>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_provider_tester(mut self, tester: Arc<dyn ProviderTestBackend>) -> Self {
         self.provider_tester = Some(tester);
         self
     }
@@ -451,7 +455,8 @@ impl LiveServices {
         self
     }
 
-    pub fn with_export_import(
+    #[cfg(test)]
+    pub(crate) fn with_export_import(
         mut self,
         export_import: Arc<crate::export_import_routes::ExportImportConfig>,
     ) -> Self {
@@ -459,7 +464,8 @@ impl LiveServices {
         self
     }
 
-    pub fn with_service_prober(mut self, prober: Arc<dyn ServiceProbeBackend>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_service_prober(mut self, prober: Arc<dyn ServiceProbeBackend>) -> Self {
         self.service_prober = Some(prober);
         self
     }
@@ -494,7 +500,8 @@ impl LiveServices {
         self
     }
 
-    pub fn with_t3_schedules_path(mut self, path: impl Into<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_t3_schedules_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.t3_schedules_path = Some(path.into());
         self
     }
@@ -509,12 +516,14 @@ impl LiveServices {
         self
     }
 
-    pub fn with_worktree_roots(mut self, roots: Vec<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_worktree_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.worktree_roots = roots;
         self
     }
 
-    pub fn with_collab_md_path(mut self, path: impl Into<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_collab_md_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.collab_md_path = Some(path.into());
         self
     }

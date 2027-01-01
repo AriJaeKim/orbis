@@ -8,7 +8,6 @@ use crate::{
 
 const RESULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn place(
     body: &Value,
     svc: &SessionService,
@@ -119,7 +118,10 @@ fn wait_for_result(
 
 /// Automatic remote starts use the same policy, journal and checked export as
 /// interactive placement. Never start locally if the selected link disappears.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the slot refill peer passes each store and the reservation gate separately"
+)]
 pub(crate) fn start_refill(
     body: &Value,
     svc: &SessionService,
@@ -166,7 +168,10 @@ pub(crate) fn dispatch_refill(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards the separate refill inputs of its caller unchanged"
+)]
 fn refill_job(
     body: &Value,
     svc: &SessionService,

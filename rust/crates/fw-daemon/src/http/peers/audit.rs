@@ -72,7 +72,10 @@ pub(super) struct PeerAuditCtx<'a> {
     pub(super) corr: &'a str,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate field of the audit entry"
+)]
 pub(super) fn record_outcome(
     ctx: PeerAuditCtx<'_>,
     action: &str,

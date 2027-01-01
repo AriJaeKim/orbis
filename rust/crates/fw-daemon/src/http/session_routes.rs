@@ -31,7 +31,10 @@ fn attach_outage(body: &mut Value, svc: &SessionService, owner: Owner<'_>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or request field"
+)]
 pub(super) fn respond_session(
     live: Option<&crate::live_routes::LiveServices>,
     res: Resource<'_>,

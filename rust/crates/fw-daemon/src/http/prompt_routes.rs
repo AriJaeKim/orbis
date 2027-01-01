@@ -1,6 +1,6 @@
 //! Bind authenticated prompt services and route thread operations.
 
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 
 /// Browser sends include the local legacy UI. A worker can never inherit a pin.
 pub(super) fn interactive_browser(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
@@ -45,8 +45,15 @@ fn recorded_ml_pin_requires_browser_cookie_without_worker_identity() {
             let raw = format!("POST /v1/prompt HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
             let head = parse_head(raw.as_bytes()).unwrap();
             assert_eq!(interactive_browser(&head, Some(&token)), browser);
-            let response = respond(Resource::WebPrompt, &head, &snap, Some(&web), Some(&svc),
-                Some(&token), None, None, None, None, None, None, None, Utc::now(), None, None).unwrap();
+            let services = RouteServices {
+                web_host: Some(&web), sessions: Some(&svc), ..RouteServices::default()
+            };
+            let response = respond(DispatchContext {
+                res: Resource::WebPrompt, estop_store: services.estop_store(None), head: &head,
+                rw: None, snap: &snap, token: Some(&token), t3_quota: &T3QuotaConfig::default(),
+                token_economics: None, colab_budget_paths: None,
+                now: Utc::now(), verified_peer: None, services,
+            }).unwrap();
             let value: Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response.status, if browser { 200 } else { 409 }, "{value}");
             if !browser {
@@ -79,7 +86,10 @@ impl PromptDelegation<'_> {
             .is_some_and(|count| count >= cap)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scheduled output and durable turns pass each launch input separately"
+    )]
     pub(crate) fn launch(
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
         prompt_restore: Option<&(String, u64)>,
@@ -104,25 +114,12 @@ impl PromptDelegation<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    res: Resource<'_>,
-    head: &Head,
-    snap: &Snapshot,
-    web_host: Option<&WebHostConfig>,
-    sessions: Option<&SessionService>,
-    token: Option<&BearerToken>,
-    custom_providers: Option<&CustomProviderStore>,
-    rw: Option<&RwOptions>,
-    live_services: Option<&crate::live_routes::LiveServices>,
-    auto_policy: Option<&AutoPolicyStore>,
-    provider_eval: Option<&ProviderEvalStore>,
-    ad_hoc: Option<&AdHocStore>,
-    feature_requests: Option<&FeatureRequestStore>,
-    now: DateTime<Utc>,
-    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
-    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
-) -> Option<Response> {
+pub(super) fn respond(ctx: DispatchContext<'_>) -> Option<Response> {
+    let DispatchContext { res, head, rw, snap, token, now, services, .. } = ctx;
+    let RouteServices {
+        resource_telemetry: telemetry, workload_balancer: balancer, sessions, auto_policy, ad_hoc,
+        web_host, feature_requests, live_services, custom_providers, provider_eval, ..
+    } = services;
     Some(match res {
         Resource::WebPrompt => {
             let mut web_with_threads = web_host.zip(sessions).map(|(config, sessions)| {

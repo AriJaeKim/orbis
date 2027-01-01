@@ -185,7 +185,10 @@ pub(crate) fn respond_fleet_peers(
 }
 
 /// Handle `GET/HEAD /v1/live`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTTP routes and tests pass each optional live source separately"
+)]
 pub(crate) fn respond_live(
     head: &Head<'_>,
     snap: &Snapshot<'_>,

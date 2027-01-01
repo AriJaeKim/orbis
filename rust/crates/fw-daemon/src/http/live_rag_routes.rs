@@ -1,6 +1,6 @@
 //! Live services, provider probes, retrieval and configuration transfer.
 
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 
 impl LoopbackServer {
     pub(super) fn live_response(&self, head: &Head, snap: &Snapshot) -> WireResponse {
@@ -17,25 +17,16 @@ impl LoopbackServer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
-    res: Resource<'_>,
-    head: &Head,
-    snap: &Snapshot,
-    rw: Option<&RwOptions>,
-    sessions: Option<&SessionService>,
-    toggles: Option<&ToggleStore>,
-    live_services: Option<&crate::live_routes::LiveServices>,
-    web_host: Option<&WebHostConfig>,
+    ctx: DispatchContext<'_>,
     effective_daemon_dir: Option<&std::path::Path>,
-    custom_providers: Option<&CustomProviderStore>,
-    coach_lessons_path: Option<&std::path::Path>,
-    schedules: Option<&ScheduleAccess>,
-    t3_quota: &T3QuotaConfig,
-    rag_policy: Option<&RagPolicyStore>,
     policy_dir: Option<&std::path::Path>,
-    now: DateTime<Utc>,
 ) -> Option<Response> {
+    let DispatchContext { res, head, rw, snap, t3_quota, now, services, .. } = ctx;
+    let RouteServices {
+        sessions, toggles, rag_policy, web_host, coach_lessons_path, live_services, schedules,
+        custom_providers, ..
+    } = services;
     let skill_dir = || {
         rw.map(|r| r.skill_dir.as_path())
             .or_else(|| live_services.and_then(|s| s.skill_dir.as_deref()))
