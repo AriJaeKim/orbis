@@ -315,7 +315,7 @@ and names passed to child processes. Values are never read.
 | `ORBIS_CARGO_TARGET_POOL` | `fw-daemon/src/worktrees/lifecycle.rs` |
 | `ORBIS_CATALOG_WEBHOOK_SECRET` | `fw-daemon/src/webhooks/mod.rs` |
 | `ORBIS_GITHUB_REPO` | `fw-daemon/src/live_routes/prs.rs` |
-| `ORBIS_GOLDEN_FRAME` | `fw-daemon/src/golden/provenance.rs` |
+| `ORBIS_GOLDEN_FRAME` | `fw-daemon/src/binary_frame.rs` |
 | `ORBIS_HOST_CPU_CEILINGS` | `fw-core/src/pacing/burn_plan.rs` |
 | `ORBIS_HYGIENE_EXCLUDED_DIRS` | `fw-core/src/build_hygiene/config.rs` |
 | `ORBIS_LOCAL_TRACE` | `fw-daemon/src/telemetry_sqlite.rs` |
