@@ -26,6 +26,7 @@ fn check(status: NTSTATUS) -> io::Result<()> {
         // The default translation can collapse this transient state into access denied.
         Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32))
     } else if status < 0 {
+        // SAFETY: RtlNtStatusToDosError takes a status by value and has no pointer preconditions.
         Err(io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(status) } as i32,
         ))
@@ -77,7 +78,9 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
         } else {
             nt::FILE_NON_DIRECTORY_FILE
         };
-    // OBJECT_ATTRIBUTES and its UTF-16 buffer live until this synchronous call returns.
+    // SAFETY: parent keeps RootDirectory open. attrs, name and its UTF-16 buffer live until
+    // this synchronous call returns; name holds their exact byte length. handle and ios are
+    // writable, and the optional allocation-size and EA pointers are null.
     check(unsafe {
         nt::NtCreateFile(
             &mut handle,
@@ -93,6 +96,8 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
             0,
         )
     })?;
+    // SAFETY: check succeeded, so NtCreateFile stored an open handle that nothing else
+    // owns. File takes sole ownership and closes it once.
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -117,6 +122,7 @@ pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
         || (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
         || !dir
             && (i.nNumberOfLinks != 1
+                // SAFETY: file keeps the borrowed handle open for the call.
                 || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK)
     {
         return Err(unsafe_path());
@@ -130,6 +136,10 @@ pub(super) fn rename(parent: &File, _: &str, file: &File, dst: &str) -> io::Resu
     // usize storage provides the alignment of HANDLE in the variable-length NT record.
     let mut record = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let raw = record.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+    // SAFETY: record is zeroed, usize-aligned and at least `bytes` long, covering the
+    // header and all of name, so the field writes and non-overlapping copy stay in bounds.
+    // parent and file keep their handles open. Callers pass file handles from open(), which
+    // are synchronous, so the kernel is done with record and the status block on return.
     unsafe {
         (*raw).Anonymous.ReplaceIfExists = true;
         (*raw).RootDirectory = parent.as_raw_handle();
@@ -150,6 +160,9 @@ pub(super) fn rename(parent: &File, _: &str, file: &File, dst: &str) -> io::Resu
 }
 pub(super) fn remove(_: &File, _: &str, file: &File) -> io::Result<()> {
     let disposition = nt::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    // SAFETY: file keeps the handle open and disposition is readable for the size passed.
+    // Callers pass handles from open(), which are synchronous, so the kernel is done with
+    // both temporaries when the call returns.
     check(unsafe {
         nt::NtSetInformationFile(
             file.as_raw_handle(),
@@ -161,6 +174,8 @@ pub(super) fn remove(_: &File, _: &str, file: &File) -> io::Result<()> {
     })
 }
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
+    // SAFETY: file keeps the handle open. The zeroed OVERLAPPED selects offset 0. The
+    // caller passes a synchronous handle from open(), so it is not used after return.
     if unsafe {
         LockFileEx(
             file.as_raw_handle(),
@@ -178,7 +193,8 @@ pub(super) fn try_lock(file: &File) -> io::Result<()> {
     }
 }
 pub(super) fn unlock(file: &File) -> io::Result<()> {
-    // Must match the exact 1-byte range at offset 0 locked by try_lock().
+    // SAFETY: file keeps the synchronous handle open, so the zeroed OVERLAPPED (offset 0)
+    // is not used after return. The 1-byte range must match the one locked by try_lock().
     if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut Default::default()) } == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -188,6 +204,8 @@ pub(super) fn unlock(file: &File) -> io::Result<()> {
 pub(super) fn host() -> Option<String> {
     let mut guid = [0u16; 128];
     let mut size = size_of_val(&guid) as u32;
+    // SAFETY: both names are static NUL-terminated UTF-16. guid is writable for the byte
+    // count held in size, and the unused type output is allowed to be null.
     let code = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -212,6 +230,7 @@ pub(super) fn host() -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs_f64();
+    // SAFETY: GetTickCount64 has no arguments or preconditions.
     let uptime = unsafe { GetTickCount64() } as f64 / 1000.;
     if now < uptime {
         return None;
@@ -273,7 +292,8 @@ fn local_volume(path: &[u16], volume: &mut [u16]) -> bool {
         return false;
     }
     // SAFETY: final_path_len succeeded with room for the terminator. The output
-    // buffer covers the path including its NUL and is initialized to zero.
+    // buffer covers the path including its NUL and is initialized to zero. volume.len()
+    // bounds the write, and GetDriveTypeW only reads it after that call succeeds.
     unsafe {
         GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as _) != 0
             && GetDriveTypeW(volume.as_ptr()) == 3
@@ -283,6 +303,7 @@ fn local_volume(path: &[u16], volume: &mut [u16]) -> bool {
 const FILETIME_TICKS_PER_S: u64 = 10_000_000;
 const FILETIME_UNIX_EPOCH_S: u64 = 11_644_473_600;
 pub(super) fn start_time_s(pid: u32) -> Option<u64> {
+    // SAFETY: OpenProcess takes only values; a null result is handled below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return None;
@@ -292,6 +313,8 @@ pub(super) fn start_time_s(pid: u32) -> Option<u64> {
         dwHighDateTime: 0,
     };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: process is a non-null handle owned here with query access. The four FILETIME
+    // outputs are distinct and writable. It is closed exactly once and not used afterwards.
     let ok = unsafe {
         let ok = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0;
         CloseHandle(process);
@@ -305,20 +328,26 @@ pub(super) fn start_time_s(pid: u32) -> Option<u64> {
 }
 pub(super) fn dead(pid: u32) -> bool {
     // A signaled process handle is definitive even when the exit code is STILL_ACTIVE.
+    // SAFETY: OpenProcess takes only values; a null result is checked before use.
     let waitable = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
     if !waitable.is_null() {
+        // SAFETY: waitable is a non-null handle with SYNCHRONIZE access, still open.
         let status = unsafe { WaitForSingleObject(waitable, 0) };
+        // SAFETY: this function owns waitable, closes it once and does not use it again.
         unsafe { CloseHandle(waitable) };
         if status != WAIT_FAILED {
             return status == WAIT_OBJECT_0;
         }
     }
     // Restricted processes may allow limited queries but deny synchronization.
+    // SAFETY: OpenProcess takes only values; a null result is handled below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
     }
     let mut code = 0;
+    // SAFETY: process is a non-null handle owned here with query access and code is
+    // writable. The handle is closed exactly once and not used afterwards.
     unsafe {
         let ended = GetExitCodeProcess(process, &mut code) != 0 && code != 259;
         CloseHandle(process);

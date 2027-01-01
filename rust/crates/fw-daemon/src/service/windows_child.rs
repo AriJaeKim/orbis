@@ -15,7 +15,9 @@ impl Runner {
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         let handle = self.0.as_raw_handle();
         let mut code = 0;
+        // SAFETY: self.0 keeps the process handle from CreateProcessW open, with wait access.
         if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0
+            // SAFETY: the same owned handle has query access and code is writable for the call.
             || unsafe { GetExitCodeProcess(handle, &mut code) } == 0
         {
             return Err(io::Error::last_os_error());
@@ -59,11 +61,16 @@ pub(super) fn spawn(runner: &Path, dir: &Path, staging: bool) -> io::Result<Runn
     let canonical_dir = dir.canonicalize()?;
     let mut args = build_command_line(&exe, &canonical_dir, staging);
     exe.push(0);
+    // SAFETY: STARTUPINFOW holds only integers and raw pointers or handles; all-zero is valid.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of_val(&startup) as u32;
+    // SAFETY: PROCESS_INFORMATION holds only handles and integers; all-zero is valid.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // bInheritHandles=FALSE is essential: even with redirected stdio, inheriting
     // an outer caller's pipe handles prevents its JSON reader from observing EOF.
+    // SAFETY: exe and args are NUL-terminated UTF-16 buffers, and args is mutable as the API
+    // requires. startup has cb set and info is writable; all outlive the call. The remaining
+    // pointers are optional and null.
     if unsafe {
         CreateProcessW(
             exe.as_ptr(),
@@ -81,6 +88,8 @@ pub(super) fn spawn(runner: &Path, dir: &Path, staging: bool) -> io::Result<Runn
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: CreateProcessW succeeded, so both handles are open and owned by this caller.
+    // Each is wrapped exactly once.
     unsafe {
         drop(OwnedHandle::from_raw_handle(info.hThread));
         Ok(Runner(OwnedHandle::from_raw_handle(info.hProcess)))
