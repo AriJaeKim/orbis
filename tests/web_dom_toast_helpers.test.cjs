@@ -129,11 +129,37 @@ test("fwDocElProps and fwElProps build safe DOM trees and block raw markup or in
   btn.click();
   assert.equal(clicks, 1);
 
-  // Rejects non-function on* string handlers at top-level props as well.
-  const div = win.fwDocElProps(win.document, "div", { onclick: "evil()", text: "Safe" });
+  // Rejects non-function on* string handlers at top-level props and nested props sub-object.
+  const div = win.fwDocElProps(win.document, "div", {
+    onclick: "evil()",
+    props: { onmouseover: "evil2()", title: "ok" },
+    text: "Safe",
+  });
   assert.equal(div.getAttribute("onclick"), null);
   assert.equal(div.onclick, null);
+  assert.equal(div.onmouseover, null);
+  assert.equal(div.title, "ok");
   assert.equal(div.textContent, "Safe");
+
+  // HTML boolean attributes (including required: "") route through setAttribute(key, "").
+  const reqInput = win.fwDocElProps(win.document, "input", { type: "number", required: "" });
+  assert.equal(reqInput.hasAttribute("required"), true);
+  assert.equal(reqInput.required, true);
+  assert.equal(reqInput.checkValidity(), false);
+
+  const optInput = win.fwDocElProps(win.document, "input", {
+    type: "number",
+    required: false,
+    disabled: null,
+  });
+  assert.equal(optInput.hasAttribute("required"), false);
+  assert.equal(optInput.required, false);
+  assert.equal(optInput.hasAttribute("disabled"), false);
+  assert.equal(optInput.disabled, false);
+
+  const disBtn = win.fwDocElProps(win.document, "button", { type: "button", disabled: true });
+  assert.equal(disBtn.hasAttribute("disabled"), true);
+  assert.equal(disBtn.disabled, true);
 });
 
 test("wave-abc-logo exposes canonical window.fwToast with showToast delegation and #toast DOM fallback", (t) => {

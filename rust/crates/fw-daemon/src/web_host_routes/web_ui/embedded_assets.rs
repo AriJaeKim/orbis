@@ -14,6 +14,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/boot_requests.js"),
     ),
     (
+        "dom_helpers.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/dom_helpers.js"),
+    ),
+    (
         "state_classes.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/state_classes.js"),

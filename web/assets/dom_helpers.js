@@ -6,6 +6,34 @@
 
   const BLOCKED_PROP_RE = /^(?:(?:inner|outer)html|srcdoc)$/i;
   const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const BOOLEAN_ATTRS = new Set([
+    "allowfullscreen",
+    "async",
+    "autofocus",
+    "autoplay",
+    "checked",
+    "controls",
+    "default",
+    "defer",
+    "disabled",
+    "formnovalidate",
+    "hidden",
+    "inert",
+    "ismap",
+    "itemscope",
+    "loop",
+    "multiple",
+    "muted",
+    "nomodule",
+    "novalidate",
+    "open",
+    "playsinline",
+    "readonly",
+    "required",
+    "reversed",
+    "selected",
+    "truespeed",
+  ]);
 
   function resolveDoc(doc) {
     if (doc && typeof doc.createElement === "function") return doc;
@@ -82,9 +110,9 @@
           }
         } else if (key === "props" && isPlainObject(value)) {
           for (const [pk, pv] of Object.entries(value)) {
-            if (pv !== undefined && !PROTO_KEYS.has(pk) && !BLOCKED_PROP_RE.test(pk)) {
-              node[pk] = pv;
-            }
+            if (pv === undefined || PROTO_KEYS.has(pk) || BLOCKED_PROP_RE.test(pk)) continue;
+            if (/^on/i.test(pk) && pk.length > 2 && typeof pv !== "function") continue;
+            node[pk] = pv;
           }
         } else if (key === "on" && isPlainObject(value)) {
           for (const [ev, handler] of Object.entries(value)) {
@@ -102,6 +130,13 @@
           if (value !== null && value !== false) {
             if (typeof node.setAttribute === "function") node.setAttribute("role", String(value));
             if (!("role" in node)) node.role = String(value);
+          }
+        } else if (key === "required" || BOOLEAN_ATTRS.has(key.toLowerCase())) {
+          if (value === "" || value === true) {
+            if (typeof node.setAttribute === "function") node.setAttribute(key, "");
+            else node[key] = true;
+          } else if (value !== null && value !== false) {
+            node[key] = value;
           }
         } else if (key.includes("-") || key === "for" || key === "list" || key === "maxlength" || key === "spellcheck") {
           if (value !== null && value !== false) {
