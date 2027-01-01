@@ -10,7 +10,7 @@
 //! Prompts, keys, credentials, pairing codes, and raw error bodies are never written.
 #![forbid(unsafe_code)]
 
-use crate::{audit_text::clean_text, storage};
+use crate::{audit_text::sanitize_bounded, storage};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fw_core::storage::VerifiedDir;
 use serde::{Deserialize, Serialize};
@@ -52,23 +52,6 @@ pub(crate) struct OperatorOutcomeRecord {
 
 pub(crate) fn chain_status(dir: &Path) -> &'static str {
     LOG.status::<OperatorOutcomeRecord>(dir)
-}
-
-fn bound_utf8(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn sanitize_bounded(value: &str, max_bytes: usize) -> Option<String> {
-    clean_text(value.to_owned())
-        .map(|s| fw_core::redact::scrub_diagnostics_text_fail_closed(&s, None))
-        .map(|s| bound_utf8(s, max_bytes))
 }
 
 fn is_safe_opaque_id(raw: &str) -> bool {
@@ -262,6 +245,29 @@ mod tests {
         );
         // No duplicate row was written on failure.
         assert_eq!(read_outcomes(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn operator_audit_redacts_tab_and_newline_separated_bearer_tokens() {
+        let dir = TempDir::new("op-audit-bearer");
+        let secret = "example-private-value";
+        let rec = build_record(
+            Utc::now(),
+            "peer.link",
+            ACTOR_OWNER,
+            "peer-1",
+            "corr-1",
+            "error",
+            false,
+            Some(&format!("Bearer\n{secret}")),
+            Some(&format!("Bearer\t{secret}")),
+            Some(&format!("Bearer\r\n{secret}")),
+        );
+        assert_eq!(record_or_warn(dir.path(), rec), None);
+        let raw = std::fs::read_to_string(dir.path().join(OUTCOMES_FILE)).unwrap();
+        assert!(!raw.contains(secret), "{raw}");
+        assert_eq!(raw.matches("Bearer <redacted>").count(), 3);
+        assert_eq!(chain_status(dir.path()), "verified");
     }
 
     #[test]

@@ -371,7 +371,7 @@ fn estop_metadata_is_strict_and_accepts_bom_and_sanitizes_activated_by() {
     engage(dir, Some(" \u{202a}\0go\n\u{2069}od\x7f ".into()), Utc::now()).unwrap();
     let bytes = fs::read(&path).unwrap();
     fs::write(&path, [b"\xef\xbb\xbf".as_slice(), &bytes].concat()).unwrap();
-    assert_eq!(status(dir).reason.as_deref(), Some("good"));
+    assert_eq!(status(dir).reason.as_deref(), Some("go  od"));
     // Hand-edited activated_by with control/bidi chars is stripped; control-only is corrupt.
     let mut dirty_actor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     dirty_actor["activated_by"] = " \u{202e}ops\x07\n_user\u{2069} ".into();
@@ -422,7 +422,7 @@ fn estop_audit_records_sanitized_mutations_and_rejects_redirects() {
     let entry: EstopAuditRecord = serde_json::from_str(lines.trim()).unwrap();
     assert_eq!(entry.action, "engage");
     assert_eq!(entry.actor, "local_api");
-    assert_eq!(entry.reason.as_deref(), Some("deployfreeze"));
+    assert_eq!(entry.reason.as_deref(), Some("deploy freeze"));
     assert_eq!(entry.outcome, "ok");
 
     // Redirect at audit file must fail closed without touching target.

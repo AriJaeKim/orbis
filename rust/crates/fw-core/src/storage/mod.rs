@@ -155,6 +155,13 @@ fn unique_token() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A regular file's platform identity and byte length from the same verified handle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub id: (u64, u64),
+    pub len_bytes: u64,
+}
+
 pub struct VerifiedDir {
     handle: File,
     #[cfg(windows)]
@@ -455,6 +462,16 @@ impl VerifiedDir {
     /// single-link file, and `Err` for symlinks, reparse points, directories, or hard links.
     pub fn regular_exists(&self, name: &str) -> io::Result<bool> {
         Ok(self.leaf(name)?.is_some())
+    }
+    /// Snapshot a leaf without following redirects. Missing entries have no identity.
+    pub fn file_fingerprint(&self, name: &str) -> io::Result<Option<FileFingerprint>> {
+        let Some(file) = self.leaf(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFingerprint {
+            id: platform::id(&file, false)?,
+            len_bytes: file.metadata()?.len(),
+        }))
     }
     /// Remove a regular single-link file relative to this directory handle after
     /// verifying its content (when `max_bytes > 0`) and filesystem identity on the

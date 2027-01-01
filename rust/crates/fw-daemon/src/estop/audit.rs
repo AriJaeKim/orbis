@@ -32,22 +32,8 @@ pub(crate) fn chain_status(dir: &Path) -> &'static str {
     LOG.status::<EstopAuditRecord>(dir)
 }
 
-fn bound_utf8(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
 fn sanitize_field(value: Option<String>) -> Option<String> {
-    value
-        .and_then(super::clean_text)
-        .map(|s| fw_core::redact::scrub_diagnostics_text_fail_closed(&s, None))
-        .map(|s| bound_utf8(s, MAX_AUDIT_REASON_BYTES))
+    value.as_deref().and_then(|s| crate::audit_text::sanitize_bounded(s, MAX_AUDIT_REASON_BYTES))
 }
 
 /// Verify audit target and backup entries are not redirected before a destructive clear.
@@ -192,4 +178,28 @@ fn mutate_as(
     }
     result?;
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estop_audit_redacts_tab_and_newline_separated_bearer_tokens() {
+        let tmp = storage::tests::TempDir::new("estop-audit-bearer");
+        let dir = tmp.path();
+        let secret = "example-private-value";
+        let engaged = mutate(dir, true, Some(format!("Bearer\t{secret}")), chrono::Utc::now()).unwrap();
+        // The clear record copies the sentinel reason, so the sentinel must keep the boundary too.
+        assert_eq!(engaged.reason.as_deref(), Some("Bearer example-private-value"));
+        mutate(dir, false, None, chrono::Utc::now()).unwrap();
+        mutate(dir, true, Some(format!("Bearer\r\n{secret}")), chrono::Utc::now()).unwrap();
+        mutate(dir, false, None, chrono::Utc::now()).unwrap();
+        let raw = std::fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        // engage, clear intent, clear ok; twice.
+        assert_eq!(raw.lines().count(), 6, "{raw}");
+        assert!(!raw.contains(secret), "{raw}");
+        assert_eq!(raw.matches("Bearer <redacted>").count(), 6);
+        assert_eq!(chain_status(dir), "verified");
+    }
 }

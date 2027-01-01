@@ -9,9 +9,35 @@ Run it with `--check` to check the tables and Markdown anchors.
 Each checks the retained backup followed by the active JSONL file.
 `verified` means all retained rows and links match. `legacy_prefix` means
 older rows have no hashes and only the chained suffix can be checked.
-`absent` means neither file exists. `unknown` means the probe could not finish.
-For `invalid`, preserve both files and investigate before clearing an emergency stop.
-A damaged chain blocks further appends and a clear. Engaging a stop still takes priority.
+`absent` means neither file exists. `unknown` means the probe could not finish
+or saw a rotation during verification. Check again.
+If rotation stopped after the rename, the active file may be missing or empty.
+Doctor reports the valid backup's status and the next append uses its last hash.
+An `invalid` log blocks further appends to that log. Damage to the ESTOP log
+also blocks clearing the stop. Engaging a stop still takes priority.
+
+### Recovering an invalid chain
+
+Use the daemon state directory for the affected instance. For `estop`, use
+`estop-audit.jsonl` and `estop-audit.jsonl.1`. For `operator`, use
+`operator-outcomes.jsonl` and `operator-outcomes.jsonl.1`.
+
+1. Leave any emergency stop engaged. Stop all writers for that instance,
+   including the daemon and its automatic restart service. Leave stop markers intact.
+2. Copy each existing file of the affected pair to a private incident directory
+   outside the state directory. Record the names of missing files. Compare each
+   original and copy by SHA-256 and retain the digests with the incident record.
+3. Inspect copies in backup then active order. Check for a torn final line,
+   malformed JSON or a broken link using the format below. Investigate possible
+   tampering before proceeding. Never edit or truncate the originals.
+4. With recovery authorized, move the affected originals together into a separate
+   archive. Restore a known-good, matching pair under the original names and
+   permissions. If none exists, document the gap and leave both paths absent.
+   The next append starts a new chain and cannot authenticate the archived history.
+5. Restart the instance and check `GET /v1/doctor`. Expect `verified` (or
+   `legacy_prefix`) after a restore, or `absent` for a fresh start. Investigate
+   any other result before clearing a stop. Use the normal authorized controls for
+   the next mutation, then confirm the fresh chain reports `verified`.
 
 `entry_hash` is lowercase SHA-256 over the active filename, a zero byte and
 the compact UTF-8 JSON object in stored field order without `entry_hash` or newline.
