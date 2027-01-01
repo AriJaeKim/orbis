@@ -207,15 +207,15 @@
           "preview_routes::respond_open("
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/workers.rs",
           "preview_routes::respond_screenshot("
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/workers.rs",
           "preview_routes::respond_snapshot("
         ],
         [
-          "rust/crates/fw-daemon/src/http/connection.rs",
+          "rust/crates/fw-daemon/src/http/connection/workers.rs",
           "preview_routes::respond_fetch("
         ]
       ]

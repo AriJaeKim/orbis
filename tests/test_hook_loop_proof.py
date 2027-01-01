@@ -114,6 +114,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", 'apiJson("/v1/hooks/config"', "mounted hook editor", False),
             ("http/preflighted_dispatch", "return respond_hooks_config(", "mode handler", False),
             ("web", 'apiJson("/v1/hooks/custom"', "custom hook creation", False),
+            ("http/resource_lookup", ".or_else(|| console_paths(path))", "mode handler", False),
             (toggle, "store.create(hook)", "custom hook creation", False),
         ):
             with self.subTest(remove=remove):
@@ -138,6 +139,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("modular_choices/store", "entry.enabled = Some(enabled);", "opt-in"),
             ("modular_choices", "let opted_in = ov.and_then(|o| o.enabled) == Some(true);", "opt-in"),
             ("modular_choices/api", "store.toggle_loop(&edit,", "toggle handler"),
+            ("http/resource_lookup", ".or_else(|| fleet_paths(path))", "catalog handler"),
             ("http/preflighted_dispatch", "return respond_loops_catalog(", "catalog handler"),
             ("http/preflight", "token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth))", "handler"),
             ("page", 'id="fwLoopEditForm"', "mounted loop editor"),
