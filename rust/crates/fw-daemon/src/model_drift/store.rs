@@ -234,7 +234,7 @@ impl ModelDriftStore {
 
     #[cfg(test)]
     pub(super) fn with_signed_test_transport(mut self, transport: Arc<dyn ProviderIngestTransport>) -> Self {
-        self.webhook_key = || crate::webhooks::Key::parse(crate::webhooks::TEST_SECRET);
+        self.webhook_key = || crate::webhooks::Key::parse(&crate::webhooks::test_secret());
         self.with_webhook_transport(transport)
     }
 

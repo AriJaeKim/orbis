@@ -215,7 +215,20 @@ fn aggregate_rate_caps_dispatch_and_admission_independently_of_daily_budget() {
 }
 
 #[test]
-fn idle_failure_survives_restart_and_requires_explicit_clear_with_new_proof() {
+fn idle_probe_leaves_surviving_worker_unlocked() {
+    let (root, c, _) = setup();
+    settings(&c, 2, 100.).unwrap();
+    profile(&root, "l4", "worker", 2., 4.);
+    assert!(matches!(c.verify_idle(), Err(ColabError::Conflict(_))));
+    assert!(!root.join(crate::colab_clear_lock::TEARDOWN_MARKER).exists());
+    let status = c.status().unwrap();
+    assert!(!status.lock_held);
+    assert!(status.fleet.unwrap().target(WORKER, "worker").is_ok());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_stop_survives_restart_and_requires_explicit_clear_with_new_proof() {
     struct Idle(bool);
     impl ColabProcessRunner for Idle {
         fn idle_balance(&self, _: &str) -> Option<f64> {
@@ -234,7 +247,11 @@ fn idle_failure_survives_restart_and_requires_explicit_clear_with_new_proof() {
     };
     let marker = root.join(crate::colab_clear_lock::TEARDOWN_MARKER);
     let failed = controller(false);
-    assert!(failed.verify_idle().is_err());
+    profile(&root, "l4", "worker", 2., 4.);
+    // Idle lacks managed stop support, so teardown fails in the runner.
+    failed.stop_runtime(WORKER, "worker").unwrap();
+    wait_until(|| !failed.is_in_flight());
+    profile(&root, "l4", "", 0., 0.);
     assert!(marker.is_file());
     assert!(
         failed

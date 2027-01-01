@@ -225,10 +225,6 @@ impl NativeHarnessRunner {
         let endpoint = request
             .target
             .validate_with_allowed_origins(&self.allowed_origins)?;
-        // A generic local target must not silently opt into the Hermes listener.
-        if endpoint.is_loopback() && endpoint.port() == 8642 && hermes.is_none() {
-            return Err(NativeHarnessError::InvalidConfig("Hermes is disabled".into()));
-        }
         if hermes.is_some() && (!endpoint.is_loopback() || !request.tools.is_empty()
             || !self.transport.forbids_cross_origin_redirects()) {
             return Err(NativeHarnessError::UnsupportedTransport("unsafe Hermes target".into()));

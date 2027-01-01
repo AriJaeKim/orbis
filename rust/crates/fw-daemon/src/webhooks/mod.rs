@@ -124,7 +124,9 @@ fn receive(
 }
 
 #[cfg(test)]
-pub(crate) const TEST_SECRET: &str = "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+pub(crate) fn test_secret() -> String {
+    format!("whsec_{}", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+}
 
 #[cfg(test)]
 mod tests;

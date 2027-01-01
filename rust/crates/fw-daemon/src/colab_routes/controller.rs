@@ -645,7 +645,7 @@ impl ColabController for LocalColabController {
             .lock
             .try_lock()
             .map_err(|_| ColabError::Conflict("controller busy".into()))?;
-        let mut state = self
+        let state = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -656,7 +656,7 @@ impl ColabController for LocalColabController {
         if idle_verified(self.runner.as_ref(), &self.python_exe) {
             Ok(())
         } else {
-            Err(mark_unverified(&self.fw_dir, &mut state))
+            Err(ColabError::Conflict("account not idle or unverifiable".into()))
         }
     }
 

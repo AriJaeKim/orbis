@@ -295,7 +295,7 @@ pub(crate) fn respond_colab_start(
 
 /// Handle `POST /v1/colab/stop`.
 ///
-/// Stop a runtime or verify account inactivity without changing any locks.
+/// A failed stop latches the teardown lock. A verify-only probe leaves locks unchanged.
 pub(crate) fn respond_colab_stop(
     head: &Head<'_>,
     controller: Option<&Arc<dyn ColabController>>,

@@ -64,8 +64,12 @@ mod tests {
         serde_json::to_vec(&json!({"target":name,"model":"model","prompt":"hello"})).unwrap()
     }
 
+    fn success_body() -> &'static str {
+        r#"{"model":"model","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+    }
+
     fn success() -> Vec<u8> {
-        let body = r#"{"model":"model","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let body = success_body();
         format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
     }
 
@@ -82,10 +86,31 @@ mod tests {
                 .unwrap()
                 .starts_with(b"POST /v1/chat/completions ")
         );
-        let alias = Arc::new(HarnessService::from_config(
+    }
+
+    #[test]
+    fn generic_loopback_can_use_default_hermes_port() {
+        use crate::native_harness::{
+            ChatTransport, ChatTransportRequest, ChatTransportResponse, NativeHarnessError,
+            NativeHarnessRunner,
+        };
+        struct Local;
+        impl ChatTransport for Local {
+            fn post_chat_completions(
+                &self,
+                _: &ChatTransportRequest,
+            ) -> Result<ChatTransportResponse, NativeHarnessError> {
+                Ok(ChatTransportResponse {
+                    status: 200,
+                    body: success_body().as_bytes().to_vec(),
+                })
+            }
+        }
+        let alias = Arc::new(HarnessService::new(
             config("alias", "http://localhost:8642/v1").unwrap(),
+            NativeHarnessRunner::with_transport(Local),
         ));
-        assert_eq!(alias.handle(&request("alias")).status, 400);
+        assert_eq!(alias.handle(&request("alias")).status, 200);
     }
 
     #[test]

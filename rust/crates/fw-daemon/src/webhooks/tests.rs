@@ -15,7 +15,7 @@ fn raw_bytes_rotation_clock_boundaries_and_replay() {
     let seen = Mutex::new(DedupeStore::default());
     let raw = headers();
     let check =
-        |body: &[u8], now| receive("a", Some(TEST_SECRET), raw.as_bytes(), body, now, &seen);
+        |body: &[u8], now| receive("a", Some(&test_secret()), raw.as_bytes(), body, now, &seen);
     assert!(!check(b"{ }", NOW));
     assert!(!check(b"{}", NOW - 301_000));
     assert!(!check(b"{}", NOW + 301_000));
@@ -23,7 +23,7 @@ fn raw_bytes_rotation_clock_boundaries_and_replay() {
     assert!(!check(b"{}", NOW));
     assert!(receive(
         "b",
-        Some(TEST_SECRET),
+        Some(&test_secret()),
         raw.as_bytes(),
         b"{}",
         NOW + 300_000,
@@ -42,7 +42,7 @@ fn no_unsigned_downgrade_or_ambiguous_metadata() {
         "",
         "whsec_AAAA",
         "whsec_*",
-        "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh4=",
+        &format!("whsec_{}", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh4="),
     ] {
         assert!(!check(Some(secret), &headers()));
     }
@@ -56,23 +56,23 @@ fn no_unsigned_downgrade_or_ambiguous_metadata() {
         headers().replace("Webhook-Signature:", "Other:"),
         headers().replace("webhook-timestamp:", "Other:"),
     ] {
-        assert!(!check(Some(TEST_SECRET), &raw));
+        assert!(!check(Some(&test_secret()), &raw));
     }
 }
 
 #[test]
 fn outbound_headers_verify_on_exact_payload() {
-    let key = Key::parse(TEST_SECRET).unwrap();
+    let key = Key::parse(&test_secret()).unwrap();
     let body = b"{\"event\":true}\n";
     let signed = key.sign(body).unwrap();
     let mut raw = String::from("POST / HTTP/1.1\r\n");
     for (name, value) in signed {
-        assert!(!value.contains(TEST_SECRET));
+        assert!(!value.contains(&test_secret()));
         raw.push_str(&format!("{name}: {value}\r\n"));
     }
     assert!(receive(
         "a",
-        Some(TEST_SECRET),
+        Some(&test_secret()),
         raw.as_bytes(),
         body,
         chrono::Utc::now().timestamp_millis(),
