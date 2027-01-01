@@ -191,6 +191,17 @@
         ordered.push(...rows);
       }
     }
+    let scheduleIds = null;
+    const hasScheduleId = (id) => {
+      if (scheduleIds === null) {
+        scheduleIds = new Set();
+        for (let i = 0; i < allSchedules.length; i++) {
+          const sid = allSchedules[i]?.id;
+          if (sid !== undefined) scheduleIds.add(sid);
+        }
+      }
+      return scheduleIds.has(id);
+    };
     const markup = ordered.map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -225,7 +236,8 @@
       const isChild = Boolean(t.parent_thread_id);
       const activeCls = (owner ? " fw-project-lead" : "") + (isChild ? " is-child-thread" : "")
         + (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
-      const scheduleId = t._scheduleObj ? t.schedule_id : t.schedule_id && allSchedules.find(s => s?.id === t.schedule_id)?.id;
+      const scheduleId = t._t3Task ? ""
+        : (t._scheduleObj ? t.schedule_id : (t.schedule_id && hasScheduleId(t.schedule_id) ? t.schedule_id : undefined));
       const isSchedAttr = t._t3Task ? ' data-t3-task="1"' : !scheduleId ? ""
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';

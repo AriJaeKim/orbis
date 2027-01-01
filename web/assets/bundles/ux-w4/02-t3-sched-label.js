@@ -26,20 +26,6 @@
     if (msg) t3Toast.t = setTimeout(() => { n.textContent = ""; n.dataset.tone = ""; }, 8000);
   }
   async function t3Call() { throw new Error(T3S.roNote); }
-  function t3ErrText(code) {
-    const map = {
-      task_running: "This task is running right now. Try again when the run finishes.",
-      concurrent_update: "T3 changed this task at the same moment. Refresh and try again.",
-      t3_db_busy: "T3's database is busy. Try again in a few seconds.",
-      prompt_contains_masked_secret: "The prompt still has a [redacted] mask in it. Put the real value back, or leave the prompt unchanged.",
-      webhook_type_change_unsupported: "Webhook tasks can't switch schedule type here. Change it in T3 Code.",
-      invalid_every_ms: "Interval must be between 1 minute and 366 days.",
-      invalid_time_of_day: "Pick a valid time of day.",
-      invalid_run_at: "Pick a valid date and time.",
-      not_found: "That task no longer exists in T3."
-    };
-    return map[code] || code;
-  }
   async function t3Refresh() {
     try {
       const res = await fetch(T3S.liveApi, { cache: "no-store" });

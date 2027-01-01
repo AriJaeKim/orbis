@@ -30,49 +30,6 @@
     set: (mode, count) => saveDepth({ mode: mode || depthState.mode, count: count != null ? count : depthState.count })
   };
 
-  function makeInlineDepthControl(idPrefix) {
-    const wrap = document.createElement("span");
-    wrap.className = "fw-clarify-depth-wrap";
-    wrap.id = idPrefix + "DepthWrap";
-
-    const sel = document.createElement("select");
-    sel.className = "fw-clarify-depth-sel";
-    sel.id = idPrefix + "DepthSel";
-    sel.setAttribute("aria-label", "Clarify depth");
-    [
-      ["comprehensive", "Comprehensive (Unlimited)"],
-      ["quick", "Quick (2–3 Qs)"],
-      ["custom", "Custom Qs"]
-    ].forEach(([val, lbl]) => {
-      const o = document.createElement("option");
-      o.value = val;
-      o.textContent = lbl;
-      sel.appendChild(o);
-    });
-
-    const num = document.createElement("input");
-    num.type = "number";
-    num.min = "1";
-    num.max = "20";
-    num.className = "fw-clarify-depth-num";
-    num.id = idPrefix + "DepthNum";
-    num.setAttribute("aria-label", "Custom clarifying question count");
-    num.title = "Number of clarifying questions (1–20)";
-
-    const sync = (st) => {
-      sel.value = st.mode;
-      num.value = String(st.count);
-      num.hidden = st.mode !== "custom";
-    };
-    sel.addEventListener("change", () => saveDepth({ mode: sel.value, count: depthState.count }));
-    num.addEventListener("change", () => saveDepth({ mode: "custom", count: num.value }));
-    depthListeners.push(sync);
-    sync(depthState);
-
-    wrap.append(sel, num);
-    return wrap;
-  }
-
   // 1. Clarify Depth is now embedded directly inside the Clarify pill when ON (see #fwOrbisUxFixesScript)
   document.getElementById("orchClarifyDepthWrap")?.remove();
   document.getElementById("compClarifyDepthWrap")?.remove();

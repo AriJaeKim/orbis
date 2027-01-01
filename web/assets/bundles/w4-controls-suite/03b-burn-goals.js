@@ -354,10 +354,57 @@
     renderList();
 
     var tickMs = 30000;
-    var timer = root.setInterval(function () {
-      if (!card.isConnected) { root.clearInterval(timer); return; }
+    var stopTimer = null;
+    function onBurnGoalTick() {
+      if (!card.isConnected) {
+        if (stopTimer) { stopTimer(); stopTimer = null; }
+        return;
+      }
+      if (root.document && root.document.hidden) return;
       if (Object.keys(goals).length) renderList();
-    }, tickMs);
+    }
+    var startVisibleInterval = typeof root.fwVisibleInterval === "function" ? root.fwVisibleInterval
+      : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null);
+    var stopVisibleInterval = typeof root.fwStopInterval === "function" ? root.fwStopInterval
+      : (typeof fwStopInterval === "function" ? fwStopInterval : null);
+    if (startVisibleInterval) {
+      var handle = startVisibleInterval(onBurnGoalTick, tickMs);
+      stopTimer = function () {
+        if (stopVisibleInterval) stopVisibleInterval(handle);
+      };
+    } else {
+      var timer = null;
+      function scheduleNext() {
+        if (!card.isConnected) return;
+        timer = root.setTimeout(function () {
+          timer = null;
+          if (!card.isConnected) { teardown(); return; }
+          onBurnGoalTick();
+          if (!root.document || !root.document.hidden) scheduleNext();
+        }, tickMs);
+      }
+      function onVisChange() {
+        if (!card.isConnected) { teardown(); return; }
+        if (root.document && root.document.hidden) {
+          if (timer != null) { root.clearTimeout(timer); timer = null; }
+        } else {
+          if (timer != null) { root.clearTimeout(timer); timer = null; }
+          onBurnGoalTick();
+          scheduleNext();
+        }
+      }
+      function teardown() {
+        if (timer != null) { root.clearTimeout(timer); timer = null; }
+        if (root.document && typeof root.document.removeEventListener === "function") {
+          root.document.removeEventListener("visibilitychange", onVisChange);
+        }
+      }
+      stopTimer = teardown;
+      if (root.document && typeof root.document.addEventListener === "function") {
+        root.document.addEventListener("visibilitychange", onVisChange);
+      }
+      if (!root.document || !root.document.hidden) scheduleNext();
+    }
 
     return {
       el: card,
