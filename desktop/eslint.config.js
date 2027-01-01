@@ -11,7 +11,6 @@ const effectCalls = [
 
 // Keep this list file-specific. Remove each entry when its last effect is gone.
 const legacyEffectFiles = [
-  "src/App.tsx",
   "src/LicenseDiagnosticsPanel.tsx",
   "src/ModeSwitcher.tsx",
   "src/OnboardingModal.tsx",
@@ -33,7 +32,6 @@ const legacyEffectFiles = [
   "src/components/connectors/ConnectorsPanel.tsx",
   "src/components/dashboard-grid/DraggableDashboardGrid.tsx",
   "src/components/dynamic-rag/DynamicRagSettingsCard.tsx",
-  "src/components/layout-canvas/DesktopLayoutCanvas.tsx",
   "src/components/live-chat/LiveChatComposerPanel.tsx",
   "src/components/live-chat/useLiveChatComposer.ts",
   "src/components/miro-flowchart/MiroFlowchartCanvas.tsx",
