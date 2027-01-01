@@ -13,13 +13,12 @@ import {
   COHORT_SNAPSHOT_LIMITS,
   copyBundleToClipboard,
   saveBundleToFile,
-  tryBuildCohortBundle,
   useCohortFeedbackModal,
-  type CohortBundleResult,
   type CohortFeedbackModalProps,
   type CohortFeedbackModalViewProps,
   type CohortStatus,
-} from "./index";
+} from "./CohortFeedbackModal";
+import { tryBuildCohortBundle, type CohortBundleResult } from "./cohortBundle";
 
 // Fake credentials and home paths are assembled at runtime so no literal secret- or user-path-shaped string sits in the repo.
 const j = (...parts: string[]): string => parts.join("");

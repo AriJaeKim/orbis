@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { AirGapAndRollbackCard } from "./AirGapAndRollbackCard";
 import {
-  AirGapAndRollbackCard,
   buildRollbackDryRun,
   buildSweeperDryRun,
   cloneDefaultPreferences,
@@ -22,23 +22,24 @@ import {
   isSnapshotCryptographicallyVerified,
   isValidRollbackHostReceipt,
   loadProPowerPreferences,
-  PRO_POWER_STORAGE_KEY,
-  ProPowerPanel,
-  ProPowerPanelView,
-  QuietHoursAutonomyCard,
   resolveAirGapStatus,
   sanitizePreferences,
   saveProPowerPreferences,
-  StorageSweeperCard,
-  TokenEfficiencyAndResetsCard,
+  type StorageLike,
+} from "./proPowerState";
+import {
+  PRO_POWER_STORAGE_KEY,
   type AirGapDispatcherReceipt,
   type ProPowerPreferences,
   type RollbackHostVerificationReceipt,
   type RollbackSnapshot,
-  type StorageLike,
   type StorageSweeperTelemetry,
   type TokenEfficiencyTelemetry,
-} from "./index";
+} from "./types";
+import { ProPowerPanel, ProPowerPanelView } from "./ProPowerPanel";
+import { QuietHoursAutonomyCard } from "./QuietHoursAutonomyCard";
+import { StorageSweeperCard } from "./StorageSweeperCard";
+import { TokenEfficiencyAndResetsCard } from "./TokenEfficiencyAndResetsCard";
 
 const FIXED_NOW_ISO = "2026-12-06T23:00:00Z";
 const FIXED_NOW_MS = Date.parse(FIXED_NOW_ISO);

@@ -2,11 +2,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  CompanionWidget,
-  DEFAULT_COMPANION_CONFIG,
-  type CompanionConfig,
-} from "./index";
+import { CompanionWidget } from "./CompanionWidget";
+import { DEFAULT_COMPANION_CONFIG, type CompanionConfig } from "./companionState";
 
 function makeEnabledConfig(overrides: Partial<CompanionConfig> = {}): CompanionConfig {
   return {

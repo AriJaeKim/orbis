@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }
 import { App } from "./App";
 import * as uploads from "./composerUploads";
 import * as hashing from "./sha256Hex";
-import { OrchestratorPage } from "./components/orchestrator-page";
+import { OrchestratorPage } from "./components/orchestrator-page/OrchestratorPage";
 import { escapeAction, formatStatusPill } from "./components/orchestrator-page/orchestratorPageModel";
 import { DEMO_SNAPSHOT } from "./demo";
 import {

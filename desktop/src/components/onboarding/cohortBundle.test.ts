@@ -10,7 +10,7 @@ import {
   tryBuildCohortBundle,
   verifyExportText,
   type CohortBundleInput,
-} from "./index";
+} from "./cohortBundle";
 
 // Fake credentials and home paths are assembled at runtime so no literal secret- or user-path-shaped string sits in the repo.
 const j = (...parts: string[]): string => parts.join("");

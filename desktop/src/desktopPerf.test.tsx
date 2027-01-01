@@ -42,9 +42,13 @@ vi.mock("./components/add-provider/AddProviderModal", async (importOriginal) => 
 import { App } from "./App";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import {
-  applyThemeVarsToElement, BUILT_IN_THEMES, contrastRatio, createDefaultThemeStudioState,
-  reduceThemeStudioState, WCAG_AA_MIN_CONTRAST,
-} from "./components/theme-studio";
+  applyThemeVarsToElement,
+  BUILT_IN_THEMES,
+  contrastRatio,
+  createDefaultThemeStudioState,
+  reduceThemeStudioState,
+  WCAG_AA_MIN_CONTRAST,
+} from "./components/theme-studio/themeStudioState";
 import { DEMO_PROVIDERS_PACING } from "./demo";
 import { lazyPanel } from "./lazyPanels";
 import { ONBOARDING_STORAGE_KEY } from "./shellState";

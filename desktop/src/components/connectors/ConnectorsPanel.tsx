@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useState, type Dispatch, type FormEvent } from "react";
+import { useMemo, useReducer, useState, type Dispatch, type FormEvent } from "react";
 
 import "./connectors.css";
 import {
@@ -101,12 +101,20 @@ function ConnectorDrawer({
   const [labelDraft, setLabelDraft] = useState(connector.label);
   const [targetDraft, setTargetDraft] = useState(connector.target);
 
-  useEffect(() => {
+  // A saved change to any field replaces all four drafts.
+  const [synced, setSynced] = useState(connector);
+  if (
+    synced.label !== connector.label ||
+    synced.credentialEnv !== connector.credentialEnv ||
+    synced.target !== connector.target ||
+    synced.endpointUrl !== connector.endpointUrl
+  ) {
+    setSynced(connector);
     setLabelDraft(connector.label);
     setEnvDraft(connector.credentialEnv);
     setTargetDraft(connector.target);
     setUrlDraft(connector.endpointUrl);
-  }, [connector.label, connector.credentialEnv, connector.target, connector.endpointUrl]);
+  }
 
   const preview = useMemo(
     () => (samplePayload.trim() ? buildPreviewEnvelope(connector, samplePayload) : null),

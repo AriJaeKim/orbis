@@ -122,11 +122,6 @@ body {
   color: #34d399;
   border: 1px solid rgba(52, 211, 153, 0.28);
 }
-.app-header .brand-ver {
-  font-size: 11px;
-  color: var(--ink-3);
-  font-weight: 500;
-}
 
 /* Desktop 5-tab pill navigation */
 .desktop-nav {
@@ -178,18 +173,14 @@ body {
   background: var(--gem-surface-hover);
   border-color: var(--gem-line-strong);
 }
-.app-header .icon-btn,
-.app-header .header-icon-btn,
-.app-header .glossary-header-btn {
+.app-header .icon-btn {
   border-radius: 999px;
   background: transparent;
   border: 1px solid transparent;
   color: var(--ink-2);
   transition: background 140ms ease, color 140ms ease;
 }
-.app-header .icon-btn:hover,
-.app-header .header-icon-btn:hover,
-.app-header .glossary-header-btn:hover {
+.app-header .icon-btn:hover {
   background: var(--gem-surface-2);
   color: var(--ink);
 }
@@ -238,17 +229,6 @@ body.fw-bottom-nav-hidden .app-main {
 .bottom-tab.is-active svg {
   background: var(--gem-accent-soft);
   color: var(--gem-accent);
-}
-.bottom-tab.bottom-tab-orbit .orbit-medallion {
-  background: var(--gem-surface-2);
-  border: 1px solid var(--gem-line-strong);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
-}
-.bottom-tab.bottom-tab-orbit.is-active .orbit-medallion {
-  background: var(--gem-gradient);
-  border-color: transparent;
-  color: #ffffff;
-  box-shadow: 0 4px 18px rgba(125, 201, 252, 0.35);
 }
 .bottom-tab.bottom-tab-orbit svg {
   padding: 0;
@@ -404,15 +384,13 @@ select:focus,
 .orch-t3-quick-bar,
 .orch-delegate-sheet,
 .inbox-drawer,
-.settings-drawer,
 dialog[open] {
   border-radius: 24px;
   background: color-mix(in srgb, var(--gem-surface) 96%, transparent);
   border: 1px solid var(--gem-line-strong);
   box-shadow: var(--gem-shadow-lg);
 }
-.inbox-drawer,
-.settings-drawer {
+.inbox-drawer {
   border-radius: 24px 0 0 24px;
 }
 
@@ -449,11 +427,7 @@ details.new-advanced-menu > summary:hover {
 .quota-card,
 .prov-block,
 .tok-kpi,
-.fws-card,
 .fwm-card,
-.timeline-card,
-.swimlane-card,
-.mvp-card,
 .orb-workspace,
 .orb-console,
 .orch-threads-block,
@@ -488,15 +462,12 @@ details.new-advanced-menu > summary:hover {
 }
 .meter-bar,
 .quota-bar,
-.progress-track,
 .tok-rank-track {
   border-radius: 999px;
   background: color-mix(in srgb, var(--gem-surface-hover) 90%, transparent);
   overflow: hidden;
 }
 .meter-fill,
-.quota-fill,
-.progress-fill,
 .tok-rank-fill {
   border-radius: 999px;
 }

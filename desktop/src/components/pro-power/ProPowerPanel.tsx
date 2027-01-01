@@ -281,7 +281,8 @@ export function ProPowerPanel({
   const [snapshotSeq, setSnapshotSeq] = useState(1);
   const [rollbackDryRun, setRollbackDryRun] = useState<RollbackDryRunResult | null>(null);
   const [snapshotStatusMessage, setSnapshotStatusMessage] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => fixedNowMs ?? Date.now());
+  const [clockMs, setClockMs] = useState<number>(() => Date.now());
+  const nowMs = fixedNowMs ?? clockMs;
   const airGapReqSeqRef = useRef(0);
   const sweeperScanReqSeqRef = useRef(0);
   const sweeperConfirmationRef = useRef<string | null>(null);
@@ -307,6 +308,7 @@ export function ProPowerPanel({
     setSnapshotStatusMessage(null);
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- invalidate in-flight host checks only after the new snapshot commits.
   useEffect(() => {
     const prevActive = activeSnapshotRef.current;
     const activeIdentityChanged =
@@ -319,6 +321,7 @@ export function ProPowerPanel({
     }
   }, [effectiveSnapshot]);
 
+  // eslint-disable-next-line no-restricted-syntax -- invalidate in-flight host snapshots when the source changes or on unmount.
   useEffect(() => {
     return () => { snapshotCreateReqSeqRef.current += 1; };
   }, [snapshotSource, onHostCreateSnapshot]);
@@ -326,12 +329,10 @@ export function ProPowerPanel({
   const hasHostSweeper = Boolean(onHostSweeperScan && onHostSweeperPrune);
   const hasHostRollbackVerifier = Boolean(onHostVerifyRollback);
 
+  // eslint-disable-next-line no-restricted-syntax -- clock timer, stopped on cleanup or when the time is fixed.
   useEffect(() => {
-    if (typeof fixedNowMs === "number") {
-      setNowMs(fixedNowMs);
-      return;
-    }
-    return startVisibleInterval(() => setNowMs(Date.now()), 30_000);
+    if (fixedNowMs !== undefined) return;
+    return startVisibleInterval(() => setClockMs(Date.now()), 30_000);
   }, [fixedNowMs]);
 
   const updatePreferences = useCallback(

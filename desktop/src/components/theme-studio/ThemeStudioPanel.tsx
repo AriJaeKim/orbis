@@ -710,6 +710,7 @@ export function ThemeStudioPanel({
   const lastNotifiedThemeRef = useRef<ThemeStudioState | null>(null);
   const lastNotifiedCompanionRef = useRef<CompanionConfig | null>(null);
 
+  // eslint-disable-next-line no-restricted-syntax -- write the theme to browser storage and notify the host after commit.
   useEffect(() => {
     const saved = saveThemeStudioState(state, storage);
     setThemeStorageWarning(
@@ -721,6 +722,7 @@ export function ThemeStudioPanel({
     }
   }, [state, storage]);
 
+  // eslint-disable-next-line no-restricted-syntax -- write companion settings to browser storage and notify the host after commit.
   useEffect(() => {
     const saved = saveCompanionConfig(companionConfig, storage);
     setCompanionStorageWarning(

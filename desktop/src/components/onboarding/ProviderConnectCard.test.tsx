@@ -3,7 +3,7 @@ import { act, Children, isValidElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProviderConnectCard, type ProviderConnectCardProps } from "./index";
+import { ProviderConnectCard, type ProviderConnectCardProps } from "./ProviderConnectCard";
 
 const checkedAt = "2024-02-29T00:00:00Z";
 const nowMs = Date.parse(checkedAt);

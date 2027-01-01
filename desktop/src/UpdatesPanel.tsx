@@ -88,6 +88,7 @@ function AutoUpdater() {
     }
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- read the updater state from the daemon on mount.
   useEffect(() => { void request(); }, [request]);
   useOnReshow(() => { if (!busy) void request(); });
 
@@ -228,6 +229,7 @@ export function UpdatesPanel({ embedded = false }: { embedded?: boolean } = {}) 
   const checkGeneration = useRef(0);
   useOnReshow(() => { void loadUpdateStatus(null, !isLiveTauri()).then(setStatus); });
 
+  // eslint-disable-next-line no-restricted-syntax -- read the update status from the daemon on mount.
   useEffect(() => {
     let live = true;
     void loadUpdateStatus(null, !isLiveTauri()).then((s) => live && setStatus(s));

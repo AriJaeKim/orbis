@@ -27,6 +27,7 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
+  // eslint-disable-next-line no-restricted-syntax -- read routing rules from the daemon and ignore late replies.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);

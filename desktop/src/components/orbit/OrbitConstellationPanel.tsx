@@ -929,14 +929,19 @@ export function OrbitConstellationPanel({
   const pendingReturnFocusRouteIdRef = useRef<string | null>(null);
   const prevVisibleRouteSignatureRef = useRef<string>("");
 
-  useEffect(() => {
+  // New snapshots from the parent replace the nodes and routes built up from events.
+  const [syncedNodes, setSyncedNodes] = useState(nodes);
+  if (syncedNodes !== nodes) {
+    setSyncedNodes(nodes);
     setLiveNodes([...nodes]);
-  }, [nodes]);
-
-  useEffect(() => {
+  }
+  const [syncedRoutes, setSyncedRoutes] = useState(routes);
+  if (syncedRoutes !== routes) {
+    setSyncedRoutes(routes);
     setLiveRoutes([...routes]);
-  }, [routes]);
+  }
 
+  // eslint-disable-next-line no-restricted-syntax -- daemon event subscription, closed on cleanup.
   useEffect(() => {
     if (!subscribeEvents) return;
     const unsubscribe = subscribeEvents((ev) => {
@@ -950,6 +955,7 @@ export function OrbitConstellationPanel({
     };
   }, [subscribeEvents, onEvent]);
 
+  // eslint-disable-next-line no-restricted-syntax -- ResizeObserver on the map, disconnected on cleanup.
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -970,6 +976,7 @@ export function OrbitConstellationPanel({
       .join("\0");
   }, [liveRoutes, routeFilter, viewMode]);
 
+  // eslint-disable-next-line no-restricted-syntax -- document focus and pointer listeners for row focus.
   useEffect(() => {
     if (typeof document === "undefined") return;
     const onFocusIn = (ev: globalThis.FocusEvent) => {
@@ -1002,6 +1009,7 @@ export function OrbitConstellationPanel({
     };
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- restore DOM focus after route rows change.
   useEffect(() => {
     if (typeof document === "undefined") return;
 

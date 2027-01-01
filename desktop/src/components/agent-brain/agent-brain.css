@@ -405,15 +405,6 @@
   max-width: 100%;
 }
 
-.ab-meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--muted, #8b97ad);
-  min-width: 0;
-}
-
 .ab-root :focus-visible {
   outline: 2px solid var(--info, #5aa9ff);
   outline-offset: 2px;

@@ -23,8 +23,8 @@ import {
   isOrchestratorLockedAutomatic,
   resolveOrchestratorChoice,
 } from "./releaseUx";
+import { DesktopLayoutCanvas } from "./components/layout-canvas/DesktopLayoutCanvas";
 import {
-  DesktopLayoutCanvas,
   LAYOUT_ELEMENT_DRAG_MIME,
   detachElementToGrid,
   encodeElementDragPayload,
@@ -34,18 +34,18 @@ import {
   returnElementToOrigin,
   validateLayoutCanvasState,
   type LayoutChildElement,
-} from "./components/layout-canvas";
+} from "./components/layout-canvas/layoutCanvasState";
+import { DraggableDashboardGrid } from "./components/dashboard-grid/DraggableDashboardGrid";
 import {
-  DraggableDashboardGrid,
   GRID_ELEMENT_DRAG_MIME,
   createDefaultElementPlacements,
   detachGridElement,
   moveGridElementToCard,
   returnGridElementToOrigin,
   type GridCardItem,
-} from "./components/dashboard-grid";
-import { LiveChatComposerPanel } from "./components/live-chat";
-import { OrchestratorPage } from "./components/orchestrator-page";
+} from "./components/dashboard-grid/draggableGridModel";
+import { LiveChatComposerPanel } from "./components/live-chat/LiveChatComposerPanel";
+import { OrchestratorPage } from "./components/orchestrator-page/OrchestratorPage";
 import { NewProjectModal } from "./components/project-create";
 import { DEMO_SNAPSHOT } from "./demo";
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ScheduledTasksPanel } from "./index";
+import { ScheduledTasksPanel } from "./ScheduledTasksPanel";
 import { parseScheduleList, type ScheduleClient } from "./scheduleClient";
 import { schedulerSummary } from "./SchedulerStatus";
 

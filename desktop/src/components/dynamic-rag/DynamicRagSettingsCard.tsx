@@ -463,6 +463,7 @@ export function DynamicRagSettingsCard({
   const [policy, setPolicy] = useState<Setting<DynamicRagConfig>>();
   const [busy, setBusy] = useState(Boolean(feed));
   const [failed, setFailed] = useState(false);
+  // eslint-disable-next-line no-restricted-syntax -- read the daemon policy on mount and ignore late replies.
   useEffect(() => {
     if (!feed) return;
     let live = true;

@@ -23,7 +23,7 @@ import {
   reduceThemeStudioState,
   themeTokensToCssVars,
   type StyleTargetLike,
-} from "./components/theme-studio";
+} from "./components/theme-studio/themeStudioState";
 import { PrioritizationMvpBoard } from "./components/timeline/PrioritizationMvpBoard";
 import type { DashboardSnapshot } from "./types";
 

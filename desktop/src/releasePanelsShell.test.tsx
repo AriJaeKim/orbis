@@ -5,8 +5,8 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }
 
 import { App, importedLicenseSnapshot, Overview, VIEWS, type View } from "./App";
 import * as licenseBarrel from "./components/license";
-import * as orbisBarrel from "./components/orbis-flowchart";
-import * as orchestratorBarrel from "./components/orchestrator-page";
+import { OrbisFlowchartView } from "./components/orbis-flowchart/OrbisFlowchartView";
+import { OrchestratorPage } from "./components/orchestrator-page/OrchestratorPage";
 import * as tokenEconomicsBarrel from "./components/token-economics";
 import type { LicenseFields, LicenseSnapshot } from "./components/license";
 import { DEMO_SNAPSHOT } from "./demo";
@@ -57,11 +57,11 @@ const overview = (props: Partial<Parameters<typeof Overview>[0]> = {}) =>
   );
 
 describe("release panels: imports and shell wiring", () => {
-  it("every release panel barrel resolves to a real component (zero broken imports)", () => {
+  it("every release panel module resolves to a real component (zero broken imports)", () => {
     expect(typeof tokenEconomicsBarrel.TokenEconomicsCard).toBe("function");
     expect(typeof licenseBarrel.LicenseCard).toBe("function");
-    expect(typeof orbisBarrel.OrbisFlowchartView).toBe("function");
-    expect(typeof orchestratorBarrel.OrchestratorPage).toBe("function");
+    expect(typeof OrbisFlowchartView).toBe("function");
+    expect(typeof OrchestratorPage).toBe("function");
   });
 
   it("keeps Flowchart in Work and the prompter in Chats", () => {

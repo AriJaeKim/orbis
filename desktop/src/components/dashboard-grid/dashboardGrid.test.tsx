@@ -1,10 +1,24 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DraggableDashboardGrid } from "./DraggableDashboardGrid";
 import {
-  DraggableDashboardGrid, GRID_ORDER_KEY, GridHold, LONG_PRESS_MS, ShippedFeedCard,
-  allowShippedUrl, filterShippedEntries, groupShippedEntries, loadOrder,
-  moveCard, moveCardDown, moveCardUp, resetOrder, saveOrder, type ShippedEntry,
-} from "./index";
+  GRID_ORDER_KEY,
+  GridHold,
+  LONG_PRESS_MS,
+  loadOrder,
+  moveCard,
+  moveCardDown,
+  moveCardUp,
+  resetOrder,
+  saveOrder,
+} from "./draggableGridModel";
+import { ShippedFeedCard } from "./ShippedFeedCard";
+import {
+  allowShippedUrl,
+  filterShippedEntries,
+  groupShippedEntries,
+  type ShippedEntry,
+} from "./shippedFeedModel";
 
 const cards = [
   { id: "queue", title: "CORE Gate Queue" },

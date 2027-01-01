@@ -2,8 +2,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   APPROVAL_CATEGORIES,
-  ApprovalInboxPanel,
-  ApprovalInboxPanelView,
   CHECK_STATUS_LABEL,
   DECISION_ERROR_NOTICE,
   DECISION_RECONCILING_NOTICE,
@@ -26,10 +24,14 @@ import {
   resetApprovalDecisionStoreForTests,
   sanitizePreview,
   type ApprovalDecision,
-  type ApprovalInboxPanelViewProps,
   type ApprovalRequest,
   type ItemDecisionState,
-} from "./index";
+} from "./approvalInboxModel";
+import {
+  ApprovalInboxPanel,
+  ApprovalInboxPanelView,
+  type ApprovalInboxPanelViewProps,
+} from "./ApprovalInboxPanel";
 
 // Built from parts so this file never spells a literal external URL.
 const SCHEME = "ht" + "tps://";

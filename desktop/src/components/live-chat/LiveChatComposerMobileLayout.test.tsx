@@ -2,13 +2,14 @@
 import { readCss } from "../../__tests__/readCss";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDefaultProviderConfigs, saveProviderConnectConfigs, PROVIDER_CONNECT_STORAGE_KEY } from "../provider-connect";
 import {
-  createInitialLiveChatState,
-  LiveChatComposerView,
-  liveChatReducer,
-  type LiveChatState,
-} from "./index";
+  createDefaultProviderConfigs,
+  saveProviderConnectConfigs,
+  PROVIDER_CONNECT_STORAGE_KEY,
+} from "../provider-connect/providerConnectPanelModel";
+import { createInitialLiveChatState, liveChatReducer } from "./liveChatState";
+import { LiveChatComposerView } from "./LiveChatComposerPanel";
+import type { LiveChatState } from "./types";
 
 /** Body of the first top-level rule whose selector list is exactly `selector`. */
 function ruleBody(css: string, selector: string): string {

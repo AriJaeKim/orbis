@@ -84,6 +84,7 @@ export function ColabControlsCard({
 
   const refresh = useCallback(() => run("refresh", () => fetchColabStatus(fetchImpl)), [fetchImpl, run]);
 
+  // eslint-disable-next-line no-restricted-syntax -- read Colab status from the daemon on mount.
   useEffect(() => {
     if (initialStatus) return;
     if (!fetchImpl && !isLiveTauri() && !isBrowserDaemonActive()) return;

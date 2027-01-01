@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import {
   AUTO_CLEAR_POLICIES,
@@ -258,13 +258,15 @@ export function ContextWindowPanel({ initialConfig, storage, effectiveConfig, re
     initialConfig ? normalizeContextWindowConfig(initialConfig) : loadContextWindowConfig(storage),
   );
 
-  const lastSaved = useRef(config);
-  useEffect(() => {
-    if (lastSaved.current === config) return;
-    lastSaved.current = config;
-    saveContextWindowConfig(config, storage);
-    onChange?.(config);
-  }, [config, onChange, storage]);
+  // Holds the newest draft so several edits in one event build on each other.
+  const latestConfig = useRef(config);
+  const commitConfig = (next: ContextWindowConfig) => {
+    if (next === latestConfig.current) return;
+    latestConfig.current = next;
+    setConfig(next);
+    saveContextWindowConfig(next, storage);
+    onChange?.(next);
+  };
 
   const hostConfirmed = effectiveConfig !== undefined &&
     (Object.keys(config) as (keyof ContextWindowConfig)[]).every((key) => config[key] === effectiveConfig[key]);
@@ -274,7 +276,7 @@ export function ContextWindowPanel({ initialConfig, storage, effectiveConfig, re
       config={config}
       hostConfirmed={hostConfirmed}
       readOnly={readOnly}
-      dispatch={(action) => setConfig((prev) => reduceContextWindowConfig(prev, action))}
+      dispatch={(action) => commitConfig(reduceContextWindowConfig(latestConfig.current, action))}
     />
   );
 }

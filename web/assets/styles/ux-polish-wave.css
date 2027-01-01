@@ -10,7 +10,6 @@
   white-space: nowrap;
   border: 0;
 }
-#promptComposer .composer-actions-left,
 #promptComposer .composer-actions-right {
   display: inline-flex;
   align-items: center;

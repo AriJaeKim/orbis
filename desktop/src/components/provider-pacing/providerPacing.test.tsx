@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { ProviderPacingAndInstallPanel } from "./ProviderPacingAndInstallPanel";
 import {
-  ProviderPacingAndInstallPanel,
   RESERVE_5H_WARN_PCT,
   buildProviderInstallScript,
   createDefaultProviderPacing,
@@ -9,7 +9,7 @@ import {
   providerIds,
   reserve5hWarning,
   validateProviderPacing,
-} from "./index";
+} from "./providerPacingModel";
 import { ProviderInstallPreview } from "./ProviderPacingAndInstallPanel";
 
 describe("provider pacing", () => {

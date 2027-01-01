@@ -15,17 +15,12 @@ import {
   formatFallbackChain,
   formatLimit,
   isDirty,
-  limitsToRawInputs,
   MAX_LIMIT_VALUE,
   parseFallbackChain,
   globMatches,
   getModelOptions,
   KNOWN_ROUTING_MODELS,
-  ModelMultiSelect,
-  ModelSelect,
   moveFallbackModel,
-  ProRoutingPanel,
-  ProRoutingPanelView,
   matchesTaskPattern,
   reorderRule,
   sortRulesByPriority,
@@ -37,8 +32,14 @@ import {
   validateLimitInput,
   type FleetLimitKey,
   type FleetLimits,
+} from "./proRoutingModel";
+import {
+  limitsToRawInputs,
+  ProRoutingPanel,
+  ProRoutingPanelView,
   type ProRoutingPanelViewProps,
-} from "./index";
+} from "./ProRoutingPanel";
+import { ModelMultiSelect, ModelSelect } from "./ModelPickers";
 
 const noop = () => undefined;
 

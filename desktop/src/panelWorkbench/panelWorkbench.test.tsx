@@ -2,7 +2,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadHardware, loadRefill, loadRouting, mapRagPolicy } from "./panelFeeds";
-import { ProviderPacingAndInstallPanel } from "../components/provider-pacing";
+import {
+  ProviderPacingAndInstallPanel,
+} from "../components/provider-pacing/ProviderPacingAndInstallPanel";
 import { loadPacing } from "./pacingFeed";
 import { api } from "../api";
 import { App } from "../App";

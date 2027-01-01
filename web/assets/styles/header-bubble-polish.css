@@ -71,8 +71,7 @@
 }
 
 /* Quiet ghost icon buttons in header so the eye focuses on title + conversation */
-#orchPage.is-docked-main #orchDockedThreadsBtn,
-#orchPage.is-docked-main #orchDockedSettingsBtn {
+#orchPage.is-docked-main #orchDockedThreadsBtn {
   width: 36px;
   height: 36px;
   min-width: 36px;
@@ -87,8 +86,7 @@
   justify-content: center;
   transition: background 140ms ease, color 140ms ease;
 }
-#orchPage.is-docked-main #orchDockedThreadsBtn:hover,
-#orchPage.is-docked-main #orchDockedSettingsBtn:hover {
+#orchPage.is-docked-main #orchDockedThreadsBtn:hover {
   background: var(--gem-surface-2, rgba(255, 255, 255, 0.08));
   color: var(--ink, #fff);
 }
@@ -98,23 +96,6 @@
 #chatsOpenInspectorBtn,
 .fw-chats-header #chatsOpenInspectorBtn {
   display: none !important;
-}
-
-/* Primary New Chat pill: subtle accent, clean contrast */
-#orchPage.is-docked-main #orchDockedNewBtn {
-  height: 34px;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.34));
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
-  color: var(--gem-accent, #8ab4f8);
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  display: inline-flex !important;
-  align-items: center;
-  justify-content: center;
 }
 
 /* Desktop: soften Files & Git / PRs so they recede cleanly behind title */
@@ -151,18 +132,11 @@
     padding: 4px 10px;
     gap: 8px;
   }
-  #orchPage.is-docked-main #orchDockedThreadsBtn,
-  #orchPage.is-docked-main #orchDockedSettingsBtn {
+  #orchPage.is-docked-main #orchDockedThreadsBtn {
     width: 38px;
     height: 38px;
     min-width: 38px;
     min-height: 38px;
-  }
-  #orchPage.is-docked-main #orchDockedNewBtn {
-    height: 34px;
-    min-height: 34px;
-    padding: 0 11px;
-    font-size: 12px;
   }
 
   /* Native Chat header cleanup */

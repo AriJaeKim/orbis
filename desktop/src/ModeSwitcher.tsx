@@ -16,6 +16,7 @@ export function ModeSwitcher(props: ModeSwitcherProps) {
   const [open, setOpen] = useState(initialOpen);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
+  // eslint-disable-next-line no-restricted-syntax -- document click and Escape listeners while the menu is open.
   useEffect(() => {
     if (!open || typeof document === "undefined") return undefined;
     const onDocClick = (e: MouseEvent) => {

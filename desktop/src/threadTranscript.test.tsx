@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { createStreamSelector } from "./prompterStream";
 import type { DaemonThreadRecord } from "./daemonThreads";
 import { OrchestratorPageView } from "./components/orchestrator-page/OrchestratorPage";
-import { createInitialLiveChatState, LiveChatComposerView } from "./components/live-chat";
+import { createInitialLiveChatState } from "./components/live-chat/liveChatState";
+import { LiveChatComposerView } from "./components/live-chat/LiveChatComposerPanel";
 
 afterEach(cleanup);
 const stamp = "2026-12-15T10:15:00Z";

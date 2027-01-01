@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import {
   CPU_GATE_MAX,
@@ -512,16 +512,18 @@ export function HardwareResourceGatesPanel({
   const [hostDraft, setHostDraft] = useState("");
   const [hostError, setHostError] = useState<string | null>(null);
 
-  const lastSaved = useRef(config);
-  useEffect(() => {
-    if (lastSaved.current === config) return;
-    lastSaved.current = config;
-    saveHardwareGatesConfig(config, storage);
-    onChange?.(config);
-  }, [config, onChange, storage]);
+  // Holds the newest draft so several edits in one event build on each other.
+  const latestConfig = useRef(config);
+  const commitConfig = (next: HardwareGatesConfig) => {
+    if (next === latestConfig.current) return;
+    latestConfig.current = next;
+    setConfig(next);
+    saveHardwareGatesConfig(next, storage);
+    onChange?.(next);
+  };
 
   const dispatch = (action: HardwareGatesAction) => {
-    setConfig((prev) => reduceHardwareGatesConfig(prev, action));
+    commitConfig(reduceHardwareGatesConfig(latestConfig.current, action));
   };
   const handleAddHostSubmit = () => {
     const trimmed = hostDraft.trim();

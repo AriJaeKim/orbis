@@ -51,17 +51,26 @@ export function NewProjectModal({ open, mode, onClose, onCreate }: NewProjectMod
   const prominent = isDefaultUiMode(mode);
   const priorityOptions = getPriorityOptionsForMode(mode);
 
+  // Opening, or changing mode while open, starts a fresh draft.
+  const [synced, setSynced] = useState({ open, mode });
+  if (synced.open !== open || synced.mode !== mode) {
+    setSynced({ open, mode });
+    if (open) {
+      setName("");
+      setGoal("");
+      setPriority(getDefaultPriorityForMode(mode));
+      setOrchestrator(AUTOMATIC_ORCHESTRATOR_ID);
+      setError(null);
+      setSaving(false);
+    }
+  }
+
+  // eslint-disable-next-line no-restricted-syntax -- move focus to the name field when a fresh draft starts.
   useEffect(() => {
-    if (!open) return;
-    setName("");
-    setGoal("");
-    setPriority(getDefaultPriorityForMode(mode));
-    setOrchestrator(AUTOMATIC_ORCHESTRATOR_ID);
-    setError(null);
-    setSaving(false);
-    nameInputRef.current?.focus();
+    if (open) nameInputRef.current?.focus();
   }, [open, mode]);
 
+  // eslint-disable-next-line no-restricted-syntax -- document Escape listener while the dialog is open.
   useEffect(() => {
     if (!open || typeof document === "undefined") return undefined;
     const onKeyDown = (event: KeyboardEvent) => {

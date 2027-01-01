@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import {
   ALL_PRO_SAFETY_ITEMS,
@@ -222,13 +222,15 @@ export function ProSafetyHooksPanel({
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string>();
   const applyingRef = useRef(false);
-  const lastSaved = useRef(config);
-  useEffect(() => {
-    if (lastSaved.current === config) return;
-    lastSaved.current = config;
-    saveProSafetyConfig(config, storage);
-    onChange?.(config);
-  }, [config, onChange, storage]);
+  // Holds the newest draft so several edits in one event build on each other.
+  const latestConfig = useRef(config);
+  const commitConfig = (next: ProSafetyConfig) => {
+    if (next === latestConfig.current) return;
+    latestConfig.current = next;
+    setConfig(next);
+    saveProSafetyConfig(next, storage);
+    onChange?.(next);
+  };
 
   const authorize = async () => {
     if (!onAuthorizeSafetyChange || applying || applyingRef.current) return;
@@ -260,7 +262,7 @@ export function ProSafetyHooksPanel({
       onApply={onAuthorizeSafetyChange ? authorize : undefined}
       dispatch={(action) => {
         setApplyError(undefined);
-        setConfig((prev) => reduceProSafetyConfig(prev, action));
+        commitConfig(reduceProSafetyConfig(latestConfig.current, action));
       }}
     />
   );

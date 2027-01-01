@@ -930,11 +930,13 @@ export function AgentWorkSwimlanes({
     });
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- push the live clock into the viewport controller.
   useEffect(() => {
     controllerRef.current?.syncNow(nowPct);
   }, [nowPct]);
 
   // Prevent browser page-zoom on Ctrl/Meta+wheel or trackpad pinch via a non-passive listener.
+  // eslint-disable-next-line no-restricted-syntax -- non-passive wheel listener that blocks browser page zoom.
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;

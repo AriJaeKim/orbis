@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { nextTabIndex } from "../../NavTabs";
 import type { ProviderConnectOptions } from "../onboarding/providerConnectModel";
 import {
@@ -104,17 +104,17 @@ export function ProviderConnectPanel({
     tabRefs.current[nextIndex]?.focus();
   }
 
+  // Holds the newest state so several actions in one event build on each other.
+  const latestState = useRef(state);
   function applyAction(action: Parameters<typeof providerConnectPanelReducer>[1]) {
-    setState((prev) => providerConnectPanelReducer(prev, action));
+    const previous = latestState.current;
+    const next = providerConnectPanelReducer(previous, action);
+    latestState.current = next;
+    setState(next);
+    if (next.configs === previous.configs) return;
+    saveProviderConnectConfigs(next.configs, storage);
+    onConfigsChange?.(next.configs);
   }
-
-  const lastPersistedConfigs = useRef(state.configs);
-  useEffect(() => {
-    if (lastPersistedConfigs.current === state.configs) return;
-    lastPersistedConfigs.current = state.configs;
-    saveProviderConnectConfigs(state.configs, storage);
-    onConfigsChange?.(state.configs);
-  }, [state.configs, storage, onConfigsChange]);
 
   async function runHostAction(action: () => void | Promise<void>, successMessage?: string) {
     if (inFlight.current) return;

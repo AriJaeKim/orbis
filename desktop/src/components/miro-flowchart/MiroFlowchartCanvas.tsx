@@ -19,6 +19,7 @@ export function MiroFlowchartCanvas({ stages = DEFAULT_STAGES }: { stages?: Stag
     }
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- ResizeObserver and non-passive wheel listener on the canvas.
   useEffect(() => {
     const element = surface.current;
     if (!element) return;

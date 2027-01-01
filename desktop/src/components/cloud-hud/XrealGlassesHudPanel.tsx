@@ -214,6 +214,7 @@ export function XrealGlassesHudPanel({
 }: XrealGlassesHudPanelProps = {}) {
   const [state, setState] = useState<XrealHudState>(() => initialState ?? loadXrealHudState(storage));
 
+  // eslint-disable-next-line no-restricted-syntax -- write committed state to browser storage, including on mount.
   useEffect(() => {
     saveXrealHudState(state, storage);
   }, [state, storage]);

@@ -98,6 +98,7 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     }
   }, [initialModels, loadModels]);
 
+  // eslint-disable-next-line no-restricted-syntax -- read per-model overrides from the daemon and drop late replies on cleanup.
   useEffect(() => {
     void refresh();
     return () => { readRevision.current += 1; };

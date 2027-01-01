@@ -42,6 +42,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   const refreshButton = useRef<HTMLButtonElement | null>(null);
   const saveRevision = useRef(0);
 
+  // eslint-disable-next-line no-restricted-syntax -- read schedules from the daemon and ignore late replies.
   useEffect(() => {
     if (!client) return;
     let current = true;

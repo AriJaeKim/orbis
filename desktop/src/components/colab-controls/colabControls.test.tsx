@@ -7,14 +7,14 @@ import {
   COLAB_START_PATH,
   COLAB_STATUS_PATH,
   COLAB_STOP_PATH,
-  ColabControlsCard,
   normalizeColabStatus,
   startColabRuntime,
   stopColabRuntime,
   unwrapDaemonError,
   updateColabAlwaysActive,
   type ColabStatusSnapshot,
-} from "./index";
+} from "./colabControlsApi";
+import { ColabControlsCard } from "./ColabControlsCard";
 
 const tauriMocks = vi.hoisted(() => ({ live: false, invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauriMocks.invoke, isTauri: () => tauriMocks.live }));

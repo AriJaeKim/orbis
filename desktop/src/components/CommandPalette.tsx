@@ -36,6 +36,7 @@ export function filterCommandActions(
 }
 
 export function useCommandPaletteShortcut(toggle: () => void) {
+  // eslint-disable-next-line no-restricted-syntax -- window shortcut listener, removed on cleanup.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
@@ -65,10 +66,20 @@ export function CommandPalette({
 
   const filtered = useMemo(() => filterCommandActions(actions, query), [actions, query]);
 
+  // Each opening starts from an empty query with the first result active.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setQuery("");
+      setActiveIndex(0);
+    }
+  }
+  if (activeIndex !== 0 && activeIndex >= filtered.length) setActiveIndex(0);
+
+  // eslint-disable-next-line no-restricted-syntax -- move focus into the open palette and keep Tab inside it.
   useEffect(() => {
     if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
     inputRef.current?.focus();
     // A click on non-focusable dialog content can leave focus on the document body.
     const containTab = (event: KeyboardEvent) => {
@@ -79,13 +90,6 @@ export function CommandPalette({
     document.addEventListener("keydown", containTab);
     return () => document.removeEventListener("keydown", containTab);
   }, [open]);
-
-  useEffect(() => {
-    setActiveIndex((prev) => {
-      if (filtered.length === 0) return 0;
-      return prev >= filtered.length ? 0 : prev;
-    });
-  }, [filtered.length]);
 
   if (!open) return null;
 

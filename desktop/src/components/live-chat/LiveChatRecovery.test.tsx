@@ -2,14 +2,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatSubmissionRejectedError, type ChatSendRequest } from "./types";
 import {
-  ChatSubmissionRejectedError,
   LiveChatComposerPanel,
   LiveChatComposerView,
-  type ChatSendRequest,
   type LiveChatComposerPanelProps,
   type LiveChatComposerViewProps,
-} from "./index";
+} from "./LiveChatComposerPanel";
 import { useLiveChatComposer } from "./useLiveChatComposer";
 
 let root: Root | undefined;

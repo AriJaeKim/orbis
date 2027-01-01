@@ -397,6 +397,7 @@ export function ApprovalInboxPanel({
     activeController.getSnapshot(),
   );
 
+  // eslint-disable-next-line no-restricted-syntax -- decision-controller subscription, disposed on cleanup.
   useEffect(() => {
     let ctrl = externalController ?? internalControllerRef.current;
     if (!ctrl) {
@@ -415,6 +416,7 @@ export function ApprovalInboxPanel({
     };
   }, [createInternalController, externalController]);
 
+  // eslint-disable-next-line no-restricted-syntax -- tell the external decision controller which items are active.
   useEffect(() => {
     const activeIds = items === null ? null : new Set(items.map((item) => item.id));
     activeControllerRef.current.setActiveItemIds(activeIds);

@@ -5,6 +5,7 @@ export function CopyEntryButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // eslint-disable-next-line no-restricted-syntax -- clear the copy-feedback timer on unmount.
   useEffect(() => () => {
     if (timerRef.current !== null) clearTimeout(timerRef.current);
   }, []);

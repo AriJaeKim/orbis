@@ -2,7 +2,7 @@ import { act, Children, isValidElement, type ReactElement, type ReactNode } from
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProviderConnectPanel, type ProviderConnectPanelProps } from "./index";
+import { ProviderConnectPanel, type ProviderConnectPanelProps } from "./ProviderConnectPanel";
 
 const checkedAt = "2026-12-07T00:00:00Z";
 const nowMs = Date.parse(checkedAt);
