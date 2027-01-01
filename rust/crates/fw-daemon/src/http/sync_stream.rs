@@ -17,7 +17,22 @@ mod tests;
 mod websocket;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(50);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+
+fn next_wait(
+    last_input: Instant,
+    last_ping: Instant,
+    hello_deadline: Option<Instant>,
+    session: Option<&StreamSession>,
+) -> Duration {
+    let mut deadline = (last_input + WS_IDLE_TIMEOUT).min(last_ping + WS_PING_INTERVAL);
+    if let Some(hello) = hello_deadline {
+        deadline = deadline.min(hello);
+    }
+    let wait = deadline.saturating_duration_since(Instant::now());
+    session.map_or(wait, |session| wait.min(session.remaining()))
+}
 
 fn bundle_hash(web: &WebHostConfig) -> Result<[u8; 32], Response> {
     if !web.has_web_ui() {
@@ -130,32 +145,31 @@ fn serve(
         if session.as_mut().is_some_and(StreamSession::revoked) {
             return close(stream, 1008);
         }
-        if (!ready && Instant::now() >= deadline) || last_input.elapsed() >= Duration::from_secs(60)
-        {
+        if (!ready && Instant::now() >= deadline) || last_input.elapsed() >= WS_IDLE_TIMEOUT {
             return close(stream, 1001);
         }
-        if last_ping.elapsed() >= Duration::from_secs(20) {
+        if last_ping.elapsed() >= WS_PING_INTERVAL {
             send(stream, 9, &[])?;
             last_ping = Instant::now();
         }
-        // Do not hold the TLS read lock while waiting for the event bus.
-        stream.set_nonblocking(true)?;
-        let probe = stream.peek(&mut [0]);
-        stream.set_nonblocking(false)?;
-        match probe {
-            Ok(0) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if ready {
-                    if !feed.poll(stream, &caller, POLL)? {
-                        break;
-                    }
-                } else {
-                    std::thread::sleep(POLL);
-                }
-                continue;
+        let wait = next_wait(
+            last_input,
+            last_ping,
+            (!ready).then_some(deadline),
+            session.as_ref(),
+        );
+        let readable = feed.wait_readable(stream, ready, shutdown, wait)?;
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if session.as_mut().is_some_and(StreamSession::revoked) {
+            return close(stream, 1008);
+        }
+        if !readable {
+            if ready && !feed.poll(stream, &caller, Duration::ZERO)? {
+                break;
             }
-            Err(err) => return Err(err),
-            Ok(_) => {}
+            continue;
         }
         let until = if ready {
             Instant::now() + HELLO_TIMEOUT

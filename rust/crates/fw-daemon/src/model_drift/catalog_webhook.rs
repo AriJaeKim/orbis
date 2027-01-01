@@ -4,6 +4,7 @@
 
 use super::{CatalogDriftEntry, DriftError};
 use crate::{
+    logging::LogThrottle,
     provider_ingest::{
         HttpMethod, ProviderIngestTransport, TransportRequest,
         validation::{UrlScheme, parse_validated_url},
@@ -26,6 +27,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -241,6 +243,25 @@ fn build_scrubbed_webhook_body(
     serde_json::to_vec(&payload).ok()
 }
 
+fn report_signing_key(log: &LogThrottle, available: bool) {
+    log.report(
+        "catalog drift webhook signing",
+        (!available).then_some("ORBIS_CATALOG_WEBHOOK_SECRET missing or invalid, delivery skipped"),
+    );
+}
+
+#[test]
+fn unavailable_signing_key_warns_once_until_recovery() {
+    let log = LogThrottle::default();
+    report_signing_key(&log, false);
+    assert_eq!(log.suppressed(), 0);
+    report_signing_key(&log, false);
+    assert_eq!(log.suppressed(), 1);
+    report_signing_key(&log, true);
+    report_signing_key(&log, false);
+    assert_eq!(log.suppressed(), 0);
+}
+
 /// Fail-safe, deadline- and target-bounded delivery of a catalog drift alert to
 /// configured webhook endpoints (`catalog_drift_webhook_url` and enabled,
 /// non-approval-gated, redacting notification connectors in
@@ -277,7 +298,10 @@ pub(super) fn dispatch_configured_webhooks(
         return;
     }
 
-    let Some(key) = signing_key() else { return };
+    static KEY_LOG: LazyLock<LogThrottle> = LazyLock::new(LogThrottle::default);
+    let key = signing_key();
+    report_signing_key(&KEY_LOG, key.is_some());
+    let Some(key) = key else { return };
     let mut seen = BTreeSet::new();
     let mut delivered = 0usize;
     for target in targets {

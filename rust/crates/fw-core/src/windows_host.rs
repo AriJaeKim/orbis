@@ -138,7 +138,7 @@ mod socket_wake {
         time::Duration,
     };
     use windows_sys::Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
     };
 
@@ -202,20 +202,32 @@ mod socket_wake {
         /// Temporarily take over readiness on a blocking socket with no other
         /// I/O in flight. On false the caller must retire the connection.
         pub fn readable(&self, socket: &TcpStream, timeout: Duration) -> bool {
-            let Ok(ready) = event() else { return false };
+            self.wait_readable(socket, timeout).unwrap_or(false)
+        }
+
+        /// Return false for a wake signal or timeout, and propagate registration failures.
+        pub fn wait_readable(&self, socket: &TcpStream, timeout: Duration) -> io::Result<bool> {
+            let ready = event()?;
             let handles = [self.0.as_raw_handle(), ready.as_raw_handle()];
             let mut registration = Registration { socket, ready, attached: false };
             let raw = socket.as_raw_socket() as usize;
             // SAFETY: both handles remain valid until the registration drops.
             if unsafe { WSAEventSelect(raw, registration.ready.as_raw_handle(), FD_READ | FD_CLOSE) } != 0 {
-                return false;
+                return Err(io::Error::last_os_error());
             }
             registration.attached = true;
             let ms = timeout.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
             // SAFETY: the array holds exactly two live handles. The stop event
             // comes first, so it wins even when a client sends during shutdown.
             let code = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
-            registration.detach() && code == WAIT_OBJECT_0 + 1
+            if !registration.detach() {
+                return Err(io::Error::other("socket event detach failed"));
+            }
+            match code {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(false),
+                n if n == WAIT_OBJECT_0 + 1 => Ok(true),
+                _ => Err(io::Error::last_os_error()),
+            }
         }
     }
 }

@@ -1,11 +1,11 @@
 //! Wire budgets include the JSON-RPC envelope, escaped text, structured copy and newline.
 use super::{
-    fits_inline, jsonrpc_error, jsonrpc_result, tool_result, McpServer, ERR_INTERNAL,
-    ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, INLINE_TOOL_FRAME_BYTES, McpServer,
+    fits_inline, jsonrpc_error, jsonrpc_result, tool_result,
 };
 use crate::strict_json::encode_frame;
 use crate::tool_exposure::{
-    tool_call_descriptor, tool_search_descriptor, SearchableTool, ToolExposureMode,
+    SearchBudget, SearchableTool, ToolExposureMode, tool_call_descriptor, tool_search_descriptor,
 };
 use crate::tools::MAX_SUMMARY_BYTES;
 use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptor;
@@ -76,23 +76,33 @@ impl McpServer {
                 _ => return jsonrpc_error(id, ERR_INVALID_PARAMS, "invalid cursor"),
             },
         };
-        let mut page = Vec::new();
-        let mut last_frame = None;
+        let mut frame = jsonrpc_result(id, json!({"tools": []}));
+        let mut bytes = frame.to_string().len() + 1; // newline
+        let mut end = start;
         for (index, tool) in tools.iter().enumerate().skip(start) {
-            page.push(tool);
-            let mut result = json!({ "tools": page });
-            if index + 1 < tools.len() {
-                result["nextCursor"] = json!((index + 1).to_string());
-            }
-            let frame = jsonrpc_result(id.clone(), result);
-            if !fits_inline(&frame) {
+            bytes += tool.to_string().len() + usize::from(index != start);
+            let cursor = if index + 1 < tools.len() {
+                r#","nextCursor":"""#.len() + (index + 1).to_string().len()
+            } else {
+                0
+            };
+            if bytes + cursor > INLINE_TOOL_FRAME_BYTES {
                 break;
             }
-            last_frame = Some(frame);
+            end = index + 1;
         }
-        last_frame.unwrap_or_else(|| {
-            jsonrpc_error(id, ERR_INTERNAL, "tool descriptor exceeds inline budget")
-        })
+        if end == start {
+            return jsonrpc_error(
+                frame["id"].take(),
+                ERR_INTERNAL,
+                "tool descriptor exceeds inline budget",
+            );
+        }
+        if end < tools.len() {
+            frame["result"]["nextCursor"] = json!(end.to_string());
+        }
+        frame["result"]["tools"] = Value::Array(tools.drain(start..end).collect());
+        frame
     }
 
     pub(super) fn search_tools(&mut self, id: Value, args: &Map<String, Value>) -> Value {
@@ -125,36 +135,41 @@ impl McpServer {
                 })
             })
             .collect();
+        // Size the envelope once, including the escaped request id and newline.
+        let dual = self.config.compact.dual_output;
+        let shell = tool_result(
+            id.clone(),
+            String::new(),
+            dual.then_some(Value::Null),
+            false,
+        );
+        let overhead = shell.to_string().len() + 1 - if dual { "null".len() } else { 0 };
         let outcome = self.exposure.search_with_detail(
             STDIO_SESSION,
             query,
             self.config.exposure_mode,
             &catalog,
             detail,
-            self.config.compact.dual_output,
+            SearchBudget {
+                dual,
+                bytes: INLINE_TOOL_FRAME_BYTES.saturating_sub(overhead),
+            },
         );
         self.list_changed |= outcome.list_changed;
-        // A long request id can still consume the spare framing allowance.
-        let mut matches: Vec<_> = outcome.tools.iter().map(|tool| tool.to_json()).collect();
-        loop {
-            let payload = json!({"tools": matches});
-            let frame = tool_result(
-                id.clone(),
-                payload.to_string(),
-                self.config.compact.dual_output.then_some(payload),
-                false,
+        let payload = outcome.payload();
+        let frame = tool_result(
+            id.clone(),
+            payload.to_string(),
+            dual.then_some(payload),
+            false,
+        );
+        if !fits_inline(&frame) || (outcome.tools.is_empty() && outcome.omitted_count > 0) {
+            return jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "search result exceeds inline budget",
             );
-            if fits_inline(&frame) {
-                return frame;
-            }
-            if matches.len() <= 1 {
-                return jsonrpc_error(
-                    id,
-                    ERR_INVALID_REQUEST,
-                    "search result exceeds inline budget",
-                );
-            }
-            matches.pop();
         }
+        frame
     }
 }

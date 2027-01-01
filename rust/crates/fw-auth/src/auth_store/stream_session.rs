@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long all open streams share one validation snapshot.
-const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+pub(super) const SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 
 /// Identifies the published store file without reading it.
 type StoreStamp = (SystemTime, u64);
@@ -120,9 +120,12 @@ impl StreamSession {
         }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         if self.device {
+            // The device store shares its stamped snapshot with request validation.
+            let current =
+                device_credentials::is_current(&self.root, self.environment, &self.hash, now)
+                    .unwrap_or(false);
             self.next_check = Instant::now() + Self::CHECK_INTERVAL;
-            return !device_credentials::is_current(&self.root, self.environment, &self.hash, now)
-                .unwrap_or(false);
+            return !current;
         }
         let Ok(state) = HUB.state(&self.root) else {
             return true;

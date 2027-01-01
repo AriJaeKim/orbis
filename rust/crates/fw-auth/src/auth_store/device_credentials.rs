@@ -8,7 +8,7 @@ use super::sealed_file::SealedFile;
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// Lets a client tell its own durable key from a per-launch bearer.
 pub const DEVICE_TOKEN_PREFIX: &str = "orb_d1_";
@@ -95,7 +95,11 @@ pub enum Issued {
 
 /// Decrypted stores by root. An entry is used only while the file is unchanged, so a write
 /// by another process is seen on the next check.
-type Cached = (SystemTime, u64, Arc<Store>);
+struct Cached {
+    stamp: (SystemTime, u64),
+    loaded_at: Instant,
+    store: Arc<Store>,
+}
 static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
 
 fn cache() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Cached>> {
@@ -107,22 +111,35 @@ fn decode(bytes: &[u8]) -> io::Result<Store> {
 }
 
 fn load(root: &Path) -> io::Result<Arc<Store>> {
-    if !FILE.exists(root)? {
-        return Ok(Arc::default());
-    }
-    // Held across the load, so concurrent requests wait for it instead of repeating it.
+    // Serialize the stamp check with updates and evict on removal or read failure.
     let mut cache = cache();
-    // Stamped before loading: a write that lands during the load forces another.
-    let meta = fs::metadata(FILE.path(root))?;
-    let (modified, len) = (meta.modified()?, meta.len());
-    if let Some((at, size, store)) = cache.get(root)
-        && (*at, *size) == (modified, len)
+    let path = FILE.path(root);
+    let stamp = storage::verify_parent_no_reparse(&path)
+        .and_then(|()| storage::regular_metadata_no_follow(&path))
+        .and_then(|meta| meta.map(|m| Ok((m.modified()?, m.len()))).transpose());
+    if let (Ok(Some(stamp)), Some(held)) = (&stamp, cache.get(root))
+        && held.stamp == *stamp
+        && held.loaded_at.elapsed() < super::stream_session::SNAPSHOT_TTL
     {
-        return Ok(Arc::clone(store));
+        return Ok(Arc::clone(&held.store));
     }
     cache.remove(root);
-    let store = Arc::new(FILE.load(root)?.map_or_else(|| Ok(Store::default()), |b| decode(&b))?);
-    cache.insert(root.to_owned(), (modified, len, Arc::clone(&store)));
+    let Some(stamp) = stamp? else {
+        return Ok(Arc::default());
+    };
+    let loaded_at = Instant::now();
+    let store = Arc::new(
+        FILE.load(root)?
+            .map_or_else(|| Ok(Store::default()), |b| decode(&b))?,
+    );
+    cache.insert(
+        root.to_owned(),
+        Cached {
+            stamp,
+            loaded_at,
+            store: Arc::clone(&store),
+        },
+    );
     Ok(store)
 }
 
@@ -304,6 +321,26 @@ mod tests {
             Issued::Granted(token, device) => (token, device),
             _ => panic!("device refused"),
         }
+    }
+
+    #[test]
+    fn device_streams_share_a_snapshot_and_detect_external_replacement() {
+        let temp = TempDir::new("device-stream-cache");
+        let root = temp.path();
+        let (_, device) = grant(root, PHONE, chrono::Utc::now().timestamp() as u64);
+        let browser = crate::browser::Browser::Device(device.hash);
+        let stream = || StreamSession::for_caller(root, Production, &browser).unwrap();
+        assert!(!stream().revoked());
+        let first = Arc::clone(&cache()[root].store);
+        for _ in 0..16 {
+            assert!(!stream().revoked());
+            assert!(Arc::ptr_eq(&first, &cache()[root].store));
+        }
+        // Simulate a second process, bypassing update's in-process invalidation.
+        FILE.save(root, &serde_json::to_vec(&Store::default()).unwrap())
+            .unwrap();
+        assert!(stream().revoked());
+        assert!(!Arc::ptr_eq(&first, &cache()[root].store));
     }
 
     fn known(root: &Path, token: &str, now: u64) -> bool {

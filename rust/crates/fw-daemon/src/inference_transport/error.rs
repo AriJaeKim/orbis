@@ -18,6 +18,8 @@ pub enum NativeHarnessError {
     InvalidConfig(String),
     /// Requested model is explicitly forbidden by policy.
     ForbiddenModel(String),
+    /// Hermes refused a dispatch locally, before any upstream request.
+    Denied { pacing: bool },
     /// Required API key was missing or empty in the configured [`SecretProvider`].
     MissingSecret { env_var: String },
     /// Transport cannot handle the target scheme or host (e.g., `https://` on loopback HTTP).
@@ -39,6 +41,7 @@ impl fmt::Display for NativeHarnessError {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid native harness config: {msg}"),
             Self::ForbiddenModel(model) => write!(f, "model is forbidden by policy: {model}"),
+            Self::Denied { .. } => f.write_str("Hermes admission denied"),
             Self::MissingSecret { env_var } => {
                 write!(
                     f,
@@ -153,6 +156,7 @@ pub(crate) fn sanitize_error(
     active_secret: Option<&SecretValue>,
 ) -> NativeHarnessError {
     match err {
+        NativeHarnessError::Denied { .. } => err,
         NativeHarnessError::InvalidConfig(msg) => {
             NativeHarnessError::InvalidConfig(sanitize_error_text(&msg, active_secret))
         }

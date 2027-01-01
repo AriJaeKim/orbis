@@ -220,6 +220,9 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
     };
     match err {
         NativeHarnessError::InvalidConfig(_) => f(400, "invalid_request"),
+        NativeHarnessError::Denied { pacing } => {
+            f(if *pacing { 429 } else { 403 }, "hermes_admission_denied")
+        }
         NativeHarnessError::ForbiddenModel(_) => f(403, "forbidden_model"),
         NativeHarnessError::MissingSecret { .. } => f(503, "harness_secret_missing"),
         NativeHarnessError::UnsupportedTransport(_) => f(501, "unsupported_transport"),

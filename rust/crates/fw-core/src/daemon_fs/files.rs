@@ -116,6 +116,11 @@ pub fn verify_file_no_reparse(path: &Path) -> io::Result<()> {
 /// Fail closed on symlinks (including dangling links), Windows reparse points, and
 /// non-regular files instead of following targets like `Path::try_exists()`.
 pub fn regular_exists_no_follow(path: &Path) -> io::Result<bool> {
+    Ok(regular_metadata_no_follow(path)?.is_some())
+}
+
+/// Use the same no-follow check for callers that also need the file stamp.
+pub fn regular_metadata_no_follow(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_reparse_or_symlink(&meta) {
@@ -124,9 +129,9 @@ pub fn regular_exists_no_follow(path: &Path) -> io::Result<bool> {
             if !meta.is_file() {
                 return Err(invalid("expected regular file"));
             }
-            Ok(true)
+            Ok(Some(meta))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
