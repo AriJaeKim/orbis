@@ -136,7 +136,7 @@ impl Selection {
 pub(super) struct Routes<'a> {
     store: AutoPolicyStore,
     pub cursor: Option<(String, i64)>,
-    policy: Option<AutoPolicy>,
+    policy: std::cell::OnceCell<Option<AutoPolicy>>,
     toggles: &'a ToggleState,
     /// Live status with the saved pacing modes and caps applied.
     status: Value,
@@ -197,13 +197,12 @@ impl<'a> Routes<'a> {
         providers: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
-        let policy = store.load().ok();
         let mut status = status.clone();
         crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, config, toggles);
         Self {
             store,
             cursor: None,
-            policy,
+            policy: Default::default(),
             toggles,
             status,
             providers,
@@ -310,7 +309,9 @@ impl<'a> Routes<'a> {
         refill_mode: fw_core::elastic_pools::RefillMode,
     ) -> Option<String> {
         let t = self.toggles;
-        let admitted = self.policy.as_ref()?;
+        // An empty scan needs no routing policy. Load at most once for
+        // planning, retaining the independent claim-time reload.
+        let admitted = self.policy.get_or_init(|| self.store.load().ok()).as_ref()?;
         self.allowed(t, admitted, prompt)?;
         let Some(classified) = self.classifications.classify(
             &mut self.planning_left, (id, &revision, prompt), admitted, &self.store,

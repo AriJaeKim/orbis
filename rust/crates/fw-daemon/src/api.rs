@@ -60,11 +60,13 @@ pub(crate) struct Api {
 
 // A failed readiness call falls back to the original short sleep. The
 // nonblocking accept still handles stale readiness and transient errors.
+// Round up so a fractional millisecond does not wake the loop just before
+// its deadline and force another poll for the remainder.
 #[cfg(unix)]
 fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
     use std::os::fd::AsRawFd;
     let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    let ms = i32::try_from(wait.as_millis().max(1)).ok()?;
+    let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).ok()?;
     // SAFETY: one writable entry with a descriptor borrowed for this call.
     let n = unsafe { libc::poll(&mut fd, 1, ms) };
     (n >= 0).then_some(n > 0)
@@ -83,7 +85,7 @@ fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
     }
     const POLLRDNORM: i16 = 0x0100;
     let mut fd = PollFd { fd: listener.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
-    let ms = i32::try_from(wait.as_millis().max(1)).ok()?;
+    let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).ok()?;
     // SAFETY: PollFd has WSAPOLLFD layout and the socket outlives the call.
     let n = unsafe { WSAPoll(&mut fd, 1, ms) };
     (n >= 0).then_some(n > 0)
