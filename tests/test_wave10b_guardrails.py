@@ -234,7 +234,7 @@ class MutationSpotCheckTests(unittest.TestCase):
             [*PYTHON, str(TOOLS / "mutation_spot_check.py"), "mutate",
              "--target", str(g_strong), "--root", str(proj_strong), "--json", "--",
              *PYTHON, "-m", "unittest", "discover", "-s", ".", "-p", "test_guard.py"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=60,
         )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         self.assertEqual(json.loads(proc_ok.stdout)["status"], "MUTANT_KILLED")
@@ -244,7 +244,7 @@ class MutationSpotCheckTests(unittest.TestCase):
             [*PYTHON, str(TOOLS / "mutation_spot_check.py"), "mutate",
              "--target", str(g_weak), "--root", str(proj_weak), "--json", "--",
              *PYTHON, "-m", "unittest", "discover", "-s", ".", "-p", "test_guard.py"],
-            capture_output=True, text=True, encoding="utf-8", check=False,
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=60,
         )
         self.assertEqual(proc_fail.returncode, 1, proc_fail.stderr)
         self.assertEqual(json.loads(proc_fail.stdout)["status"], "MUTANT_SURVIVED")
@@ -252,7 +252,7 @@ class MutationSpotCheckTests(unittest.TestCase):
         proc_nc = subprocess.run(
             [*PYTHON, str(TOOLS / "mutation_spot_check.py"), "fail-pass",
              "--before-cwd", str(after_dir), "--after-cwd", str(after_dir), "--json", "--", *cmd],
-            capture_output=True, text=True, encoding="utf-8", check=False,
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=60,
         )
         self.assertEqual(proc_nc.returncode, mutation.EXIT_NO_CHANGE, proc_nc.stderr)
         self.assertEqual(json.loads(proc_nc.stdout)["status"], "NO_CHANGE")
@@ -261,7 +261,7 @@ class MutationSpotCheckTests(unittest.TestCase):
         if os.name == "nt":
             proc = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, f"junction creation failed: {proc.stderr}")
         else:
@@ -586,7 +586,7 @@ class GuardrailRepository(unittest.TestCase):
         return subprocess.check_output(
             ["git", "-c", "core.autocrlf=false", "-c", "commit.gpgSign=false",
              "-c", "core.hooksPath=" + str(self.tmp / "no-hooks"), *args],
-            cwd=self.repo, encoding="utf-8",
+            cwd=self.repo, encoding="utf-8", timeout=30,
         ).strip()
 
     def _commit(self, files):

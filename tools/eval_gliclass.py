@@ -26,7 +26,7 @@ def main():
         ["cargo", "test", "--locked", "-p", "fw-daemon", "--lib",
          "auto_policy::tests::calibration::", "--", "--nocapture"],
         cwd=Path(__file__).resolve().parents[1] / "rust", env=env,
-        stdout=subprocess.PIPE, text=True, check=False,
+        stdout=subprocess.PIPE, text=True, check=False, timeout=300,
     )
     print(result.stdout, end="")
     return result.returncode or int("ONNX precision=" not in result.stdout)

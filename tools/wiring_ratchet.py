@@ -36,14 +36,14 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
     branch = os.environ.get("GITHUB_BASE_REF") or "dev"
 
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
+        return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8", timeout=30).strip()
 
     path = file.relative_to(ROOT).as_posix()
 
     def pinned_initial():
         try:
             commits = git("log", "--format=%H", "--", path).splitlines()
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             commits = []
         for commit in commits:
             commit = commit.strip()
@@ -51,7 +51,7 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
                 continue
             try:
                 candidate = json.loads(git("show", f"{commit}:{path}"))
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError):
                 continue
             cand_digest = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
             if matches_pin(commit, path, cand_digest, initial_sha256):
@@ -63,7 +63,7 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
         has_ref = (
             (ROOT / ".git").exists()
             and subprocess.run(
-                ["git", "show-ref", "--verify", "--quiet", ref], cwd=ROOT
+                ["git", "show-ref", "--verify", "--quiet", ref], cwd=ROOT, timeout=30
             ).returncode == 0
         )
         if not has_ref:

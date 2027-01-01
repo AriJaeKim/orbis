@@ -1,6 +1,6 @@
 """Check the frozen Python wire contracts and, when built, the native implementations."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import math
 import os

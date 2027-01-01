@@ -86,9 +86,3 @@ def daemon_stores(crates, production):
             scope = "external" if rel_path.startswith("<") else "state_dir"
             rows.append((sid, rel_path, scope, authority, owner))
     return rows
-
-
-def storage_table(crates, production, table):
-    rows = [[f"`{path}`", scope, authority, f"`{owner}`"]
-            for _, path, scope, authority, owner in daemon_stores(crates, production)]
-    return table(["Path (from `store_registry.rs`)", "Root scope", "Authority", "Owner module"], rows)

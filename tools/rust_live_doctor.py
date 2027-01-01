@@ -17,19 +17,11 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-import hashlib
-import ipaddress
 import json
-import os
 from pathlib import Path
 from runpy import run_path as _run_path
-import re
-import shlex
 import sys
 from typing import Any
-import urllib.error
-import urllib.parse
-import urllib.request
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
