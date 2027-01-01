@@ -51,12 +51,20 @@ def _extract_brace_functions(text: str, rel: str, regex: re.Pattern[str]) -> lis
     return out
 
 
+def _read_dup_source(path: Path, rel: str, file_contents: dict[str, str] | None) -> str:
+    if file_contents is not None:
+        if rel not in file_contents:
+            raise LintError(f"missing in-memory source for {rel}")
+        return file_contents[rel]
+    return read_text_lf(path)
+
+
 def check_fwl008(files: list[Path], root: Path, file_contents: dict[str, str] | None = None) -> list[Diagnostic]:
     """FWL008 (report-only): detect token/line-normalized identical function bodies >=8 lines across files."""
     buckets: dict[str, list[tuple[str, int, str, int]]] = defaultdict(list)
     for path in files:
         rel = rel_posix(path, root)
-        raw = file_contents[rel] if file_contents is not None and rel in file_contents else read_text_lf(path)
+        raw = _read_dup_source(path, rel, file_contents)
         if path.suffix == ".py":
             try:
                 tree = ast.parse(raw, filename=rel)
@@ -151,7 +159,7 @@ def check_q402(files: list[Path], root: Path, file_contents: dict[str, str] | No
     buckets: dict[str, list[tuple[str, int, str, int]]] = defaultdict(list)
     for path in files:
         rel = rel_posix(path, root)
-        raw = file_contents[rel] if file_contents is not None and rel in file_contents else read_text_lf(path)
+        raw = _read_dup_source(path, rel, file_contents)
         if path.suffix == ".py":
             try:
                 tree = ast.parse(raw, filename=rel)

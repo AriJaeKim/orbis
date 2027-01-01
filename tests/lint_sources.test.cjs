@@ -63,13 +63,25 @@ test("Q202 flags duplicate keys, duplicate imports, and unreachable code", { ski
   });
 });
 
-test("Q202 ignores inline eslint-disable directives", { skip: !ESLINT_DIR }, () => {
+test("Q202 ignores inline eslint-disable directives without false ruleless errors", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
     write(root, "desktop/src/suppressed.ts", "export function f() {\n  return 1;\n  // eslint-disable-next-line no-unreachable\n  const dead = 2;\n}\n");
     const res = runLint(["--all", "--jsonl", "--repo-root", root]);
     assert.equal(res.status, 1, res.stderr);
     const items = res.stdout.trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(items.some((item) => item.alias === "no-unreachable"));
+    assert.ok(items.every((item) => item.alias && item.symbol !== "syntax"));
+  });
+  withTemp((root) => {
+    write(root, "desktop/src/clean_with_disable.ts", [
+      "/* eslint-disable no-console */",
+      "// eslint-disable-next-line react-hooks/exhaustive-deps",
+      "export function ok() { return 1; }",
+      "",
+    ].join("\n"));
+    const res = runLint(["--all", "--jsonl", "--repo-root", root]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout, "");
   });
 });
 
@@ -82,7 +94,7 @@ test("Q202 clean fixture exits 0", { skip: !ESLINT_DIR }, () => {
   });
 });
 
-test("Q202 maps #part bundle diagnostics (incl. no trailing newline) to exact fragment file and line", { skip: !ESLINT_DIR }, () => {
+test("Q202 maps #part bundle diagnostics (incl. no trailing newline & empty lead part) to exact fragment file and line", { skip: !ESLINT_DIR }, () => {
   withTemp((root) => {
     write(root, "web/assets/bundles/app.js", "//#part parts/p1.js\n//#part parts/p2.js");
     write(root, "web/assets/bundles/parts/p1.js", "const ok = 1;\n");
@@ -93,6 +105,17 @@ test("Q202 maps #part bundle diagnostics (incl. no trailing newline) to exact fr
     assert.equal(item.path, "web/assets/bundles/parts/p2.js");
     assert.equal(item.line, 3);
     assert.equal(item.alias, "no-unreachable");
+  });
+  withTemp((root) => {
+    write(root, "web/assets/bundles/app.js", "//#part parts/empty.js\n//#part parts/bad.js\n");
+    write(root, "web/assets/bundles/parts/empty.js", "");
+    write(root, "web/assets/bundles/parts/bad.js", "const obj = { a: 1, a: 2 };\n");
+    const res = runLint(["--all", "--jsonl", "--repo-root", root]);
+    assert.equal(res.status, 1, res.stderr);
+    const item = JSON.parse(res.stdout.trim());
+    assert.equal(item.path, "web/assets/bundles/parts/bad.js");
+    assert.equal(item.line, 1);
+    assert.equal(item.alias, "no-dupe-keys");
   });
 });
 

@@ -350,8 +350,16 @@ def _consume_cfg_item(text, j):
     return n
 
 
-def strip_cfg_test(text):
-    """Strip `#![cfg(test)]` files/blocks, `#[cfg(test)]` items, and `#[...test]` functions."""
+def _mask_preserving_newlines(segment):
+    return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def strip_cfg_test(text, *, preserve_offsets=False):
+    """Strip `#![cfg(test)]` files/blocks, `#[cfg(test)]` items, and `#[...test]` functions.
+
+    When preserve_offsets is True, removed spans are replaced with spaces/newlines so every
+    character offset and line number matches the original text.
+    """
     res, brace_marks, pos, n = [], [], 0, len(text)
     while pos < n:
         ch = text[pos]
@@ -371,7 +379,7 @@ def strip_cfg_test(text):
             if is_inner:
                 if _is_cfg_test_attr(body):
                     if not brace_marks:
-                        return ""
+                        return _mask_preserving_newlines(text) if preserve_offsets else ""
                     mark = brace_marks.pop()
                     prefix = "".join(res[:mark])
                     if mod_m := re.search(
@@ -379,14 +387,39 @@ def strip_cfg_test(text):
                         prefix,
                     ):
                         keep = mod_m.start() + (1 if prefix[mod_m.start()] in ";{}" else 0)
-                        res[:] = [prefix[:keep]]
+                        if preserve_offsets:
+                            tail_len = len(prefix) - keep
+                            idx = mark - 1
+                            while tail_len > 0 and idx >= 0:
+                                chunk = res[idx]
+                                if len(chunk) <= tail_len:
+                                    res[idx] = _mask_preserving_newlines(chunk)
+                                    tail_len -= len(chunk)
+                                else:
+                                    split = len(chunk) - tail_len
+                                    res[idx] = chunk[:split] + _mask_preserving_newlines(chunk[split:])
+                                    tail_len = 0
+                                idx -= 1
+                            for idx in range(mark, len(res)):
+                                res[idx] = _mask_preserving_newlines(res[idx])
+                        else:
+                            res[:] = [prefix[:keep]]
                     else:
-                        del res[mark + 1:]
+                        if preserve_offsets:
+                            for idx in range(mark + 1, len(res)):
+                                res[idx] = _mask_preserving_newlines(res[idx])
+                        else:
+                            del res[mark + 1:]
                     depth, cur = 1, end
                     while cur < n and depth > 0:
                         depth += (text[cur] == "{") - (text[cur] == "}")
                         cur += 1
-                    if not mod_m:
+                    if preserve_offsets:
+                        if not mod_m and depth == 0 and cur > pos and text[cur - 1] == "}":
+                            res.append(_mask_preserving_newlines(text[pos:cur - 1]) + "}")
+                        else:
+                            res.append(_mask_preserving_newlines(text[pos:cur]))
+                    elif not mod_m:
                         res.append("}")
                     pos = cur
                     continue
@@ -401,7 +434,10 @@ def strip_cfg_test(text):
                 bodies.append(nxt_attr[1])
                 cur = nxt_attr[2]
             if any(_is_test_attr_body(b) for b in bodies):
-                pos = _consume_cfg_item(text, cur)
+                end_item = _consume_cfg_item(text, cur)
+                if preserve_offsets:
+                    res.append(_mask_preserving_newlines(text[stack_start:end_item]))
+                pos = end_item
                 continue
             res.append(text[stack_start:cur])
             pos = cur

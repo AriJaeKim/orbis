@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
+import tarfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = Path(__file__).resolve().with_name("baseline.json")
 GIT_TIMEOUT_S = 30
+_SKIP_DIRS = frozenset({".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"})
 
 RULE_ALIASES = {
     "Q101": "FWL001",
@@ -158,6 +161,132 @@ def git_show_text(root: Path, rev: str, rel_path: str) -> str | None:
     return normalize_newlines(proc.stdout)
 
 
+def git_list_files(root: Path, rev: str, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) -> list[str]:
+    """List sorted tracked POSIX paths at rev matching subdirs and suffixes."""
+    if not subdirs:
+        return []
+    raw = git_run(root, "ls-tree", "-r", "--name-only", "-z", rev, "--", *subdirs)
+    found: list[str] = []
+    for entry in raw.split("\0"):
+        rel = entry.replace("\\", "/")
+        if not rel:
+            continue
+        parts = PurePosixPath(rel).parts
+        if any(part in _SKIP_DIRS for part in parts):
+            continue
+        if PurePosixPath(rel).suffix in suffixes:
+            found.append(rel)
+    return sorted(set(found))
+
+
+def git_show_many(root: Path, rev: str, rel_paths: list[str], *, strict: bool = False) -> dict[str, str]:
+    """Read multiple blobs from rev via a single `git cat-file --batch` call."""
+    if not rel_paths:
+        return {}
+    specs = [f"{rev}:{rel}" for rel in rel_paths]
+    payload = ("\n".join(specs) + "\n").encode("utf-8")
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=root,
+            input=payload,
+            capture_output=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LintError(f"git cat-file --batch failed for {rev}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise LintError(f"git cat-file --batch exited {proc.returncode}: {detail}")
+    buf = proc.stdout
+    pos = 0
+    total = len(buf)
+    result: dict[str, str] = {}
+    for rel in rel_paths:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            raise LintError(f"truncated git cat-file header for {rev}:{rel}")
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing"):
+            if strict:
+                raise LintError(f"missing git object at {rev}:{rel}")
+            continue
+        parts = header.split()
+        if len(parts) != 3:
+            raise LintError(f"malformed git cat-file header for {rev}:{rel}: {header!r}")
+        _, obj_type, size_s = parts
+        try:
+            size = int(size_s)
+        except ValueError as exc:
+            raise LintError(f"invalid blob size for {rev}:{rel}: {size_s!r}") from exc
+        if obj_type != "blob":
+            if strict:
+                raise LintError(f"expected blob at {rev}:{rel}, got {obj_type!r}")
+            pos += size + 1
+            continue
+        data = buf[pos:pos + size]
+        pos += size
+        if pos < total and buf[pos:pos + 1] == b"\n":
+            pos += 1
+        result[rel] = normalize_newlines(data.decode("utf-8", errors="replace"))
+    return result
+
+
+def git_materialize_dirs(root: Path, rev: str, rel_dirs: tuple[str, ...], dest: Path) -> list[str]:
+    """Extract tracked regular files under rel_dirs at rev into dest, rejecting traversal/symlinks."""
+    if not rel_dirs:
+        return []
+    listed = [e for e in git_run(root, "ls-tree", "-r", "--name-only", "-z", rev, "--", *rel_dirs).split("\0") if e]
+    if not listed:
+        return []
+    present_dirs = [
+        d for d in rel_dirs
+        if any(e == d or e.startswith(d.rstrip("/") + "/") for e in listed)
+    ]
+    if not present_dirs:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "archive", "--format=tar", rev, "--", *present_dirs],
+            cwd=root,
+            capture_output=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LintError(f"git archive {rev} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise LintError(f"git archive {rev} exited {proc.returncode}: {detail}")
+    dest_real = dest.resolve()
+    extracted: list[str] = []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as archive:
+            for member in archive.getmembers():
+                if not member.isfile():
+                    continue
+                name = member.name.replace("\\", "/")
+                posix = PurePosixPath(name)
+                if posix.is_absolute() or ".." in posix.parts:
+                    raise LintError(f"unsafe path {member.name!r} in git archive for {rev}")
+                target = (dest_real / Path(*posix.parts)).resolve()
+                try:
+                    target.relative_to(dest_real)
+                except ValueError as exc:
+                    raise LintError(f"archive path {member.name!r} escapes destination for {rev}") from exc
+                stream = archive.extractfile(member)
+                if stream is None:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(stream.read())
+                extracted.append(name)
+    except (tarfile.TarError, OSError) as exc:
+        raise LintError(f"failed extracting git archive for {rev}: {exc}") from exc
+    return sorted(extracted)
+
+
 def git_changed_files(root: Path, base_sha: str, head_sha: str | None = None) -> list[str]:
     """Return sorted POSIX paths changed between base_sha and head_sha (or working tree)."""
     args = ["diff", "--name-only", "--no-renames", base_sha]
@@ -201,7 +330,6 @@ def line_col_at(text: str, offset: int) -> tuple[int, int]:
 
 def iter_files(root: Path, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) -> list[Path]:
     """List sorted non-generated source files under the given repo-relative directories."""
-    skip_dirs = {".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"}
     found: list[Path] = []
     for sub in subdirs:
         base = root / sub
@@ -214,7 +342,7 @@ def iter_files(root: Path, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) 
         for path in base.rglob("*"):
             if not path.is_file() or path.suffix not in suffixes:
                 continue
-            if any(part in skip_dirs for part in path.relative_to(root).parts):
+            if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
                 continue
             found.append(path)
     return sorted(found)

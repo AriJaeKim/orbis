@@ -18,7 +18,12 @@ if str(ROOT) not in sys.path:
 
 from tools.ai_lint import cli
 from tools.ai_lint.common import LintError, RULE_ALIASES
-from tools.ai_lint.contract_rules import check_catalog_monotonicity, check_route_and_head_parity
+from tools.ai_lint.contract_rules import (
+    _strip_rust_test_text,
+    check_catalog_monotonicity,
+    check_q301,
+    check_route_and_head_parity,
+)
 from tools.ai_lint.duplication_rules import _js_normalized_stmts, check_fwl008, check_q402
 from tools.ai_lint.python_rules import check_python_file
 from tools.ai_lint.rust_rules import check_fwl002, check_fwl003, check_fwl007, check_q101, scan_allow_attrs
@@ -149,10 +154,10 @@ class AiLintRulesTest(unittest.TestCase):
         base_ops = {("GET", "/v1/a"), ("POST", "/v1/b")}
         cur_ops = {("GET", "/v1/c"), ("POST", "/v1/b")}  # equal count, 1-for-1 substitution!
         base_policy = {"Alpha": ["GET", "HEAD"]}
-        cur_policy = {"Alpha": ["GET"]}
+        cur_policy = {"Alpha": ["GET"], "Beta": ["HEAD"]}
         diags = check_route_and_head_parity(base_ops, cur_ops, base_policy, cur_policy)
         symbols = {d.symbol for d in diags}
-        self.assertEqual(symbols, {"GET /v1/a", "HEAD Alpha"})
+        self.assertEqual(symbols, {"GET /v1/a", "GET /v1/c", "HEAD Alpha", "HEAD Beta"})
 
         base_cat = (
             "| Domain | Status | Entries |\n"
@@ -167,6 +172,71 @@ class AiLintRulesTest(unittest.TestCase):
         cat_diags = check_catalog_monotonicity(base_cat, cur_cat)
         self.assertEqual(len(cat_diags), 1)
         self.assertEqual(cat_diags[0].symbol, "API:/v1/live")
+
+    def test_q301_catches_renamed_route_constant_end_to_end(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            http_rs = (
+                "use crate::ad_hoc::ADHOC_THREADS_PATH;\n"
+                "enum Resource { AdHocThreads }\n"
+                "fn resource(path: &str) -> Option<Resource> {\n"
+                "    match path {\n"
+                "        ADHOC_THREADS_PATH => Some(Resource::AdHocThreads),\n"
+                "        _ => None,\n"
+                "    }\n"
+                "}\n"
+                'fn method_allowed(res: Resource, method: &str) -> bool {\n'
+                "    match res {\n"
+                '        Resource::AdHocThreads => method == "GET",\n'
+                "    }\n"
+                "}\n"
+            )
+            base_sha = _make_git_repo(root, {
+                "rust/crates/fw-daemon/src/ad_hoc.rs": 'pub const ADHOC_THREADS_PATH: &str = "/v1/adhoc";\n',
+                "rust/crates/fw-daemon/src/http.rs": http_rs,
+            })
+            # Commit a constant path rename on a branch/commit, then restore working tree to base_sha.
+            _write(root, "rust/crates/fw-daemon/src/ad_hoc.rs", 'pub const ADHOC_THREADS_PATH: &str = "/v1/adhoc-renamed";\n')
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "rename route constant")
+            head_sha = _git(root, "rev-parse", "HEAD")
+            _git(root, "checkout", "-q", base_sha)
+
+            diags = check_q301(root, base_sha=base_sha, head_sha=head_sha)
+            symbols = {d.symbol for d in diags}
+            self.assertEqual(symbols, {"GET /v1/adhoc", "GET /v1/adhoc-renamed"})
+            self.assertTrue(all(d.rule == "Q301" and d.severity == "error" for d in diags))
+
+    def test_strip_rust_test_text_no_exponential_backtracking(self):
+        evil = "#[cfg(test)]\n" + "#[a]\n" * 30 + "fn not_a_match"
+        start = time.perf_counter()
+        _strip_rust_test_text(evil)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)
+
+    def test_fwl003_and_fwl007_preserve_line_numbers_after_cfg_test(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = (
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn helper() {}\n"
+                "    #[test]\n"
+                "    fn t() { helper(); }\n"
+                "}\n"
+                "\n"
+                "pub const MAX_UNREAD_AFTER_TESTS: usize = 7;\n"
+                "\n"
+                "pub fn test_only_after_cfg() -> usize {\n"
+                "    42\n"
+                "}\n"
+            )
+            prod = _write(root, "rust/crates/a/src/sample.rs", src)
+            tst = _write(root, "rust/crates/a/src/sample_tests.rs", "fn u() { let _ = test_only_after_cfg(); }\n")
+            d3 = check_fwl003([prod, tst], root)
+            self.assertEqual([(d.symbol, d.line, d.column) for d in d3], [("MAX_UNREAD_AFTER_TESTS", 8, 1)])
+            d7 = check_fwl007([prod, tst], root)
+            self.assertEqual([(d.symbol, d.line, d.column) for d in d7], [("test_only_after_cfg", 10, 1)])
 
     def test_fwl003_serde_alias_and_reexport_are_not_false_positives(self):
         with tempfile.TemporaryDirectory() as td:
@@ -311,6 +381,40 @@ class AiLintRulesTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 rc_head = cli.main(["--base-sha", base_sha, "--head", base_sha, "--repo-root", str(root), "--rule", "FWL006"])
             self.assertEqual(rc_head, 0)
+
+    def test_head_catches_committed_changes_not_on_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_sha = _make_git_repo(root, {
+                "tools/a.py": "x = 1\n",
+                "desktop/eslint.config.js": 'const legacyEffectFiles = [];\n',
+                "tools/ai_lint/baseline.json": json.dumps({"schema_version": 1, "web_inner_html": {}}),
+            })
+            # Commit new files on a separate commit (not checked out on disk).
+            _write(root, "tools/only_in_head.py", "import os\n")
+            _write(root, "web/only_in_head.js", "el.innerHTML = 'x';\n")
+            _write(root, "desktop/eslint.config.js", 'const legacyEffectFiles = ["src/Added.tsx"];\n')
+            _git(root, "add", ".")
+            _git(root, "commit", "-q", "-m", "head violations")
+            head_sha = _git(root, "rev-parse", "HEAD")
+            _git(root, "checkout", "-q", base_sha)
+            # Confirm files do not exist on disk in the working tree.
+            self.assertFalse((root / "tools/only_in_head.py").exists())
+            self.assertFalse((root / "web/only_in_head.js").exists())
+
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = cli.main([
+                    "--base-sha", base_sha, "--head", head_sha,
+                    "--jsonl", "--repo-root", str(root),
+                    "--rule", "FWL006", "--rule", "Q102",
+                ])
+            self.assertEqual(rc, 1)
+            records = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+            found = {(r["rule"], r["path"], r["symbol"]) for r in records}
+            self.assertIn(("FWL006", "tools/only_in_head.py", "os"), found)
+            self.assertIn(("Q102", "desktop/eslint.config.js", "src/Added.tsx"), found)
+            self.assertIn(("Q102", "web/only_in_head.js", ".innerHTML"), found)
 
 
 if __name__ == "__main__":

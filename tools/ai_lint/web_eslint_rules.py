@@ -5,7 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-from tools.ai_lint.common import Diagnostic, LintError, line_col_at, normalize_newlines, read_text_lf, rel_posix
+from tools.ai_lint.common import (
+    Diagnostic,
+    LintError,
+    git_list_files,
+    git_show_many,
+    git_show_text,
+    line_col_at,
+    normalize_newlines,
+    read_text_lf,
+    rel_posix,
+)
 
 _LEGACY_BLOCK_RE = re.compile(r"const\s+legacyEffectFiles\s*=\s*\[(.*?)\];", re.S)
 _QUOTED_RE = re.compile(r"""["']([^"']+)["']""")
@@ -30,14 +40,23 @@ def count_inner_html_sites(text: str) -> list[tuple[int, int]]:
     return [line_col_at(norm, m.start()) for m in _INNER_HTML_RE.finditer(stripped)]
 
 
-def scan_web_inner_html(root: Path) -> dict[str, list[tuple[int, int]]]:
+def scan_web_inner_html(root: Path, *, rev: str | None = None) -> dict[str, list[tuple[int, int]]]:
     """Map repo-relative web/ file paths to .innerHTML assignment sites."""
+    suffixes = (".js", ".mjs", ".cjs", ".html")
+    result: dict[str, list[tuple[int, int]]] = {}
+    if rev is not None:
+        rels = git_list_files(root, rev, ("web",), suffixes)
+        contents = git_show_many(root, rev, rels, strict=True)
+        for rel in rels:
+            sites = count_inner_html_sites(contents[rel])
+            if sites:
+                result[rel] = sites
+        return result
     web_dir = root / "web"
     if not web_dir.is_dir():
         return {}
-    result: dict[str, list[tuple[int, int]]] = {}
     for path in sorted(web_dir.rglob("*")):
-        if not path.is_file() or path.suffix not in {".js", ".mjs", ".cjs", ".html"}:
+        if not path.is_file() or path.suffix not in suffixes:
             continue
         sites = count_inner_html_sites(read_text_lf(path))
         if sites:
@@ -49,12 +68,18 @@ def check_q102(
     root: Path,
     base_eslint_text: str | None = None,
     base_inner_html: dict[str, int] | None = None,
+    *,
+    head_sha: str | None = None,
 ) -> list[Diagnostic]:
     """Q102: block new/relocated legacyEffectFiles entries and new/relocated web .innerHTML assignments."""
     diags: list[Diagnostic] = []
-    eslint_path = root / "desktop/eslint.config.js"
-    if eslint_path.is_file():
-        current_effects = set(parse_legacy_effect_files(read_text_lf(eslint_path)))
+    if head_sha is not None:
+        cur_eslint_text = git_show_text(root, head_sha, "desktop/eslint.config.js")
+    else:
+        eslint_path = root / "desktop/eslint.config.js"
+        cur_eslint_text = read_text_lf(eslint_path) if eslint_path.is_file() else None
+    if cur_eslint_text is not None:
+        current_effects = set(parse_legacy_effect_files(cur_eslint_text))
         if base_eslint_text is not None:
             base_effects = set(parse_legacy_effect_files(base_eslint_text))
             for added in sorted(current_effects - base_effects):
@@ -71,7 +96,7 @@ def check_q102(
                     fix=f"new or relocated legacyEffectFiles entry {added!r}; remove useEffect instead",
                 ))
     if base_inner_html is not None:
-        current_sites = scan_web_inner_html(root)
+        current_sites = scan_web_inner_html(root, rev=head_sha)
         for rel, sites in sorted(current_sites.items()):
             base_count = int(base_inner_html.get(rel, 0))
             if len(sites) > base_count:

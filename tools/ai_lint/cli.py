@@ -24,11 +24,14 @@ from tools.ai_lint.common import (
     SUPPORTED_RULES,
     format_jsonl,
     git_changed_files,
+    git_list_files,
+    git_show_many,
     git_show_text,
     iter_files,
     load_baseline,
     load_baseline_text,
     read_text_lf,
+    rel_posix,
     resolve_commit,
     save_baseline,
 )
@@ -103,16 +106,16 @@ def _load_effective_baseline(root: Path, resolved_base: str | None, baseline_pat
     return load_baseline(baseline_path, required=explicit_baseline)
 
 
-def _load_head_contents(root: Path, resolved_head: str | None, files: list[Path]) -> dict[str, str] | None:
-    if not resolved_head:
+def _list_repo_files(root: Path, resolved_rev: str | None, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) -> list[Path]:
+    if resolved_rev:
+        return [root / rel for rel in git_list_files(root, resolved_rev, subdirs, suffixes)]
+    return iter_files(root, subdirs, suffixes)
+
+
+def _load_rev_contents(root: Path, resolved_rev: str | None, files: list[Path], *, strict: bool = False) -> dict[str, str] | None:
+    if not resolved_rev:
         return None
-    contents: dict[str, str] = {}
-    for p in files:
-        rel = p.resolve().relative_to(root.resolve()).as_posix()
-        blob = git_show_text(root, resolved_head, rel)
-        if blob is not None:
-            contents[rel] = blob
-    return contents
+    return git_show_many(root, resolved_rev, [rel_posix(p, root) for p in files], strict=strict)
 
 
 def _collect_diagnostics(
@@ -137,23 +140,22 @@ def _collect_diagnostics(
     if resolved_base and not run_all:
         changed = set(git_changed_files(root, resolved_base, resolved_head))
 
-    rust_files = iter_files(root, RUST_DIRS, (".rs",))
+    rust_files = _list_repo_files(root, resolved_head, RUST_DIRS, (".rs",))
     if changed is not None:
-        scoped_rust = [p for p in rust_files if p.resolve().relative_to(root.resolve()).as_posix() in changed]
+        scoped_rust = [p for p in rust_files if rel_posix(p, root) in changed]
     else:
         scoped_rust = rust_files
-    head_rust = _load_head_contents(root, resolved_head, scoped_rust)
-    all_head_rust = _load_head_contents(root, resolved_head, rust_files)
+    all_head_rust = _load_rev_contents(root, resolved_head, rust_files, strict=True)
+    head_rust = (
+        {rel: all_head_rust[rel] for rel in (rel_posix(p, root) for p in scoped_rust)}
+        if all_head_rust is not None
+        else None
+    )
 
     if scoped_rust and (want("Q101") or want("FWL001")):
         base_texts: dict[str, str] | None = None
         if resolved_base:
-            base_texts = {}
-            for p in scoped_rust:
-                rel = p.resolve().relative_to(root.resolve()).as_posix()
-                b = git_show_text(root, resolved_base, rel)
-                if b is not None:
-                    base_texts[rel] = b
+            base_texts = git_show_many(root, resolved_base, [rel_posix(p, root) for p in scoped_rust], strict=False)
         raw_keys = baseline.get("allow_keys", [])
         bkeys = {tuple(str(x).split("|", 3)) for x in raw_keys if isinstance(x, str) and x.count("|") == 3}
         diags.extend(check_q101(
@@ -172,34 +174,36 @@ def _collect_diagnostics(
         if isinstance(baseline.get("unread_constants"), list):
             bconsts = set(baseline.get("unread_constants", []))
         elif resolved_base:
-            base_rust_all = _load_head_contents(root, resolved_base, rust_files)
-            bconsts = {f"{rel}::{name}" for rel, _, _, name in scan_unread_constants(rust_files, root, file_contents=base_rust_all)}
+            base_rust_files = _list_repo_files(root, resolved_base, RUST_DIRS, (".rs",))
+            base_rust_all = _load_rev_contents(root, resolved_base, base_rust_files, strict=True)
+            bconsts = {f"{rel}::{name}" for rel, _, _, name in scan_unread_constants(base_rust_files, root, file_contents=base_rust_all)}
         diags.extend(check_fwl003(rust_files, root, bconsts, file_contents=all_head_rust))
 
     if rust_files and want("FWL007"):
         diags.extend(check_fwl007(rust_files, root, file_contents=all_head_rust))
 
-    py_files = iter_files(root, PYTHON_DIRS, (".py",))
+    py_files = _list_repo_files(root, resolved_head, PYTHON_DIRS, (".py",))
     if changed is not None:
-        py_files = [p for p in py_files if p.resolve().relative_to(root.resolve()).as_posix() in changed]
+        py_files = [p for p in py_files if rel_posix(p, root) in changed]
     if any(want(r) for r in ("Q201", "FWL004", "FWL005", "FWL006", "Q401")):
+        head_py = _load_rev_contents(root, resolved_head, py_files, strict=True)
         for p in py_files:
-            rel = p.resolve().relative_to(root.resolve()).as_posix()
-            override = git_show_text(root, resolved_head, rel) if resolved_head else None
+            rel = rel_posix(p, root)
+            override = head_py[rel] if head_py is not None else None
             diags.extend(check_python_file(p, root, rules, text_override=override))
 
     if want("Q102"):
         base_eslint = git_show_text(root, resolved_base, "desktop/eslint.config.js") if resolved_base else None
         base_inner = baseline.get("web_inner_html") if isinstance(baseline.get("web_inner_html"), dict) else None
-        diags.extend(check_q102(root, base_eslint_text=base_eslint, base_inner_html=base_inner))
+        diags.extend(check_q102(root, base_eslint_text=base_eslint, base_inner_html=base_inner, head_sha=resolved_head))
 
     if want("Q301"):
         bcat = baseline.get("catalog_ranks") if isinstance(baseline.get("catalog_ranks"), dict) else None
         diags.extend(check_q301(root, base_sha=resolved_base, head_sha=resolved_head, baseline_catalog=None if resolved_base else bcat))
 
     if want("FWL008") or want("Q402"):
-        dup_files = iter_files(root, ("tools", "desktop/src", "mobile/src", "web/assets", "rust/crates"), (".py", ".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx"))
-        dup_head = _load_head_contents(root, resolved_head, dup_files)
+        dup_files = _list_repo_files(root, resolved_head, ("tools", "desktop/src", "mobile/src", "web/assets", "rust/crates"), (".py", ".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx"))
+        dup_head = _load_rev_contents(root, resolved_head, dup_files, strict=True)
         if want("FWL008"):
             diags.extend(check_fwl008(dup_files, root, file_contents=dup_head))
         if want("Q402"):

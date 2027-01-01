@@ -29,7 +29,7 @@ _FN_DEF_RE = re.compile(
 )
 _ITEM_NAME_RE = re.compile(r"\b(?:fn|struct|enum|union|trait|mod|const|static|type|impl)\s+(?:<[^>]*>\s*)?([A-Za-z_]\w*)")
 _CONST_RE = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(MAX_[A-Z0-9_]+|[A-Z0-9_]*(?:_TIMEOUT|_LIMIT)[A-Z0-9_]*)\s*:")
-_PUB_ITEM_RE = re.compile(r"(?m)^\s*pub\s+(?:async\s+|const\s+|unsafe\s+)?(?:fn|struct|enum|type|const|static)\s+([A-Za-z_]\w*)\b")
+_PUB_ITEM_RE = re.compile(r"(?m)^[ \t]*pub\s+(?:async\s+|const\s+|unsafe\s+)?(?:fn|struct|enum|type|const|static)\s+([A-Za-z_]\w*)\b")
 _WORD_RE = re.compile(r"\b[A-Za-z_]\w*\b")
 
 
@@ -204,7 +204,9 @@ def scan_allow_attrs(text: str, rel: str) -> list[dict[str, object]]:
 
 
 def _read_source(path: Path, rel: str, file_contents: dict[str, str] | None) -> str:
-    if file_contents is not None and rel in file_contents:
+    if file_contents is not None:
+        if rel not in file_contents:
+            raise LintError(f"missing in-memory source for {rel}")
         return normalize_newlines(file_contents[rel])
     return read_text_lf(path)
 
@@ -358,7 +360,7 @@ def scan_unread_constants(
             all_word_counts[m.group(0)] += 1
         if _is_test_path(rel):
             continue
-        prod = strip_cfg_test(mask_rust_exact(raw))
+        prod = strip_cfg_test(mask_rust_exact(raw), preserve_offsets=True)
         for m in re.finditer(r"\bpub\s+use\s+[^;]*\b(MAX_[A-Z0-9_]+|[A-Z0-9_]*(?:_TIMEOUT|_LIMIT)[A-Z0-9_]*)\b", prod):
             reexport_names.add(m.group(1))
         for m in re.finditer(r"\buse\s+[^;]*\b(MAX_[A-Z0-9_]+|[A-Z0-9_]*(?:_TIMEOUT|_LIMIT)[A-Z0-9_]*)\s+as\s+[A-Za-z_]\w*", prod):
@@ -412,7 +414,7 @@ def check_fwl007(
         if _is_test_path(rel):
             test_words.update(_WORD_RE.findall(bare))
             continue
-        prod = strip_cfg_test(bare)
+        prod = strip_cfg_test(bare, preserve_offsets=True)
         prod_words.update(_WORD_RE.findall(prod))
         if rel.endswith("/lib.rs") or rel.endswith("/main.rs"):
             continue

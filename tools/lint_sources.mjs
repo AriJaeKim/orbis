@@ -152,17 +152,18 @@ function buildWebEntries(repoRoot) {
           coveredParts.add(partRel);
           // Match bundles.rs raw byte concatenation without inserting synthetic newlines.
           const partText = normLf(readFileSync(partFull, "utf8"));
-          const startIdx = code.length;
           const prevLineCount = code.length === 0 ? 0 : code.split("\n").length - 1;
           code += partText;
-          const lines = partText.split("\n");
-          if (partText.endsWith("\n")) lines.pop();
-          for (let i = 0; i < lines.length; i++) {
-            const lineIdx = prevLineCount + i;
-            if (!origins[lineIdx]) origins[lineIdx] = { path: partRel, line: i + 1 };
+          if (partText.length > 0) {
+            const lines = partText.split("\n");
+            if (partText.endsWith("\n")) lines.pop();
+            for (let i = 0; i < lines.length; i++) {
+              const lineIdx = prevLineCount + i;
+              if (!origins[lineIdx]) origins[lineIdx] = { path: partRel, line: i + 1 };
+            }
           }
-          if (startIdx >= 0 && origins.length === 0) origins.push({ path: partRel, line: 1 });
         }
+        if (origins.length === 0) origins.push({ path: ownerRel, line: 1 });
         entries.push({
           displayPath: ownerRel,
           code,
@@ -245,6 +246,7 @@ function runLint(opts) {
       if (m.fatal) {
         throw new Error(`parse error in ${origin.path}:${origin.line}:${m.column || 1}: ${m.message}`);
       }
+      if (!m.ruleId) continue;
       diags.push({
         rule: "Q202",
         alias: m.ruleId || "",
