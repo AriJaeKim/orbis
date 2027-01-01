@@ -12,14 +12,14 @@ pub(crate) fn clean_text(mut value: String) -> Option<String> {
 
 // Preserve word boundaries even when a reason passes through the ESTOP sentinel
 // before it is copied to the clear record. "Bearer\ttoken" must stay two words.
-pub(crate) fn clean_reason(value: String) -> Option<String> {
+pub(crate) fn clean_reason(value: &str) -> Option<String> {
     let spaced = value.replace(filtered, " ");
     let trimmed = spaced.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(crate) fn sanitize_bounded(value: &str, max_bytes: usize) -> Option<String> {
-    let normalized = clean_reason(value.to_owned())?;
+    let normalized = clean_reason(value)?;
     let mut text = fw_core::redact::scrub_diagnostics_text_fail_closed(&normalized, None);
     let mut end = text.len().min(max_bytes);
     while !text.is_char_boundary(end) {

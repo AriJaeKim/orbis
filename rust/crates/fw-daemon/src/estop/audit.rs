@@ -185,6 +185,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clear_after_rotation_requires_an_intact_backup() {
+        for corrupt in [false, true] {
+            let tmp = storage::tests::TempDir::new("estop-clear-rotation");
+            let dir = tmp.path();
+            mutate(dir, true, None, chrono::Utc::now()).unwrap();
+            let backup = dir.join(LOG.1);
+            std::fs::rename(dir.join(AUDIT_FILE), &backup).unwrap();
+            if corrupt {
+                std::fs::write(&backup, b"{").unwrap();
+            }
+            let clear = mutate(dir, false, None, chrono::Utc::now());
+            if corrupt {
+                assert!(clear.is_err());
+                assert!(crate::estop::active(dir));
+                assert!(!dir.join(AUDIT_FILE).exists());
+                assert_eq!(chain_status(dir), "invalid");
+            } else {
+                assert!(!clear.unwrap().active);
+                assert_eq!(chain_status(dir), "verified");
+            }
+        }
+    }
+
+    #[test]
     fn estop_audit_redacts_tab_and_newline_separated_bearer_tokens() {
         let tmp = storage::tests::TempDir::new("estop-audit-bearer");
         let dir = tmp.path();

@@ -35,6 +35,7 @@ else:
     from support.doctor_readiness import DoctorReadinessCases, _run_cli
     from support.doctor_ready_server import READY_OK_BODY, _ReadyServer
 
+
 def _write_file(path: Path, data: bytes | str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(data, bytes):
