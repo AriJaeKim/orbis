@@ -375,6 +375,34 @@ fn detail_metadata_projects_claude_idle_compaction_window() {
         db.execute_batch("ROLLBACK TO blocked; RELEASE blocked").unwrap();
     }
     assert_eq!(window(), expected);
+
+    // A newer usage report that is incomplete hides the hint. The older one is not reused.
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_provider_turns SELECT provider_thread_id,2,
+            payload_json FROM orchestration_v2_projection_provider_turns",
+        [],
+    )
+    .unwrap();
+    assert_eq!(window(), expected);
+    for damage in [
+        "json_remove(payload_json,'$.tokenUsage.usedTokens')",
+        "json_set(payload_json,'$.tokenUsage.usedTokens',-1)",
+        "json_set(payload_json,'$.tokenUsage.usedTokens','many')",
+        "json_remove(payload_json,'$.tokenUsage.updatedAt')",
+        "json_set(payload_json,'$.tokenUsage.updatedAt','not a time')",
+        "json_remove(payload_json,'$.tokenUsage.promptCacheExpiresAt')",
+        "json_set(payload_json,'$.tokenUsage.promptCacheExpiresAt','not a time')",
+        "json_set(payload_json,'$.tokenUsage',json('{}'))",
+    ] {
+        db.execute_batch(&format!(
+            "SAVEPOINT damaged; UPDATE orchestration_v2_projection_provider_turns
+                SET payload_json={damage} WHERE ordinal=2"
+        ))
+        .unwrap();
+        assert_eq!(window(), None, "{damage}");
+        db.execute_batch("ROLLBACK TO damaged; RELEASE damaged").unwrap();
+    }
+    assert_eq!(window(), expected);
 }
 
 mod image_ref_tests {

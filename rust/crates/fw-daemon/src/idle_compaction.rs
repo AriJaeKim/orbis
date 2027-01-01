@@ -203,7 +203,7 @@ const TABLES: [&str; 8] = [
     "threads", "runs", "messages", "provider_threads", "provider_turns", "runtime_requests",
     "context_transfers", "subagents",
 ];
-/// Newest runs and usages to read. Only cancelled runs that never started are skipped over.
+/// Newest runs to read. Only cancelled runs that never started are skipped over.
 const RECENT_ROWS: usize = 32;
 
 fn epoch_ms(value: Option<String>) -> Option<i64> {
@@ -326,22 +326,25 @@ fn read_records(
     let Some((provider_thread, background_tasks)) = provider else {
         return Ok(None);
     };
-    let token_usages = db
-        .prepare(
+    // The newest report decides alone. If it is malformed, an older one must not stand in for
+    // it, because the cache it describes may no longer exist.
+    let newest_usage = db
+        .query_row(
             "SELECT json_extract(payload_json,'$.tokenUsage.usedTokens'),
                 json_extract(payload_json,'$.tokenUsage.updatedAt'),
                 json_extract(payload_json,'$.tokenUsage.promptCacheExpiresAt')
              FROM orchestration_v2_projection_provider_turns
              WHERE provider_thread_id=?1 AND json_extract(payload_json,'$.tokenUsage') IS NOT NULL
-             ORDER BY ordinal DESC LIMIT ?2",
-        )?
-        .query_map(params![active, RECENT_ROWS as i64], |row| {
-            let used: Option<i64> = row.get(0)?;
-            Ok((used, epoch_ms(row.get(1)?), epoch_ms(row.get(2)?)))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|(used, updated_at_ms, prompt_cache_expires_at_ms)| {
+             ORDER BY ordinal DESC LIMIT 1",
+            [&active],
+            |row| {
+                let used: Option<i64> = row.get(0)?;
+                Ok((used, epoch_ms(row.get(1)?), epoch_ms(row.get(2)?)))
+            },
+        )
+        .optional()?;
+    let token_usages = newest_usage
+        .and_then(|(used, updated_at_ms, prompt_cache_expires_at_ms)| {
             Some(IdleTokenUsage {
                 provider_thread_id: active.clone(),
                 used_tokens: u64::try_from(used?).ok()?,
@@ -349,6 +352,7 @@ fn read_records(
                 prompt_cache_expires_at_ms,
             })
         })
+        .into_iter()
         .collect();
     let pending = |sql: &str| db.query_row(sql, [thread_id], |row| row.get::<_, bool>(0));
     Ok(Some(IdleCompactionRecords {

@@ -22,12 +22,15 @@ use std::collections::BinaryHeap;
 pub const DEFAULT_MRL_PREFIX_DIMS: usize = 64;
 /// Default Stage-1 shortlist oversample multiplier relative to `top_k`.
 pub const DEFAULT_MRL_OVERSAMPLE_FACTOR: usize = 8;
+/// Fewest rows worth screening. A smaller index is always scanned in full.
+pub const MIN_FUNNEL_ROWS: usize = 256;
 /// Bytes per quantized `i8` level in the contiguous prefix arena.
 const PREFIX_CODE_BYTES: u64 = size_of::<i8>() as u64;
 
 /// Whether an index is wide and long enough for the prefix screen to cost less than a full scan.
 pub fn funnel_applies(index: &QuantizedIndex, top_k: usize) -> bool {
     index.dimensions() > DEFAULT_MRL_PREFIX_DIMS
+        && index.len() >= MIN_FUNNEL_ROWS
         && index.len() > top_k.saturating_mul(DEFAULT_MRL_OVERSAMPLE_FACTOR)
 }
 
@@ -52,9 +55,23 @@ pub fn search_with_funnel(
 /// Whether an embedding model id names a family trained so that 64 leading dimensions rank well.
 /// Unknown ids answer `false`: cutting other embeddings short loses true matches.
 pub fn model_supports_prefixes(model_id: &str) -> bool {
-    let id = model_id.to_ascii_lowercase();
-    // The first nomic release was trained at full width only.
-    let nomic = id.contains("nomic-embed-text") && !id.ends_with("nomic-embed-text-v1");
+    // Registries and file names separate the same parts with `:`, `_` or `/`.
+    let id = model_id
+        .trim()
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
+    // The first nomic release was trained at full width only, so a stated version must be 1.5.
+    let is_v1_5 = |version: &str| {
+        version
+            .strip_prefix("1.5")
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let nomic = id.split_once("nomic-embed-text").is_some_and(|(_, rest)| {
+        rest.split('-')
+            .filter_map(|part| part.trim_start_matches('.').strip_prefix('v'))
+            .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            .all(is_v1_5)
+    });
     nomic || id.contains("text-embedding-3-") || id.contains("qwen3-embedding")
 }
 
@@ -499,6 +516,9 @@ mod tests {
         for id in [
             "nomic-ai/nomic-embed-text-v1.5",
             "nomic-embed-text:latest",
+            "nomic-embed-text:v1.5",
+            "nomic-embed-text-v1.5.Q4_K_M.gguf",
+            "nomic-embed-text:137m-v1.5-fp16",
             "text-embedding-3-small",
             "Qwen/Qwen3-Embedding-0.6B",
         ] {
@@ -509,10 +529,28 @@ mod tests {
             "model",
             "BAAI/bge-small-en-v1.5",
             "nomic-ai/nomic-embed-text-v1",
+            "nomic-embed-text-v1:latest",
+            "nomic-embed-text-v1.Q4_K_M.gguf",
+            "Nomic_Embed_Text:V1",
+            "nomic-embed-text-v1.50",
             "text-embedding-ada-002",
         ] {
             assert!(!model_supports_prefixes(id), "{id}");
         }
+    }
+
+    #[test]
+    fn small_indexes_are_always_scanned_in_full() {
+        let dims = 2 * DEFAULT_MRL_PREFIX_DIMS;
+        let mut index = QuantizedIndex::new(dims).unwrap();
+        for row in 1..MIN_FUNNEL_ROWS {
+            index.push(&deterministic_mrl_vector(row as u64, dims)).unwrap();
+        }
+        assert!(!funnel_applies(&index, 1));
+        index.push(&deterministic_mrl_vector(0, dims)).unwrap();
+        assert!(funnel_applies(&index, 1));
+        // A shortlist as long as the index saves nothing, however many rows there are.
+        assert!(!funnel_applies(&index, MIN_FUNNEL_ROWS / DEFAULT_MRL_OVERSAMPLE_FACTOR));
     }
 
     #[test]

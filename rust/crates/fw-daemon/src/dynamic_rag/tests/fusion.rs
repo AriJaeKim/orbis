@@ -369,7 +369,7 @@ fn hybrid_deduplicates_snippets_across_sources_and_threads_before_max_hits_cap()
 #[test]
 fn compact_query_uses_mrl_prefix_funnel_above_threshold() {
     use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
-    use fw_core::rag_mrl_funnel::funnel_applies;
+    use fw_core::rag_mrl_funnel::{MIN_FUNNEL_ROWS, funnel_applies};
     struct Wide(usize);
     impl RagVectorProvider for Wide {
         fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
@@ -402,9 +402,9 @@ fn compact_query_uses_mrl_prefix_funnel_above_threshold() {
         assert!((hits[0].score - 1.0).abs() < 1e-3, "scores stay full width");
         (applies, hits.iter().any(|hit| hit.path_or_id == "tail-only"))
     };
-    // 3 hits * 8 oversample = 24 rows, so 24 rows are still scanned in full.
-    assert_eq!(top(24), (false, true));
+    // One row short of the minimum is still scanned in full.
+    assert_eq!(top(MIN_FUNNEL_ROWS - 1), (false, true));
     // One more row turns on the prefix screen. It cannot see a match held only in the tail,
     // which shows the funnel ran, and is the recall it trades for speed.
-    assert_eq!(top(25), (true, false));
+    assert_eq!(top(MIN_FUNNEL_ROWS), (true, false));
 }

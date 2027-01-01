@@ -226,7 +226,7 @@ fn strip_and_extract_events(
 const THREAD_CONNECTORS_FILE: &str = "thread-connectors.json";
 const MAX_THREAD_CONNECTORS_BYTES: usize = 64 * 1024;
 
-/// Scrubbed threads from the enabled folders, and whether every enabled folder was read.
+/// Scrubbed threads from the enabled folders, and whether every thread file in them was read.
 /// The whole list is refused when any entry could write to its source or skip redaction.
 pub(crate) fn external_threads(
     dir: &Path,
@@ -273,11 +273,8 @@ pub(crate) fn external_threads(
             .and_then(|connector| registry.register(Box::new(connector)))
             .map_err(|_| invalid("invalid thread connector"))?;
     }
-    let mut threads = registry.collect_enabled_threads(limit);
-    for config in registry.configs() {
-        // The reader stops at the limit, so a full page may have left threads out.
-        complete &= threads.iter().filter(|t| t.connector_id == config.id).count() < limit;
-    }
+    let ThreadListing { mut threads, partial } = registry.collect_enabled_threads(limit);
+    complete &= !partial;
     // Other programs write these files. A thread without a real time cannot be ordered.
     threads.retain_mut(|thread| {
         let parsed = chrono::DateTime::parse_from_rfc3339(&thread.updated_at);

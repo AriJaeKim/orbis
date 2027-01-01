@@ -104,7 +104,15 @@ mod refresh {
         // A thread without a usable time is reported as missing, not shown.
         write("c.json", external("bad", "Broken", "running", "zzz"));
         assert_eq!(shown(&host(None)), (2, true));
+        // So is a file that cannot be read as a thread. Files of other types are ignored.
+        let too_long = vec![b' '; fw_core::thread_connectors::MAX_CONNECTOR_FILE_BYTES as usize + 1];
+        for skipped in [b"{not json".as_slice(), b"\xff\xfe", b"{}", &too_long] {
+            std::fs::write(source.join("c.json"), skipped).unwrap();
+            assert_eq!(shown(&host(None)), (2, true));
+        }
         std::fs::remove_file(source.join("c.json")).unwrap();
+        std::fs::write(source.join("notes.txt"), "not a thread").unwrap();
+        assert_eq!(shown(&host(None)), (2, false));
 
         for refused in [
             json!({"redact_on_ingest": false}),

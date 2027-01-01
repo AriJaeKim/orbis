@@ -62,31 +62,44 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
-/// Passes output through unchanged and answers the terminal queries found in it.
-/// Without a reply sink it only reads, because a one-shot prompt closes stdin.
+/// Removes the terminal queries it recognises from the output and answers them.
+/// Every other byte passes through unchanged. Without a reply sink the queries are only
+/// removed, because a one-shot prompt closes stdin.
 pub(super) struct TerminalQueryReader<R> {
     inner: R,
     responder: PtyQueryResponder,
     replies: Option<Box<dyn Write + Send>>,
+    /// Output that is ready to return but did not fit the last buffer.
+    ready: Vec<u8>,
 }
 
 impl<R: Read> TerminalQueryReader<R> {
     pub(super) fn new(inner: R, replies: Option<Box<dyn Write + Send>>) -> Self {
-        Self { inner, responder: PtyQueryResponder::new(), replies }
+        Self { inner, responder: PtyQueryResponder::new(), replies, ready: Vec::new() }
     }
 }
 
 impl<R: Read> Read for TerminalQueryReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        let reply = self.responder.scan(&buf[..n]);
-        if !reply.is_empty()
-            && let Some(sink) = &mut self.replies
-            && sink.write_all(&reply).and_then(|()| sink.flush()).is_err()
-        {
-            // The child closed its input. Its output is still good.
-            self.replies = None;
+        // A read that held only queries must not look like the end of the output.
+        while self.ready.is_empty() && !buf.is_empty() {
+            let n = self.inner.read(buf)?;
+            if n == 0 {
+                self.responder.finish(&mut self.ready);
+                break;
+            }
+            let reply = self.responder.strip(&buf[..n], &mut self.ready);
+            if !reply.is_empty()
+                && let Some(sink) = &mut self.replies
+                && sink.write_all(&reply).and_then(|()| sink.flush()).is_err()
+            {
+                // The child closed its input. Its output is still good.
+                self.replies = None;
+            }
         }
+        let n = self.ready.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.ready[..n]);
+        self.ready.drain(..n);
         Ok(n)
     }
 }

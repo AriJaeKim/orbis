@@ -57,6 +57,16 @@ pub(crate) fn configure_vector_writer(conn: &Connection) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// The embedding model a managed shard was created with. Legacy shards do not record one.
+fn stored_model(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= 128",
+        [],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
 fn upsert(
     root: &Path,
     key: &Key,
@@ -90,13 +100,7 @@ fn upsert(
         }
         // Older managed shards contain only dimensions. Never label their
         // existing rows with the model from a single new embedding.
-        let stored = conn
-            .query_row(
-                "SELECT model FROM collection_info WHERE length(CAST(model AS BLOB)) <= 128",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok();
+        let stored = stored_model(&conn);
         if let Some(expected) = &producer {
             if stored.as_ref().ok_or("model_unverified")? != expected {
                 return Err("model_mismatch");
@@ -288,6 +292,8 @@ fn search<'a>(
                 return Err("collection_too_large");
             }
             let conn = rag_sqlite::open_readonly_sqlite(&path, deadline).ok_or(UNAVAILABLE)?;
+            // Only some models can be screened by prefix. An unrecorded one is scanned in full.
+            let model = stored_model(&conn).unwrap_or_default();
             let compact = rag_sqlite::vector_encoding(&conn).ok_or("invalid_index")? == "i8";
             let width = if compact {
                 vector.len()
@@ -353,8 +359,7 @@ fn search<'a>(
                 if Instant::now() >= deadline {
                     return Err("scan_limit");
                 }
-                // The scope is the embedding model id; only some models can be screened by prefix.
-                let hits = fw_core::rag_mrl_funnel::search_for_model(&index, &query, top_k, scope)
+                let hits = fw_core::rag_mrl_funnel::search_for_model(&index, &query, top_k, &model)
                     .map_err(|_| UNAVAILABLE)?;
                 for hit in hits {
                     let end = digest_ends[hit.row];
@@ -496,18 +501,36 @@ mod funnel_tests {
     use super::*;
 
     #[test]
-    fn prefix_screen_runs_only_for_models_trained_for_it() {
-        let root = crate::storage::tests::temp_root("rag-prefix-screen");
+    fn prefix_screen_runs_only_when_the_recorded_model_was_trained_for_it() {
+        const SCREENED: &str = "nomic-embed-text-v1.5";
         let row = |prefix: f32, tail: f32| [[prefix; 64], [tail; 64]].concat();
-        let finds_tail_match = |model: &str| {
-            for n in 0..30 {
-                let (digest, vector) = match n {
-                    0 => ("tail-only".to_owned(), row(0.0, 1.0)),
-                    1 => ("best".to_owned(), row(1.0, 1.0)),
-                    _ => (format!("filler-{n:02}"), row(1.0, -0.5)),
-                };
-                put_for_test(&root, Some("orbis"), "docs", model, &digest, &vector);
+        let finds_tail_match = |scope: &str, model: Option<&str>| {
+            let root = crate::storage::tests::temp_root("rag-prefix-screen");
+            let key = Key {
+                project_id: Some("orbis".to_owned()),
+                domain: Domain::Docs,
+                id: None,
+            };
+            let put = |digest: &str, vector: &[f32]| {
+                let model = Some("synthetic/golden");
+                upsert(&root, &key, scope, digest, model, vector, AUTO_SHARD_VECTOR_CAP).unwrap();
+            };
+            put("tail-only", &row(0.0, 1.0));
+            put("best", &row(1.0, 1.0));
+            put("filler", &row(1.0, -0.5));
+            let conn = Connection::open(key.path(&root).unwrap()).unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+                 INSERT INTO vectors SELECT scope, digest||x, vec, scale FROM vectors, n
+                 WHERE digest='filler'",
+                [fw_core::rag_mrl_funnel::MIN_FUNNEL_ROWS as i64],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM meta WHERE key='model_id'", []).unwrap();
+            if let Some(model) = model {
+                conn.execute("INSERT INTO meta VALUES('model_id',?)", [model]).unwrap();
             }
+            drop(conn);
             let selection = ShardSelection {
                 project: Some("orbis"),
                 cross_project: false,
@@ -515,12 +538,15 @@ mod funnel_tests {
             };
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             let hits =
-                search_sharded_until(&root, selection, model, &row(1.0, 1.0), 3, deadline).unwrap();
+                search_sharded_until(&root, selection, scope, &row(1.0, 1.0), 3, deadline).unwrap();
             assert_eq!((hits.len(), hits[0].digest.as_str()), (3, "best"));
+            let _ = fs::remove_dir_all(&root);
             hits.iter().any(|hit| hit.digest == "tail-only")
         };
-        assert!(finds_tail_match("BAAI/bge-small-en-v1.5"), "full scan");
-        assert!(!finds_tail_match("nomic-embed-text-v1.5"), "prefix screen");
-        let _ = fs::remove_dir_all(&root);
+        assert!(!finds_tail_match("default", Some(SCREENED)), "prefix screen");
+        assert!(finds_tail_match("default", Some("BAAI/bge-small-en-v1.5")), "full scan");
+        // The scope is a caller's label. It never stands in for the recorded model.
+        assert!(finds_tail_match(SCREENED, Some("synthetic/golden")), "other model recorded");
+        assert!(finds_tail_match(SCREENED, None), "no model recorded");
     }
 }

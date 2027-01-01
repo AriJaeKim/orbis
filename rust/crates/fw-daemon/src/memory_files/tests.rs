@@ -167,8 +167,10 @@ fn list_exposes_redacted_curated_memory_snapshot_revisions() {
     std::fs::create_dir_all(store.root()).unwrap();
     assert!(!list().contains("curated_memory"), "absent files add no field");
 
-    let text = "- deploy notes\n- api_key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n";
-    std::fs::write(store.root().join("MEMORY.md"), text).unwrap();
+    // Built at run time so that no key-shaped literal is committed.
+    let key = format!("sk-{}-api03-{}", "ant", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let text = format!("- deploy notes\n- api_key={key}\n");
+    std::fs::write(store.root().join("MEMORY.md"), &text).unwrap();
     let body = list();
     assert!(!body.contains("deploy notes") && !body.contains("sk-ant"), "{body}");
     let curated = serde_json::from_str::<serde_json::Value>(&body).unwrap()["curated_memory"].take();

@@ -479,7 +479,7 @@ mod directory_tests {
 
     #[test]
     fn directory_omits_unsafe_paths_and_admits_missing_files() {
-        let unsafe_paths = ["../../etc/passwd", "C:/Users/me/a.rs", "/etc/shadow", "cfg/.env"];
+        let unsafe_paths = ["../../etc/passwd", "C:/work/a.rs", "/etc/shadow", "cfg/.env"];
         let mut files = vec![("src/lib.rs", json!(4))];
         files.extend(unsafe_paths.map(|path| (path, json!(1))));
         let tree = json!(report(&files))["directory"].take();
