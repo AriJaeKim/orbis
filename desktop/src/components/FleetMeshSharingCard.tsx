@@ -161,6 +161,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
     }
   }, [initialData, loadPeers]);
 
+  // eslint-disable-next-line no-restricted-syntax -- read sharing settings from the daemon and drop late replies on cleanup.
   useEffect(() => {
     void refresh();
     return () => { readRevision.current += 1; };

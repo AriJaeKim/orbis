@@ -2,7 +2,8 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
-import { createInitialLiveChatState, LiveChatComposerView } from "./live-chat";
+import { createInitialLiveChatState } from "./live-chat/liveChatState";
+import { LiveChatComposerView } from "./live-chat/LiveChatComposerPanel";
 import { html as dashboardHtml } from "../webDashboardFixture";
 
 afterEach(cleanup);

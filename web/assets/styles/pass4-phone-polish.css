@@ -3,13 +3,8 @@
    ============================================================================ */
 
 /* 1. Remove redundant top-right New +, Settings gear(s), and onboarding link in Mode menu */
-#orchDockedNewBtn,
-#orchPage.is-docked-main #orchDockedNewBtn,
-#orchDockedSettingsBtn,
-#orchPage.is-docked-main #orchDockedSettingsBtn,
 #chatsClearBtn,
 .fw-chats-header #chatsClearBtn,
-#fwMobSettingsBtn,
 #orchPage.is-docked-main #orchExpand,
 #modeMenuOnboardingBtn {
   display: none !important;

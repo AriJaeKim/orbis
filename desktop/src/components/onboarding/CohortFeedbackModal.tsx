@@ -509,6 +509,7 @@ export function useCohortFeedbackModal(props: CohortFeedbackModalProps): CohortF
     }
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- clear the Strict Mode snapshot cache after commit.
   useEffect(() => {
     strictMountSnapshotCache.delete(props);
   }, [props]);
@@ -539,6 +540,7 @@ export function useCohortFeedbackModal(props: CohortFeedbackModalProps): CohortF
     });
   }, [open, kind, title, notes, snapshot]);
 
+  // eslint-disable-next-line no-restricted-syntax -- move focus into the dialog and restore it on close.
   useEffect(() => {
     if (open && !wasOpenFocusRef.current) {
       if (typeof document !== "undefined") {
@@ -552,6 +554,7 @@ export function useCohortFeedbackModal(props: CohortFeedbackModalProps): CohortF
     wasOpenFocusRef.current = open;
   }, [open, returnFocusRef]);
 
+  // eslint-disable-next-line no-restricted-syntax -- document Escape and Tab listener while the dialog is open.
   useEffect(() => {
     if (!open || typeof document === "undefined") return undefined;
     const onKeyDown = (e: KeyboardEvent) => {

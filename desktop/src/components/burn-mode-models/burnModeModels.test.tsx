@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { ViewActive } from "../../KeepAlive";
 import { fetchBurnModeModels, patchBurnModeModels, type BurnModeModelsMap } from "../../daemonApi";
+import { BurnModeModelsCard } from "./BurnModeModelsCard";
 import {
-  BurnModeModelsCard,
   MAX_BURN_MODE_MODELS,
   MAX_MODEL_KEY_LEN,
   addBurnModeModel,
@@ -16,7 +16,7 @@ import {
   setBurnModeModel,
   summarizeBurnModeModels,
   validateModelKey,
-} from "./index";
+} from "./burnModeModelsModel";
 
 afterEach(() => {
   cleanup();

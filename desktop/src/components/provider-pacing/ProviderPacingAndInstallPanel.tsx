@@ -59,6 +59,7 @@ function InstallDialog({ providerId, initialPlatform, onClose }: {
   const title = useId();
   const preview = useId();
 
+  // eslint-disable-next-line no-restricted-syntax -- open the native dialog on mount.
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
   }, []);

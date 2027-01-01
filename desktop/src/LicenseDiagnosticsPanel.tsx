@@ -80,6 +80,7 @@ export function LicenseDiagnosticsPanel({ embedded = false }: { embedded?: boole
     }));
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- read license state from the daemon on mount.
   useEffect(() => { void refresh(); }, [refresh]);
   useOnReshow(() => { void refresh(); });
 

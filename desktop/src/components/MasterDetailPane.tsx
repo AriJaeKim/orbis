@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -124,23 +123,18 @@ export function MasterDetailPane<T>({
 
   const optionRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  useEffect(() => {
+  // A different storage key or default width means a different saved width.
+  const [widthSource, setWidthSource] = useState({ storageKey, defaultMasterWidth });
+  if (widthSource.storageKey !== storageKey || widthSource.defaultMasterWidth !== defaultMasterWidth) {
+    setWidthSource({ storageKey, defaultMasterWidth });
     setMasterWidth(readPersistedMasterWidth(storageKey, defaultMasterWidth));
-  }, [storageKey, defaultMasterWidth]);
+  }
 
-  useEffect(() => {
-    if (isControlledSelection) return;
-    if (keyedItems.length === 0) {
-      setInternalSelectedKey(null);
-      return;
-    }
-    const stillExists =
-      internalSelectedKey !== null &&
-      keyedItems.some((entry) => entry.key === internalSelectedKey);
-    if (!stillExists) {
-      setInternalSelectedKey(keyedItems[0].key);
-    }
-  }, [isControlledSelection, internalSelectedKey, keyedItems]);
+  // When the selected item leaves the list, select the first one that remains.
+  if (!isControlledSelection && !keyedItems.some((entry) => entry.key === internalSelectedKey)) {
+    const fallbackKey = keyedItems.length > 0 ? keyedItems[0].key : null;
+    if (fallbackKey !== internalSelectedKey) setInternalSelectedKey(fallbackKey);
+  }
 
   const selectEntry = useCallback(
     (entry: { item: T; index: number; key: string } | null, options?: { openDetail?: boolean; focusOption?: boolean }) => {

@@ -3,21 +3,22 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
   AUTO_DELEGATE_PRESETS,
+  MAX_ATTACHMENT_BYTES,
+  MODELS_BY_FAMILY,
+  type LiveChatState,
+  type ToolCallCard,
+} from "./types";
+import {
   clearThreadWithHandoff,
   createInitialLiveChatState,
   formatBytes,
   formatContextMeter,
-  LiveChatComposerPanel,
-  LiveChatComposerView,
   liveChatReducer,
-  MAX_ATTACHMENT_BYTES,
-  MODELS_BY_FAMILY,
   sanitizeAttachmentFilename,
   shouldSendOnKeyDown,
   validateAttachment,
-  type LiveChatState,
-  type ToolCallCard,
-} from "./index";
+} from "./liveChatState";
+import { LiveChatComposerPanel, LiveChatComposerView } from "./LiveChatComposerPanel";
 
 function renderView(state: LiveChatState): string {
   return renderToStaticMarkup(

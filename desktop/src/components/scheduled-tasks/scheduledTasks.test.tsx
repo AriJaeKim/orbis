@@ -4,9 +4,9 @@ import {
   filterScheduledTasks,
   readScheduledTasks,
   readScheduledTasksSnapshot,
-  ScheduledTasksPanel,
   type ScheduledTask,
-} from "./index";
+} from "./scheduledTasksModel";
+import { ScheduledTasksPanel } from "./ScheduledTasksPanel";
 
 const daily: ScheduledTask = {
   id: "daily",

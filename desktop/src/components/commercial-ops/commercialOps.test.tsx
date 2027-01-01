@@ -33,13 +33,6 @@ vi.mock("react", async (importOriginal) => {
 });
 import {
   DAEMON_IPC_FAILURE_COPY,
-  applyClearByokKey,
-  applySaveByokKey,
-  applyUpdateByoSub,
-  BYOK_BYOSUB_STORAGE_KEY,
-  ByokByoSubPanel,
-  CommercialOpsPanel,
-  containsRawSecret,
   DEFAULT_BYO_SUB_ACCOUNTS,
   DEFAULT_BYOK_PROVIDERS,
   DEFAULT_HARNESS_ADAPTERS,
@@ -48,19 +41,32 @@ import {
   DEFAULT_SUBSYSTEM_CHECKS,
   DEFAULT_SUPPORT_ARTIFACTS,
   DEFAULT_TURN_METER,
-  evaluateHealthProbeReadiness,
-  filterRoutingReceipts,
-  formatCompactTurnLine,
+  type TurnMeterSnapshot,
+} from "./types";
+import {
+  applyClearByokKey,
+  applySaveByokKey,
+  applyUpdateByoSub,
+  ByokByoSubPanel,
   formatObservedQuotaPct,
-  HealthProbeAndSupportCard,
+} from "./ByokByoSubPanel";
+import {
+  BYOK_BYOSUB_STORAGE_KEY,
+  containsRawSecret,
+  evaluateHealthProbeReadiness,
   isValidBaseUrl,
-  Layer3MeterReceiptsCard,
   loadByokByoSubConfig,
   maskApiKey,
   saveByokByoSubConfig,
   type StorageLike,
-  type TurnMeterSnapshot,
-} from "./index";
+} from "./storage";
+import { CommercialOpsPanel } from "./CommercialOpsPanel";
+import {
+  filterRoutingReceipts,
+  formatCompactTurnLine,
+  Layer3MeterReceiptsCard,
+} from "./Layer3MeterReceiptsCard";
+import { HealthProbeAndSupportCard } from "./HealthProbeAndSupportCard";
 import {
   applyUpdateByokField,
   getProviderLockVersion,

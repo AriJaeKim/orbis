@@ -24,7 +24,7 @@ import {
   validateGlassThemeContrast,
   type GlassThemeMode,
   type GlassThemePalette,
-} from "./index";
+} from "./glassThemeModel";
 
 interface FsReadSync {
   readFileSync: (path: URL, encoding: "utf8") => string;

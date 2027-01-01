@@ -204,11 +204,24 @@ export function OnboardingModal({
   const [step, setStep] = useState<1 | 2>(initialStep);
   const [gateState, rawDispatch] = useReducer(gateEditorReducer, initialEnvelope, createGateEditorState);
   const { envelope, drafts } = gateState;
-  const dirtyRef = useRef(false);
+  const [dirty, setDirty] = useState(false);
   const dispatch = (action: GateEditorAction) => {
-    dirtyRef.current = action.type !== "reset";
+    setDirty(action.type !== "reset");
     rawDispatch(action);
   };
+
+  // Start a fresh draft on opening, and take a late daemon envelope until the user edits.
+  const [synced, setSynced] = useState({ open, initialEnvelope });
+  if (synced.open !== open || synced.initialEnvelope !== initialEnvelope) {
+    setSynced({ open, initialEnvelope });
+    const opening = open && !synced.open;
+    if (opening) {
+      setSelectedMode(initialMode);
+      setStep(initialStep);
+      setDirty(false);
+    }
+    if (opening || (open && !dirty)) rawDispatch({ type: "reset", envelope: initialEnvelope });
+  }
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<FocusableElementLike | null>(null);
@@ -218,27 +231,22 @@ export function OnboardingModal({
   const cancelRef = useRef(handleCancel);
   cancelRef.current = handleCancel;
 
-  // Sync draft state when opening (or when daemon hydration lands before editing), and manage focus.
+  // eslint-disable-next-line no-restricted-syntax -- move focus into the dialog and restore it on close.
   useEffect(() => {
     if (open && !wasOpenRef.current) {
-      setSelectedMode(initialMode);
-      setStep(initialStep);
-      dirtyRef.current = false;
-      rawDispatch({ type: "reset", envelope: initialEnvelope });
       if (typeof document !== "undefined") {
         previousFocusRef.current = document.activeElement as FocusableElementLike | null;
       }
       focusModalOnOpen(modalRef.current);
-    } else if (open && wasOpenRef.current && !dirtyRef.current) {
-      rawDispatch({ type: "reset", envelope: initialEnvelope });
     } else if (!open && wasOpenRef.current) {
       restoreModalFocus(returnFocusRef?.current ?? null, previousFocusRef.current);
       previousFocusRef.current = null;
     }
     wasOpenRef.current = open;
-  }, [open, initialMode, initialStep, initialEnvelope, returnFocusRef]);
+  }, [open, returnFocusRef]);
 
   // Escape-to-close and Tab focus containment while open.
+  // eslint-disable-next-line no-restricted-syntax -- document Escape and Tab listener while the dialog is open.
   useEffect(() => {
     if (!open || typeof document === "undefined") return undefined;
     const onKeyDown = (e: KeyboardEvent) => {

@@ -134,6 +134,7 @@ export function TailscalePairingCard(props: TailscalePairingCardProps) {
     }
   }, [loadPeers]);
 
+  // eslint-disable-next-line no-restricted-syntax -- read Tailscale peers from the daemon on mount.
   useEffect(() => {
     if (!initialData) {
       void refresh();

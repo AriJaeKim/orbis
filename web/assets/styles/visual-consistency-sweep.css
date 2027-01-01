@@ -102,7 +102,6 @@ dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !importan
 
 /* 4. Replace legacy dark-blue (#0b1020/#0f1624/#111827/#080c14/slate-900) surfaces with unified Gemini tokens */
 .fwx-chart-card,
-.fwx-rag-stat,
 .fw-vp-card,
 .fw-vp-rag-box,
 .fw-proj-card,
@@ -139,8 +138,6 @@ dialog.fw-peer-chat-dialog::backdrop { background: rgba(0, 0, 0, 0.72) !importan
 .fw-attach-popover,
 .inbox-drawer,
 .settings-sheet,
-.glossary-modal,
-.orb-guide-modal,
 .onboarding-modal,
 #fwThreadInspectorDialog,
 #fwJsonInspectorDialog,
@@ -185,8 +182,6 @@ dialog[open] {
 :root[data-theme="light"] .orbis-flow__drawer,
 :root[data-theme="light"] .inbox-drawer,
 :root[data-theme="light"] .settings-sheet,
-:root[data-theme="light"] .glossary-modal,
-:root[data-theme="light"] .orb-guide-modal,
 :root[data-theme="light"] .onboarding-modal,
 :root[data-theme="light"] #fwThreadInspectorDialog,
 :root[data-theme="light"] #fwJsonInspectorDialog,
@@ -198,7 +193,6 @@ dialog[open] {
   color: var(--gem-ink, #1f1f1f);
 }
 :root[data-theme="light"] .fwx-chart-card,
-:root[data-theme="light"] .fwx-rag-stat,
 :root[data-theme="light"] .fw-vp-card,
 :root[data-theme="light"] .fw-vp-rag-box,
 :root[data-theme="light"] .fw-proj-card,
@@ -210,9 +204,7 @@ dialog[open] {
   border-color: var(--gem-line, rgba(31, 31, 31, 0.1));
   color: var(--gem-ink, #1f1f1f);
 }
-:root[data-theme="light"] .fwx-rag-explain,
 :root[data-theme="light"] .fwx-graph-legend,
-:root[data-theme="light"] .fwx-pulse-legend,
 :root[data-theme="light"] .fw-vp-rag-pill {
   color: var(--gem-ink-2, #444746);
 }
@@ -245,11 +237,7 @@ dialog[open] {
   .app-header .live-refresh-btn,
   .fw-mobile-reload-btn,
   .fw-mobile-update-btn,
-  .floating-actions,
-  .quick-fab,
-  .scroll-bottom-btn,
-  #orchScrollBottomBtn,
-  #fwMobSettingsBtn {
+  .scroll-bottom-btn {
     display: none !important;
   }
   .fw-chats-chip,
@@ -260,7 +248,6 @@ dialog[open] {
   .fw-ji-tab,
   .settings-tab,
   .settings-nav-btn,
-  #orchDockedNewBtn,
   #orchOpenInspectorBtn {
     min-height: 42px;
   }

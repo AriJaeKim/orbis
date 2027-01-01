@@ -522,6 +522,7 @@ export function TeamCloudCollaborationPanel({
   const [copiedStepId, setCopiedStepId] = useState<string | null>(null);
   const [copyErrorStepId, setCopyErrorStepId] = useState<string | null>(null);
 
+  // eslint-disable-next-line no-restricted-syntax -- write committed state to browser storage, including on mount.
   useEffect(() => {
     saveTeamCloudState(state, storage);
   }, [state, storage]);

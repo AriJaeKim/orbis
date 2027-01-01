@@ -73,18 +73,12 @@
   #orchPage.is-docked-main .orch-subtitle {
     font-size: 13px;
   }
-  #orchPage.is-docked-main #orchDockedThreadsBtn,
-  #orchPage.is-docked-main #orchDockedSettingsBtn {
+  #orchPage.is-docked-main #orchDockedThreadsBtn {
     width: 42px;
     height: 42px;
     min-width: 42px;
     min-height: 42px;
     font-size: 18px;
-  }
-  #orchPage.is-docked-main #orchDockedNewBtn {
-    min-height: 40px;
-    padding: 0 16px;
-    font-size: 14px;
   }
   /* Comfortable mobile chat typography */
   #orchPage.is-docked-main .orch-stream {
@@ -238,9 +232,7 @@ body,
   color: var(--ink, #e8eaed);
 }
 body::before,
-body::after,
-.ambient-bg,
-.glass-ambient {
+body::after {
   opacity: 0 !important;
   background: none;
 }

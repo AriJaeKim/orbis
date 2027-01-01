@@ -40,6 +40,7 @@ export function ScheduleForm({ initial, preview, busy, save, cancel }: Props) {
   const previewZone = zone.trim();
   const [retry, setRetry] = useState(0);
   const [result, setResult] = useState<{ cadence: Cadence; zone: string; runs: string[] | null }>();
+  // eslint-disable-next-line no-restricted-syntax -- debounced preview request, cancelled on cleanup.
   useEffect(() => {
     if (!cadence || !previewZone) return;
     let current = true;

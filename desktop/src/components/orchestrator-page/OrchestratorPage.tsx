@@ -371,6 +371,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     });
   };
 
+  // eslint-disable-next-line no-restricted-syntax -- window resize listener, removed on cleanup.
   useEffect(() => {
     const track = props.viewportWidthPx === undefined && typeof window !== "undefined";
     const on = () => setWidth(window.innerWidth);
@@ -436,6 +437,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   };
 
   // Escape closes the delegate menu first; with it closed, Escape goes back.
+  // eslint-disable-next-line no-restricted-syntax -- document Escape listener, removed on cleanup.
   useEffect(() => {
     if (typeof document === "undefined") return;
     const on = (ev: globalThis.KeyboardEvent) => {

@@ -266,6 +266,7 @@ export function SubagentInspectorDrawer({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const drawerRef = useRef<HTMLElement | null>(null);
 
+  // eslint-disable-next-line no-restricted-syntax -- window Escape listener while the drawer is open.
   useEffect(() => {
     if (!open || disableEscape) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -283,6 +284,7 @@ export function SubagentInspectorDrawer({
     [open, root, safeMaxDepth],
   );
 
+  // eslint-disable-next-line no-restricted-syntax -- elapsed-time timer while a subagent is working.
   useEffect(() => {
     if (!shouldTick) return;
     setNowMs(Date.now());

@@ -66,6 +66,7 @@ export function ProviderConnectCard({
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
 
+  // eslint-disable-next-line no-restricted-syntax -- clock timer, stopped on cleanup or when the time is fixed.
   useEffect(() => {
     if (nowMs !== undefined) return;
     setClockMs(Date.now());

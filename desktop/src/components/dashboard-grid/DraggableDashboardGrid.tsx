@@ -116,6 +116,7 @@ export function DraggableDashboardGrid({
     });
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- window listeners that cancel a drag.
   useEffect(() => {
     function keyDown(event: KeyboardEvent) {
       if (event.key === "Escape") cancelDrag();
@@ -129,6 +130,7 @@ export function DraggableDashboardGrid({
     };
   });
 
+  // eslint-disable-next-line no-restricted-syntax -- cancel the hold timer on unmount.
   useEffect(() => () => hold.cancel(), [hold]);
 
   function start(event: ReactPointerEvent<HTMLButtonElement>, id: string, index: number) {

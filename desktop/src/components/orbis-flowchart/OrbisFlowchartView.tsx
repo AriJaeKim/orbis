@@ -105,6 +105,7 @@ function NodeInspector({ node, provider, off, offMap, nextGates, onSelectNode, o
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const href = sourceUrl(node.raw.url);
+  // eslint-disable-next-line no-restricted-syntax -- open the native dialog and restore focus on close.
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -213,6 +214,7 @@ function OrbisFlowchartSession({ snapshot, isDemo, dependencyNodes = NO_DEPENDEN
   const selected = state.selectedId ? graph?.nodes.get(state.selectedId) : undefined;
   const hasGraph = graph !== null;
 
+  // eslint-disable-next-line no-restricted-syntax -- ResizeObserver on the viewport, disconnected on cleanup.
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -223,19 +225,21 @@ function OrbisFlowchartSession({ snapshot, isDemo, dependencyNodes = NO_DEPENDEN
     return () => observer.disconnect();
   }, [hasGraph]);
 
-  useEffect(() => {
-    if (!incoming || incoming === last) return;
+  // Keep the newest graph for stale display and pulse whatever changed since the previous one.
+  if (incoming && incoming !== last) {
     const changes = diffOrbisFlowGraphs(last, incoming);
     setLast(incoming);
     if (changes.length) setPulses(changes);
-  }, [incoming, last]);
+  }
 
+  // eslint-disable-next-line no-restricted-syntax -- pulse timer, cleared on cleanup.
   useEffect(() => {
     if (!pulses.length) return;
     const timer = window.setTimeout(() => setPulses([]), FLOW_PULSE_MS);
     return () => window.clearTimeout(timer);
   }, [pulses]);
 
+  // eslint-disable-next-line no-restricted-syntax -- stale-age timer while no live graph is available.
   useEffect(() => {
     if (incoming || !last) return;
     const started = Date.now();
@@ -246,6 +250,7 @@ function OrbisFlowchartSession({ snapshot, isDemo, dependencyNodes = NO_DEPENDEN
     };
   }, [incoming, last]);
 
+  // eslint-disable-next-line no-restricted-syntax -- move focus to search when the selected node disappears.
   useEffect(() => {
     if (state.selectedId && !selected) {
       dispatch({ type: "select", id: null });
@@ -253,6 +258,7 @@ function OrbisFlowchartSession({ snapshot, isDemo, dependencyNodes = NO_DEPENDEN
     }
   }, [selected, state.selectedId]);
 
+  // eslint-disable-next-line no-restricted-syntax -- measure DOM anchors and redraw when the layout changes.
   useEffect(() => {
     const grid = gridRef.current;
     if (!grid || !graph) {

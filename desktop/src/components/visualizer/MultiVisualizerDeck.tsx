@@ -53,6 +53,7 @@ export function MultiVisualizerDeck({ title = "Visualizer", initialMode = DEFAUL
     [spectrumClock, hasSpectrumTile, panelProps.telemetry, panelProps.spectrumPhase, sharedPhase],
   );
 
+  // eslint-disable-next-line no-restricted-syntax -- push telemetry into the shared spectrum clock.
   useEffect(() => {
     const spectrumTileIds = spectrumTileIdsKey ? spectrumTileIdsKey.split(",").map(Number) : [];
     spectrumClock.sync({
@@ -62,11 +63,13 @@ export function MultiVisualizerDeck({ title = "Visualizer", initialMode = DEFAUL
     });
   }, [spectrumClock, panelProps.telemetry, panelProps.spectrumPhase, spectrumTileIdsKey]);
 
+  // eslint-disable-next-line no-restricted-syntax -- start the shared spectrum clock and stop it on cleanup.
   useEffect(() => {
     spectrumClock.start();
     return () => spectrumClock.stop();
   }, [spectrumClock]);
 
+  // eslint-disable-next-line no-restricted-syntax -- write the tile layout to browser storage.
   useEffect(() => {
     try {
       window.localStorage.setItem(VISUALIZER_INSTANCES_KEY, JSON.stringify(tiles));

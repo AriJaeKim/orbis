@@ -53,8 +53,7 @@ html, body {
   #orchPage.is-docked-main .orch-pill-icon,
   #orchPage.is-docked-main .orch-send-circle,
   .fw-mobile-corner-btn,
-  #orchDockedThreadsBtn,
-  #orchDockedSettingsBtn {
+  #orchDockedThreadsBtn {
     min-width: 42px;
     min-height: 42px;
     width: 42px;

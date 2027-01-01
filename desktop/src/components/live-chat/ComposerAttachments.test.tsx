@@ -3,7 +3,8 @@ import { asset, html as dashboard } from "../../webDashboardFixture";
 import { useReducer } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { createInitialLiveChatState, liveChatReducer, LiveChatComposerView } from "./index";
+import { createInitialLiveChatState, liveChatReducer } from "./liveChatState";
+import { LiveChatComposerView } from "./LiveChatComposerPanel";
 import { V1_ROUTES } from "../../generated/v1-client";
 
 afterEach(() => {

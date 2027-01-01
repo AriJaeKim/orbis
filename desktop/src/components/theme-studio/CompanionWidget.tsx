@@ -553,7 +553,9 @@ export function CompanionWidget({
   storage,
   showDisabledPlaceholder = false,
 }: CompanionWidgetProps) {
-  const [alertHold, setAlertHold] = useState<CompanionAlertHoldState>(INITIAL_COMPANION_ALERT_HOLD_STATE);
+  const [alertHold, setAlertHold] = useState<CompanionAlertHoldState>(() =>
+    advanceCompanionAlertHold(INITIAL_COMPANION_ALERT_HOLD_STATE, telemetry).state,
+  );
   const [internalConfig, setInternalConfig] = useState<CompanionConfig>(() => loadCompanionConfig(storage));
   const [messages, setMessages] = useState<CompanionMessage[]>([]);
   const [draftText, setDraftText] = useState("");
@@ -565,19 +567,25 @@ export function CompanionWidget({
   const config = controlledConfig ?? internalConfig;
   const hasProviderCallback = Boolean(onSendMessage);
 
-  useEffect(() => {
+  // Delivery status describes the provider connection it was sent through.
+  const [statusProviderCallback, setStatusProviderCallback] = useState(hasProviderCallback);
+  if (statusProviderCallback !== hasProviderCallback) {
+    setStatusProviderCallback(hasProviderCallback);
     setDeliveryStatus(null);
-  }, [hasProviderCallback]);
+  }
 
+  const [heldTelemetry, setHeldTelemetry] = useState(telemetry);
+  if (heldTelemetry !== telemetry) {
+    setHeldTelemetry(telemetry);
+    setAlertHold(advanceCompanionAlertHold(alertHold, telemetry).state);
+  }
+
+  // eslint-disable-next-line no-restricted-syntax -- write committed settings to browser storage, including on mount.
   useEffect(() => {
     if (!controlledConfig) {
       saveCompanionConfig(internalConfig, storage);
     }
   }, [controlledConfig, internalConfig, storage]);
-
-  useEffect(() => {
-    setAlertHold((current) => advanceCompanionAlertHold(current, telemetry).state);
-  }, [telemetry]);
 
   const handleDispatch = (action: CompanionAction) => {
     const next = reduceCompanionConfig(config, action);

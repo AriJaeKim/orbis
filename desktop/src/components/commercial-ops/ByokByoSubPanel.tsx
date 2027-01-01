@@ -335,6 +335,7 @@ export function ByokByoSubPanel({
   const pacingOperations = useRef(new Set<ByoSubAccountId>());
   const [busyAccounts, setBusyAccounts] = useState<Partial<Record<ByoSubAccountId, boolean>>>({});
 
+  // eslint-disable-next-line no-restricted-syntax -- write committed settings to browser storage, including on mount.
   useEffect(() => {
     saveByokByoSubConfig(byok, byoSub, storage);
   }, [byok, byoSub, storage]);

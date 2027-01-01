@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import { FleetTelemetryBar } from "./FleetTelemetryBar";
 import {
-  FleetTelemetryBar,
   RAM_HALT_PCT,
   RAM_WARN_PCT,
   UNKNOWN_TEXT,
@@ -12,7 +12,7 @@ import {
   ramLevelFor,
   refillStateFor,
   type FleetTelemetryInput,
-} from "./index";
+} from "./fleetTelemetryBarModel";
 
 const FLEET: FleetTelemetryInput = {
   hosts: [

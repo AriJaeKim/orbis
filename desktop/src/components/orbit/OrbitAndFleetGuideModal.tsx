@@ -302,10 +302,14 @@ export function OrbitAndFleetGuideModal({
   const [activeTab, setActiveTab] = useState<OrbitGuideTab>(initialTab);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
+  // Opening, or a new initial tab while open, selects the initial tab.
+  const [synced, setSynced] = useState({ open, initialTab });
+  if (synced.open !== open || synced.initialTab !== initialTab) {
+    setSynced({ open, initialTab });
     if (open) setActiveTab(initialTab);
-  }, [open, initialTab]);
+  }
 
+  // eslint-disable-next-line no-restricted-syntax -- open the native dialog and restore focus on close.
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!open || !dialog) return;

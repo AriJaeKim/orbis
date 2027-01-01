@@ -5,13 +5,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LiveChatComposerPanel,
   LiveChatComposerView,
-  type ChatSendRequest,
-  type ClearHandoffResponse,
   type LiveChatComposerPanelProps,
   type LiveChatComposerViewProps,
-  type ToolCallCard,
-  type ToolDecisionHandler,
-} from "./index";
+} from "./LiveChatComposerPanel";
+import type {
+  ChatSendRequest,
+  ClearHandoffResponse,
+  ToolCallCard,
+  ToolDecisionHandler,
+} from "./types";
 import { useLiveChatComposer } from "./useLiveChatComposer";
 
 let root: Root | undefined;

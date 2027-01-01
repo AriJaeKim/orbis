@@ -260,29 +260,6 @@
   overflow: hidden;
 }
 
-.maxu-target-zone {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 90%;
-  width: 8%;
-  background: var(--fw-tl-ok-soft);
-  border-left: 1px dashed var(--fw-tl-ok-line);
-  border-right: 1px dashed var(--fw-tl-ok-line);
-  pointer-events: none;
-}
-
-.maxu-baseline-tick {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 40%;
-  width: 2px;
-  background: var(--fw-tl-ink-3);
-  opacity: 0.7;
-  pointer-events: none;
-}
-
 .maxu-fill {
   position: relative;
   height: 100%;

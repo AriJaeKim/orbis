@@ -51,6 +51,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     }
   }
 
+  // eslint-disable-next-line no-restricted-syntax -- window listeners that cancel a long press.
   useEffect(() => {
     const end = (event: PointerEvent) => cancelPress(event.pointerId);
     const move = (event: PointerEvent) => {
@@ -76,6 +77,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     };
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- open the native dialog, guard shortcuts and restore focus on close.
   useEffect(() => {
     const sheet = dialog.current;
     if (!hasThread || !sheet) return;
@@ -97,6 +99,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     };
   }, [hasThread]);
 
+  // eslint-disable-next-line no-restricted-syntax -- copy-feedback timer, cleared on cleanup.
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), COPY_TOAST_MS);

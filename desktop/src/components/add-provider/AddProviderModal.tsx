@@ -41,12 +41,16 @@ async function defaultCopyText(text: string): Promise<void> {
 
 const BASIC_TAB_FIELDS = new Set<keyof AddProviderFieldErrors>(["name", "category"]);
 
-export function AddProviderModal({
-  open,
+/** Mounts the form only while open, so every opening starts from a fresh draft. */
+export function AddProviderModal({ open, ...formProps }: AddProviderModalProps) {
+  return open ? <AddProviderForm {...formProps} /> : null;
+}
+
+function AddProviderForm({
   onClose,
   onSave,
   copyText = defaultCopyText,
-}: AddProviderModalProps) {
+}: Omit<AddProviderModalProps, "open">) {
   const titleId = useId();
   const [activeTab, setActiveTab] = useState<AddProviderTab>("basic");
   const [draft, setDraft] = useState<AddProviderDraft>(() => createInitialAddProviderDraft("cloud"));
@@ -60,21 +64,8 @@ export function AddProviderModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // eslint-disable-next-line no-restricted-syntax -- window Escape listener while the dialog is mounted.
   useEffect(() => {
-    if (!open) {
-      setSaveError(null);
-      setSaving(false);
-      setActiveTab("basic");
-      setDraft(createInitialAddProviderDraft("cloud"));
-      setSlotsTouched(false);
-      setFieldErrors({});
-      setCapError(null);
-      setCapNotice(null);
-      setParsedReport(null);
-      setCopiedAction(null);
-      setCopyError(null);
-      return;
-    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -83,8 +74,9 @@ export function AddProviderModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [onClose]);
 
+  // eslint-disable-next-line no-restricted-syntax -- copy-feedback timer, cleared on cleanup.
   useEffect(() => {
     if (!copiedAction) return;
     const timer = setTimeout(() => setCopiedAction(null), COPY_FEEDBACK_MS);
@@ -173,8 +165,6 @@ export function AddProviderModal({
     },
     [draft, onClose, onSave, parsedReport],
   );
-
-  if (!open) return null;
 
   const trimmedAuth = draft.apiKeyOrEnv.trim();
   const authBadgeText =

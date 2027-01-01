@@ -5,28 +5,31 @@ import { describe, expect, it, vi } from "vitest";
 import {
   FLEET_ROLES_LEGEND,
   FLEET_STATES_LEGEND,
-  MAX_ZOOM,
-  MIN_ZOOM,
   ORBIT_CONTROLS_GUIDE,
   OrbitAndFleetGuideModal,
   OrbitAndFleetGuideModalView,
-  OrbitConstellationPanel,
-  OrbitConstellationView,
+} from "./OrbitAndFleetGuideModal";
+import {
+  MAX_ZOOM,
+  MIN_ZOOM,
   ZOOM_STEP,
-  applyOrbitEvent,
   boxesOverlap,
   clampZoom,
-  formatUtilization,
   labelPriority,
   layoutOrbitConstellation,
-  nextLabelMode,
   resolveOrbitLabels,
+} from "./orbitLayout";
+import { OrbitConstellationPanel, OrbitConstellationView } from "./OrbitConstellationPanel";
+import {
+  applyOrbitEvent,
+  formatUtilization,
+  nextLabelMode,
   type OrbitGuideTab,
   type OrbitLabelMode,
   type OrbitNode,
   type OrbitRoute,
   type OrbitSseEvent,
-} from "./index";
+} from "./types";
 
 const SAMPLE_NODES: OrbitNode[] = [
   {

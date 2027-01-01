@@ -349,12 +349,14 @@ export function VisualizerPanel({
   );
 
   // Spectrum animation: only while visible, never when driven by a shared deck clock, when a phase is pinned, or when the user prefers reduced motion.
+  // eslint-disable-next-line no-restricted-syntax -- spectrum animation timer, stopped on cleanup.
   useEffect(() => {
     if (sharedSpectrum !== undefined || mode !== "spectrum" || spectrumPhase !== undefined || !spectrum || spectrum.telemetryUnavailable) return;
     return startSpectrumAnimation(() => setPhase((p) => p + SPECTRUM_PHASE_STEP * SPECTRUM_TICK_MS / 120), SPECTRUM_TICK_MS);
   }, [sharedSpectrum, mode, spectrumPhase, spectrum?.telemetryUnavailable]);
 
   // Wheel zoom needs a non-passive listener so the page does not scroll underneath.
+  // eslint-disable-next-line no-restricted-syntax -- non-passive wheel listener so zooming does not scroll the page.
   useEffect(() => {
     const svg = svgRef.current;
     if (mode !== "obsidian" || !svg) return;

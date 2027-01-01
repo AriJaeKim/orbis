@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
-import { ScheduledTasksPanel, type ScheduledTask } from "./index";
+import { ScheduledTasksPanel } from "./ScheduledTasksPanel";
+import type { ScheduledTask } from "./scheduledTasksModel";
 import { parseScheduleList, type ScheduleInput, type SchedulePatch } from "./scheduleClient";
 
 vi.mock("@tauri-apps/api/core", () => ({

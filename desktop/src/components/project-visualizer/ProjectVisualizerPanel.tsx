@@ -4,7 +4,7 @@ import "./projectVisualizer.css";
 
 type Props = { project?: ProjectVisualizerData | null };
 type ViewState = { yaw: number; pitch: number };
-type PaintedFrame = { width: number; height: number; nodes: ProjectOrbitNode[] };
+type PaintedFrame = { project: NonNullable<Props["project"]>; width: number; height: number; nodes: ProjectOrbitNode[] };
 
 export function ProjectVisualizerPanel({ project = null }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
@@ -19,11 +19,14 @@ export function ProjectVisualizerPanel({ project = null }: Props) {
   const queue = project?.queue || [];
   const coreName = project?.orchestrator || "Orchestrator";
 
-  useEffect(() => {
-    lastPaintedFrameRef.current = null;
+  // A hover belongs to the project it was made on.
+  const [hoveredProject, setHoveredProject] = useState(project);
+  if (hoveredProject !== project) {
+    setHoveredProject(project);
     setHovered(null);
-  }, [project]);
+  }
 
+  // eslint-disable-next-line no-restricted-syntax -- reduced-motion media query listener, removed on cleanup.
   useEffect(() => {
     const query = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const update = () => setReducedMotion(Boolean(query?.matches));
@@ -32,11 +35,7 @@ export function ProjectVisualizerPanel({ project = null }: Props) {
     return () => query?.removeEventListener?.("change", update);
   }, []);
 
-  useEffect(() => {
-    lastPaintedFrameRef.current = null;
-    setHovered(null);
-  }, [project]);
-
+  // eslint-disable-next-line no-restricted-syntax -- canvas animation loop and its observers, stopped on cleanup.
   useEffect(() => {
     const canvas = canvasRef.current; const stage = stageRef.current;
     if (!canvas || !stage || !project) return;
@@ -55,7 +54,7 @@ export function ProjectVisualizerPanel({ project = null }: Props) {
       const { yaw, pitch } = viewRef.current;
       const cx = width * 0.5; const cy = height * 0.52; const minDim = Math.min(width, height);
       const nodes = layoutProjectNodes(project, { width, height, yaw, pitch, time });
-      lastPaintedFrameRef.current = { width, height, nodes };
+      lastPaintedFrameRef.current = { project, width, height, nodes };
       const light = document.documentElement.dataset.theme === "light" || document.body.classList.contains("theme-light");
       for (const [radius, color, dash] of [[minDim * 0.34, light ? "rgba(37,99,235,.28)" : "rgba(96,165,250,.34)", []], [minDim * 0.54, light ? "rgba(124,58,237,.24)" : "rgba(167,139,250,.28)", [4, 5]]] as const) {
         ctx.beginPath(); for (let i = 0; i <= 72; i += 1) { const a = i / 72 * Math.PI * 2;
@@ -92,7 +91,7 @@ export function ProjectVisualizerPanel({ project = null }: Props) {
 
   function locate(event: PointerEvent<HTMLCanvasElement>) {
     const frame = lastPaintedFrameRef.current;
-    if (!frame || frame.nodes.length === 0) return null;
+    if (!frame || frame.project !== project || frame.nodes.length === 0) return null;
     const rect = event.currentTarget.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return null;
     const x = ((event.clientX - rect.left) / rect.width) * frame.width;

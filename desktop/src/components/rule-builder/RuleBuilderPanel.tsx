@@ -280,6 +280,7 @@ export function RuleBuilderPanel({
   latestPreviewRequest.current =
     previewRequest !== null && previewRequest !== "unsupported" ? previewRequest : null;
 
+  // eslint-disable-next-line no-restricted-syntax -- request a guard preview and abort it when the request changes.
   useEffect(() => {
     const req = latestPreviewRequest.current;
     if (!guardPreviewEvaluator || req === null || previewRequestKey === null) {

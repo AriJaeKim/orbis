@@ -3,38 +3,42 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   ALL_PRO_SAFETY_ITEMS,
+  PRO_SAFETY_HOOKS,
+  PRO_SAFETY_RULES,
+  PRO_SAFETY_STORAGE_KEY,
+  defaultProSafetyConfig,
+  formatInvolvesLine,
+  loadProSafetyConfig,
+  reduceProSafetyConfig,
+  saveProSafetyConfig,
+} from "./proSafetyState";
+import {
   AUTO_CLEAR_POLICIES,
   AUTO_COMPACT_PRESETS,
   CONTEXT_CFG_STORAGE_KEY,
   CONTEXT_WINDOW_PRESETS,
-  ContextWindowPanel,
-  ContextWindowPanelView,
   DEFAULT_CONTEXT_WINDOW_CONFIG,
+  computeContextImpact,
+  loadContextWindowConfig,
+  reduceContextWindowConfig,
+  saveContextWindowConfig,
+} from "./contextWindowState";
+import { ContextWindowPanel, ContextWindowPanelView } from "./ContextWindowPanel";
+import {
   DEFAULT_HARDWARE_GATES_CONFIG,
   HARDWARE_GATES_STORAGE_KEY,
+  PARALLEL_RUNS_SUBTITLE,
+  isValidMagicDnsHost,
+  loadHardwareGatesConfig,
+  reduceHardwareGatesConfig,
+  saveHardwareGatesConfig,
+} from "./hardwareGatesState";
+import {
   HardwareResourceGatesPanel,
   HardwareResourceGatesPanelView,
-  PARALLEL_RUNS_SUBTITLE,
-  PRO_SAFETY_HOOKS,
-  PRO_SAFETY_RULES,
-  PRO_SAFETY_STORAGE_KEY,
-  ProSafetyHooksPanel,
-  ProSafetyHooksPanelView,
-  computeContextImpact,
-  defaultProSafetyConfig,
-  formatInvolvesLine,
-  isValidMagicDnsHost,
-  loadContextWindowConfig,
-  loadHardwareGatesConfig,
-  loadProSafetyConfig,
-  reduceContextWindowConfig,
-  reduceHardwareGatesConfig,
-  reduceProSafetyConfig,
-  saveContextWindowConfig,
-  saveHardwareGatesConfig,
-  saveProSafetyConfig,
-  type StorageLike,
-} from "./index";
+} from "./HardwareResourceGatesPanel";
+import { ProSafetyHooksPanel, ProSafetyHooksPanelView } from "./ProSafetyHooksPanel";
+import type { StorageLike } from "./storage";
 
 function createMemoryStorage(): StorageLike & { store: Map<string, string> } {
   const store = new Map<string, string>();

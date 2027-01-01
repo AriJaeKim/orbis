@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   RAG_EXPLAINER_BODY,
   RAG_EXPLAINER_HEADING,
-  RagVisualizerPanel,
   UNAVAILABLE_LABEL,
   UNAVAILABLE_SYMBOL,
   computeRagPipelineStages,
@@ -20,7 +19,8 @@ import {
   sanitizeRecentQueries,
   sanitizeTopicTag,
   type RagServerSnapshot,
-} from "./index";
+} from "./ragVisualizerModel";
+import { RagVisualizerPanel } from "./RagVisualizerPanel";
 
 const ONLINE_SNAPSHOT: RagServerSnapshot = {
   status: "online",

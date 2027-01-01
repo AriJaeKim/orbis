@@ -61,9 +61,11 @@ export function TailscaleQrCard(props: TailscaleQrCardProps) {
   const tipsHeadingId = useId();
 
   // Keep uncontrolled editable state synced when the parent updates pairingUrl.
-  useEffect(() => {
+  const [syncedPairingUrl, setSyncedPairingUrl] = useState(pairingUrl);
+  if (syncedPairingUrl !== pairingUrl) {
+    setSyncedPairingUrl(pairingUrl);
     setInternalUrl(pairingUrl);
-  }, [pairingUrl]);
+  }
 
   const effectiveUrl = editable && !onPairingUrlChange ? internalUrl : pairingUrl;
 
@@ -77,22 +79,22 @@ export function TailscaleQrCard(props: TailscaleQrCardProps) {
     return { matrix, totalSize, pathD };
   }, [validation]);
 
-  // Clear copy feedback whenever the target URL changes or on unmount.
-  useEffect(() => {
+  // Copy feedback belongs to the URL that was copied.
+  const [feedbackUrl, setFeedbackUrl] = useState(effectiveUrl);
+  if (feedbackUrl !== effectiveUrl) {
+    setFeedbackUrl(effectiveUrl);
     setCopyStatus("idle");
-    if (resetTimerRef.current !== null) {
-      clearTimeout(resetTimerRef.current);
-      resetTimerRef.current = null;
-    }
-  }, [effectiveUrl]);
+  }
 
+  // eslint-disable-next-line no-restricted-syntax -- cancel the copy-feedback timer when the URL changes and on unmount.
   useEffect(() => {
     return () => {
       if (resetTimerRef.current !== null) {
         clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
       }
     };
-  }, []);
+  }, [effectiveUrl]);
 
   const scheduleCopyReset = () => {
     if (resetTimerRef.current !== null) {
