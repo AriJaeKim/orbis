@@ -135,6 +135,8 @@
       if (!activating && !document.hidden) timer = setTimeout(refresh, POLL_MS);
     }
   }
+  // The sidebar logo is hidden until activation. Share the header's copy of the image.
+  $("fwSidebarBrandLogo").src = $("fwHeaderBrandLogo").src;
   // Saved destinations, pairing links and demo pages require the full router.
   const saved = window.__fwBootPrefs?.tab;
   if (location.hash || location.search || fwDemoActive() || (saved && !["now", "home"].includes(saved))) {
