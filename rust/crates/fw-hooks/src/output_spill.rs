@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod preview;
+mod retention;
 
 use crate::core_compat::json::{parse_strict, JsonLimits, NonFinitePolicy};
 use fw_core::redact::{
@@ -516,6 +517,9 @@ pub fn spill_if_oversized_with_secrets(
     let saved_path = ensure_private_spill_dir(&base, &session_seg)
         .and_then(|dir| write_spill_file_exclusive(&dir, &redacted))
         .ok();
+    if saved_path.is_some() {
+        retention::prune(&base, &session_seg, SystemTime::now(), &retention::DEFAULT_LIMITS);
+    }
 
     let total = redacted.chars().count();
     let label = if source.trim().is_empty() {

@@ -201,12 +201,12 @@ fn reserve_checked(
     );
     let mut pacing = ProviderGateDecision::Allow;
     for &key in std::iter::once(&provider).chain(crate::web_host_routes::provider_name_aliases(provider)) {
-        match modes["provider_pacing_modes"][key].as_str() {
-            Some(mode) if mode.trim().eq_ignore_ascii_case("hold") => {
+        match modes["provider_pacing_modes"][key].as_str().map(pacing_mode_gate) {
+            Some(ProviderGateDecision::Hold) => {
                 pacing = ProviderGateDecision::Hold;
                 break;
             }
-            Some("slow" | "step_down") => pacing = ProviderGateDecision::StepDown,
+            Some(ProviderGateDecision::StepDown) => pacing = ProviderGateDecision::StepDown,
             _ => {}
         }
     }
@@ -444,9 +444,34 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Modes can arrive with stray case or spaces, so every arm matches one normalized form.
+fn pacing_mode_gate(mode: &str) -> fw_core::slot_refill::ProviderGateDecision {
+    use fw_core::slot_refill::ProviderGateDecision::{Allow, Hold, StepDown};
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "hold" => Hold,
+        "slow" | "step_down" => StepDown,
+        _ => Allow,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_modes_ignore_case_and_surrounding_spaces() {
+        use fw_core::slot_refill::ProviderGateDecision::{Allow, Hold, StepDown};
+        for (gate, modes) in [
+            (Hold, ["hold", "HOLD", " Hold "]),
+            (StepDown, ["slow", "SLOW", " Slow "]),
+            (StepDown, ["step_down", "STEP_DOWN", " Step_Down\t"]),
+            (Allow, ["normal", "", "holding"]),
+        ] {
+            for mode in modes {
+                assert_eq!(pacing_mode_gate(mode), gate, "{mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn never_hold_auto_steps_down_to_serial_under_near_limit_ram_in_reserve() {

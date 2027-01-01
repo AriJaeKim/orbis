@@ -55,6 +55,15 @@ function setup(storage = new Map()) {
   return {ctx, select, input, form, state, group, choose, document, window};
 }
 
+test("a saved lowercase auto is the Auto option, not an unknown saved model", () => {
+  for (const defaultModel of ["auto", " AUTO "]) {
+    const {state, group} = setup(new Map([["prefs", JSON.stringify({defaultModel})]]));
+    assert.equal(state.defaultModel, "Auto");
+    assert.deepEqual(group("Saved"), []);
+  }
+  assert.match(html, /defaultModel: "Auto",/);
+});
+
 test("Carbon quick switch, schedule presets and stale discovery use the same model", () => {
   const {window, ctx} = setup();
   for (const alias of ["carbon", "Gemini 4 Carbon", "gemini-4-carbon"]) {

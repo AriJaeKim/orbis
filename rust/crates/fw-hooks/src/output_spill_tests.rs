@@ -460,29 +460,25 @@ fn spill_hook_envelope_context_spills_oversized_and_preserves_small_or_missing()
     let _ = fs::remove_dir_all(&skill_dir);
 }
 
+fn make_dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_dir(target, link).is_ok()
+        || std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    assert!(created, "could not create symlink or junction for test");
+}
+
 #[test]
 fn refuses_symlink_or_junction_base_and_ancestor_directories() {
     let dir = temp_spill_root("symlink-refuse");
     let target = dir.join("real-target");
     fs::create_dir_all(&target).unwrap();
     let link = dir.join("link-base");
-
-    #[cfg(unix)]
-    let link_created = std::os::unix::fs::symlink(&target, &link).is_ok();
-    #[cfg(windows)]
-    let link_created = std::os::windows::fs::symlink_dir(&target, &link).is_ok()
-        || std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success());
-
-    assert!(link_created, "could not create symlink or junction for test");
+    make_dir_link(&target, &link);
 
     // Both direct symlink/junction base AND nested child under a symlinked ancestor must be refused.
     for bad_base in [link.clone(), link.join("nested")] {
@@ -539,4 +535,50 @@ fn bracketed_spill_directory_is_never_cut_into_a_partial_path() {
     };
     assert_eq!(fit(header.find(r"\spill").unwrap()), "[output truncated]");
     assert_eq!(fit(header.len()), header);
+}
+
+#[test]
+fn retention_prunes_old_spills_but_keeps_the_current_session_and_foreign_files() {
+    let dir = temp_spill_root("retention");
+    let base = dir.join("spills");
+    let put = |session: &str, name: &str, age_secs: u64| {
+        let path = base.join(session).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "spill").unwrap();
+        let modified = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        path
+    };
+    let name = |c: &str| format!("{}.txt", c.repeat(SPILL_HEX_LEN));
+    let expired_secs = retention::DEFAULT_LIMITS.max_age_secs + 60;
+    let expired = put("gone", &name("a"), expired_secs);
+    let current = put("Live", &name("a"), expired_secs);
+    let notes = put("mixed", "notes.txt", expired_secs);
+    let mixed = put("mixed", &name("b"), expired_secs);
+    let recent = put("recent", &name("c"), 120);
+    let newest = put("recent", &name("d"), 60);
+    let outside = dir.join("outside").join(name("e"));
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::rename(put("moved", &name("e"), expired_secs), &outside).unwrap();
+    make_dir_link(outside.parent().unwrap(), &base.join("linked"));
+
+    // A real spill runs the pass.
+    let cfg = HookSpillConfig { max_chars: 40, directory: Some(base.clone()), ..Default::default() };
+    let preview = spill_if_oversized(&"x".repeat(80), Some("live"), "hook", &cfg, None);
+    assert!(!preview.contains("spill write failed"));
+    assert!(!expired.parent().unwrap().exists() && !mixed.exists());
+    for kept in [&current, &notes, &recent, &newest, &outside] {
+        assert!(kept.exists(), "{kept:?}");
+    }
+
+    // Over a limit, the oldest spill goes first.
+    for (max_files, max_total_bytes) in [(1, u64::MAX), (usize::MAX, 5)] {
+        put("recent", &name("c"), 120);
+        let limits = retention::Limits { max_age_secs: 3_600, max_total_bytes, max_files };
+        retention::prune(&base, "live", SystemTime::now(), &limits);
+        assert!(!recent.exists() && newest.exists() && current.exists());
+    }
+    #[cfg(windows)]
+    let _ = fs::remove_dir(base.join("linked"));
+    let _ = fs::remove_dir_all(dir);
 }

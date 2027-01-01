@@ -11,8 +11,7 @@ use std::{
     net::TcpStream,
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -45,11 +44,46 @@ struct Job {
 /// queue drains, so idle registrations cost no threads.
 type Queues = Arc<Mutex<BTreeMap<String, VecDeque<Job>>>>;
 
+/// Refused ESTOP alerts. `active` and `latest` change under one lock, so an alert that
+/// arrives while the worker stops is never stranded.
+#[derive(Default)]
+pub(super) struct EstopRetry {
+    pub(super) active: bool,
+    pub(super) latest: Option<(Payload, Option<Vec<String>>)>,
+}
+
+/// Takes the newest refused alert and retries it. Returns false once the worker may stop.
+fn admit_latest_estop(sender: &Weak<PushSender>) -> bool {
+    let next = sender.upgrade().and_then(|sender| {
+        let mut retry = sender.estop_retry();
+        let next = retry.latest.take();
+        retry.active = next.is_some();
+        next
+    });
+    let Some((payload, mut pending)) = next else {
+        return false;
+    };
+    let deadline = Instant::now() + ESTOP_ADMIT_WAIT;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        thread::sleep(ESTOP_ADMIT_POLL.min(remaining));
+        let Some(sender) = sender.upgrade() else {
+            eprintln!("ESTOP push dropped: sender stopped");
+            return false;
+        };
+        match sender.fan_out(&payload, pending) {
+            Ok(()) => return true,
+            Err(remaining) => pending = remaining,
+        }
+    }
+    eprintln!("ESTOP push dropped: admission retries exhausted");
+    true
+}
+
 pub struct PushSender {
     registry: Arc<Registry>,
     queues: Queues,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    retrying_estop: AtomicBool,
+    estop_retry: Mutex<EstopRetry>,
 }
 
 impl PushSender {
@@ -67,7 +101,7 @@ impl PushSender {
             registry: Arc::new(registry),
             queues: Arc::default(),
             workers: Mutex::default(),
-            retrying_estop: AtomicBool::new(false),
+            estop_retry: Mutex::default(),
         })
     }
 
@@ -107,45 +141,39 @@ impl PushSender {
             }
             return;
         };
-        let Err(mut pending) = self.fan_out(&payload, None) else {
+        let Err(pending) = self.fan_out(&payload, None) else {
             return;
         };
         if severity != Severity::Estop {
             return;
         }
-        if self.retrying_estop.swap(true, Ordering::AcqRel) {
-            eprintln!("ESTOP push dropped: busy and retry worker occupied");
-            return;
+        self.retry_estop(payload, pending);
+    }
+
+    /// Keeps the newest refused alert. One worker drains the slot after its current retry.
+    pub(super) fn retry_estop(self: &Arc<Self>, payload: Payload, pending: Option<Vec<String>>) {
+        {
+            let mut retry = self.estop_retry();
+            if retry.latest.replace((payload, pending)).is_some() {
+                eprintln!("ESTOP push superseded by a newer alert");
+            }
+            if std::mem::replace(&mut retry.active, true) {
+                return;
+            }
         }
         eprintln!("ESTOP push busy: retrying admission");
         let weak = Arc::downgrade(self);
         let worker = thread::Builder::new()
             .name("orbis-estop-retry".into())
-            .spawn(move || {
-                let deadline = Instant::now() + ESTOP_ADMIT_WAIT;
-                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    thread::sleep(ESTOP_ADMIT_POLL.min(remaining));
-                    let Some(sender) = weak.upgrade() else {
-                        eprintln!("ESTOP push dropped: sender stopped");
-                        return;
-                    };
-                    match sender.fan_out(&payload, pending) {
-                        Ok(()) => {
-                            sender.retrying_estop.store(false, Ordering::Release);
-                            return;
-                        }
-                        Err(remaining) => pending = remaining,
-                    }
-                }
-                if let Some(sender) = weak.upgrade() {
-                    sender.retrying_estop.store(false, Ordering::Release);
-                }
-                eprintln!("ESTOP push dropped: admission retries exhausted");
-            });
+            .spawn(move || while admit_latest_estop(&weak) {});
         if worker.is_err() {
-            self.retrying_estop.store(false, Ordering::Release);
+            *self.estop_retry() = EstopRetry::default();
             eprintln!("ESTOP push dropped: retry worker unavailable");
         }
+    }
+
+    pub(super) fn estop_retry(&self) -> MutexGuard<'_, EstopRetry> {
+        self.estop_retry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // None retries discovery. Once enumerated, retry only busy devices with

@@ -102,10 +102,11 @@ pub(super) fn probe_git_conflict<'a>(
                     Ok(base) => base,
                     Err(err) => {
                         eprintln!("fw-daemon: merge-base probe failed for {candidate_id} vs {}: {err:?}", holder.id);
-                        if matches!(err, Mpe::OutputTruncated | Mpe::GitTimedOut) {
-                            return Err(Error::Unavailable);
+                        // Another host's unpushed commit is normal. Any other failure hides a conflict.
+                        if err == Mpe::RefNotFound {
+                            continue;
                         }
-                        continue;
+                        return Err(Error::Unavailable);
                     }
                 };
                 (repo_dir, base, cand_ref)
@@ -117,9 +118,7 @@ pub(super) fn probe_git_conflict<'a>(
             Ok(Mtp::Conflict { .. }) => return Err(Error::Unavailable),
             Err(err) => {
                 eprintln!("fw-daemon: merge-tree probe failed for {candidate_id} vs {}: {err:?}", holder.id);
-                if explicit_probe.is_some()
-                    || matches!(err, Mpe::OutputTruncated | Mpe::EmptyConflictOutput | Mpe::GitTimedOut)
-                {
+                if explicit_probe.is_some() || err != Mpe::RefNotFound {
                     return Err(Error::Unavailable);
                 }
             }

@@ -356,7 +356,10 @@
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
-        if (typeof parsed.defaultModel === "string" && parsed.defaultModel.trim()) state.defaultModel = parsed.defaultModel;
+        if (typeof parsed.defaultModel === "string" && parsed.defaultModel.trim()) {
+          // Older builds saved "auto", which no option matches.
+          state.defaultModel = parsed.defaultModel.trim().toLowerCase() === "auto" ? "Auto" : parsed.defaultModel;
+        }
         if (parsed.overviewBlocks && typeof parsed.overviewBlocks === "object") {
           OVERVIEW_BLOCK_DEFS.forEach((def) => {
             if (typeof parsed.overviewBlocks[def.key] === "boolean") {

@@ -280,6 +280,37 @@ fn estop_discovery_retries_after_registry_contention() {
 }
 
 #[test]
+fn estop_raised_during_a_retry_is_sent_after_it() {
+    let dir = TempDir::new("push-estop-slot");
+    let mock = Mock::new();
+    let sender = std::sync::Arc::new(mock.sender(&dir));
+    let [first, stale, latest, later] =
+        std::array::from_fn(|_| Payload::generate(Severity::Estop).unwrap());
+    sender.registry().while_locked(|| {
+        sender.retry_estop(first.clone(), None);
+        let deadline = Instant::now() + WAIT;
+        while sender.estop_retry().latest.is_some() {
+            assert!(Instant::now() < deadline, "the worker never took the first alert");
+            thread::sleep(Duration::from_millis(1));
+        }
+        sender.retry_estop(stale, None);
+        sender.retry_estop(latest.clone(), None);
+        assert!(sender.estop_retry().active);
+    });
+    mock.reply(&first, 202);
+    mock.reply(&latest, 202);
+    // The drained worker stops, and the next refused alert starts another.
+    let deadline = Instant::now() + WAIT;
+    while sender.estop_retry().active {
+        assert!(Instant::now() < deadline, "the worker never stopped");
+        thread::sleep(Duration::from_millis(1));
+    }
+    sender.retry_estop(later.clone(), None);
+    mock.reply(&later, 202);
+    mock.assert_empty();
+}
+
+#[test]
 fn queued_estop_precedes_approval_retry_without_losing_approval() {
     let dir = TempDir::new("push-preempt");
     let mock = Mock::new();

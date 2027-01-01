@@ -35,9 +35,35 @@ async function openSkills() {
   return screen.getByRole("button", { name: "Apply skills" }) as HTMLButtonElement;
 }
 
+/// The panel also reads agent files when it opens; these tests only answer the skill requests.
+function skillFetch() {
+  const skills = vi.fn<typeof fetch>();
+  vi.spyOn(globalThis, "fetch").mockImplementation((path, init) =>
+    String(path).startsWith("/v1/memory-files/") ? Promise.reject(new Error("unrelated feed")) : skills(path, init));
+  return skills;
+}
+
+describe("Agent brain agent files", () => {
+  it("shows live daemon memory and does not write it back unedited", async () => {
+    const methods: (string | undefined)[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (path, init) => {
+      const [, slot_key] = String(path).split("/v1/memory-files/");
+      if (!slot_key) throw new Error("unrelated feed");
+      methods.push(init?.method);
+      return Response.json({ schema_version: 1, memory_file: { slot_key, exists: true, content: "Live host memory", sha256: "a".repeat(64) } });
+    });
+    render(<PanelWorkbench sourceKind="live" initialPanelId="agent-brain" />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Agent Files" }, { timeout: 3000 }));
+    expect((await screen.findAllByText(/Live host memory/)).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Apply agent files" }));
+    await screen.findByText("Host applied");
+    expect(new Set(methods)).toEqual(new Set(["GET"]));
+  });
+});
+
 describe("Agent brain skill settings", () => {
   it("loads daemon skills, applies the changed list and keeps Coach decisions local", async () => {
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(skillsReply))
+    const fetch = skillFetch().mockResolvedValueOnce(Response.json(skillsReply))
       .mockResolvedValueOnce(Response.json({ ...skillsReply, skills: [{ ...skill, enabled: true }] }));
     const apply = await openSkills();
     const toggle = await screen.findByRole("switch", { name: "Toggle skill a" });
@@ -58,7 +84,7 @@ describe("Agent brain skill settings", () => {
   });
 
   it("only seeds drafts when no saved list exists, and rejects a mismatched save echo", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ...skillsReply, configured: false, skills: [] }))
+    skillFetch().mockResolvedValueOnce(Response.json({ ...skillsReply, configured: false, skills: [] }))
       .mockResolvedValueOnce(Response.json(skillsReply));
     const apply = await openSkills();
     await screen.findByRole("switch", { name: "Toggle skill deploy" });
@@ -68,7 +94,7 @@ describe("Agent brain skill settings", () => {
   });
 
   it("preserves an explicitly empty collection", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ...skillsReply, skills: [] }));
+    skillFetch().mockResolvedValueOnce(Response.json({ ...skillsReply, skills: [] }));
     const apply = await openSkills();
     await screen.findByText("Skills saved");
     expect(screen.queryByRole("switch", { name: /Toggle skill/ })).toBeNull();
@@ -80,7 +106,7 @@ describe("Agent brain skill settings", () => {
     { ...skillsReply, skills: [{ ...skill, trustTier: "other" }] },
     { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] },
   ])("blocks apply after an unavailable or unsafe read", async (reply) => {
-    const fetch = vi.spyOn(globalThis, "fetch");
+    const fetch = skillFetch();
     if (reply) fetch.mockResolvedValueOnce(Response.json(reply));
     else fetch.mockRejectedValueOnce(new Error("offline"));
     const apply = await openSkills();

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
+import { createRequire } from "node:module";
 import { dashboardPage } from "./support/web_page.cjs";
 const html = dashboardPage();
 function block(start, end) {
@@ -40,6 +41,22 @@ test("unlock closes Settings and focuses the existing host gate", () => {
   vm.runInNewContext("(()=>{"+handler+"})()",{t:{id:"fwxUnlockBtn"},window:{__fwCheckAuthGate:()=>calls.push("gate")},
     $:id=>({click:()=>calls.push(id),querySelector:()=>({focus:()=>calls.push(id)})})});
   assert.deepEqual(calls,["closeSettingsBtn","gate","fwAuthLoginOverlay"]);
+});
+test("host setup link follows the daemon that served the page", () => {
+  const code = block("const hostLink =", "const advPane =");
+  const guide = createRequire(import.meta.url)("../web/assets/connect_guide.js");
+  const fallback = "http://127.0.0.1:39180/#login";
+  for (const [origin, fwConnectGuide, expected] of [
+    ["http://127.0.0.1:39280", guide, "http://127.0.0.1:39280/#login"],
+    ["https://host.example:8447", guide, "http://127.0.0.1:39280/#login"],
+    ["https://host.example:8444", guide, fallback],
+    ["null", guide, fallback],
+    ["http://127.0.0.1:39280", undefined, fallback],
+  ]) {
+    const link = {href: fallback, textContent: fallback};
+    vm.runInNewContext(`{${code}}`, {shell: {querySelector: () => link}, window: {fwConnectGuide, location: {origin}}});
+    assert.deepEqual(link, {href: expected, textContent: expected}, origin);
+  }
 });
 test("fresh host setup directs owner to the local browser form", () => {
   const banner = block('id="fwxProviderUnlock"', 'class="segmented fwx-subtabs"').replace(/\s+/g, " ");

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentBrainPanel } from "./AgentBrainPanel";
+import type { LoadAgentFiles } from "./agentFileSettings";
 import { TAB_META, createDefaultAgentBrainState, type StorageLike } from "./agentBrainState";
 
 function createMemoryStorage(): StorageLike {
@@ -110,5 +111,41 @@ describe("AgentBrainPanel keyboard tab focus", () => {
     // Explicit click on the Apply button still invokes the host callback
     fireEvent.click(screen.getByRole("button", { name: "Apply agent files" }));
     expect(onApplyDraft).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("host agent files", () => {
+  afterEach(cleanup);
+
+  const files = createDefaultAgentBrainState().agentFiles;
+  const renderPanel = (loadAgentFiles: LoadAgentFiles, onApplyDraft = vi.fn(async () => ({ ok: true as const }))) => {
+    render(
+      <AgentBrainPanel
+        initialTab="agents"
+        initialState={createDefaultAgentBrainState()}
+        storage={createMemoryStorage()}
+        loadAgentFiles={loadAgentFiles}
+        onApplyDraft={onApplyDraft}
+      />,
+    );
+    return onApplyDraft;
+  };
+
+  it("applies only after the live files have loaded", async () => {
+    const baselines = new Map([[files[0].id, { sha256: "a".repeat(64), rendered: "live" }]]);
+    let finish!: (loaded: Awaited<ReturnType<LoadAgentFiles>>) => void;
+    const onApplyDraft = renderPanel(() => new Promise((resolve) => { finish = resolve; }));
+    expect(screen.queryByRole("button", { name: "Apply agent files" })?.hasAttribute("disabled") ?? true).toBe(true);
+    expect(screen.getByText("Reading daemon agent files...")).toBeTruthy();
+    const live = files.map((file) => ({ ...file, instructions: "Live." }));
+    await act(async () => finish({ files: live, baselines }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply agent files" }));
+    expect(onApplyDraft).toHaveBeenCalledWith({ section: "agents", files: live, baselines });
+  });
+
+  it("stays blocked when the live files cannot be read", async () => {
+    renderPanel(async () => { throw new Error("offline"); });
+    expect(await screen.findByText("Agent files unavailable. Reopen the panel to retry.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply agent files" })?.hasAttribute("disabled") ?? true).toBe(true);
   });
 });

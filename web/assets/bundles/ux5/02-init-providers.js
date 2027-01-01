@@ -23,6 +23,11 @@
       '<div class="setting-desc">Auth mode, endpoint, default model, reasoning effort, parallel streams and pacing per provider. This tab stores only ' +
         'environment variable names. Manage Codex API keys in Quick Connect.</div>' +
       '<div class="fwx-adv-list" id="fwxAdvList"></div></div></div>';
+    // The markup keeps the default address in case the guide or the origin is unusable.
+    const hostLink = shell.querySelector("#fwxProviderUnlock a");
+    try {
+      hostLink.href = hostLink.textContent = window.fwConnectGuide.setupLink(window.location.origin);
+    } catch { /* keep the default link */ }
     const advPane = shell.querySelector("#fwxPaneAdv");
     while (page.firstChild) advPane.appendChild(page.firstChild);
     page.appendChild(shell);

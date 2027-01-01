@@ -233,7 +233,7 @@
     },
     licensed: false,
     ribbonDismissed: false,
-    defaultModel: "auto",
+    defaultModel: "Auto",
     attachments: [],
     attachmentUploads: 0,
     ragEnabled: true,

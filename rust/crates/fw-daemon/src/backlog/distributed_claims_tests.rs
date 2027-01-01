@@ -462,6 +462,32 @@ fn generated_artifacts_only_overlap_passes_while_hard_source_and_hubs_reject_wit
 }
 
 #[test]
+fn a_missing_commit_allows_a_claim_but_a_broken_repo_does_not() {
+    use crate::merge_train::test_repo::{TempDir as GitTempDir, commit_branch_change, init_base_repo};
+
+    let git_dir = GitTempDir::new().unwrap();
+    let base = init_base_repo(git_dir.path());
+    let held = commit_branch_change(git_dir.path(), &base, "held", "shared.txt", "one\n");
+    let db_dir = TempDir::new("claim-probe-errors");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let [holder, unpushed, blocked] = {
+        let mut db = shared.lock().unwrap();
+        [("holder", held.as_str()), ("unpushed", &"d".repeat(40)), ("blocked", base.as_str())]
+            .map(|(title, sha)| add_scoped_git_entry(&mut db, title, &[], Some(git_dir.path()), Some(sha), None))
+    };
+    let claim = |id: &str, host: &str| {
+        execute(&shared, Op::Claim, Some(id), by(host), Caller::Local, &|| at(0))
+    };
+    assert_eq!(claim(&holder, "pc-a").unwrap().0, 200);
+    // Another host's commit that was never fetched here cannot be probed, so the claim stands.
+    assert_eq!(claim(&unpushed, "pc-b").unwrap().0, 200);
+
+    std::fs::write(git_dir.path().join(".git/config"), "[core\n").unwrap();
+    assert!(matches!(claim(&blocked, "pc-c"), Err(Error::Unavailable)));
+    assert_eq!(status(&shared.lock().unwrap(), &blocked).1, None);
+}
+
+#[test]
 fn merge_tree_claim_ignores_candidate_policy_tampering_and_fails_closed_on_explicit_probe_errors() {
     use crate::merge_train::test_repo::{
         TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,

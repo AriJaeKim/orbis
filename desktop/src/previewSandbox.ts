@@ -44,13 +44,20 @@ export function previewDocument(raw: string): string {
 
 const AUTHOR_POLICY = 'meta[http-equiv="content-security-policy" i], meta[http-equiv="refresh" i], base';
 
+/** Template content is a separate fragment that querySelectorAll skips, so walk every level. */
+function stripAuthorPolicy(root: ParentNode): void {
+  const pending = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    node.querySelectorAll(AUTHOR_POLICY).forEach(policy => policy.remove());
+    node.querySelectorAll("template").forEach(template => pending.push(template.content));
+  }
+}
+
 /** Parsing is inert; the result carries exactly one policy, ahead of any author content. */
 export function buildPreviewSrcdoc(raw: string, maxChars: number = MAX_PREVIEW_CHARS): string {
   if (raw.length > maxChars) throw new Error("This HTML is too large to preview.");
   const doc = new DOMParser().parseFromString(raw.replace(/^\uFEFF/, ""), "text/html");
-  doc.querySelectorAll(AUTHOR_POLICY).forEach(node => node.remove());
-  doc.querySelectorAll("template").forEach(template =>
-    template.content.querySelectorAll(AUTHOR_POLICY).forEach(node => node.remove()));
+  stripAuthorPolicy(doc);
   const meta = doc.createElement("meta");
   meta.setAttribute("http-equiv", "Content-Security-Policy");
   meta.setAttribute("content", PREVIEW_CSP);

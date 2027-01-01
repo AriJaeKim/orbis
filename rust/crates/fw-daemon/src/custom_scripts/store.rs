@@ -248,6 +248,12 @@ impl CustomScriptsStore {
         {
             return Err(CustomScriptsError::ConfirmationRequired);
         }
+        // The confirmation covers the saved script only, so unseen overrides fail closed.
+        if record.permissions.policy == RunPolicy::Confirm
+            && !(req.args.is_empty() && req.env.is_empty())
+        {
+            return Err(CustomScriptsError::InvalidInput("confirm_run_overrides_forbidden"));
+        }
         if !record.permissions.enabled {
             return Err(CustomScriptsError::ScriptDisabled);
         }

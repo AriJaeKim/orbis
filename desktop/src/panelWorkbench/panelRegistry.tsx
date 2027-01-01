@@ -25,8 +25,8 @@ import {
   runHealthProbe, scanIdleWorktrees, sendLiveChatTurn, testByokConnection,
 } from "../panelS4Actions";
 import {
-  applyAgentFiles, approveGuardRule, authorizeSafetyChange, daemonGuardPreview, pruneApprovedWorktrees, testConnector,
-  testProviderConnection,
+  applyAgentFiles, approveGuardRule, authorizeSafetyChange, daemonGuardPreview, loadAgentFiles, pruneApprovedWorktrees,
+  testConnector, testProviderConnection,
 } from "../panelWiringActions";
 import {
   loadDaemonConnectors, loadPreToolRules, refuseUnloadedSave, saveDaemonConnectors, savePreToolRules,
@@ -342,9 +342,9 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/agent-brain/AgentBrainPanel")
       .then(({ AgentBrainPanel }) => ({
         default: () => <AgentBrainPanel
-          initialState={loadHostAgentBrainState()} loadSkills={loadSkills}
+          initialState={loadHostAgentBrainState()} loadAgentFiles={loadAgentFiles} loadSkills={loadSkills}
           onApplyDraft={(request) => request.section === "agents"
-            ? applyAgentFiles(request.files)
+            ? applyAgentFiles(request.files, request.baselines)
             : applyAgentBrainDraft(request)} />,
       })),
     "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude "

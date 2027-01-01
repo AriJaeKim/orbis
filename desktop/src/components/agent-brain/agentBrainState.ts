@@ -192,7 +192,7 @@ export function createDefaultAgentBrainState(): AgentBrainState {
         name: "Blind PR Reviewer",
         filePath: ".agents/reviewer.md",
         role: "Independent head-SHA correctness & security review",
-        modelPin: "claude-opus-4-6",
+        modelPin: "inherit",
         workspaceMode: "inherit",
         instructions: "Return ACCEPT or REVISE with severity, file:line, and concrete remediation.",
         enabled: true,
@@ -333,6 +333,7 @@ export type AgentBrainAction =
   | { type: "add_agent_file"; agent: Omit<AgentFileEntry, "id"> }
   | { type: "update_agent_file"; id: string; patch: Partial<Omit<AgentFileEntry, "id">> }
   | { type: "remove_agent_file"; id: string }
+  | { type: "load_agent_files"; files: AgentFileEntry[] }
   | { type: "load_skills"; skills: SkillEntry[] }
   | { type: "toggle_skill"; id: string }
   | { type: "update_memory_note"; id: string; title: string; content: string; updatedAt?: string }
@@ -433,6 +434,10 @@ export function agentBrainReducer(state: AgentBrainState, action: AgentBrainActi
     case "remove_agent_file":
       return { ...state, agentFiles: state.agentFiles.filter((a) => a.id !== action.id) };
 
+    case "load_agent_files": {
+      const loaded = new Map(action.files.map((file) => [file.id, file]));
+      return { ...state, agentFiles: state.agentFiles.map((a) => loaded.get(a.id) ?? a) };
+    }
     case "load_skills":
       return { ...state, skills: action.skills };
     case "toggle_skill":
@@ -713,7 +718,9 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
         const { workspaceMode, enabled } = value;
         if (!textRecord(value, ["id", "name", "filePath", "role", "modelPin", "instructions"]) ||
           !isOneOf(workspaceMode, WORKSPACE_MODES.map(({ id }) => id)) || typeof enabled !== "boolean") return null;
-        const { id, name, filePath, role, modelPin, instructions } = value;
+        const { id, name, filePath, role, instructions } = value;
+        // Drafts saved by older builds still hold the retired pin of this sample.
+        const modelPin = id === "agent-reviewer" && value.modelPin === "claude-opus-4-6" ? "inherit" : value.modelPin;
         return { id, name, filePath, role, modelPin, instructions, workspaceMode, enabled };
       }),
       skills: readRecords(parsed.skills, defaults.skills, (value) => {

@@ -1,5 +1,6 @@
 import { useEffect, useId, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import "./agent-brain.css";
+import { useAgentFileSettings, type AgentFileBaselines, type LoadAgentFiles } from "./agentFileSettings";
 import { useSkillSettings, type loadSkills } from "./skillSettings";
 import { mcpApplyCaveat } from "./mcpServerKey";
 import {
@@ -31,18 +32,19 @@ import {
 } from "./agentBrainState";
 
 export type AgentBrainApplyRequest =
-  | { section: "agents"; files: AgentFileEntry[] }
+  | { section: "agents"; files: AgentFileEntry[]; baselines: AgentFileBaselines }
   | { section: "skills"; skills: AgentBrainState["skills"] }
   | { section: "mcp"; servers: McpServerEntry[] };
 
 export type AgentBrainApplyResult =
-  | { ok: false }
+  | { ok: false; message?: string }
   | { ok: true; mcpStatuses?: McpStatusById };
 
 type ApplySection = AgentBrainApplyRequest["section"];
 
 export interface AgentBrainPanelProps {
   initialTab?: AgentBrainTab;
+  loadAgentFiles?: LoadAgentFiles;
   loadSkills?: typeof loadSkills;
   initialState?: AgentBrainState;
   storage?: StorageLike | null;
@@ -57,6 +59,7 @@ export interface AgentBrainPanelViewProps {
   dispatch: (action: AgentBrainAction) => void;
   onApplyDraft?: () => void;
   applyMessage?: string;
+  agentNotice?: string;
   skillNotice?: string;
   applying?: boolean;
   applied?: boolean;
@@ -708,7 +711,7 @@ function AgentFilesSubView({
             <input
               id={`${baseId}-na-model`}
               className="ab-input"
-              placeholder="inherit / claude-opus-4-6 / gemini-4-neon"
+              placeholder="inherit / claude-opus-5-6 / gemini-4-neon"
               value={modelPin}
               onChange={(e) => setModelPin(e.target.value)}
             />
@@ -1142,6 +1145,7 @@ export function AgentBrainPanelView({
   dispatch,
   onApplyDraft,
   applyMessage,
+  agentNotice,
   skillNotice,
   applying,
   applied,
@@ -1225,7 +1229,7 @@ export function AgentBrainPanelView({
         )}
         {activeTab === "rules" && <RulesSubView rules={state.rules} dispatch={dispatch} />}
         {activeTab === "personality" && <PersonalitySubView personality={state.personality} dispatch={dispatch} />}
-        {activeTab === "agents" && <AgentFilesSubView agentFiles={state.agentFiles} dispatch={dispatch} />}
+        {activeTab === "agents" && !agentNotice && <AgentFilesSubView agentFiles={state.agentFiles} dispatch={dispatch} />}
         {activeTab === "skills" && (
           <SkillsMemorySubView
             skills={skillNotice ? undefined : state.skills}
@@ -1242,6 +1246,7 @@ export function AgentBrainPanelView({
 
 export function AgentBrainPanel({
   initialTab = "rules",
+  loadAgentFiles,
   loadSkills,
   initialState,
   storage,
@@ -1254,11 +1259,12 @@ export function AgentBrainPanel({
   const [applying, setApplying] = useState(false);
   const [applyMessage, setApplyMessage] = useState<{ section: ApplySection; text: string }>();
   const [appliedFiles, setAppliedFiles] = useState<AgentFileEntry[]>();
+  const { baselines, agentNotice } = useAgentFileSettings(loadAgentFiles, state.agentFiles, dispatch);
   const { appliedSkills, setAppliedSkills, skillNotice } = useSkillSettings(loadSkills, dispatch);
   const [appliedMcp, setAppliedMcp] = useState<{ snapshot: McpServerEntry[]; statuses: McpStatusById }>();
 
   const mcpStatuses = appliedMcp?.snapshot === state.mcpServers ? appliedMcp.statuses : undefined;
-  const skillBlocked = activeTab === "skills" && skillNotice;
+  const notice = activeTab === "agents" ? agentNotice : activeTab === "skills" ? skillNotice : undefined;
   const applied = activeTab === "agents" ? appliedFiles === state.agentFiles
     : activeTab === "skills" ? appliedSkills === state.skills
     : activeTab === "mcp" && mcpStatuses !== undefined &&
@@ -1267,7 +1273,7 @@ export function AgentBrainPanel({
   async function applyDraft(section: ApplySection) {
     if (!onApplyDraft || inFlight.current) return;
     const request: AgentBrainApplyRequest = section === "agents"
-      ? { section, files: state.agentFiles.map((file) => ({ ...file })) }
+      ? { section, files: state.agentFiles.map((file) => ({ ...file })), baselines }
       : section === "skills"
         ? { section, skills: state.skills.map((skill) => ({ ...skill })) }
         : { section, servers: safeMcpServers(state.mcpServers) };
@@ -1278,7 +1284,7 @@ export function AgentBrainPanel({
     try {
       const result = await onApplyDraft(request);
       if (result?.ok !== true) {
-        setApplyMessage({ section, text: "The host did not apply this draft." });
+        setApplyMessage({ section, text: result?.message ?? "The host did not apply this draft." });
         return;
       }
       if (request.section === "agents") setAppliedFiles(state.agentFiles);
@@ -1302,16 +1308,23 @@ export function AgentBrainPanel({
     saveAgentBrainState(state, storage);
   }, [state, storage]);
 
+  function dispatchDraft(action: AgentBrainAction) {
+    // A later agent can reuse this id, and must not inherit the right to replace the old file.
+    if (action.type === "remove_agent_file") baselines.delete(action.id);
+    dispatch(action);
+  }
+
   return (
     <AgentBrainPanelView
       state={state}
+      agentNotice={agentNotice}
       skillNotice={skillNotice}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
-      dispatch={dispatch}
-      onApplyDraft={onApplyDraft && (activeTab === "agents" || (activeTab === "skills" && !skillNotice) || activeTab === "mcp")
+      dispatch={dispatchDraft}
+      onApplyDraft={onApplyDraft && !notice && (activeTab === "agents" || activeTab === "skills" || activeTab === "mcp")
         ? () => void applyDraft(activeTab) : undefined}
-      applyMessage={skillBlocked || (applyMessage?.section === activeTab ? applyMessage.text : undefined)}
+      applyMessage={notice ?? (applyMessage?.section === activeTab ? applyMessage.text : undefined)}
       applying={applying}
       applied={applied}
       mcpStatuses={mcpStatuses}
