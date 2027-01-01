@@ -166,7 +166,7 @@ impl SubprocessAgentRunner {
         );
         let private_home = auth
             .as_ref()
-            .map(|a| a.configure(&mut cmd))
+            .map(|a| a.configure_profile(&mut cmd, crate::shared_skills::SkillIndexProfile::Worker))
             .transpose()
             .map(Option::flatten)
             .map_err(|_| {

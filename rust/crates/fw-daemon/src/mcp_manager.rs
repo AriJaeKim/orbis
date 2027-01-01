@@ -12,6 +12,7 @@ use std::{
 };
 
 mod codex_layers;
+pub(crate) use codex_layers::main_checkout;
 mod config;
 #[cfg(test)]
 mod permission_tests;

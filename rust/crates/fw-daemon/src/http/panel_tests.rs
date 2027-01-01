@@ -124,7 +124,7 @@ fn panel_routes_auth_and_persisted_round_trips() {
     assert_eq!(read("/v1/ui/theme"), material);
     let skills = "/v1/skills";
     assert_eq!(read(skills)["configured"], false);
-    let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
+    let entry = json!({"id":"skill-a","name":"a","path":"skills/a/SKILL.md","triggerDescription":"A","enabled":true});
     let list = json!({"skills":[entry]});
     assert_eq!(send(json_request("PUT", skills, "", b"{}")).status, 401);
     assert_eq!(route_with_auth(&get(skills, ""), &snapshot, None).status, 401);
@@ -134,6 +134,11 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let custom = write("PUT", skills, json!({"skills":[entry],"instructions":{"skill-a":"Use RAG."}}));
     assert_eq!(custom["catalog"][0]["providers"], json!(["Codex","Gemini"]));
     assert_eq!(custom["catalog"][0]["source"], "Custom");
+    assert_eq!(custom["catalog"][0]["root"], "skills");
+    assert_eq!(custom["index"]["roots"]["gemini"], ".gemini/skills");
+    assert_eq!(custom["index"]["worker"]["canonical_root"], "skills");
+    assert_eq!(custom["index"]["global"]["canonical_root"], "skills");
+    assert!(!custom.to_string().contains(".agents/skills"));
     assert_eq!(custom["catalog"][0]["guard"]["verdict"], "allow");
     assert_eq!(custom["provenance"]["a"]["verdict"], "allow");
     assert!(custom["provenance"]["a"]["content_sha256"].as_str().is_some_and(|s| s.len() == 64));
@@ -219,7 +224,7 @@ fn skills_http_put_without_a_sidecar_does_not_raise_trust() {
         route_full(&raw, &snapshot, services, Some(&bearer()), &config, Utc::now())
     };
     let pref = |id: &str, name: &str| {
-        json!({"id": id, "name": name, "path": format!(".agents/skills/{name}/SKILL.md"),
+        json!({"id": id, "name": name, "path": format!("skills/{name}/SKILL.md"),
                "triggerDescription": "Desc", "enabled": true})
     };
     let sidecar = dir.join(crate::shared_skills::SKILLS_PROVENANCE_FILE);
@@ -295,6 +300,7 @@ fn skills_http_upgrade_from_a_list_without_a_sidecar() {
     assert_eq!(read["instructions"], base["instructions"]);
     for (skill, old) in read["skills"].as_array().unwrap().iter().zip([pref("docs"), pref("custom")]) {
         let mut expected = old;
+        expected["path"] = json!(format!("skills/{}/SKILL.md", expected["name"].as_str().unwrap()));
         expected["trustTier"] = json!("untrusted_external");
         assert_eq!(*skill, expected);
     }

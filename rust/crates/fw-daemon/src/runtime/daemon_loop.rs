@@ -245,9 +245,8 @@ where
     let mut refill_web = None;
     let has_runner = runner.is_some();
     let mut schedule_web = None;
-    let pr_snapshot: Arc<dyn crate::live_routes::PrSnapshotBackend> = Arc::new(
-        crate::live_routes::LocalPrSnapshotBackend::with_gh(),
-    );
+    let pr_snapshot: Arc<dyn crate::live_routes::PrSnapshotBackend> =
+        Arc::new(crate::live_routes::LocalPrSnapshotBackend::with_gh());
     let journal = http.as_ref().map(|_| crate::web_host_routes::durable_turn::Journal::open(dir))
         .transpose().map_err(io::Error::other)?.map(Arc::new);
     let mut http = http.map(|server| {
@@ -264,6 +263,7 @@ where
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
+        live_services.skill_repo = options.worktrees.default_repo.as_ref().map(|p| skill_dir.join(p));
         live_services.colab = Some(colab.clone());
         live_services.coach = coach.clone();
         live_services.bridge_userdata.clone_from(&options.bridge_userdata);

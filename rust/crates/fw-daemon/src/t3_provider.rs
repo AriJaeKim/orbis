@@ -276,6 +276,8 @@ mod staging;
 pub(crate) use staging::sweep_stale;
 pub(crate) use staging::{PrivateHome, SWEEP_EVERY, sweep_periodically};
 
+use crate::shared_skills::SkillIndexProfile;
+
 impl Auth {
     /// Changes when another account signs in or the credential file is replaced.
     pub(crate) fn fingerprint(&self) -> String {
@@ -292,6 +294,10 @@ impl Auth {
     }
 
     pub(crate) fn configure(&self, cmd: &mut Command) -> io::Result<Option<PrivateHome>> {
+        self.configure_profile(cmd, SkillIndexProfile::Global)
+    }
+
+    pub(crate) fn configure_profile(&self, cmd: &mut Command, profile: SkillIndexProfile) -> io::Result<Option<PrivateHome>> {
         match self {
             Self::ExplicitAgy => Ok(None),
             Self::StandaloneAgy(home) => {
@@ -299,7 +305,7 @@ impl Auth {
                 Ok(None)
             }
             Self::T3 { .. } => {
-                let guard = self.stage()?;
+                let guard = self.stage(cmd.get_current_dir(), profile)?;
                 guard.configure(cmd);
                 Ok(Some(guard))
             }
@@ -325,7 +331,7 @@ impl Auth {
             .ok_or_else(|| storage::invalid("unavailable provider subscription"))
     }
 
-    fn stage(&self) -> io::Result<PrivateHome> {
+    fn stage(&self, cwd: Option<&Path>, profile: SkillIndexProfile) -> io::Result<PrivateHome> {
         let Self::T3 {
             home,
             source,
@@ -358,14 +364,14 @@ impl Auth {
         };
         storage::atomic_private_local(&target, &bytes)?;
         crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
-        guard.stage_skills(home)?;
+        guard.stage_skills(home, cwd, profile)?;
         Ok(guard)
     }
 }
 
 pub(crate) fn codex_home(quota: Option<&T3QuotaConfig>) -> io::Result<Option<PrivateHome>> {
     discover("codex", quota)?
-        .map(|auth| auth.stage())
+        .map(|auth| auth.stage(None, SkillIndexProfile::Global))
         .transpose()
 }
 
