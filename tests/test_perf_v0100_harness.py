@@ -284,7 +284,7 @@ class GateTests(unittest.TestCase):
         busy = 503, {"error": {"code": "too_many_connections"}}, 0, 0
         for response in (OSError("lost acknowledgement"), (200, {"active": True, "reason": "x"}, 1, 2)):
             request.reset_mock()
-            request.side_effect = [(200, {}, 0, 0), busy, response]
+            request.side_effect = [(200, {}, 0, 0), busy, response, busy]
             sample = {}
             if isinstance(response, Exception):
                 with self.assertRaises(OSError):
@@ -292,8 +292,39 @@ class GateTests(unittest.TestCase):
             else:
                 self.assertEqual(gates.saturate(41000, {}, "x", sample), (1, 2))
             self.assertEqual(sample["fill_retries"], 1)
-            self.assertEqual([c.args[2] for c in request.call_args_list], ["GET", "GET", "POST"])
+            after = [] if isinstance(response, Exception) else ["GET"]
+            self.assertEqual([c.args[2] for c in request.call_args_list],
+                             ["GET", "GET", "POST", *after])
         self.assertEqual(http.return_value.close.call_count, 4)
+
+    @patch.object(gates, "ORDINARY_SLOTS", 1)
+    @patch.object(gates, "HTTPConnection")
+    @patch.object(gates, "request")
+    def test_lost_saturation_fails_without_second_post(self, request, http):
+        busy = 503, {"error": {"code": "too_many_connections"}}, 0, 0
+        request.side_effect = [busy, (200, {"active": True, "reason": "x"}, 1, 2), (200, {}, 0, 0)]
+        sample = {}
+        with self.assertRaisesRegex(ValueError, "not proven after delivery"):
+            gates.saturate(41000, {}, "x", sample)
+        self.assertEqual([c.args[2] for c in request.call_args_list], ["GET", "POST", "GET"])
+        self.assertEqual((sample["before_probe_status"], sample["after_probe_status"]), (503, 200))
+
+    @patch.object(gates, "HTTPConnection")
+    def test_slot_connects_without_timeout_and_resets_on_close(self, http):
+        conn = gates.hold_slot(41000)
+        http.assert_called_once_with("127.0.0.1", 41000, timeout=None)
+        names = [c[0] for c in conn.mock_calls]
+        self.assertLess(names.index("connect"), names.index("sock.settimeout"))
+        conn.sock.setsockopt.assert_called_once_with(
+            gates.socket.SOL_SOCKET, gates.socket.SO_LINGER, gates.RESET_ON_CLOSE)
+
+    @patch.object(gates.time, "sleep")
+    @patch.object(gates, "request")
+    def test_readback_waits_for_released_slots(self, request, sleep):
+        busy = 503, {"error": {"code": "too_many_connections"}}, 0, 0
+        request.side_effect = [busy, (200, {"active": True}, 0, 0)]
+        self.assertEqual(gates.readback(41000, {}), (200, {"active": True}))
+        self.assertEqual(request.call_count, 2)
 
     @patch.object(gates, "stop_and_wait")
     @patch.object(gates, "primary", return_value=(Path("."), {"pid": 23, "binary": __file__}, {}))

@@ -6,7 +6,9 @@ from http.client import HTTPConnection, HTTPException
 import json
 import math
 from pathlib import Path
+import socket
 from statistics import linear_regression
+import struct
 import time
 
 from tools import rust_live_cutover_smoke as runner
@@ -86,9 +88,31 @@ def primary(port, state):
     return state, process, headers
 
 
+IO_TIMEOUT_S = 5
+READBACK_WAIT_S = 1
+READBACK_POLL_S = 0.01
+RESET_ON_CLOSE = struct.pack("hh", 1, 0)  # Windows LINGER: on, 0 s
+
+
+def connect(port):
+    # On Windows a connect with a timeout can wait for a 15.6 ms timer tick. 159 of those
+    # outlast the daemon's 500 ms header deadline, so the first slots expire during the fill.
+    conn = HTTPConnection("127.0.0.1", port, timeout=None)
+    conn.connect()
+    conn.sock.settimeout(IO_TIMEOUT_S)
+    return conn
+
+
+def hold_slot(port):
+    conn = connect(port)
+    # 100 fills would otherwise leave about 16,000 ports in TIME_WAIT and exhaust the range.
+    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, RESET_ON_CLOSE)
+    return conn
+
+
 def request(port, headers, method, path, body=None):
-    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
-        start = time.perf_counter_ns()
+    start = time.perf_counter_ns()
+    with closing(connect(port)) as conn:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
         admitted = time.perf_counter_ns()
@@ -104,26 +128,46 @@ MAX_FILL_RETRIES = 2
 FILL_RETRY_DELAY_S = 0.1
 
 
+def connection_limited(code, reply):
+    error = reply.get("error")
+    return code == 503 and isinstance(error, dict) and error.get("code") == "too_many_connections"
+
+
+def prove_saturated(port, headers, sample, when):
+    code, reply, *_ = request(port, headers, "GET", "/v1/status")
+    sample[f"{when}_probe_status"] = code
+    if not connection_limited(code, reply):
+        raise ValueError(f"ordinary connection saturation not proven {when} delivery (HTTP {code})")
+
+
 def saturate(port, headers, reason, sample):
     for attempt in range(MAX_FILL_RETRIES + 1):
         sample["fill_retries"] = attempt
         with ExitStack() as stack:
             try:
+                start = time.perf_counter_ns()
                 for _ in range(ORDINARY_SLOTS):
-                    conn = HTTPConnection("127.0.0.1", port, timeout=5)
-                    stack.enter_context(closing(conn))
-                    conn.connect()
-                code, reply, *_ = request(port, headers, "GET", "/v1/status")
-                if (code != 503 or not isinstance(reply.get("error"), dict)
-                        or reply["error"].get("code") != "too_many_connections"):
-                    raise ValueError("ordinary connection saturation not proven")
+                    stack.enter_context(closing(hold_slot(port)))
+                sample["fill_ms"] = (time.perf_counter_ns() - start) / 1e6
+                prove_saturated(port, headers, sample, "before")
             except (OSError, HTTPException, ValueError):
                 if attempt == MAX_FILL_RETRIES:
                     raise
             else:
                 # Delivery is irreversible. Only pool preparation can be retried.
-                return deliver_estop(port, headers, reason)
+                result = deliver_estop(port, headers, reason)
+                prove_saturated(port, headers, sample, "after")
+                return result
         time.sleep(FILL_RETRY_DELAY_S)
+
+
+def readback(port, headers):
+    deadline = time.monotonic() + READBACK_WAIT_S
+    while True:
+        code, reply, *_ = request(port, headers, "GET", "/v1/estop")
+        if not connection_limited(code, reply) or time.monotonic() >= deadline:
+            return code, reply
+        time.sleep(READBACK_POLL_S)
 
 
 def deliver_estop(port, headers, reason):
@@ -146,7 +190,7 @@ def estop(port, count, state=None):
         sample = {}
         try:
             admit, total = saturate(port, headers, reason, sample)
-            code, reply, *_ = request(port, headers, "GET", "/v1/estop")
+            code, reply = readback(port, headers)
             if (code != 200 or reply.get("active") is not True or reply.get("corrupt") is not False
                     or reply.get("reason") != reason):
                 raise ValueError("ESTOP readback mismatch")
@@ -154,7 +198,8 @@ def estop(port, count, state=None):
             retries += sample["fill_retries"]
         except (OSError, HTTPException, ValueError) as exc:
             return {"status": "FAIL", "error": str(exc), "delivered": len(deliveries),
-                    "fill_retries": retries + sample["fill_retries"], "samples": deliveries}
+                    "fill_retries": retries + sample["fill_retries"],
+                    "failed_sample": sample, "samples": deliveries}
     if daemon.listener_pid(port) != process["pid"]:
         raise ValueError("listener changed")
     admission = percentiles([d["admission_upper_ms"] for d in deliveries])
