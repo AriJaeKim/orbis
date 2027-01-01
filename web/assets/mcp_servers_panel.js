@@ -4,6 +4,7 @@
    redacted inventory display. Strictly createElement/textContent only. */
 (function initMcpServersPanel(root) {
   "use strict";
+  const domHelpers = typeof require === "function" ? require("./dom_helpers.js") : null;
 
   const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
   const TARGETS = Object.freeze([
@@ -89,8 +90,9 @@
   }
 
   function el(doc, tag, props, children) {
-    const node = doc.createElement(tag);
-    if (props) Object.assign(node, props);
+    const fn = (root && root.fwDocElProps) || (typeof window !== "undefined" && window.fwDocElProps) || domHelpers?.fwDocElProps;
+    if (typeof fn === "function") return fn(doc, tag, props, children);
+    const node = Object.assign(doc.createElement(tag), props || null);
     for (const child of children || []) if (child != null) node.append(child);
     return node;
   }

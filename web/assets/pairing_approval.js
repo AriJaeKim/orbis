@@ -2,6 +2,7 @@
  * connect (?pair=<grant id>) and the Settings list of connected browsers and phones. */
 (function () {
   "use strict";
+  const domHelpers = typeof module !== "undefined" && module.exports ? require("./dom_helpers.js") : null;
 
   const APPROVED_MESSAGE = "orbis-pairing-approved";
   const DENIED_MESSAGE = "orbis-pairing-denied";
@@ -52,12 +53,10 @@
     const calls = env.api || api(env.routes, env.fetch);
     const authHeaders = () => (win.fwPairing?.authHeaders ? win.fwPairing.authHeaders() : {});
 
-    function el(tag, text, className) {
-      const node = doc.createElement(tag);
-      if (text != null) node.textContent = text;
-      if (className) node.className = className;
-      return node;
-    }
+    const fwTextClass = (win && win.fwElTextClass) || domHelpers?.fwElTextClass;
+    const el = (tag, text, className) => typeof fwTextClass === "function"
+      ? fwTextClass(tag, text, className, doc)
+      : Object.assign(doc.createElement(tag), text != null ? { textContent: String(text) } : null, className ? { className } : null);
 
     function button(id, label, onClick, className) {
       const btn = el("button", label, className || "mini-btn");

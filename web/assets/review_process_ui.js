@@ -18,9 +18,9 @@
   const JSON_INDENT = 2;
 
   function el(tag, props, children) {
-    const node = document.createElement(tag);
-    Object.assign(node, props || {});
-    for (const child of children || []) node.append(child);
+    if (typeof window !== "undefined" && typeof window.fwElProps === "function") return window.fwElProps(tag, props, children);
+    const node = Object.assign(document.createElement(tag), props || null);
+    for (const child of children || []) if (child != null) node.append(child);
     return node;
   }
   function option(value, text, selected) {

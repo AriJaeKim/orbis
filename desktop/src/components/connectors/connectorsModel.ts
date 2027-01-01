@@ -6,6 +6,9 @@
  * and zero hardcoded external URLs.
  */
 
+import { getBrowserStorage, type StorageLike } from "../../lib/guardsAndStorage";
+export { getBrowserStorage, type StorageLike };
+
 export type ConnectorKind = "notification_sink" | "work_tracker";
 
 export type ConnectorProviderId =
@@ -154,12 +157,6 @@ export interface PersistedConnectorEntry {
 export interface PersistedConnectorsConfig {
   schemaVersion: 1;
   connectors: PersistedConnectorEntry[];
-}
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
 }
 
 export const CONNECTORS_STORAGE_KEY = "fw_desktop_connectors_v1";
@@ -855,17 +852,6 @@ export function buildPreviewEnvelope(connector: ConnectorConfig, samplePayload: 
 }
 
 // ------------------------------------------------------ secret-safe persistence
-
-export function getBrowserStorage(): StorageLike | null {
-  try {
-    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
-      return globalThis.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 function sanitizeConnectorForPersistence(item: ConnectorConfig): PersistedConnectorEntry | null {
   const spec = PROVIDER_BY_ID[item.providerId];

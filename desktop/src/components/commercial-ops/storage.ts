@@ -3,6 +3,7 @@
 // - Health Probe readiness evaluation (READY / DEGRADED / STALE)
 // - Verification of native support archive receipts
 
+import { getBrowserStorage, type StorageLike } from "../../lib/guardsAndStorage";
 import {
   DEFAULT_BYO_SUB_ACCOUNTS,
   DEFAULT_BYOK_PROVIDERS,
@@ -17,13 +18,8 @@ import {
   type SupportBundleExportResult,
 } from "./types";
 
+export { getBrowserStorage, type StorageLike };
 export const BYOK_BYOSUB_STORAGE_KEY = "fw_desktop_byok_byosub_v1";
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
 
 const VALID_BURN_POLICIES: ReadonlySet<BurnPolicy> = new Set([
   "task_aligned",
@@ -119,17 +115,6 @@ export function isValidBaseUrl(url: string): boolean {
   } catch {
     return false;
   }
-}
-
-export function getBrowserStorage(): StorageLike | null {
-  try {
-    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
-      return globalThis.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 /**

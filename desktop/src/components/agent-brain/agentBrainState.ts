@@ -1,4 +1,6 @@
+import { getBrowserStorage, isRecord, type StorageLike } from "../../lib/guardsAndStorage";
 import { deriveMcpServerId, slugifyMcpServerName } from "./mcpServerKey";
+export { getBrowserStorage, type StorageLike };
 export const AGENT_BRAIN_STORAGE_KEY = "fw_desktop_agent_brain_v1";
 export type AgentBrainTab = "rules" | "personality" | "agents" | "skills" | "mcp";
 
@@ -93,12 +95,6 @@ export interface AgentBrainState {
   memoryNotes: MemoryNote[];
   coachLessons: CoachLesson[];
   mcpServers: McpServerEntry[];
-}
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
 }
 
 export const TAB_META: ReadonlyArray<{ id: AgentBrainTab; label: string }> = [
@@ -491,21 +487,6 @@ export function agentBrainReducer(state: AgentBrainState, action: AgentBrainActi
   }
 }
 
-export function getBrowserStorage(): StorageLike | null {
-  try {
-    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
-      return globalThis.localStorage as StorageLike;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 const CREDENTIAL_FIELD = /^(?:.*(?:key|token|secret|password|credential|authorization|signature|bearer)|auth|passwd|sig)$/i;
 const CREDENTIAL_FLAG = /^(?:.*(?:key|token|secret|password|credential|authorization|signature|bearer)|(?:proxy)?users?|(?:proxy)?username|headers?|auth|passwd|sig)$/i;
 const CREDENTIAL_ERROR = "Remove inline credentials and use a host credential reference.";
@@ -614,7 +595,7 @@ export function validateMcpDraft(server: Omit<McpServerEntry, "id">): string | n
 }
 
 function parseMcpServer(value: unknown, migrate: boolean): McpServerEntry | null {
-  if (!isObject(value)) return null;
+  if (!isRecord(value)) return null;
   const { id, name, category, transport, endpoint, enabled, tools, args, credentialRef } = value;
   if (
     !isSafeMcpId(id) || typeof name !== "string" ||
@@ -643,7 +624,7 @@ function parseMcpServer(value: unknown, migrate: boolean): McpServerEntry | null
 }
 
 export function confirmedMcpStatuses(servers: readonly McpServerEntry[], result: unknown): McpStatusById {
-  if (!isObject(result)) return {};
+  if (!isRecord(result)) return {};
   const statuses = new Map<string, McpStatus>();
   for (const server of servers) {
     if (!isSafeMcpId(server.id)) continue;
@@ -668,7 +649,7 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 function textRecord<K extends string>(value: unknown, keys: readonly K[]): value is Record<string, unknown> & Record<K, string> {
-  return isObject(value) && keys.every((key) => typeof value[key] === "string");
+  return isRecord(value) && keys.every((key) => typeof value[key] === "string");
 }
 
 function readRecords<T extends { id: string }>(
@@ -692,12 +673,12 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
     const raw = storage.getItem(AGENT_BRAIN_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed: unknown = JSON.parse(raw);
-    if (!isObject(parsed) || parsed.version !== 1) return defaults;
-    const personality = isObject(parsed.personality) ? parsed.personality : {};
+    if (!isRecord(parsed) || parsed.version !== 1) return defaults;
+    const personality = isRecord(parsed.personality) ? parsed.personality : {};
     return {
       version: 1,
       rules: readRecords(parsed.rules, defaults.rules, (value) => {
-        if (!isObject(value)) return null;
+        if (!isRecord(value)) return null;
         const { scope, category, enabled } = value;
         if (!textRecord(value, ["id", "title", "sourceFile", "content"]) ||
           !isOneOf(scope, ["global", "project"]) || !isOneOf(category, ["standing", "never_do", "custom"]) ||
@@ -714,7 +695,7 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
         customInstructions: typeof personality.customInstructions === "string" ? personality.customInstructions : defaults.personality.customInstructions,
       },
       agentFiles: readRecords(parsed.agentFiles, defaults.agentFiles, (value) => {
-        if (!isObject(value)) return null;
+        if (!isRecord(value)) return null;
         const { workspaceMode, enabled } = value;
         if (!textRecord(value, ["id", "name", "filePath", "role", "modelPin", "instructions"]) ||
           !isOneOf(workspaceMode, WORKSPACE_MODES.map(({ id }) => id)) || typeof enabled !== "boolean") return null;
@@ -724,7 +705,7 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
         return { id, name, filePath, role, modelPin, instructions, workspaceMode, enabled };
       }),
       skills: readRecords(parsed.skills, defaults.skills, (value) => {
-        if (!isObject(value) || !textRecord(value, ["id", "name", "path", "triggerDescription"]) ||
+        if (!isRecord(value) || !textRecord(value, ["id", "name", "path", "triggerDescription"]) ||
           typeof value.enabled !== "boolean") return null;
         const { id, name, path, triggerDescription, enabled, trustTier } = value;
         if (!isSkillTrustTier(trustTier)) return null;
@@ -736,7 +717,7 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
         return { id, title, updatedAt, content };
       }),
       coachLessons: readRecords(parsed.coachLessons, defaults.coachLessons, (value) => {
-        if (!isObject(value) || !textRecord(value, ["id", "title", "source", "rationale", "proposedRule"]) ||
+        if (!isRecord(value) || !textRecord(value, ["id", "title", "source", "rationale", "proposedRule"]) ||
           !isOneOf(value.status, ["pending", "approved", "rejected"])) return null;
         const { id, title, source, rationale, proposedRule, status } = value;
         return { id, title, source, rationale, proposedRule, status };

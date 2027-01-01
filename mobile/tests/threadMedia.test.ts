@@ -445,3 +445,21 @@ test('external link labels show the destination once across extraction and rende
   const userInfo = 'https://google.com@evil.test/';
   assert.equal(formatExternalLinkLabel(userInfo, userInfo), `evil.test (${userInfo})`);
 });
+
+test('formatByteSize enforces 1024-based KiB/MiB boundaries and rejects invalid inputs', () => {
+  assert.equal(formatByteSize(0), '0 B');
+  assert.equal(formatByteSize(999), '999 B');
+  assert.equal(formatByteSize(1000), '1000 B');
+  assert.equal(formatByteSize(1023), '1023 B');
+  assert.equal(formatByteSize(1024), '1.0 KiB');
+  assert.equal(formatByteSize(1048575), '1024.0 KiB');
+  assert.equal(formatByteSize(1048576), '1.0 MiB');
+
+  assert.equal(formatByteSize(1.5), '1.5 B');
+  assert.equal(formatByteSize(-1), UNKNOWN);
+  assert.equal(formatByteSize(Number.NaN), UNKNOWN);
+  assert.equal(formatByteSize(Number.POSITIVE_INFINITY), UNKNOWN);
+  assert.equal(formatByteSize(Number.NEGATIVE_INFINITY), UNKNOWN);
+  assert.equal(formatByteSize(null), UNKNOWN);
+  assert.equal(formatByteSize(undefined), UNKNOWN);
+});

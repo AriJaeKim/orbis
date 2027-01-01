@@ -1,6 +1,7 @@
 /* Safety and hooks use the live daemon. Render untrusted values via DOM text only. */
 (function () {
   "use strict";
+  const domHelpers = typeof require === "function" ? require("./dom_helpers.js") : null;
   const PANEL_ID = "fwSafetyHooksLivePanel";
   const SECTIONS = [
     { key: "hooks", label: "Hook Timers" },
@@ -10,16 +11,15 @@
     { key: "requests", label: "Feature Requests" },
   ];
   function makeEl(doc) {
+    const fn = (typeof window !== "undefined" && window.fwDocElProps) || globalThis.fwDocElProps || domHelpers?.fwDocElProps;
+    if (typeof fn === "function") return (tag, props, children) => fn(doc, tag, props, children);
     return function el(tag, props, children) {
       const node = doc.createElement(tag);
-      if (props) {
-        for (const [k, v] of Object.entries(props)) {
-          if (k === "dataset" && v && typeof v === "object") {
-            for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
-          } else if (v !== undefined) node[k] = v;
-        }
+      for (const [k, v] of Object.entries(props || {})) {
+        if (k === "dataset" && v && typeof v === "object") { for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv); }
+        else if (v !== undefined) node[k] = v;
       }
-      if (children) for (const c of children) if (c !== null && c !== undefined) node.append(c);
+      for (const c of children || []) if (c !== null && c !== undefined) node.append(c);
       return node;
     };
   }

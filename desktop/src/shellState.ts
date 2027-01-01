@@ -5,6 +5,9 @@
 // - Dismissible GUIDE banner state
 // All storage helpers are SSR/Node-safe and validate untrusted localStorage input.
 
+import { getBrowserStorage, type StorageLike } from "./lib/guardsAndStorage";
+export { getBrowserStorage, type StorageLike };
+
 export type ExperienceMode = "new" | "vibe" | "pro";
 
 export const MODE_STORAGE_KEY = "fw_desktop_mode_v1";
@@ -111,23 +114,6 @@ export interface OnboardingState {
   skipped: boolean;
   mode: ExperienceMode;
   proEnvelope: ProOperatorEnvelope;
-}
-
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
-
-export function getBrowserStorage(): StorageLike | null {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 export function isExperienceMode(value: unknown): value is ExperienceMode {

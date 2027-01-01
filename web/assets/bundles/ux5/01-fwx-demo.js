@@ -11,7 +11,7 @@
     subtab: "fw_providers_subtab_v1", quick: "fw_provider_quick_v1", adv: "fw_provider_advanced_v1",
     engine: "fw_engine_settings_v1", histRange: "fw_tok_hist_range_v1"
   };
-  function toast(msg) { try { if (typeof window.showToast === "function") window.showToast(msg); } catch (_) {} }
+  function toast(msg) { try { (window.fwToast || window.showToast)?.(msg); } catch (_) {} }
   function clock() { const d = new Date(); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
 
   /* ── Shared POST /v1/toggles (live only). Never throws; resolves { ok, error }. Debounced per section. ── */

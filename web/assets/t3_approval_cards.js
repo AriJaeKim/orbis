@@ -150,10 +150,10 @@ export async function checkApprovalStatus(card, attemptId, fetchImpl = globalThi
 }
 
 function el(doc, tag, text = "", className = "") {
-  const node = doc.createElement(tag);
-  if (text) node.textContent = text;
-  if (className) node.className = className;
-  return node;
+  const fn = (typeof window !== "undefined" && window?.fwElTextClass) || globalThis.fwElTextClass;
+  return typeof fn === "function"
+    ? fn(tag, text, className, doc)
+    : Object.assign(doc.createElement(tag), text ? { textContent: String(text) } : null, className ? { className } : null);
 }
 
 export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc = globalThis.document, window: win = globalThis.window } = {}) {

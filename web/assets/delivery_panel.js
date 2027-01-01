@@ -51,8 +51,8 @@
   ]);
 
   function el(tag, props, children) {
-    const node = document.createElement(tag);
-    if (props) Object.assign(node, props);
+    if (typeof window !== "undefined" && typeof window.fwElProps === "function") return window.fwElProps(tag, props, children);
+    const node = Object.assign(document.createElement(tag), props || null);
     for (const child of children || []) if (child != null) node.append(child);
     return node;
   }

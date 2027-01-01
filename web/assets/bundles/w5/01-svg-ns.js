@@ -11,12 +11,9 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const STYLE_ID = "fw-visualizers-pro-styles";
 
-  function el(tag, className, text) {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined && text !== null) node.textContent = String(text);
-    return node;
-  }
+  const el = (tag, className, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, className, text)
+    : Object.assign(document.createElement(tag), className ? { className } : null, text != null ? { textContent: String(text) } : null);
 
   function svgEl(tag, attrs) {
     const node = document.createElementNS(SVG_NS, tag);

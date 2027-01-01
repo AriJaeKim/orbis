@@ -5,6 +5,7 @@
 // `ColabSettingsRequest`, and unwraps structured `{ error: { code, message } }`
 // responses so `[object Object]` can never render.
 import { isLiveTauri } from "../../api";
+import { isRecord } from "../../lib/guardsAndStorage";
 import { apiJson } from "../../panelWorkbench/panelFeeds";
 
 export const COLAB_STATUS_PATH = "/v1/colab/status";
@@ -64,10 +65,6 @@ const FRIENDLY_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_request: "Invalid Colab control request.",
   colab_internal_error: "Colab controller encountered an internal error.",
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;

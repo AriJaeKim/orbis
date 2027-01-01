@@ -6,9 +6,8 @@
   }
   function toast(msg) {
     try {
-      if (typeof window.showToast === "function") { window.showToast(msg); return; }
-      var el = document.getElementById("toast");
-      if (el) { el.textContent = msg; el.classList.add("is-open"); setTimeout(function () { el.classList.remove("is-open"); }, 2600); }
+      var fn = window.fwToast || window.showToast;
+      if (typeof fn === "function") fn(msg);
     } catch (_) {}
   }
   function call(name) {

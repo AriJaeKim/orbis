@@ -4,6 +4,7 @@
    Strict DOM createElement/textContent only; uses theme CSS variables only. */
 (function (root) {
   "use strict";
+  const domHelpers = typeof require === "function" ? require("./dom_helpers.js") : null;
 
   const PANEL_ID = "fwSafetyGuardrailsPanel";
   let routes;
@@ -101,26 +102,17 @@
   }
 
   function makeEl(doc) {
+    const fn = (root && root.fwDocElProps) || (typeof window !== "undefined" && window.fwDocElProps) || domHelpers?.fwDocElProps;
+    if (typeof fn === "function") return (tag, props, children) => fn(doc, tag, props, children);
     return function el(tag, props, children) {
       const node = doc.createElement(tag);
-      if (props) {
-        for (const [k, v] of Object.entries(props)) {
-          if (k === "dataset" && isPlainObject(v)) {
-            for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
-          } else if (k === "attrs" && isPlainObject(v)) {
-            for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, String(av));
-          } else if (k === "style" && typeof node.setAttribute === "function") {
-            node.setAttribute("style", String(v));
-          } else if (v !== undefined) {
-            node[k] = v;
-          }
-        }
+      for (const [k, v] of Object.entries(props || {})) {
+        if (k === "dataset" && isPlainObject(v)) { for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv); }
+        else if (k === "attrs" && isPlainObject(v)) { for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, String(av)); }
+        else if (k === "style" && typeof node.setAttribute === "function") node.setAttribute("style", String(v));
+        else if (v !== undefined) node[k] = v;
       }
-      if (children) {
-        for (const c of children) {
-          if (c !== null && c !== undefined) node.append(c);
-        }
-      }
+      for (const c of children || []) if (c !== null && c !== undefined) node.append(c);
       return node;
     };
   }

@@ -104,12 +104,9 @@
     const money = n => measured(n) ? USD.format(n) : "—";
     const pct = n => measured(n) && n <= MAX_PERCENT ? (Number.isInteger(n) ? n.toLocaleString() : n.toFixed(1)) + "%" : "—";
 
-    function el(tag, className, text) {
-      const node = document.createElement(tag);
-      if (className) node.className = className;
-      if (text !== undefined) node.textContent = text;
-      return node;
-    }
+    const el = (tag, className, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+      ? window.fwElClassText(tag, className, text)
+      : Object.assign(document.createElement(tag), className ? { className } : null, text != null ? { textContent: String(text) } : null);
 
     function scopeFor(data, rangeKey) {
       const r = data?.by_range && typeof data.by_range === "object" ? data.by_range[rangeKey] : null;
@@ -409,7 +406,7 @@
     });
   }
 
-  function toast(msg) { try { if (typeof window.showToast === "function") window.showToast(msg); } catch (_) {} }
+  function toast(msg) { try { (window.fwToast || window.showToast)?.(msg); } catch (_) {} }
   function setInvalid(el, bad) { if (bad) el.setAttribute("aria-invalid", "true"); else el.removeAttribute("aria-invalid"); }
   function clean(text, max) { return String(text == null ? "" : text).replace(CTRL, " ").trim().slice(0, max); }
 

@@ -20,6 +20,7 @@ import type { TokenEconomicsCardProps } from "./components/token-economics/Token
 import {
   browserPersistedModes, browserSetPacingMode, nativePersistedMode, PACING_UNCONFIRMED, withPersistedModes,
 } from "./pacingPersistence";
+import { isRecord } from "./lib/guardsAndStorage";
 import { sanitizeView } from "./registry";
 import type {
   DashboardSnapshot, DiagnosticsExport, LicenseStatus, PacingMode, ProviderConfig, ProvidersPacingView, ShellError,
@@ -132,9 +133,6 @@ export const LICENSE_IMPORT_REFUSED: ShellError = {
 const ORBIS_STATUS_KEYS = [
   "generated_at", "backlog", "services", "providers", "open_prs", "gate_queue", "team_gate", "merged_recent", "merged",
 ] as const satisfies readonly (keyof OrbisFlowSnapshot)[];
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /// Daemon license reply → the card's snapshot. Fail-closed: an unknown status or reply is "no license"
 /// (Perpetual Fallback). The whole reply must be coherent or it is refused the same way: `valid` is `true`

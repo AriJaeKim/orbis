@@ -30,12 +30,9 @@
     map: { w: 560, h: 380, pad: 16, ringR: 64 }
   });
 
-  function el(tag, cls, text) {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text !== undefined && text !== null) n.textContent = String(text);
-    return n;
-  }
+  const el = (tag, cls, text) => typeof window !== "undefined" && typeof window.fwElClassText === "function"
+    ? window.fwElClassText(tag, cls, text)
+    : Object.assign(document.createElement(tag), cls ? { className: cls } : null, text != null ? { textContent: String(text) } : null);
   function sv(tag, attrs, cls) {
     const n = document.createElementNS(SVGNS, tag);
     if (attrs) Object.keys(attrs).forEach((k) => n.setAttribute(k, String(attrs[k])));

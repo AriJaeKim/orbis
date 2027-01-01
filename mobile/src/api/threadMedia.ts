@@ -455,6 +455,9 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
   return blocks;
 }
 
+/** 1024-based binary byte formatter (`B` / `KiB` / `MiB`, `.toFixed(1)`). Kept independent from desktop
+ * `ragDirectoryModel.ts` (`KB`/`MB` + `sanitizeNonNegativeInt`): accepts finite `bytes >= 0` without integer
+ * flooring and returns `UNKNOWN` for negative, non-finite, or nullish inputs. */
 export function formatByteSize(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return UNKNOWN;
   return bytes < 1024 ? bytes + ' B'
