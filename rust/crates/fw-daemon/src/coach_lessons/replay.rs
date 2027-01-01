@@ -2,11 +2,12 @@ use super::parse::{parse_nodes_field, parse_note_field};
 use super::snapshot::project_snapshot;
 use super::validation::{
     default_tier_for_state, derive_title_from_claim, sanitize_multiline, sanitize_single_line,
-    strip_invisible, validate_id,
+    validate_id,
 };
 use super::*;
 use crate::storage::invalid;
 use fw_core::json::{Limits, parse_strict};
+use fw_core::lesson_replay::{independent_l2_approval, strip_invisible, valid_l2_migration};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -297,13 +298,11 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 // Historical approvals must carry an independent owner/operator
                 // attribution. Replay never grants a writer permission to approve.
                 if lesson.state != "l2_pending"
-                    || !actor.as_deref().is_some_and(|name| {
-                        super::validation::reserved_actor(name)
-                            && ![lesson.proposer.as_deref(), lesson.verifier.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .any(|agent| name.eq_ignore_ascii_case(agent))
-                    })
+                    || !independent_l2_approval(
+                        actor.as_deref().unwrap_or_default(),
+                        lesson.proposer.as_deref().unwrap_or_default(),
+                        lesson.verifier.as_deref().unwrap_or_default(),
+                    )
                 {
                     return Err(invalid("illegal transition to approved"));
                 }
@@ -330,12 +329,7 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                         }
                     }
                     "approved" => {
-                        if payload.get("migrated_from").and_then(Value::as_str) != Some("approved")
-                            || !payload
-                                .get("pruned")
-                                .and_then(Value::as_array)
-                                .is_some_and(Vec::is_empty)
-                        {
+                        if !valid_l2_migration(payload) {
                             return Err(invalid("invalid L2 migration event"));
                         }
                     }

@@ -5,6 +5,7 @@ use super::super::text::dedup_key;
 use super::super::{LIVE_STATES, STORE_SCHEMA_VERSION};
 use super::{sha256_hex, EvidenceItem, Lesson, LessonStore, StoreEvent};
 use crate::strict_json::{parse_strict_bytes, MAX_FILE_JSON_DEPTH};
+use fw_core::lesson_replay::{independent_l2_approval, valid_l2_migration};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 
@@ -65,7 +66,7 @@ pub(super) fn parse_store_bytes(bytes: &[u8]) -> Result<LessonStore, String> {
         let actor = ev_obj
             .get("actor")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
+            .unwrap_or_default()
             .to_owned();
         let created_at = ev_obj
             .get("created_at")
@@ -292,11 +293,11 @@ pub(super) fn apply_event(
             if lesson.state != "verified" {
                 return Err("classified event outside verified state".to_owned());
             }
-            lesson.level = ev
-                .payload
-                .get("level")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let level = ev.payload.get("level").and_then(Value::as_str);
+            if lesson.level.is_some() || !matches!(level, Some("L2" | "L3")) {
+                return Err("invalid or duplicate classification".to_owned());
+            }
+            lesson.level = level.map(ToOwned::to_owned);
             if let Some(reasons) = ev.payload.get("reasons").and_then(Value::as_array) {
                 lesson.reasons = reasons
                     .iter()
@@ -319,7 +320,7 @@ pub(super) fn apply_event(
             let lesson = lessons
                 .get_mut(&ev.lesson_id)
                 .ok_or_else(|| "l2_pending event for unknown lesson".to_owned())?;
-            if lesson.state != "verified" {
+            if lesson.state != "verified" || lesson.level.as_deref() == Some("L3") {
                 return Err("illegal transition to l2_pending".to_owned());
             }
             lesson.state = "l2_pending".to_owned();
@@ -331,7 +332,13 @@ pub(super) fn apply_event(
             let lesson = lessons
                 .get_mut(&ev.lesson_id)
                 .ok_or_else(|| "approved event for unknown lesson".to_owned())?;
-            if lesson.state != "l2_pending" {
+            if lesson.state != "l2_pending"
+                || !independent_l2_approval(
+                    &ev.actor,
+                    &lesson.proposer,
+                    lesson.verifier.as_deref().unwrap_or_default(),
+                )
+            {
                 return Err("illegal transition to approved".to_owned());
             }
             lesson.state = "approved".to_owned();
@@ -343,8 +350,12 @@ pub(super) fn apply_event(
             let lesson = lessons
                 .get_mut(&ev.lesson_id)
                 .ok_or_else(|| "active event for unknown lesson".to_owned())?;
-            if !matches!(lesson.state.as_str(), "verified" | "approved") {
-                return Err("illegal transition to active".to_owned());
+            match lesson.state.as_str() {
+                "approved" if valid_l2_migration(&ev.payload) => {}
+                "verified"
+                    if lesson.level.as_deref() == Some("L3")
+                        && !ev.payload.contains_key("migrated_from") => {}
+                _ => return Err("illegal transition to active".to_owned()),
             }
             lesson.state = "active".to_owned();
             lesson.level = Some("L3".to_owned());
@@ -413,4 +424,56 @@ pub(super) fn apply_event(
         _ => return Err("unknown lesson event kind".to_owned()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_approval_requires_an_independent_owner_and_explicit_migration() {
+        let rows = [
+            json!({"id":1,"lesson_id":"L000001","seq":1,"kind":"proposed","actor":"N","payload":{"claim":"run tests"}}),
+            json!({"id":2,"lesson_id":"L000001","seq":2,"kind":"verified","actor":"TC"}),
+            json!({"id":3,"lesson_id":"L000001","seq":3,"kind":"l2_pending"}),
+            json!({"id":4,"lesson_id":"L000001","seq":4,"kind":"approved","actor":"operator"}),
+            json!({"id":5,"lesson_id":"L000001","seq":5,"kind":"active","payload":{"migrated_from":"approved","pruned":[]}}),
+        ];
+        let replay =
+            |events: &[Value]| parse_store_bytes(json!({"events":events}).to_string().as_bytes());
+        assert_eq!(
+            replay(&rows[..4]).unwrap().lessons["L000001"].state,
+            "approved"
+        );
+        assert_eq!(replay(&rows).unwrap().lessons["L000001"].state, "active");
+        for (idx, actor) in [
+            (0, json!("Ope\u{200b}rator")),
+            (1, json!(" OPERATOR ")),
+            (1, Value::Null),
+            (3, json!("coach")),
+            (3, Value::Null),
+        ] {
+            let mut bad = rows.clone();
+            bad[idx]["actor"] = actor;
+            assert!(replay(&bad[..4]).is_err());
+        }
+        for payload in [
+            json!({"pruned":[]}),
+            json!({"migrated_from":"approved"}),
+            json!({"migrated_from":"approved","pruned":["L000002"]}),
+        ] {
+            let mut bad = rows.clone();
+            bad[4]["payload"] = payload;
+            assert!(replay(&bad).is_err());
+        }
+        let mut bad = rows;
+        bad[2]["kind"] = json!("classified");
+        bad[3]["kind"] = json!("active");
+        bad[2]["payload"] = json!({"level":"L2"});
+        assert!(replay(&bad[..4]).is_err());
+        bad[2]["payload"] = json!({"level":"L3"});
+        bad[3]["payload"] = json!({"migrated_from":"approved","pruned":[]});
+        assert!(replay(&bad[..4]).is_err());
+    }
 }

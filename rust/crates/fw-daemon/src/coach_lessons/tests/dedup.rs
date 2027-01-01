@@ -58,6 +58,31 @@ fn standalone_verification_never_promotes_restricted_lessons() {
 }
 
 #[test]
+fn stale_fingerprint_cannot_hide_a_mirrored_pending_claim() {
+    let root = crate::storage::tests::TempDir::new("coach-stale-hash");
+    let path = root.path().join("coach-lessons.json");
+    let mut req = candidate();
+    req.claim = CLAIM.into();
+    let pending =
+        json!({"id":"L000007","state":"l2_pending","claim":CLAIM,"category":"engineering"});
+    let mut record = pending.clone();
+    record["simhash64"] = json!(!simhash64(CLAIM));
+    let original = json!({"lessons":[record],"pending_l2":[pending]}).to_string();
+    fs::write(&path, &original).unwrap();
+    assert_eq!(
+        propose_lesson_in_path(&path, &req),
+        Err(CoachWriteError::DuplicateLesson)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    req.claim = "Track the latency of incoming database queries".into();
+    propose_lesson_in_path(&path, &req).unwrap();
+    let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["lessons"][0]["simhash64"], simhash64(CLAIM));
+    assert_eq!(disk["pending_l2"][0], pending);
+}
+
+#[test]
 fn audit_retention_and_mirrored_pending_dedup_survive_atomic_rewrite() {
     let root = crate::storage::tests::TempDir::new("coach-history");
     let path = root.path().join("coach-lessons.json");

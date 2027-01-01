@@ -214,15 +214,11 @@ pub fn propose_lesson_in_path(
             {
                 return None;
             }
-            let hash = r
-                .extra
-                .get("simhash64")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    let hash = simhash64(&r.claim);
-                    r.extra.insert("simhash64".into(), hash.into());
-                    hash
-                });
+            // A mirrored pending row is checked only here. Its stored hash may be stale.
+            let hash = simhash64(&r.claim);
+            if r.extra.get("simhash64").and_then(Value::as_u64) != Some(hash) {
+                r.extra.insert("simhash64".into(), hash.into());
+            }
             Some((r.id.as_str(), r.claim.as_str(), hash, same))
         });
         let pending = store.pending_l2.iter().filter_map(|r| {
@@ -359,7 +355,7 @@ fn parse_write_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Coac
 fn validate_actor(raw: &str, err_code: &'static str) -> Result<String, CoachWriteError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || super::validation::reserved_actor(trimmed)
+        || fw_core::lesson_replay::reserved_actor(trimmed)
         || trimmed.chars().count() > MAX_ACTOR_CHARS
         || !trimmed
             .bytes()
