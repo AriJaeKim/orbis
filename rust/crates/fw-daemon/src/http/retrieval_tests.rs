@@ -27,7 +27,7 @@ fn webview_index_wire_variants() {
     let plain = send("");
     assert_eq!(plain.status, 200);
     assert!(plain.header("Content-Encoding").is_none());
-    // The route adds content versions to asset URLs and changes nothing else.
+    // Check the full compiled document independently of URL versioning.
     let served = std::str::from_utf8(&plain.body).unwrap();
     let mut parts = served.split("?v=");
     let mut unversioned = parts.next().unwrap().to_owned();
@@ -37,7 +37,33 @@ fn webview_index_wire_variants() {
         unversioned.push_str(rest);
     }
     assert_ne!(served, unversioned);
-    assert!(unversioned.as_bytes() == std::fs::read(path).unwrap());
+    let css = route_with_web_host(
+        &get("/assets/bundles/boot.css", ""),
+        &snap,
+        &web,
+        None,
+        at(NOW),
+    );
+    assert_eq!(css.status, 200);
+    let source = std::fs::read_to_string(path).unwrap();
+    let compact: String = source
+        .split_inclusive('\n')
+        .map(|line| {
+            let tag = line.trim_start_matches(' ');
+            if tag.starts_with('<') { tag } else { line }
+        })
+        .collect();
+    let style = format!(
+        r#"<style id="fwBootStyle">{}</style>"#,
+        std::str::from_utf8(&css.body).unwrap()
+    );
+    assert!(unversioned.contains(&style));
+    let expected = compact.replacen(
+        r#"<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">"#,
+        &style,
+        1,
+    );
+    assert!(unversioned == expected, "unexpected compiled dashboard bytes");
     let gzip = "Accept-Encoding: gzip\r\n";
     let compressed = send(gzip);
     assert_eq!(compressed.header("Content-Encoding"), Some("gzip"));

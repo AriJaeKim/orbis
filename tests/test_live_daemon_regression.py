@@ -307,10 +307,22 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertIn("text/html", headers["content-type"])
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         html = raw.decode("utf-8")
-        # The daemon adds content versions to asset URLs and changes nothing else.
+        # Match the compiler's tag indentation and critical sheet, retaining
+        # every other byte (including CRLF and text indentation).
         unversioned, versions = re.subn(r"\?v=[0-9a-f]{16}(?=\")", "", html)
         self.assertGreater(versions, 0)
-        self.assertEqual(unversioned, WEB_INDEX.read_bytes().decode("utf-8"))
+        css_status, _, css = self._raw("GET", "/assets/bundles/boot.css")
+        self.assertEqual(css_status, 200)
+        compact = re.sub(r"(?m)^ +(?=<)", "", WEB_INDEX.read_bytes().decode("utf-8"))
+        link = '<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">'
+        style = '<style id="fwBootStyle">' + css.decode("utf-8") + "</style>"
+        self.assertIn(style, unversioned)
+        self.assertEqual(unversioned, compact.replace(link, style, 1))
+        frame_status, frame_headers, _ = self._raw("GET", "/assets/preview-frame.html")
+        self.assertEqual(frame_status, 200)
+        self.assertIn("sandbox allow-scripts; frame-ancestors 'self'", frame_headers["content-security-policy"])
+        self.assertIn("script-src 'unsafe-inline'", frame_headers["content-security-policy"])
+        self.assertNotIn("script-src 'unsafe-inline'", headers["content-security-policy"])
         self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
         self.assertIn("<title>Orbis</title>", html)
         for tab in ("home", "chats", "work", "fleet"):
