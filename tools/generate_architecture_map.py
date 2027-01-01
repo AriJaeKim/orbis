@@ -1,7 +1,6 @@
 """Build the Orbis source atlas using public identifiers and relative paths only."""
 import argparse
 from collections import defaultdict
-import html
 from pathlib import Path
 import re
 import sys
@@ -9,7 +8,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
-from tools import atlas_inventory, atlas_output, daemon_routes
+from tools import atlas_inventory, atlas_output, atlas_sources, daemon_routes
+from tools.atlas_sources import lazy_assets, web_assets
 
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
@@ -60,16 +60,7 @@ def workspace_rows():
                 target = re.search(r'name\s*=\s*"([\w-]+)"', section)
                 default = name.replace("-", "_") if kind == "lib" else name
                 targets.append(kind + " " + (target[1] if target else default))
-        src = crate / "src"
-        files = sorted(
-            p.relative_to(src).as_posix()
-            for p in src.rglob("*.rs")
-            if re.fullmatch(r"[\w/-]+\.rs", p.relative_to(src).as_posix())
-        )
-        file_set = set(files)
-        entry_points = [k for k in ("lib.rs", "main.rs") if k in file_set]
-        entry_points.extend(k for k in files if k.startswith("bin/"))
-        rows.append([name, codes(targets), codes(entry_points)])
+        rows.append([name, codes(targets), codes(atlas_sources.crate_entry_points(crate))])
     return rows
 
 
@@ -172,132 +163,28 @@ def commands():
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
 
 
-def web_assets(page):
-    return re.findall(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
-
-
-def lazy_assets(page):
-    """Scripts that `fwLoadScript` runs when a view first needs them."""
-    return re.findall(r'<link\b[^>]*rel="lazy-script" href="/(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
-
-
 def dynamic_assets(page):
-    """ES modules loaded via dynamic `import("/assets/...")` from dashboard assets."""
-    found = []
-    for path in web_assets(page) + lazy_assets(page):
-        for target in re.findall(r'import\(\s*["\']/(assets/(?:[\w-]+/)*[\w.-]+\.js)["\']\s*\)', web_asset(path)):
-            if "/generated/" not in target and target not in found:
-                found.append(target)
-    return found
+    return atlas_sources.dynamic_assets(ROOT, page)
 
 
 def web_asset(path):
-    """Read a dashboard script. A bundle that lists parts is returned joined, as the daemon serves it."""
-    source = read(ROOT / "web" / path)
-    parts = re.findall(r"(?m)^//#part ([\w./-]+)$", source) if path.startswith("assets/bundles/") else []
-    return "".join(read(ROOT / "web/assets/bundles" / part) for part in parts) or source
-
-
-def setting_label(line):
-    match = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
-    if not match:
-        match = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
-                          r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
-    if not match:
-        match = re.search(r'(?:el|make)\("(?:div|summary)", "([^"]+)", "setting-group-label"\)', line)
-    if match:
-        value = html.unescape(match[1]).strip()
-        if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
-            return value
-    return None
+    return atlas_sources.read_web_asset(ROOT, path)
 
 
 def asset_settings(line):
-    """Keep a generated group's evidence inside the script that defines it."""
-    for path in web_assets(line):
-        content = web_asset(path)
-        if "setting-group-label" not in content:
-            continue
-        lines = content.splitlines()
-        starts = [(i, label) for i, row in enumerate(lines) if (label := setting_label(row))]
-        for index, (i, label) in enumerate(starts):
-            end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
-            yield label, (lines[i - 1] if i else "", "\n".join(lines[i:end]))
-
-
-def _clean_heading(raw):
-    value = html.unescape(raw).strip()
-    return value if re.fullmatch(r"[\w &+()/,-]{1,80}", value) else None
-
-
-def _fold_has_label(lines, start):
-    """A leading label in the fold body takes precedence over the summary."""
-    in_comment = False
-    for index in range(start, len(lines)):
-        row = lines[index].strip()
-        while in_comment or row.startswith("<!--"):
-            _, end, row = row.partition("-->")
-            in_comment = not end
-            if in_comment:
-                break
-            row = row.lstrip()
-        if row and row != '<div class="settings-fold-body">':
-            return setting_label(row) is not None
-    return False
+    return atlas_sources.asset_settings(ROOT, line)
 
 
 def web_inventory():
-    page = read(ROOT / "web/index.html")
-    lines = page.splitlines()
-    scripts, settings = [], {}
-    tabs = atlas_inventory.primary_tabs(lines)
-    current = None
-    pending_fold = False
-    pending_companion = False
-    for number, line in enumerate(lines, 1):
-        start = re.search(r'<script\b[^>]*\bid="([\w-]+)"', line)
-        if start:
-            current = (start[1], number)
-        if current and "</script>" in line:
-            name, first = current
-            block = "\n".join(lines[first - 1:number])
-            if assets := web_assets(block):
-                block = web_asset(assets[0])
-            exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
-            scripts.append([name, codes(exports) or "—"])
-            current = None
-        if 'class="setting-group is-fold-card"' in line:
-            pending_fold = True
-        elif 'id="settingsCompanionGroup"' in line:
-            pending_companion = True
-        if label := setting_label(line):
-            settings.setdefault(label, number)
-            pending_fold = False
-            pending_companion = False
-        elif pending_fold and "<summary>" in line:
-            if not _fold_has_label(lines, number):
-                if m := re.search(r"<summary>(?:<span>)?([^<]+)<", line):
-                    if label := _clean_heading(m[1]):
-                        settings.setdefault(label, number)
-            pending_fold = False
-        elif pending_companion and 'class="setting-name"' in line:
-            if m := re.search(r'class="setting-name"[^>]*>([^<]+)<', line):
-                if label := _clean_heading(m[1]):
-                    settings.setdefault(label, number)
-            pending_companion = False
-        if "<script" in line and "src=" in line:
-            for label, _ in asset_settings(line):
-                settings.setdefault(label, number)
-    sources = [page, *map(web_asset, web_assets(page) + lazy_assets(page) + dynamic_assets(page))]
-    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
-    return tabs, settings, scripts, contracts
+    return atlas_sources.WebAssetReader(ROOT).web_inventory()
 
 
 def web():
-    tabs, settings, scripts, contracts = web_inventory()
+    reader = atlas_sources.WebAssetReader(ROOT)  # one reader so each script is read once per render
     page = read(ROOT / "web/index.html")
+    tabs, settings, scripts, contracts = reader.web_inventory(page)
     on_demand = (codes(lazy_assets(page)) + ' · each is a `rel="lazy-script"` link that `window.fwLoadScript(id)` runs once.')
-    if dyn := dynamic_assets(page):
+    if dyn := reader.dynamic_assets(page):
         on_demand += "\n\nDynamic ES module imports: " + codes(dyn) + "."
     return "\n\n".join([
         "Tab IDs (Settings opens from the header, Orbit from Fleet) · " + codes(tabs),
