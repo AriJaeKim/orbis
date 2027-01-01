@@ -561,19 +561,30 @@ pub(super) fn prepare(
             .effective_slots
             .min(policy.max_heavy_local),
     };
+    let now_s = now.timestamp_millis() as f64 / 1000.0;
     for kind in CLOUD {
         let key = kind.as_str();
-        let used = occupancy.as_ref().and_then(|(all, _)| {
-            (all.values().map(|v| v.active).sum::<usize>() == active? && !pending.dirty(key))
-                .then(|| all.get(key).map_or(0, |work| work.active))
-        });
-        let ceiling = controller.ceilings.entry(key.into()).or_default().observe(status, kind, used, now);
-        if let Some(limit) = ceiling {
-            batch.remaining.insert(key.into(), used.map_or(0, |n| limit.saturating_sub(n)));
-        }
         let controlled = burn_active(status, &modes, providers, t, kind, now);
         if controlled {
             batch.controlled.insert(key.into());
+        } else if pending.dirty(key)
+            && eval::meter_is_fresh_ok(status, kind, now)
+            && let Some(at) = eval::meter_observation_s(status, kind, now_s).and_then(date)
+        {
+            pending.acknowledge_baseline(key, at);
+            if !pending.dirty(key) && let Some(account) = controller.history.get_mut(key) {
+                account.note_peer_settlement(at);
+            }
+        }
+        let provider_active = occupancy.as_ref().map(|(all, _)| all.get(key).map_or(0, |w| w.active));
+        let used = (!pending.dirty(key)).then_some(provider_active).flatten();
+        let ceiling = controller.ceilings.entry(key.into()).or_default().observe(status, kind, used, now);
+        if let Some(limit) = ceiling {
+            let left = used.map_or_else(
+                || limit.min(1).saturating_sub(provider_active.or(active).unwrap_or(1)),
+                |n| limit.saturating_sub(n),
+            );
+            batch.remaining.insert(key.into(), left);
         }
         let mut evaluate = || -> Option<BurnPlan> {
             if !controlled {
@@ -587,9 +598,10 @@ pub(super) fn prepare(
             let (all, _) = occupancy.as_ref()?;
             let idle = Work::default();
             let work = all.get(key).unwrap_or(&idle);
+            let matched = all.values().map(|v| v.active).sum::<usize>() == active?;
             let shared = pending.dirty(key);
             let previous = account.history.observed_at();
-            let worker_hours = if used.is_some() { work.hours(previous, r.observed_at) } else { None };
+            let worker_hours = if matched && !shared { work.hours(previous, r.observed_at) } else { None };
             let tasks: Vec<_> = candidates
                 .iter()
                 .filter(|c| c.provider == key)

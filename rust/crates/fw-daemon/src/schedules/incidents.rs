@@ -195,7 +195,13 @@ pub(super) fn backoff(record: &mut ScheduleRecord, number: u64) {
     let until = run.finished_at_ms.unwrap_or(run.fired_at_ms)
         .saturating_add((base + jitter).min(MAX_BACKOFF_MS));
     if let Some(next) = &mut record.next_run_at_ms {
-        *next = (*next).max(until);
+        let target = (*next).max(until);
+        *next = match &record.cadence {
+            ScheduleCadence::Cron { .. } => {
+                compute_next_run_ms(&record.cadence, target.saturating_sub(1)).unwrap_or(target)
+            }
+            ScheduleCadence::Interval { .. } => target,
+        };
     }
 }
 

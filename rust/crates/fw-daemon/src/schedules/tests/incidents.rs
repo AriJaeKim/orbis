@@ -280,3 +280,41 @@ fn incident_backoff_survives_restart_and_allows_one_overdue_probe() {
     assert_eq!(next[0].run_number, 5);
     assert_eq!(only(&store).status, ScheduleIncidentStatus::Resolved);
 }
+
+#[test]
+fn incident_backoff_aligns_cron_schedules_to_next_valid_slot() {
+    use chrono::TimeZone;
+    let ms = |day: u32, hour: u32, min: u32, sec: u32| {
+        chrono::Utc
+            .with_ymd_and_hms(2096, 6, day, hour, min, sec)
+            .unwrap()
+            .timestamp_millis()
+    };
+    // Narrow daily window (09:00..=09:02 UTC): backoff past 09:02 must jump to next day 09:00.
+    let (svc, dispatcher) = service(ScheduleStore::in_memory());
+    let mut req = interval_req("cron-window", 60);
+    req.cadence = ScheduleCadence::Cron { expression: "0-2 9 * * *".into() };
+    let id = svc.store().create(req, ms(1, 8, 59, 0)).unwrap().id;
+    dispatcher.then(Err("provider_error"), Some(1));
+    assert_eq!(svc.tick(ms(1, 9, 0, 0)).failed, 1);
+    assert_eq!(svc.store().get(&id).unwrap().unwrap().next_run_at_ms, Some(ms(1, 9, 1, 0)));
+    dispatcher.then(Err("provider_error"), Some(1));
+    assert_eq!(svc.tick(ms(1, 9, 1, 0)).failed, 1);
+    let next = svc.store().get(&id).unwrap().unwrap().next_run_at_ms;
+    assert_eq!(next, Some(ms(2, 9, 0, 0)));
+    assert!(svc.store().tick_due(ms(2, 8, 59, 59)).unwrap().is_empty());
+
+    // Repeating 5-minute cron: 4th failure pushes deadline to 09:23:xx, aligning to 09:25:00.
+    let (svc, dispatcher) = service(ScheduleStore::in_memory());
+    let mut req = interval_req("cron-five", 60);
+    req.cadence = ScheduleCadence::Cron { expression: "*/5 * * * *".into() };
+    let id = svc.store().create(req, ms(1, 8, 59, 0)).unwrap().id;
+    for min in [0, 5, 10, 15] {
+        dispatcher.then(Err("provider_error"), Some(1));
+        assert_eq!(svc.tick(ms(1, 9, min, 0)).failed, 1);
+    }
+    let aligned = svc.store().get(&id).unwrap().unwrap().next_run_at_ms;
+    assert_eq!(aligned, Some(ms(1, 9, 25, 0)));
+    assert!(svc.store().tick_due(ms(1, 9, 24, 59)).unwrap().is_empty());
+    assert_eq!(svc.store().tick_due(ms(1, 9, 25, 0)).unwrap().len(), 1);
+}

@@ -26,6 +26,11 @@ impl AccountHistory {
         self.anchor.is_some()
     }
 
+    pub(super) fn note_peer_settlement(&mut self, observed: DateTime<Utc>) {
+        self.anchor = None;
+        self.peer_baseline = Some(self.peer_baseline.map_or(observed, |prev| prev.max(observed)));
+    }
+
     fn valid_interval(&self, observed: DateTime<Utc>, clock: PollClock) -> bool {
         let (Some(previous), Some(anchor)) = (self.history.observed_at(), self.anchor) else {
             return false;

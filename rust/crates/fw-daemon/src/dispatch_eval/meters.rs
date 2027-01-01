@@ -514,6 +514,33 @@ fn limit_reached_flag(meter: &Value) -> bool {
             .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
 }
 
+/// True when `status` carries a fresh, non-demo, ok provider meter observation,
+/// independent of whether all companion quota windows are populated.
+pub(crate) fn meter_is_fresh_ok(
+    status: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    if is_demo_object(status) {
+        return false;
+    }
+    let Some(meter) = cloud_meter(status, provider) else {
+        return false;
+    };
+    select_quota_windows(meter, provider, now).is_ok()
+}
+
+/// Independently validated fresh refusal from `meter["limit_reached"]`,
+/// even when companion quota windows are missing or unusable.
+pub(crate) fn fresh_limit_reached(
+    status: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    meter_is_fresh_ok(status, provider, now)
+        && cloud_meter(status, provider).is_some_and(limit_reached_flag)
+}
+
 /// The lowest of the worker cap, the registry caps and the `saved` 5h and weekly caps.
 pub(super) fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> (f64, f64) {
     let (session, weekly) = provider_caps(providers, provider);
