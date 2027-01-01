@@ -15,11 +15,56 @@ const MAX_CHECKPOINT_ID_BYTES: usize = 256;
 // earlier rows finish, and a timestamp alone would skip ties.
 pub(super) type Cursor = Option<(SqlValue, i64, String)>;
 
+/// Combined fingerprint of `statev2.sqlite`, its `-wal` file, and the WAL-index
+/// header bytes in `-shm` so ANY main-DB or WAL commit invalidates an empty-queue cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DbWalStamp {
+    main: crate::storage::FileStamp,
+    wal: Option<crate::storage::FileStamp>,
+    shm_hdr: Option<[u8; 48]>,
+}
+
+pub(super) fn db_wal_stamp(userdata: &Path) -> Option<DbWalStamp> {
+    use std::io::Read;
+    let journal = userdata.join("statev2.sqlite-journal");
+    if !matches!(crate::storage::regular_exists_no_follow(&journal), Ok(false)) {
+        return None;
+    }
+    let main = crate::storage::file_stamp(&userdata.join("statev2.sqlite"))?;
+    let wal_path = userdata.join("statev2.sqlite-wal");
+    let wal = match crate::storage::regular_exists_no_follow(&wal_path) {
+        Ok(false) => None,
+        Ok(true) => Some(crate::storage::file_stamp(&wal_path)?),
+        Err(_) => return None,
+    };
+    let shm_path = userdata.join("statev2.sqlite-shm");
+    let shm_hdr = match crate::storage::regular_exists_no_follow(&shm_path) {
+        Ok(false) => None,
+        Ok(true) => {
+            let mut file = std::fs::File::open(&shm_path).ok()?;
+            let mut hdr = [0u8; 48];
+            file.read_exact(&mut hdr).ok()?;
+            Some(hdr)
+        }
+        Err(_) => return None,
+    };
+    Some(DbWalStamp { main, wal, shm_hdr })
+}
+
+#[cfg(test)]
 pub(super) fn collect_candidates(
     db: &Connection,
     daemon_dir: &Path,
     cursor: &mut Cursor,
 ) -> Vec<CandidateTurn> {
+    collect_candidates_counted(db, daemon_dir, cursor).0
+}
+
+pub(super) fn collect_candidates_counted(
+    db: &Connection,
+    daemon_dir: &Path,
+    cursor: &mut Cursor,
+) -> (Vec<CandidateTurn>, usize) {
     let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json, r.ordinal \
          FROM orchestration_v2_projection_runs r \
          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
@@ -34,22 +79,22 @@ pub(super) fn collect_candidates(
          ORDER BY r.requested_at, r.ordinal, r.run_id \
          LIMIT ?5";
     let Ok(mut stmt) = db.prepare(sql) else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
     let has_cursor = cursor.is_some();
     let (at, ordinal, id) = cursor.take().unwrap_or((SqlValue::Null, 0, String::new()));
     let args = rusqlite::params![has_cursor, at, ordinal, id, MAX_QUEUED_ROWS_PER_SCAN + 1];
     let Ok(mut rows) = stmt.query(args) else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
     let mut seen_threads = HashSet::new();
     let mut candidates = Vec::new();
     let mut last = None;
-    let mut scanned = 0;
+    let mut scanned = 0usize;
     while let Ok(Some(row)) = rows.next() {
         // The lookahead row belongs to the next page. On exhaustion wrap
         // to the oldest queued restore, including previously busy threads.
-        if scanned == MAX_QUEUED_ROWS_PER_SCAN || candidates.len() == MAX_CANDIDATE_THREADS_PER_TICK {
+        if scanned as i64 == MAX_QUEUED_ROWS_PER_SCAN || candidates.len() == MAX_CANDIDATE_THREADS_PER_TICK {
             *cursor = last;
             break;
         }
@@ -100,7 +145,7 @@ pub(super) fn collect_candidates(
             queued_checkpoint_id,
         });
     }
-    candidates
+    (candidates, scanned)
 }
 
 pub(super) fn verify_candidate_still_stuck(

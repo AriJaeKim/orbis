@@ -744,3 +744,44 @@ fn restored_or_superseded_bookmark_cannot_restart() {
     advanced.runtime.generation += 1;
     assert!(matches!(classify(&advanced), BookmarkStatus::Stale { .. }));
 }
+
+#[test]
+fn spawn_tick_if_due_skips_only_when_t3_runtime_is_absent() {
+    let fix = Fixture::new("runtime-absent-skip");
+    let runtime_file = fix.userdata_dir.path().join("server-runtime.json");
+    let saved_runtime = std::fs::read(&runtime_file).unwrap();
+    std::fs::remove_file(&runtime_file).unwrap();
+
+    let watchdog = StuckTurnWatchdog::with_config(WatchdogConfig {
+        tick_interval: Duration::from_secs(60),
+        ..WatchdogConfig::default()
+    });
+    // Without server-runtime.json, no worker thread is spawned.
+    assert!(!watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    assert!(!watchdog.running.load(Ordering::Acquire));
+
+    // Restoring server-runtime.json with a fresh due window allows spawning again.
+    std::fs::write(&runtime_file, saved_runtime).unwrap();
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    // Wait briefly for the spawned pass to finish before dropping TempDirs.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watchdog.running.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!watchdog.running.load(Ordering::Acquire));
+
+    // Empty WAL database caches the completed scan; a WAL commit invalidates it immediately.
+    let wal_db = fix.db();
+    wal_db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    *watchdog.empty_cache.lock().unwrap() = scan::db_wal_stamp(fix.userdata_dir.path());
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(!watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    fix.insert_run("run-wal", 1, "queued", BASE_NOW_SECS, json!({"freshContext": true}));
+    *watchdog.next_due.lock().unwrap() = None;
+    assert!(watchdog.spawn_tick_if_due(&fix.live, Arc::clone(&fix.threads), ()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watchdog.running.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

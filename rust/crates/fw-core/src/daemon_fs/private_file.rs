@@ -20,8 +20,14 @@ const OWNER_ONLY_MODE: u32 = 0o600;
 /// from locking out non-elevated processes of the same user.
 #[cfg(windows)]
 pub(super) fn owner_only_sddl() -> io::Result<String> {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(sddl) = CACHED.get() {
+        return Ok(sddl.clone());
+    }
     let sid = current_user_sid_string()?;
-    Ok(format!("D:P(A;;FA;;;{sid})"))
+    let sddl = format!("D:P(A;;FA;;;{sid})");
+    let _ = CACHED.set(sddl.clone());
+    Ok(sddl)
 }
 
 #[cfg(windows)]

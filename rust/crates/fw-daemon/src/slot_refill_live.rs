@@ -402,6 +402,7 @@ pub(crate) struct SlotRefillRuntime {
     store: crate::auto_policy::AutoPolicyStore,
     cursor: Option<(String, i64)>,
     resting: pools::Resting,
+    journal_migrated: bool,
 }
 
 impl SlotRefillRuntime {
@@ -414,23 +415,14 @@ impl SlotRefillRuntime {
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
         Self {
-            meters: Default::default(),
-            classifications: Default::default(),
-            idle: Default::default(),
-            controller: Default::default(),
-            peers: Default::default(),
-            failover: None,
-            sample_heavy: jobs::sample,
-            sample_cpu: crate::host::sample_cpu_pct,
-            telemetry: None,
-            store,
-            providers,
-            cursor: None,
-            resting: Default::default(),
-            queue: Default::default(),
-            worktrees: None,
-            pr_snapshot: None,
-            repos: Default::default(),
+            meters: Default::default(), classifications: Default::default(),
+            idle: Default::default(), controller: Default::default(),
+            peers: Default::default(), failover: None,
+            sample_heavy: jobs::sample, sample_cpu: crate::host::sample_cpu_pct,
+            telemetry: None, store, providers, cursor: None,
+            resting: Default::default(), queue: Default::default(),
+            worktrees: None, pr_snapshot: None, repos: Default::default(),
+            journal_migrated: false,
         }
     }
 }
@@ -450,9 +442,17 @@ pub(crate) fn tick(
     mut sample_ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
     let dir = runtime.store.state_dir();
+    let active_settings = settings(dir).filter(|(_, p, _)| p.enabled);
+    let has_outstanding = runtime.peers.len() > 0
+        || crate::execution_journal::has_outstanding_work(dir, !runtime.journal_migrated)?
+        || (sessions.is_some() && crate::backlog::has_refill_claims(dir)?);
+    if active_settings.is_none() && !has_outstanding {
+        runtime.journal_migrated = true; clear(dir)?; return Ok(Outcome::Cleared);
+    }
     let mut ram = sample_ram();
     burn::stop_overloaded(dir, sessions, ram);
     crate::execution_journal::reconcile(dir)?;
+    runtime.journal_migrated = true;
     runtime.peers.refresh(dir, runtime.failover.as_deref(), sessions)?;
     if let Some(svc) = sessions {
         let store = svc.read_store().map_err(io::Error::other)?;
@@ -462,7 +462,7 @@ pub(crate) fn tick(
     }
     let now = epoch_now();
     // Both states invalidate the hook file. summary() distinguishes config errors.
-    let Some((t, policy, config)) = settings(dir).filter(|(_, p, _)| p.enabled) else {
+    let Some((t, policy, config)) = active_settings else {
         clear(dir)?;
         return Ok(Outcome::Cleared);
     };

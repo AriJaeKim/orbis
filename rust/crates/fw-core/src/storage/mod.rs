@@ -164,6 +164,7 @@ pub struct FileFingerprint {
 
 pub struct VerifiedDir {
     handle: File,
+    chain_ids: Vec<(u64, u64)>,
     #[cfg(windows)]
     _ancestors: Vec<File>,
 }
@@ -236,7 +237,7 @@ impl VerifiedDir {
         #[cfg(windows)]
         let mut ancestors = Vec::new();
         let mut handle = platform::root(&root)?;
-        platform::id(&handle, true)?;
+        let mut chain_ids = vec![platform::id(&handle, true)?];
         for part in parts {
             let Component::Normal(s) = part else {
                 return Err(unsafe_path());
@@ -247,10 +248,11 @@ impl VerifiedDir {
             #[cfg(windows)]
             ancestors.push(handle);
             handle = next;
-            platform::id(&handle, true)?;
+            chain_ids.push(platform::id(&handle, true)?);
         }
         Ok(Self {
             handle,
+            chain_ids,
             #[cfg(windows)]
             _ancestors: ancestors,
         })
@@ -359,6 +361,10 @@ impl VerifiedDir {
     pub fn dir_id(&self) -> io::Result<(u64, u64)> {
         platform::id(&self.handle, true)
     }
+    /// Verified `(volume/dev, id/ino)` chain from filesystem root to this directory.
+    pub fn chain_ids(&self) -> &[(u64, u64)] {
+        &self.chain_ids
+    }
     /// Move a child without replacing a concurrently created destination.
     #[cfg(unix)]
     pub(crate) fn rename_exclusive(&self, from: &str, to: &str) -> io::Result<()> {
@@ -372,7 +378,10 @@ impl VerifiedDir {
     pub fn open_subdir(&self, name: &str) -> io::Result<Self> {
         component(name)?;
         let handle = platform::open(&self.handle, name, Mode::Directory)?;
-        platform::id(&handle, true)?;
+        let child_id = platform::id(&handle, true)?;
+        let mut chain_ids = Vec::with_capacity(self.chain_ids.len() + 1);
+        chain_ids.extend_from_slice(&self.chain_ids);
+        chain_ids.push(child_id);
         #[cfg(windows)]
         let ancestors = {
             let mut list = Vec::with_capacity(self._ancestors.len() + 1);
@@ -384,6 +393,7 @@ impl VerifiedDir {
         };
         Ok(Self {
             handle,
+            chain_ids,
             #[cfg(windows)]
             _ancestors: ancestors,
         })

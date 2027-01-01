@@ -668,3 +668,53 @@ fn estop_closes_t3_sessions_once_per_engage_and_repeats_only_the_stop_action() {
     assert_eq!(closed(), before + 1);
     clear(&dir).unwrap();
 }
+
+#[test]
+fn estop_poller_wakes_on_external_sentinel_latch_and_coexists_with_engage_clear() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let tmp = storage::tests::TempDir::new("estop-poller");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let bus = crate::sse::EventBus::new();
+    let actions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&actions);
+    on_active(&bus, move || { count.fetch_add(1, Ordering::SeqCst); });
+
+    let mut poller = Poller::new(&dir);
+    // Prime watch while inactive; repeated idle polls must keep working and
+    // must not block direct active()/engage()/clear() checks.
+    poller.poll(&bus);
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 0);
+    assert!(!active(&dir));
+
+    // External process drops ESTOP file directly.
+    fs::write(dir.join(NAME), b"{}").unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+    assert!(active(&dir));
+
+    // Explicit clear works while Poller exists, and subsequent poll clears bus state.
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+
+    // Engage via API path while Poller holds watch, then clear cleanly.
+    engage(&dir, Some("poller-test".into()), Utc::now()).unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 2);
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+
+    // External sibling latch creation wakes the watcher immediately.
+    fs::write(estop_latch_path(&dir).unwrap(), LATCH).unwrap();
+    poller.poll(&bus);
+    assert_eq!(actions.load(Ordering::SeqCst), 3);
+    clear(&dir).unwrap();
+    poller.poll(&bus);
+    assert!(!*bus.last_estop.lock().unwrap());
+    drop(poller);
+}

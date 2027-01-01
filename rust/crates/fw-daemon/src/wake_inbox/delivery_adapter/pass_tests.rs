@@ -256,8 +256,47 @@ fn a_full_batch_is_followed_by_another_pass_at_once() {
         });
         (sent, wait)
     };
-    assert_eq!(run(&mut fx), (BATCH, Duration::from_millis(1_000)));
-    assert_eq!(run(&mut fx), (1, Duration::from_millis(30_000)));
+    assert_eq!(run(&mut fx), (BATCH, Some(Duration::from_millis(1_000))));
+    assert_eq!(run(&mut fx), (1, Some(Duration::from_millis(30_000))));
+}
+
+#[test]
+fn parks_only_when_empty_and_no_ledger_and_retries_within_30s_on_errors_or_estop() {
+    let mut fx = Fixture::new("pass-park-policy");
+    let run_wait = |fx: &mut Fixture| {
+        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live, gate: &fx.gate };
+        let now = &fx.now;
+        fx.worker.run_with(&ctx, &|| now.get(), &mut |_, _, _, _, _, _| SENT)
+    };
+
+    // 1. Verified empty queue + no ledger -> parks indefinitely (`None`).
+    assert_eq!(run_wait(&mut fx), None);
+
+    // 2. ESTOP active -> MUST keep 30s retry, never park indefinitely.
+    let root = fx.dir.path().to_owned();
+    crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
+    assert_eq!(run_wait(&mut fx), Some(Duration::from_secs(30)));
+    crate::estop::clear(&root).unwrap();
+    assert_eq!(run_wait(&mut fx), None);
+
+    // 3. Mailbox read unavailable (`queued_t3_messages() == None`) -> MUST keep 30s retry,
+    //    and recover as soon as the outbox becomes readable again.
+    let outbox = fx.dir.path().join("completion-outbox.json");
+    let saved_outbox = std::fs::read(&outbox).unwrap_or_default();
+    std::fs::write(&outbox, b"{corrupt").unwrap();
+    assert_eq!(run_wait(&mut fx), Some(Duration::from_secs(30)));
+    if saved_outbox.is_empty() {
+        let _ = std::fs::remove_file(&outbox);
+    } else {
+        std::fs::write(&outbox, saved_outbox).unwrap();
+    }
+    let msg = fx.queue("orbis:a", "recovered after outbox error");
+    assert_eq!(run_wait(&mut fx), Some(Duration::from_secs(30)));
+    assert_eq!(fx.state(&msg), MessageState::Delivered);
+
+    // 4. Ledger error -> MUST keep 30s retry, never park indefinitely.
+    fx.break_ledger();
+    assert_eq!(run_wait(&mut fx), Some(Duration::from_secs(30)));
 }
 
 #[test]

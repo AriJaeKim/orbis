@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 use std::time::Instant;
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
+#[cfg(not(windows))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const MS_PER_SECOND: u64 = 1_000;
 pub const HISTORY_RETENTION_MS: u64 = 60 * 60 * MS_PER_SECOND;
@@ -18,6 +20,7 @@ pub struct ProcessIdentity {
     pub start_time_ms: u64,
 }
 
+#[cfg(not(windows))]
 impl ProcessIdentity {
     fn read(system: &System, pid: Pid) -> Option<Self> {
         let seconds = system.process(pid)?.start_time();
@@ -36,6 +39,7 @@ pub struct ProcessSample {
     pub resident_bytes: u64,
 }
 
+#[cfg(not(windows))]
 fn refresh(system: &mut System, pid: Pid) -> bool {
     // Keep the original Windows process handle pinned even across a missed refresh.
     // Only expose the cached row when this refresh actually observed the PID.
@@ -49,10 +53,15 @@ fn refresh(system: &mut System, pid: Pid) -> bool {
     ) == 1
 }
 
-/// Tracks the process observed at attachment. On Linux the pinned proc directory
-/// still refers to the original process after numeric PID reuse.
+/// Tracks the process observed at attachment. On Windows and Linux the pinned handle
+/// or proc directory still refers to the original process after numeric PID reuse.
 pub struct ProcessSampler {
     identity: ProcessIdentity,
+    #[cfg(windows)]
+    handle: fw_core::windows_host::ProcessHandle,
+    #[cfg(windows)]
+    last_cpu_ticks_100ns: u64,
+    #[cfg(not(windows))]
     cpu: System,
     last_refresh: Instant,
     #[cfg(target_os = "linux")]
@@ -61,21 +70,42 @@ pub struct ProcessSampler {
 
 impl ProcessSampler {
     pub fn attach(pid: u32) -> Option<Self> {
-        let pid = Pid::from_u32(pid);
-        #[cfg(target_os = "linux")]
-        let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
-        let mut cpu = System::new();
-        if !refresh(&mut cpu, pid) {
-            return None;
+        #[cfg(windows)]
+        {
+            let handle = fw_core::windows_host::ProcessHandle::open(pid).ok()?;
+            let reading = handle.query().ok()?;
+            if !reading.alive {
+                return None;
+            }
+            let identity = ProcessIdentity {
+                pid,
+                start_time_ms: reading.start_time_ms,
+            };
+            Some(Self {
+                identity,
+                handle,
+                last_cpu_ticks_100ns: reading.cpu_ticks_100ns,
+                last_refresh: Instant::now(),
+            })
         }
-        let identity = ProcessIdentity::read(&cpu, pid)?;
-        Some(Self {
-            identity,
-            cpu,
-            last_refresh: Instant::now(),
+        #[cfg(not(windows))]
+        {
+            let pid = Pid::from_u32(pid);
             #[cfg(target_os = "linux")]
-            proc_dir,
-        })
+            let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
+            let mut cpu = System::new();
+            if !refresh(&mut cpu, pid) {
+                return None;
+            }
+            let identity = ProcessIdentity::read(&cpu, pid)?;
+            Some(Self {
+                identity,
+                cpu,
+                last_refresh: Instant::now(),
+                #[cfg(target_os = "linux")]
+                proc_dir,
+            })
+        }
     }
 
     pub fn identity(&self) -> ProcessIdentity {
@@ -86,25 +116,54 @@ impl ProcessSampler {
     /// refresh lost the process or its identity changed.
     pub fn sample(&mut self) -> Option<ProcessSample> {
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(self.last_refresh.elapsed()));
-        let pid = Pid::from_u32(self.identity.pid);
-        let observed = refresh(&mut self.cpu, pid);
-        self.last_refresh = Instant::now();
-        if !observed || ProcessIdentity::read(&self.cpu, pid)? != self.identity {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
         {
-            use std::os::fd::AsRawFd;
-            // Lookup relative to the pinned directory after refresh. This
-            // fails if the original process died, including same-second reuse.
-            std::fs::metadata(format!("/proc/self/fd/{}/stat", self.proc_dir.as_raw_fd())).ok()?;
+            let now = Instant::now();
+            let elapsed_s = now.saturating_duration_since(self.last_refresh).as_secs_f64();
+            let reading = self.handle.query().ok()?;
+            self.last_refresh = now;
+            if !reading.alive || reading.start_time_ms != self.identity.start_time_ms {
+                return None;
+            }
+            let delta_ticks = reading.cpu_ticks_100ns.saturating_sub(self.last_cpu_ticks_100ns);
+            self.last_cpu_ticks_100ns = reading.cpu_ticks_100ns;
+            let cpu_percent = if elapsed_s > 0.0 {
+                ((delta_ticks as f64 / 10_000_000.0) / elapsed_s * 100.0) as f32
+            } else {
+                0.0
+            };
+            if !cpu_percent.is_finite() {
+                return None;
+            }
+            Some(ProcessSample {
+                identity: self.identity,
+                cpu_percent: cpu_percent.max(0.0),
+                resident_bytes: reading.resident_bytes,
+            })
         }
-        let process = self.cpu.process(pid)?;
-        Some(ProcessSample {
-            identity: self.identity,
-            cpu_percent: process.cpu_usage(),
-            resident_bytes: process.memory(),
-        })
+        #[cfg(not(windows))]
+        {
+            let pid = Pid::from_u32(self.identity.pid);
+            let observed = refresh(&mut self.cpu, pid);
+            self.last_refresh = Instant::now();
+            if !observed || ProcessIdentity::read(&self.cpu, pid)? != self.identity {
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // Lookup relative to the pinned directory after refresh. This
+                // fails if the original process died, including same-second reuse.
+                std::fs::metadata(format!("/proc/self/fd/{}/stat", self.proc_dir.as_raw_fd()))
+                    .ok()?;
+            }
+            let process = self.cpu.process(pid)?;
+            Some(ProcessSample {
+                identity: self.identity,
+                cpu_percent: process.cpu_usage(),
+                resident_bytes: process.memory(),
+            })
+        }
     }
 }
 

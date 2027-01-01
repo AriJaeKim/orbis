@@ -244,3 +244,56 @@ fn slot_refill_interrupt_stops_claims_and_launches() {
         assert_eq!(queued, 2);
     }
 }
+
+#[test]
+fn slot_refill_disabled_skips_heavy_work_only_when_no_outstanding_work_exists() {
+    let root = crate::storage::tests::TempDir::new("refill-disabled-idle");
+    let dir = root.path().join("daemon");
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner);
+    let mut runtime = live::SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+
+    // Disabled with zero peers, zero journal, zero refill claims -> skips heavy work (incl. RAM sample).
+    let mut ram_samples = 0;
+    let out = live::tick(
+        &mut runtime,
+        &normal(),
+        Some(epoch_now()),
+        || Some(0),
+        Some(&svc),
+        || {
+            ram_samples += 1;
+            Some(40.0)
+        },
+    )
+    .unwrap();
+    assert_eq!(out, Outcome::Cleared);
+    assert_eq!(ram_samples, 0);
+
+    // Once an execution journal exists, even while refill stays disabled, tick must still reconcile.
+    let ticket = crate::execution_journal::Ticket::begin_submitted(
+        &dir,
+        "test-scope",
+        "req-1",
+        &json!({"x": 1}),
+        "root-1",
+        None,
+    )
+    .unwrap();
+    drop(ticket);
+    let out = live::tick(
+        &mut runtime,
+        &normal(),
+        Some(epoch_now()),
+        || Some(0),
+        Some(&svc),
+        || {
+            ram_samples += 1;
+            Some(40.0)
+        },
+    )
+    .unwrap();
+    assert_eq!(out, Outcome::Cleared);
+    assert_eq!(ram_samples, 1);
+}

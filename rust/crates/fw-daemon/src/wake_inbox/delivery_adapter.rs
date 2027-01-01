@@ -79,7 +79,14 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
                     gate: &gate,
                 });
                 drop(inbox);
-                if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
+                let alive = match wait {
+                    Some(delay) => !matches!(
+                        rx.recv_timeout(delay),
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    ),
+                    None => rx.recv().is_ok(),
+                };
+                if !alive {
                     break;
                 }
             }

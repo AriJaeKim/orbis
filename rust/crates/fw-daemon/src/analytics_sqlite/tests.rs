@@ -230,3 +230,50 @@ fn zero_token_unpriced_merge_keeps_mixed_totals_and_group_cost_incomplete() {
     assert_eq!(sc.kpis.ci_flake_rate, Some(0.0));
     assert_eq!(sc.kpis.ci_flake_delay_ms_total, Some(0));
 }
+
+#[test]
+fn persistent_writer_reuses_connection_and_reopens_on_error() {
+    let dir = TempDir::new("analytics-persistent-writer");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut slot: Option<Connection> = None;
+    let fact = |ts_ms| HostSampleFact {
+        ts_ms,
+        node: "local".into(),
+        ram_pct: 40.0,
+        cpu_pct: 10.0,
+        weight_bp: 100,
+        heavy_jobs_cnt: 0,
+        guard_breached: false,
+        peer_idle: Some(false),
+    };
+    store.record_host_sample_on(&mut slot, &fact(1_000)).unwrap();
+    let first_ptr = slot.as_ref().expect("persistent connection opened") as *const Connection as usize;
+    store.record_host_sample_on(&mut slot, &fact(6_000)).unwrap();
+    let second_ptr = slot.as_ref().expect("connection reused") as *const Connection as usize;
+    assert_eq!(first_ptr, second_ptr);
+
+    // Simulate a schema/connection error: slot must drop and recover cleanly once fixed.
+    slot.as_ref()
+        .unwrap()
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(store.record_host_sample_on(&mut slot, &fact(11_000)).is_err());
+    assert!(slot.is_none(), "broken persistent connection must be cleared");
+
+    // Restore valid schema version; next write reopens and commits cleanly.
+    let repair = Connection::open(store.db_path()).unwrap();
+    repair.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+    drop(repair);
+    store.record_host_sample_on(&mut slot, &fact(16_000)).unwrap();
+    assert!(slot.is_some());
+    drop(slot);
+    assert!(store.quick_check().unwrap());
+    let samples = store
+        .with_ro(|db| {
+            Ok(db.query_row("SELECT samples FROM host_balance_1h WHERE hour_ms=0", [], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(samples, Some(3));
+}

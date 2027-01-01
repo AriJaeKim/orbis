@@ -87,9 +87,21 @@ pub(crate) struct Recovery {
     pub interrupted: bool,
 }
 
+pub(crate) fn has_refill_claims(dir: &Path) -> io::Result<bool> {
+    let conn = match Ledger::open_readonly(dir, 50) {
+        Ok(conn) => conn,
+        Err(Error::Missing) => return Ok(false),
+        Err(_) => return Err(io::Error::other("refill ledger unavailable")),
+    };
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims)", [], |row| {
+        row.get::<_, bool>(0)
+    })
+    .map_err(|_| io::Error::other("refill claim probe failed"))
+}
+
 pub(crate) fn reconcile_refills(store: &ThreadStore) -> io::Result<Recovery> {
     let dir = store.state_dir();
-    if !crate::storage::regular_exists_no_follow(&dir.join("backlog.sqlite3"))? {
+    if !has_refill_claims(dir)? {
         return Ok(Recovery::default());
     }
     Ledger::open(dir)

@@ -714,4 +714,22 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(!agy_guard.path().join(".gemini/config/skills/release/SKILL.md").exists());
     assert!(!agy_guard.path().join(".agents/skills/release/SKILL.md").exists());
     drop(agy_guard);
+
+    // Quota-only probes stage credentials without copying MCP configs or user skills.
+    let codex_quota = find(home, "codex").unwrap().stage_auth_only().unwrap();
+    assert!(codex_quota.path().join("auth.json").is_file());
+    assert!(!codex_quota.path().join("config.toml").exists());
+    assert!(!codex_quota.path().join("skills").exists());
+    drop(codex_quota);
+
+    let mut agy_quota_cmd = Command::new("agy");
+    let agy_quota = find(home, "agy")
+        .unwrap()
+        .configure_auth_only(&mut agy_quota_cmd)
+        .unwrap()
+        .unwrap();
+    assert!(agy_quota.path().join(AGY_DIR).join(AGY_TOKEN).is_file());
+    assert!(!agy_quota.path().join(".gemini/config/mcp_config.json").exists());
+    assert!(!agy_quota.path().join(".gemini/skills").exists());
+    drop(agy_quota);
 }

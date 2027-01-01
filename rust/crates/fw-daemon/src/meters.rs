@@ -304,20 +304,41 @@ fn bundled_codex(home: &Path, exe: &str) -> Option<PathBuf> {
 /// OpenAI editor extension (`usage_meters.find_codex`). Only a native executable
 /// is returned; a shell or batch wrapper cannot be run without a shell.
 pub(crate) fn find_codex() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, OnceLock};
+    type CacheKey = (Option<OsString>, Option<OsString>, Option<OsString>);
+    static CACHE: OnceLock<Mutex<Option<(CacheKey, PathBuf)>>> = OnceLock::new();
+
     let exe = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let codex_bin = env::var_os("CODEX_BIN").filter(|v| !v.is_empty());
     let path = env::var_os("PATH");
-    if let Some(explicit) = env::var_os("CODEX_BIN").filter(|v| !v.is_empty()) {
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let key = (codex_bin.clone(), path.clone(), home.clone());
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cached_path)) = guard.as_ref()
+        && *cached_key == key
+        && is_executable(cached_path)
+    {
+        return Some(cached_path.clone());
+    }
+    let resolved = if let Some(explicit) = codex_bin {
         let explicit = PathBuf::from(explicit);
-        return if explicit.is_absolute() && explicit.is_file() {
+        if explicit.is_absolute() && explicit.is_file() {
             Some(explicit)
         } else {
             on_path(&explicit, path.as_deref())
-        };
+        }
+    } else {
+        on_path(Path::new(exe), path.as_deref())
+            .or_else(|| bundled_codex(Path::new(home.as_deref()?), exe))
+    };
+    if let Some(found) = &resolved
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((key, found.clone()));
     }
-    on_path(Path::new(exe), path.as_deref()).or_else(|| {
-        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
-        bundled_codex(Path::new(&home), exe)
-    })
+    resolved
 }
 
 pub(crate) fn read_codex<H: AsRef<Path>>(

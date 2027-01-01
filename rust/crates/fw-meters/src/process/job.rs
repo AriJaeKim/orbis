@@ -13,6 +13,7 @@ type Handle = *mut c_void;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -120,6 +121,18 @@ const _: () = assert!(size_of::<ExtendedLimitInformation>() == 144);
 const _: () = assert!(size_of::<ExtendedLimitInformation>() == 112);
 const _: () = assert!(size_of::<BasicAccountingInformation>() == 48);
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtGetNextThread(
+        process_handle: Handle,
+        thread_handle: Handle,
+        desired_access: u32,
+        handle_attributes: u32,
+        flags: u32,
+        new_thread_handle: *mut Handle,
+    ) -> i32;
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
@@ -185,9 +198,61 @@ impl Members {
 /// Sole owner of an anonymous job handle. Closing it terminates all job members.
 pub(super) struct Job(OwnedHandle);
 
-pub(super) fn resume_primary_thread(child: &Child) -> io::Result<()> {
-    // Older stable Rust releases do not expose the primary thread handle on Child.
-    // A process created suspended has only its initial thread before user code runs.
+/// Enumerate the suspended child's sole initial thread directly in O(1) via
+/// `NtGetNextThread` instead of a system-wide `CreateToolhelp32Snapshot`.
+/// Returns `Ok(Some(thread))` when confirmed unique, `Ok(None)` if the syscall
+/// is unsupported/denied so the caller can fall back, or `Err` on a violated
+/// invariant (0 or >1 threads).
+fn open_sole_initial_thread_nt(child: &Child) -> io::Result<Option<OwnedHandle>> {
+    let mut first: Handle = ptr::null_mut();
+    // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`;
+    // `thread_handle` may be null to request the first thread; `first` is a valid out-pointer.
+    let status = unsafe {
+        NtGetNextThread(
+            child.as_raw_handle(),
+            ptr::null_mut(),
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+            &mut first,
+        )
+    };
+    if status == STATUS_NO_MORE_ENTRIES {
+        return Err(io::Error::other("suspended child has no initial thread"));
+    }
+    if status < 0 || first.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `NtGetNextThread` succeeded and returned a uniquely owned thread handle.
+    let first = unsafe { OwnedHandle::from_raw_handle(first) };
+
+    let mut second: Handle = ptr::null_mut();
+    // SAFETY: both `child` and `first` are live handles; `second` is a valid out-pointer.
+    let next_status = unsafe {
+        NtGetNextThread(
+            child.as_raw_handle(),
+            first.as_raw_handle(),
+            THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+            &mut second,
+        )
+    };
+    if next_status >= 0 {
+        if !second.is_null() {
+            // SAFETY: `NtGetNextThread` succeeded and returned a uniquely owned handle to close.
+            let _ = unsafe { OwnedHandle::from_raw_handle(second) };
+        }
+        return Err(io::Error::other("suspended child has multiple threads"));
+    }
+    if next_status != STATUS_NO_MORE_ENTRIES {
+        return Ok(None);
+    }
+    Ok(Some(first))
+}
+
+fn open_sole_initial_thread_toolhelp(child: &Child) -> io::Result<OwnedHandle> {
+    // Fallback when `NtGetNextThread` is unavailable.
     // SAFETY: the syscall takes plain values and returns an owned handle on success.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == ptr::without_provenance_mut(usize::MAX) {
@@ -234,9 +299,18 @@ pub(super) fn resume_primary_thread(child: &Child) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenThread returned a valid, uniquely owned handle.
-    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(thread) })
+}
+
+pub(super) fn resume_primary_thread(child: &Child) -> io::Result<()> {
+    // Older stable Rust releases do not expose the primary thread handle on Child.
+    // A process created suspended has only its initial thread before user code runs.
+    let thread = match open_sole_initial_thread_nt(child)? {
+        Some(thread) => thread,
+        None => open_sole_initial_thread_toolhelp(child)?,
+    };
     // SAFETY: the thread handle remains live and has query access.
-    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != child_id {
+    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != child.id() {
         return Err(io::Error::other(
             "initial thread does not belong to the child",
         ));
@@ -435,5 +509,34 @@ mod tests {
         list.assigned_processes = oversized;
         list.listed_processes = oversized;
         assert!(listed_process_ids(&list).is_err());
+    }
+
+    #[test]
+    fn nt_get_next_thread_resumes_suspended_child_without_toolhelp_snapshot() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/c", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().expect("spawn suspended cmd.exe");
+        let thread = open_sole_initial_thread_nt(&child)
+            .expect("NtGetNextThread should inspect suspended child")
+            .expect("NtGetNextThread should return the sole initial thread on Windows");
+        // SAFETY: `thread` is a valid owned handle with `THREAD_QUERY_LIMITED_INFORMATION`.
+        assert_eq!(
+            unsafe { GetProcessIdOfThread(thread.as_raw_handle()) },
+            child.id()
+        );
+        // SAFETY: `thread` is a valid owned handle with `THREAD_SUSPEND_RESUME`.
+        assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
+        let status = child.wait().expect("wait resumed child");
+        assert!(status.success());
     }
 }

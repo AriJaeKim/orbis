@@ -112,9 +112,11 @@ fn remove_home(root: &Path) -> io::Result<()> {
     // Remove bearer material first, even if a log or session file is locked.
     for name in CREDENTIALS {
         let file = root.join(name);
-        if storage::verify_parent_no_reparse(&file).is_ok()
-            && storage::regular_exists_no_follow(&file).unwrap_or(false)
-        {
+        if matches!(fs::symlink_metadata(&file), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        let parent_ok = !name.contains('/') || storage::verify_parent_no_reparse(&file).is_ok();
+        if parent_ok && storage::regular_exists_no_follow(&file).unwrap_or(false) {
             let _ = fs::remove_file(file);
         }
     }

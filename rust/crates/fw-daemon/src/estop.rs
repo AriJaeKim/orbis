@@ -39,8 +39,12 @@ struct SiblingPaths {
     lock_path: PathBuf,
 }
 
-fn resolve_siblings(dir: &Path) -> io::Result<SiblingPaths> {
-    storage::verify_dir_no_reparse(dir)?;
+fn resolve_siblings_path(dir: &Path) -> io::Result<SiblingPaths> {
+    if dir.as_os_str().is_empty()
+        || dir.components().any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(storage::invalid("invalid ESTOP state directory path"));
+    }
     let absolute = std::path::absolute(dir)?;
     let dir_name = absolute
         .file_name()
@@ -62,6 +66,11 @@ fn resolve_siblings(dir: &Path) -> io::Result<SiblingPaths> {
         gen_name,
         lock_path,
     })
+}
+
+fn resolve_siblings(dir: &Path) -> io::Result<SiblingPaths> {
+    storage::verify_dir_no_reparse(dir)?;
+    resolve_siblings_path(dir)
 }
 
 // Sibling advisory lock outside the replaceable state directory so concurrent
@@ -221,11 +230,10 @@ impl DispatchCheck {
 }
 
 fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
-    let paths = resolve_siblings(dir)?;
+    let paths = resolve_siblings_path(dir)?;
     let dir = paths.absolute.as_path();
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
-    let state_vdir = VerifiedDir::strict(dir)?;
-    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+    let state_vdir = parent_vdir.open_subdir(&paths.dir_name)?;
     let slot;
     let mut paused = if let Some(prepared) = prepared {
         prepared.try_lock().map_err(|_| storage::invalid("ESTOP state busy"))?
@@ -236,26 +244,28 @@ fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
     // Read clear generation BEFORE probing ESTOP/latch so a concurrent clear()
     // that finishes after we observe ESTOP always produces a strictly greater gen.
     let gen_before = read_clear_gen(&parent_vdir, &paths.gen_name)?;
-    let current = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?;
-    if let Some(record) = paused.as_ref()
-        && record.handle != current
-        && gen_before <= record.clear_gen
-    {
-        return Ok(true);
+    let mut current = None;
+    if let Some(record) = paused.as_ref() {
+        let pinned = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?;
+        if record.handle != pinned && gen_before <= record.clear_gen {
+            return Ok(true);
+        }
+        current = Some(pinned);
     }
     match state_vdir.regular_exists(NAME) {
         Ok(false)
             if matches!(parent_vdir.estop_latch_present(&paths.latch_name), Ok(false))
-                && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok()
-                && VerifiedDir::strict(dir)
-                    .and_then(|fresh| Ok(fresh.dir_id()? == state_vdir.dir_id()?))
-                    .unwrap_or(false) =>
+                && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok() =>
         {
             *paused = None;
             Ok(false)
         }
         _ => {
-            *paused = Some(PauseRecord { handle: current, clear_gen: gen_before });
+            let handle = match current {
+                Some(pinned) => pinned,
+                None => Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?,
+            };
+            *paused = Some(PauseRecord { handle, clear_gen: gen_before });
             Ok(true)
         }
     }
@@ -523,12 +533,79 @@ fn publish_marker(bus: &crate::sse::EventBus, active: bool) {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn poll(dir: &Path, bus: &crate::sse::EventBus) {
     let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
     let was_active = *last;
     let current = observe(dir, bus, &mut last);
     drop(last);
     push_if_engaged(bus, current && !was_active);
+}
+
+/// Stateful background poller for the daemon's SSE event loop.
+///
+/// Direct admission checks (`active()`, `status()`, `DispatchCheck`) always run
+/// the full fail-closed `VerifiedDir::strict` walk. On Windows, the periodic
+/// background SSE poller watches `dir`'s parent subtree with `DirChangeWatch`
+/// when ESTOP is inactive, skipping redundant 2 s ancestor walks while nothing
+/// in the parent or state directory has changed and falling back to a full
+/// fail-closed `observe()` on any watch signal, watch failure, or active ESTOP.
+pub(crate) struct Poller {
+    dir: PathBuf,
+    #[cfg(windows)]
+    watches: Option<(
+        fw_core::windows_host::DirChangeWatch,
+        fw_core::windows_host::DirChangeWatch,
+    )>,
+}
+
+impl Poller {
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            #[cfg(windows)]
+            watches: None,
+        }
+    }
+
+    pub(crate) fn poll(&mut self, bus: &crate::sse::EventBus) {
+        let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
+        let was_active = *last;
+        #[cfg(windows)]
+        {
+            if !was_active {
+                if let Some((parent_watch, state_watch)) = &mut self.watches {
+                    match (parent_watch.poll_changed(), state_watch.poll_changed()) {
+                        (Ok(false), Ok(false)) => return,
+                        (Ok(_), Ok(_)) => {}
+                        _ => {
+                            self.watches = None;
+                        }
+                    }
+                }
+                if self.watches.is_none()
+                    && let Ok(paths) = resolve_siblings_path(&self.dir)
+                    && let (Ok(pw), Ok(sw)) = (
+                        fw_core::windows_host::DirChangeWatch::new_shallow(&paths.parent),
+                        fw_core::windows_host::DirChangeWatch::new_shallow_name_or_attr(&self.dir),
+                    )
+                {
+                    // Arm BEFORE observe() so any mutation racing with observe()
+                    // is captured on the next poll (zero TOCTOU gap).
+                    self.watches = Some((pw, sw));
+                }
+            } else {
+                self.watches = None;
+            }
+        }
+        let current = observe(&self.dir, bus, &mut last);
+        #[cfg(windows)]
+        if current {
+            self.watches = None;
+        }
+        drop(last);
+        push_if_engaged(bus, current && !was_active);
+    }
 }
 
 fn observe(dir: &Path, bus: &crate::sse::EventBus, last: &mut bool) -> bool {

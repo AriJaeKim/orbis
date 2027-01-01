@@ -57,19 +57,37 @@ fn mark_stopped(inbox: &WakeInbox, id: &str) {
     }
 }
 
+/// Scheduling outcome of one ledger pass.
+enum LedgerWait {
+    /// Successful queue read proved empty AND no delivery ledger exists on disk.
+    /// Worker may park indefinitely until signaled by `dispatch()`.
+    Park,
+    /// Retry after `MAX_WAIT_MS` (ESTOP, mailbox unavailable, ledger error, or
+    /// existing ledger with no immediate due row).
+    RetryDefault,
+    /// Next waiting ledger row is due at this epoch-ms timestamp.
+    DueAt(i64),
+}
+
 impl Worker {
-    pub(super) fn run(&mut self, ctx: &Context<'_>) -> Duration {
+    pub(super) fn run(&mut self, ctx: &Context<'_>) -> Option<Duration> {
         let clock = || chrono::Utc::now().timestamp_millis();
         self.run_with(ctx, &clock, &mut t3_chat::mailbox_send)
     }
 
-    fn run_with(&mut self, ctx: &Context<'_>, clock: &dyn Fn() -> i64, send: Send<'_>) -> Duration {
+    fn run_with(
+        &mut self,
+        ctx: &Context<'_>,
+        clock: &dyn Fn() -> i64,
+        send: Send<'_>,
+    ) -> Option<Duration> {
         if ctx.estopped() {
-            return Duration::from_millis(MAX_WAIT_MS.unsigned_abs());
+            return Some(Duration::from_millis(MAX_WAIT_MS.unsigned_abs()));
         }
         let wait = match self.ledger_pass(ctx, clock, send) {
-            Ok(Some(due)) => due.saturating_sub(clock()).clamp(MIN_WAIT_MS, MAX_WAIT_MS),
-            Ok(None) => MAX_WAIT_MS,
+            Ok(LedgerWait::Park) => return None,
+            Ok(LedgerWait::DueAt(due)) => due.saturating_sub(clock()).clamp(MIN_WAIT_MS, MAX_WAIT_MS),
+            Ok(LedgerWait::RetryDefault) => MAX_WAIT_MS,
             Err(err) => {
                 eprintln!("warning: delivery ledger unavailable, using direct delivery: {err}");
                 // A claim whose outcome was not recorded must look abandoned, so
@@ -79,7 +97,7 @@ impl Worker {
                 MAX_WAIT_MS
             }
         };
-        Duration::from_millis(wait.unsigned_abs())
+        Some(Duration::from_millis(wait.unsigned_abs()))
     }
 
     /// Delivery as it worked before the ledger. The send journal still prevents a
@@ -105,19 +123,22 @@ impl Worker {
         }
     }
 
-    /// Returns when the next waiting row is due.
+    /// Returns when the next waiting row is due, or `Park` only when a verified
+    /// queue read proved empty and no delivery ledger exists on disk.
     fn ledger_pass(
         &mut self,
         ctx: &Context<'_>,
         clock: &dyn Fn() -> i64,
         send: Send<'_>,
-    ) -> Result<Option<i64>, Box<dyn std::error::Error>> {
+    ) -> Result<LedgerWait, Box<dyn std::error::Error>> {
         let root = ctx.live.daemon_dir.as_deref().ok_or("no state directory")?;
         let userdata = ctx.live.bridge_userdata.as_deref().ok_or("no T3 directory")?;
         let read_ms = clock();
-        let Some(mut queued) = ctx.inbox.queued_t3_messages() else { return Ok(None) };
+        let Some(mut queued) = ctx.inbox.queued_t3_messages() else {
+            return Ok(LedgerWait::RetryDefault);
+        };
         if queued.is_empty() && Ledger::open_existing(root)?.is_none() {
-            return Ok(None);
+            return Ok(LedgerWait::Park);
         }
         let mut ledger = Ledger::open(root)?;
         let owner = match self.owner.take() {
@@ -137,22 +158,24 @@ impl Worker {
         let mut sent = 0;
         for msg in &queued {
             if ctx.estopped() {
-                return Ok(Some(clock().saturating_add(MAX_WAIT_MS)));
+                return Ok(LedgerWait::DueAt(clock().saturating_add(MAX_WAIT_MS)));
             }
             if sent == BATCH {
                 // The rest of the queue has not been checked yet.
-                return Ok(Some(clock()));
+                return Ok(LedgerWait::DueAt(clock()));
             }
             // Refused before the claim, so a drain never costs an attempt.
             let Ok(_permit) = ctx.gate.try_enter(WorkKind::Mailbox) else {
-                return Ok(Some(clock().saturating_add(MAX_WAIT_MS)));
+                return Ok(LedgerWait::DueAt(clock().saturating_add(MAX_WAIT_MS)));
             };
             if self.step(ctx, &mut ledger, &me, userdata, msg, clock, send)? {
                 self.after = msg.seq;
                 sent += 1;
             }
         }
-        Ok(ledger.next_due_ms()?)
+        Ok(ledger
+            .next_due_ms()?
+            .map_or(LedgerWait::RetryDefault, LedgerWait::DueAt))
     }
 
     /// Handle one queued message. Returns whether a delivery was attempted.

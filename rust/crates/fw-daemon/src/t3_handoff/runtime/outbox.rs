@@ -325,8 +325,10 @@ pub(super) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
         .name("fw-t3-cancels".into())
         .spawn(move || {
             let Ok(root) = root(&live) else { return };
+            let queue = root.join(QUEUE);
             while let Some(b) = weak.upgrade() {
-                if read(root).is_ok_and(|items| !items.is_empty())
+                if matches!(storage::regular_exists_no_follow(&queue), Ok(true))
+                    && read(root).is_ok_and(|items| !items.is_empty())
                     && let Ok(node) = local(&live)
                 {
                     b.refresh_links();
