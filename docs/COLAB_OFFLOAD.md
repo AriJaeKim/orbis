@@ -14,7 +14,7 @@ The CLI atomically stores tokens in the owner-only file `~/.orbis-colab/oauth.js
 
 ## Orbis 0.4 runtime pool
 
-The daemon owns runtime admission. The Colab controls show each profile's ID, loopback endpoint, health, job, busy state, reservation and CU/hr. **Runtime limit** defaults to 1. Set it to 2 to 5 to opt into concurrent profiles. The limit counts standing and worker runtimes together. Lowering it blocks new admissions until capacity returns. It never evicts a runtime.
+The daemon owns runtime admission. An independent 20 CU/hr account ceiling applies across all profiles. Admission includes the proposed profile's maximum hourly rate. A missing or excessive meter reading blocks inference and the warm watchdog stops work on a failed sample. The Colab controls show each profile's ID, loopback endpoint, health, job, busy state, reservation and CU/hr. **Runtime limit** defaults to 1. Set it to 2 to 5 to opt into concurrent profiles. The limit counts standing and worker runtimes together. Lowering it blocks new admissions until capacity returns. It never evicts a runtime.
 
 Start from a verified empty account with an explicit daily cap. The installed warm server must support guarded daily caps, profile ledgers and authenticated loopback requests. The managed adapter uses its GPU setup, tunnel, watchdog and service lock. An existing single-runtime server expects exclusive account ownership. It cannot be adopted into a pool. Leave it alone until it ends normally. No setting change starts a replacement by itself.
 
@@ -34,7 +34,7 @@ Wait for `teardown_verified: true`. The target must have zero assignments and 0.
 
 ### Manual recovery after a crash
 
-If a stale lock blocks new starts, first confirm with the provider that no runtimes or assignments remain and usage is 0.00 CU/hr. Send an authenticated `POST /v1/colab/clear-lock` with JSON body `{}`. Recovery applies across all profiles, even if you supply a `tier`. It clears stale local locks and `last_error` and marks unverified receipts as `cleared`. It does not stop remote runtimes or verify teardown.
+If a stale lock blocks new starts, first confirm with the provider that no runtimes or assignments remain and usage is 0.00 CU/hr. Send an authenticated `POST /v1/colab/clear-lock` with JSON body `{}`. Recovery applies across all profiles, even if you supply a `tier`. It clears stale local locks and `last_error` and marks unverified receipts as `cleared`. It never stops remote runtimes. A failed post-stop idle check or ambiguous stop latches the existing `.colab-run-unverified` marker. Even a subsequent successful idle check leaves that lock in place until explicit recovery rechecks the provider roster, assignments and rate.
 
 Resolve any refusal before retrying.
 

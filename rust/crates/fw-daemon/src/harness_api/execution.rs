@@ -31,6 +31,20 @@ impl HarnessService {
         cancelled: &dyn Fn() -> bool,
         handoff: &mut dyn FnMut(),
     ) -> Response {
+        let hermes = if prompt.target == "hermes" {
+            let Some(policy) = self.hermes.as_ref() else { return error(403, "hermes_disabled") };
+            Some(policy)
+        } else {
+            if let Some(worker) = self.config.targets.get("hermes")
+                && let Ok(listener) = worker.provider_target("model").validate()
+                && let Ok(endpoint) = prompt.request.target.validate()
+                && endpoint.is_loopback()
+                && endpoint.port() == listener.port()
+            {
+                return error(400, "reserved_hermes_port");
+            }
+            None
+        };
         let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);
         let local_qwen = qwen::applies(&prompt.target, &prompt.request.target, configured);
         if local_qwen && let Err(err) = qwen::prepare(&mut prompt.request) {
@@ -59,7 +73,7 @@ impl HarnessService {
         });
         let started = Instant::now();
         let result = self.runner.deadline().and_then(|deadline| {
-            self.runner.complete_until(&request, deadline, cancelled, handoff)
+            self.runner.complete_until(&request, deadline, cancelled, handoff, hermes)
         }).and_then(|response| {
             if local_qwen {
                 qwen::check_reply(&response, local_qwen)?;

@@ -9,6 +9,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 
 | Path (from `store_registry.rs`) | Root scope | Authority | Owner module |
 | --- | --- | --- | --- |
+| `<fw>/.colab-run-unverified` | external | ExternalJson | `colab_routes::controller` |
 | `<fw>/<warm-profile>/budget.json` | external | ExternalJson | `colab_clear_lock` |
 | `<fw>/<warm-profile>/last-result.json` | external | ExternalJson | `colab_clear_lock` |
 | `<fw>/SHARED_AGENT_RULES.md` | external | ExternalText | `agent_rules` |

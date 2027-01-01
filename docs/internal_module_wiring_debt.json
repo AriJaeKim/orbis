@@ -2,8 +2,7 @@
   "Rust internal modules (fw-daemon)": {
     "Built / Unwired": [
       "idle_compaction",
-      "pairing_auth",
-      "webhook_triggers"
+      "pairing_auth"
     ],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []

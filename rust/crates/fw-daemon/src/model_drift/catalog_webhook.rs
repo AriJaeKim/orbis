@@ -253,6 +253,7 @@ pub(super) fn dispatch_configured_webhooks(
     entry: &CatalogDriftEntry,
     transport: &dyn ProviderIngestTransport,
     deadline: Instant,
+    signing_key: fn() -> Option<crate::webhooks::Key>,
 ) {
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return;
@@ -276,6 +277,7 @@ pub(super) fn dispatch_configured_webhooks(
         return;
     }
 
+    let Some(key) = signing_key() else { return };
     let mut seen = BTreeSet::new();
     let mut delivered = 0usize;
     for target in targets {
@@ -292,11 +294,12 @@ pub(super) fn dispatch_configured_webhooks(
         let Some(body) = build_scrubbed_webhook_body(&target, entry, home) else {
             continue;
         };
+        let Some(headers) = key.sign(&body) else { continue };
         let req = TransportRequest {
             method: HttpMethod::Post,
             url: target.url,
             // LoopbackIngestTransport sets Content-Type: application/json for POSTs.
-            headers: Vec::new(),
+            headers,
             body,
             timeout: WEBHOOK_NOTIFY_TIMEOUT.min(remaining),
             max_response_bytes: WEBHOOK_NOTIFY_MAX_RESPONSE_BYTES,

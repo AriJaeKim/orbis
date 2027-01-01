@@ -88,7 +88,7 @@ fn valid_command(raw: &str) -> bool {
         && !lower.ends_with(".cmd")
         && !matches!(
             stem,
-            "cmd"
+            "hermes" | "hermes-agent" | "cmd"
                 | "powershell"
                 | "pwsh"
                 | "sh"
@@ -138,6 +138,7 @@ fn model_ok(model: &str) -> bool {
 impl Harness {
     fn valid(&self) -> bool {
         is_user_harness_id(&self.id)
+            && self.id != "hermes"
             && !self.name.trim().is_empty()
             && self.name.len() <= MAX_NAME_BYTES
             && !self.name.chars().any(char::is_control)

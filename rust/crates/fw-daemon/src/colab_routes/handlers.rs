@@ -295,7 +295,7 @@ pub(crate) fn respond_colab_start(
 
 /// Handle `POST /v1/colab/stop`.
 ///
-/// Stop a runtime or verify account inactivity without changing any locks.
+/// A failed stop latches the teardown lock. A verify-only probe leaves locks unchanged.
 pub(crate) fn respond_colab_stop(
     head: &Head<'_>,
     controller: Option<&Arc<dyn ColabController>>,
@@ -429,6 +429,12 @@ mod tests {
         let rt = &status.fleet.as_ref().unwrap().runtimes[0];
         assert_eq!(rt.status, ColabRuntimeState::Running);
         assert_eq!(rt.endpoint_health, "healthy");
+        // A healthy HTTP probe cannot establish the account's hourly rate.
+        let url = probe::endpoint(GpuTier::T4);
+        assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, url));
+        let fleet = status.fleet.as_mut().unwrap();
+        fleet.runtimes[0].cu_per_hour = Some(1.32);
+        fleet.cu_per_hour = Some(1.32);
         assert!(
             status
                 .fleet

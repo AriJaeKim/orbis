@@ -16,7 +16,7 @@ fn schedule_detail_views_preserve_full_and_reject_invalid_queries() {
     let get = |suffix: &str| {
         let raw = format!("GET /v1/schedules/{}{suffix} HTTP/1.1\r\nHost: localhost\r\n\r\n", record.id);
         let head = parse_head(raw.as_bytes()).unwrap();
-        respond_schedules(Resource::Schedule(&record.id), &head, Some(&access), now)
+        respond_schedules(Resource::Schedule(&record.id), &head, &[], Some(&access), now)
     };
     let full = get("");
     let mut expected = service.store().detail(&record.id).unwrap();
@@ -71,6 +71,7 @@ mod blueprint_routes;
 pub(super) fn respond_schedules(
     res: Resource<'_>,
     head: &Head<'_>,
+    headers: &[u8],
     access: Option<&ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
@@ -255,6 +256,9 @@ pub(super) fn respond_schedules(
         (Resource::ScheduleRun(id), "POST") => {
             if let Err(r) = require_empty_run_body(head.body) {
                 return r;
+            }
+            if !crate::webhooks::admit_run(id, headers, head.body, now_ms) {
+                return error(403, "webhook_verification_failed");
             }
             let queued = if edit_only {
                 service.request_manual_run(id, now_ms)

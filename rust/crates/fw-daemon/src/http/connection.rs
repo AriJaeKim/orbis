@@ -715,7 +715,7 @@ impl LoopbackServer {
             ) {
                 respond_wake(res, &head, self.wake_router.as_ref())
             } else if is_schedule_resource(res) {
-                respond_schedules(res, &head, Some(&self.schedules), Utc::now())
+                respond_schedules(res, &head, &raw[..head.body_start], Some(&self.schedules), Utc::now())
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, Some(&self.hook_timers), Utc::now())
             } else if let Some(answered) = self.respond_owner(res, &self.owner_caller(&head, &raw, request_token, root, &transport)) {

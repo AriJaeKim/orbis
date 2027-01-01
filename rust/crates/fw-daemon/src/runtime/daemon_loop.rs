@@ -102,8 +102,7 @@ where
     // Size SQLite memory for this device tier before any RAG index is opened.
     crate::rag_sqlite::memory_profile::install_from_state_dir(dir);
     let _analytics = crate::analytics_sqlite::AnalyticsWorker::start_global(dir);
-    // PID plus start time identifies this process even after its PID is reused;
-    // null when the host cannot report it.
+    // PID and start time distinguish PID reuse when the host reports both.
     let start_time_s = fw_core::storage::own_start_time_s();
     // Prime the non-blocking CPU delta baseline once at startup so the first
     // `/v1/live` request can compute a real delta without blocking.
@@ -137,6 +136,7 @@ where
         if options.harness.enabled {
             Some(Arc::new(
                 HarnessService::from_config(options.harness.clone())
+                    .with_hermes_policy(dir, &skill_dir, &options.providers)
                     .with_frozen_context(Arc::clone(&frozen))
                     .with_events(server.event_bus().clone()),
             ))

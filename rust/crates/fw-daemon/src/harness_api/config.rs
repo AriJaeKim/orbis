@@ -147,6 +147,9 @@ fn parse_target(name: &str, value: &Value) -> io::Result<HarnessTarget> {
         }
     };
     let base_url = match (map.get("base_url"), kind) {
+        (None, HarnessTargetKind::OpenAiCompatibleLocal) if name == "hermes" => {
+            "http://127.0.0.1:8642/v1".to_owned()
+        }
         (None | Some(Value::Null), HarnessTargetKind::BonsaiLocal) => {
             DEFAULT_BONSAI_BASE_URL.to_owned()
         }
@@ -177,6 +180,9 @@ fn parse_target(name: &str, value: &Value) -> io::Result<HarnessTarget> {
         return Err(invalid(format!(
             "native_harness.targets.{name}.base_url must be an http:// loopback URL"
         )));
+    }
+    if name == "hermes" && kind != HarnessTargetKind::OpenAiCompatibleLocal {
+        return Err(invalid("Hermes requires an OpenAI-compatible local target"));
     }
     Ok(target)
 }

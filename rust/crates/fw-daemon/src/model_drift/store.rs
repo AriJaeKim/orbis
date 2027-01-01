@@ -187,6 +187,7 @@ pub struct ModelDriftStore {
     runner: Arc<dyn CanaryRunner>,
     catalog_hook: Option<Arc<dyn CatalogDriftHook>>,
     webhook_transport: Option<Arc<dyn ProviderIngestTransport>>,
+    pub(super) webhook_key: fn() -> Option<crate::webhooks::Key>,
 }
 
 impl fmt::Debug for ModelDriftStore {
@@ -220,6 +221,7 @@ impl ModelDriftStore {
             runner,
             catalog_hook: None,
             webhook_transport: None,
+            webhook_key: crate::webhooks::catalog_key,
         }
     }
 
@@ -228,6 +230,12 @@ impl ModelDriftStore {
     pub fn with_catalog_hook(mut self, hook: Arc<dyn CatalogDriftHook>) -> Self {
         self.catalog_hook = Some(hook);
         self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_signed_test_transport(mut self, transport: Arc<dyn ProviderIngestTransport>) -> Self {
+        self.webhook_key = || crate::webhooks::Key::parse(&crate::webhooks::test_secret());
+        self.with_webhook_transport(transport)
     }
 
     /// Attach an injectable [`ProviderIngestTransport`] for catalog drift webhook delivery.

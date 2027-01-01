@@ -25,7 +25,7 @@ use std::{
 };
 
 /// Teardown marker left by a runner whose cleanup was never verified.
-const TEARDOWN_MARKER: &str = ".colab-run-unverified";
+pub(crate) const TEARDOWN_MARKER: &str = ".colab-run-unverified";
 /// Largest admission lock file we will read (it only holds a small JSON record).
 const MAX_ADMISSION_LOCK_BYTES: usize = 64 * 1024;
 

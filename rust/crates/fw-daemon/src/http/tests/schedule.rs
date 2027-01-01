@@ -76,6 +76,17 @@ fn create_schedule(access: &ScheduleAccess, create_body: &[u8]) -> Value {
     body(&r)["schedule"].clone()
 }
 
+#[test]
+fn webhooks_reject_partial_headers_before_queueing() {
+    let (access, service) = ready_schedules();
+    let record = create_schedule(&access, &hourly_schedule("incoming"));
+    let run = schedule_run(record["id"].as_str().unwrap());
+    let headers = format!("{}Webhook-Id: stray\r\n", schedule_auth());
+    let response = send_schedules(&access, &post(&run, &headers, b"{}"));
+    assert_eq!(response.status, 403);
+    assert_eq!(service.pending_runs(), 0);
+}
+
 fn send_loops(
     access: Option<&ScheduleAccess>,
     choices: &ModularChoicesStore,

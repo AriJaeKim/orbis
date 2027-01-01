@@ -204,7 +204,7 @@ impl NativeHarnessRunner {
         &self,
         request: &NativeChatRequest,
     ) -> Result<NativeChatResponse, NativeHarnessError> {
-        self.complete_until(request, self.deadline()?, &|| false, &mut || {})
+        self.complete_until(request, self.deadline()?, &|| false, &mut || {}, None)
     }
 
     pub(crate) fn deadline(&self) -> Result<Instant, NativeHarnessError> {
@@ -220,10 +220,15 @@ impl NativeHarnessRunner {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
         handoff: &mut dyn FnMut(),
+        hermes: Option<&super::hermes::Policy>,
     ) -> Result<NativeChatResponse, NativeHarnessError> {
         let endpoint = request
             .target
             .validate_with_allowed_origins(&self.allowed_origins)?;
+        if hermes.is_some() && (!endpoint.is_loopback() || !request.tools.is_empty()
+            || !self.transport.forbids_cross_origin_redirects()) {
+            return Err(NativeHarnessError::UnsupportedTransport("unsafe Hermes target".into()));
+        }
         let is_openrouter = endpoint.origin() == "https://openrouter.ai";
         validate_chat_request(request)?;
 
@@ -271,6 +276,9 @@ impl NativeHarnessRunner {
             ..ChatTransportRequest::new(endpoint, body_json, authorization_bearer)
         };
 
+        if hermes.is_some_and(|policy| !policy.admit(request.target.model())) {
+            return Err(NativeHarnessError::TransportIo("Hermes dispatch denied".into()));
+        }
         if cancelled() {
             return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));
         }

@@ -10,7 +10,6 @@ When you wire a module, remove it from that file and from this page.
 | --- | --- | --- |
 | `idle_compaction` | Decides when an idle Claude thread should compact before its prompt cache expires | A policy decision to compact threads automatically, plus a source for each thread's last request time |
 | `pairing_auth` | In-memory pairing and authorization primitives | A decision to replace or extend `pairing`, which already serves browser pairing |
-| `webhook_triggers` | Signature checks, delivery deduplication, filters and templates for webhook schedules | An inbound HTTP route, secret storage and a threat review |
 
 ## fw-core
 

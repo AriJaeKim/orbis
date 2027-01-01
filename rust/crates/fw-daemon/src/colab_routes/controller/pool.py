@@ -17,6 +17,7 @@ STANDING_PORT = 8099
 TEARDOWN_POLL_MAX_ATTEMPTS = 280
 ERROR_STDERR_MAX_BYTES = 2048
 METER_TRIES = 6
+MAX_RATE_TICKS = 2000  # account-wide hundredths of a compute unit per hour
 TRANSITION_TIMEOUT_S = 480
 
 
@@ -48,6 +49,7 @@ def verify(pilot, members):
     rate = sum(a["rate_ticks"] for a in members.values())
     for attempt in range(METER_TRIES):
         names, ticks, balance = meter(pilot)
+        require(ticks <= MAX_RATE_TICKS)
         if names == expected and ticks == rate and len(names) == len(members):
             return balance
         if attempt + 1 < METER_TRIES:
@@ -123,6 +125,12 @@ def settings(w, cap, limit, runtime_cap, default_cap):
 
 def install(w, cap, limit, job, runtime_cap, default_cap):
     """Use the existing server, authenticated tunnel, setup, remote watchdog and idle timer."""
+    def check_rate(members):
+        # RATE is the warm profile's worst-case hourly rate, not a CU reservation.
+        require(type(w.RATE) in (float, int) and 0 < w.RATE <= 20)
+        require(sum(a["rate_ticks"] for a in members.values())
+                + math.ceil(w.RATE * 100) <= MAX_RATE_TICKS)
+
     class LeaseHandler(w.Handler):
         def do_POST(self):
             if self.path.startswith("/stop"):
@@ -135,6 +143,9 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     self.close_connection = True
                     return self.reply(409, {"error": "Pinned or stale lease"})
                 self.path = "/stop"
+            elif w._plain_file(w.MARKER):
+                self.close_connection = True
+                return self.reply(409, {"error": "Colab teardown unverified"})
             self.dispatch()
 
     class Transport(w.Colab):
@@ -159,6 +170,8 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                 self.budget_day = w._today_utc_date()
                 daily, reserved, members = totals(w, self.budget_day)
                 require(w.PROFILE_NAME not in members and len(members) < limit)
+                require(all("rate_ticks" in a for a in members.values()))
+                check_rate(members)
                 require(w.load_ledger(self.root) == self.ledger and self.ledger["active"] is None)
                 if members:
                     baseline = w._strict_object(path)
@@ -193,10 +206,11 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     settings(w, cap, limit, runtime_cap, default_cap)
                     require(self.budget_day == w._today_utc_date())
                     def recheck():
+                        verify(t.pilot, members)
+                        check_rate(members)
                         settings(w, cap, limit, runtime_cap, default_cap)
                         require(self.phase == "starting" and self.budget_day == w._today_utc_date()
                                 and self.remaining() > w.ALLOC_TIMEOUT + w.METER_TIMEOUT + w.SAMPLE)
-
                         self.launch_uncertain = True
 
                     try:
@@ -215,6 +229,7 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     for attempt in range(METER_TRIES):
                         names, ticks, _ = meter(t.pilot)
                         require(names == {x["session"] for x in members.values()} | {t.pilot.NAME})
+                        require(ticks <= MAX_RATE_TICKS)
                         rate = ticks - sum(x["rate_ticks"] for x in members.values())
                         if rate or attempt + 1 == METER_TRIES:
                             break
@@ -229,6 +244,16 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     raise
 
         def settle(self):
+            try:
+                self.settle_owned()
+            except BaseException:
+                # Retain admission and persist uncertainty even if the ledger was
+                # already replaced. Only the explicit idle-verified clear removes it.
+                if not w._plain_file(w.MARKER):
+                    w._save_json(w.MARKER, {"status": "unverified"})
+                raise
+
+        def settle_owned(self):
             t = self.transport
             with transition(w) as path:
                 t.owned()
@@ -330,8 +355,10 @@ def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
         w.local_request(w.ROOT, w.PORT, "/stop/" + label, {})
         for _ in range(TEARDOWN_POLL_MAX_ATTEMPTS):
             doc = w._strict_object(receipt)
-            if doc and doc.get("teardown_verified") and doc["lease_id"] == label:
-                require(doc["target_assignments"] == 0 and doc["target_cu_per_hour"] == 0)
+            if doc and doc.get("teardown_verified") is True and doc["lease_id"] == label:
+                require(doc.get("status") == "stopped"
+                        and type(doc["target_assignments"]) is int and doc["target_assignments"] == 0
+                        and type(doc["target_cu_per_hour"]) in (int, float) and doc["target_cu_per_hour"] == 0)
                 return
             time.sleep(1)
         raise ValueError("Unverified teardown")

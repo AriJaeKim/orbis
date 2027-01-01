@@ -163,7 +163,7 @@ impl HarnessPromptExecutor {
             }
             check()?;
             Self::trace_dispatch(request, trace, &endpoint.provider, chat_req.target.model());
-            let result = runner.complete_until(&chat_req, deadline, cancelled, handoff);
+            let result = runner.complete_until(&chat_req, deadline, cancelled, handoff, None);
             // The runner enforces the transport deadline. A completed reply survives
             // expiry during parsing, but cancellation always wins.
             if cancelled() {

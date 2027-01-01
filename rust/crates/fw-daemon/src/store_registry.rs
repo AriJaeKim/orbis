@@ -210,6 +210,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("secret_claimed", "<secret-spool>/fw-secret-*.tmp", ExternalText, "secrets_prompt::spool", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
+    store!("colab_teardown_lock", "<fw>/.colab-run-unverified", ExternalJson, "colab_routes::controller", None),
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),
     store!("warm_result", "<fw>/<warm-profile>/last-result.json", ExternalJson, "colab_clear_lock", None),
     store!("mcp_provider_configs", "<home>/<provider-mcp-config>", ExternalJson, "mcp_manager::config", None),

@@ -77,6 +77,8 @@ class DaemonSeams(LiveDaemonCase):
                 # PowerShell creates a per-host startup cache in the isolated profile.
                 if path.parent == powershell and path.name.startswith("StartupProfileData-"):
                     continue
+            # Only a failed Colab teardown may create this external provider lock.
+            self.assertNotEqual(path.name, ".colab-run-unverified")
             name = path.relative_to(self.root).as_posix()
             if name not in ROOT_FILES and not name.startswith(EXTERNAL_PROBE_PREFIXES):
                 unexpected.add(name)
