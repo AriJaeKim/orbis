@@ -114,7 +114,8 @@ DOUBLES = {
     "android.app.NotificationChannel": """
         public class NotificationChannel {
             public NotificationChannel(String id, String name, int level) { assert level==4; }
-            public int getImportance() { return 4; }
+            public int importance=4;
+            public int getImportance() { return importance; }
         }""",
     "android.app.NotificationManager": """
         public class NotificationManager {
@@ -214,9 +215,23 @@ public class PushProbe {
         send(action("MESSAGE").putExtra("bytesMessage",valid).putExtra("token","wrong"));
         send(action("UNKNOWN"));
         c.manager.enabled=false;
-        message("retry","critical");
-        assert c.manager.count==0;
+        c.sent=null;
+        message("disabled","critical");
+        assert c.manager.count==0 && c.sent.action.equals(PREFIX+"MESSAGE_ACK");
+        assert "m".equals(c.sent.getStringExtra("id"));
         c.manager.enabled=true;
+        message("disabled","critical");
+        assert c.manager.count==0;
+        android.app.NotificationChannel channel=new android.app.NotificationChannel("orbis_push_alerts","",4);
+        c.manager.createNotificationChannel(channel);
+        channel.importance=android.app.NotificationManager.IMPORTANCE_NONE;
+        c.sent=null;
+        message("muted","estop");
+        assert c.manager.count==0 && c.sent.action.equals(PREFIX+"MESSAGE_ACK");
+        assert "m".equals(c.sent.getStringExtra("id"));
+        channel.importance=android.app.NotificationManager.IMPORTANCE_HIGH;
+        message("muted","estop");
+        assert c.manager.count==0;
         message("retry","critical");
         assert c.manager.last.text.equals("Critical host alert");
         c.sent=null;

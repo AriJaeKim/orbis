@@ -247,6 +247,30 @@ fn a_successful_schedule_creates_no_database() {
 }
 
 #[test]
+fn pending_probe_keeps_idle_hint_until_the_outcome_arrives() {
+    let (svc, dispatcher) = service(ScheduleStore::in_memory());
+    let store = svc.store();
+    let id = store.create(interval_req("probe", 60), NOW_MS).unwrap().id;
+    let mut due = NOW_MS + 60_000;
+    for _ in 0..3 {
+        dispatcher.then(Err("provider_error"), Some(1));
+        assert_eq!(svc.tick(due).failed, 1);
+        due = store.get(&id).unwrap().unwrap().next_run_at_ms.unwrap();
+    }
+    let probe = store.tick_due(due).unwrap().pop().unwrap();
+    let overdue = due + 60_000;
+    assert!(store.tick_due(overdue).unwrap().is_empty());
+    let scans = store.scan_count.load(Ordering::SeqCst);
+    for tick in 1..=4 {
+        assert!(store.tick_due(overdue + tick * 15_000).unwrap().is_empty());
+    }
+    assert_eq!(store.scan_count.load(Ordering::SeqCst), scans);
+    let receipt = OccurrenceOutcome { status: Succeeded, finished_at_ms: overdue + 60_001, summary: None };
+    store.record_occurrence_outcome(&id, &probe.occurrence_id, receipt).unwrap();
+    assert_eq!(store.tick_due(overdue + 60_002).unwrap().len(), 1);
+}
+
+#[test]
 fn incident_backoff_survives_restart_and_allows_one_overdue_probe() {
     let path = temp_test_dir("incident-breaker").join(SCHEDULES_FILE_NAME);
     let (svc, dispatcher) = service(ScheduleStore::open(&path).unwrap());

@@ -137,9 +137,6 @@
   "crates/fw-core/src/daemon_fs/private_file.rs": [
     "6b9a21cf39d1ecee8656"
   ],
-  "crates/fw-core/src/direct_cli_runner.rs": [
-    "c44f9c2b22bfec6bdf05"
-  ],
   "crates/fw-core/src/managed_policy.rs": [
     "46dedf58e131d19ab381",
     "c2ce96013eca57ad50be"

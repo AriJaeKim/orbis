@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, PoisonError, RwLock, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
@@ -151,16 +151,36 @@ pub(crate) struct ResourceTelemetry {
     worker: Option<JoinHandle<()>>,
 }
 
-pub(crate) fn memory_alert(
-    critical: &mut bool,
-    pressure: crate::host::MemoryPressure,
-    push: &std::sync::Weak<crate::push_notify::PushSender>,
-) {
-    let emergency = pressure == crate::host::MemoryPressure::Critical;
-    if emergency && !*critical && let Some(sender) = push.upgrade() {
-        sender.alert(crate::push_notify::Severity::Critical);
+const CRITICAL_ALERT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub(crate) struct MemoryAlert {
+    latched: bool,
+    last_alert: Option<Instant>,
+}
+
+impl MemoryAlert {
+    pub(crate) fn observe(
+        &mut self,
+        pressure: crate::host::MemoryPressure,
+        now: Instant,
+        push: &std::sync::Weak<crate::push_notify::PushSender>,
+    ) {
+        use crate::host::MemoryPressure;
+        // Normal is strictly below WARNING_USED_PERCENT. Warning never re-arms.
+        if pressure == MemoryPressure::Normal {
+            self.latched = false;
+        }
+        if pressure == MemoryPressure::Critical
+            && !self.latched
+            && self.last_alert.is_none_or(|last| now.duration_since(last) >= CRITICAL_ALERT_COOLDOWN)
+            && let Some(sender) = push.upgrade()
+        {
+            sender.alert(crate::push_notify::Severity::Critical);
+            self.latched = true;
+            self.last_alert = Some(now);
+        }
     }
-    *critical = emergency;
 }
 
 impl ResourceTelemetry {
@@ -183,11 +203,11 @@ impl ResourceTelemetry {
             .name("fw-resource-telemetry".into())
             .spawn(move || {
                 let mut sampler = None;
-                let mut critical = false;
+                let mut memory_alert = MemoryAlert::default();
                 while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     let memory = crate::host::sample_memory();
                     if let Some(sample) = memory {
-                        memory_alert(&mut critical, sample.pressure, &push);
+                        memory_alert.observe(sample.pressure, Instant::now(), &push);
                     }
                     let ram_pct = memory.map(|sample| sample.used_percent);
                     let ram_sampled_at = ram_pct.map(|_| std::time::Instant::now());

@@ -31,7 +31,7 @@
           "const panelRoute = /^\\/v1\\/(?:capabilities|estop|fleet\\/threads|hooks\\/write-scan|status)$/"
         ],
         [
-          "rust/crates/fw-mcp/src/tools/team_gate.rs",
+          "rust/crates/fw-mcp/src/tools/team_gate/evaluation/call.rs",
           "estop_active("
         ],
         [

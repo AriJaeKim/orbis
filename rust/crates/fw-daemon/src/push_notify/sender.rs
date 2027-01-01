@@ -22,6 +22,10 @@ use url::{Position, Url};
 
 const DEVICE_QUEUE_CAPACITY: usize = 256;
 const ESTOP_RESERVE: usize = 1;
+// Registration saves can hold the registry through a slow disk flush.
+// Only the background worker waits. Relay delivery keeps its own backoff.
+const ESTOP_ADMIT_WAIT: Duration = Duration::from_secs(5);
+const ESTOP_ADMIT_POLL: Duration = Duration::from_millis(100);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(450)];
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -118,8 +122,9 @@ impl PushSender {
         let worker = thread::Builder::new()
             .name("orbis-estop-retry".into())
             .spawn(move || {
-                for delay in BACKOFF {
-                    thread::sleep(delay);
+                let deadline = Instant::now() + ESTOP_ADMIT_WAIT;
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    thread::sleep(ESTOP_ADMIT_POLL.min(remaining));
                     let Some(sender) = weak.upgrade() else {
                         eprintln!("ESTOP push dropped: sender stopped");
                         return;

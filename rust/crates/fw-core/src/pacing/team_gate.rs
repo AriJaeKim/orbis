@@ -2,6 +2,16 @@
 
 use super::QUOTA_EXHAUSTED_PCT;
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Worker models in step-down order for both gate frontends.
+pub fn default_worker_tiers() -> BTreeMap<String, Vec<String>> {
+    BTreeMap::from([
+        ("anthropic".into(), ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]),
+        ("openai".into(), ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]),
+        ("gemini".into(), ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]),
+    ].map(|(provider, tiers)| (provider, Vec::from(tiers.map(String::from)))))
+}
 
 pub const DEFAULT_HOLD_AT_PCT: f64 = 99.0;
 pub const MAX_THROTTLE_EVENTS: usize = 512;
