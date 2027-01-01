@@ -69,8 +69,8 @@
     const t3Sec = appData && appData.t3 && typeof appData.t3 === "object" ? appData.t3 : null;
     const t3Unknown = Boolean(t3Sec && t3Sec.status !== "ok");
     const t3Count = t3Sec && t3Sec.status === "ok" && Array.isArray(t3Sec.items) ? t3Sec.items.length : null;
-    const hasAppSrc = baseApprovals != null || secretsCount != null || t3Count != null;
-    const approvals = t3Unknown || !hasAppSrc ? null : (baseApprovals || 0) + (secretsCount || 0) + (t3Count || 0);
+    // Without the runtime requests the total is unknown, even when the secrets list is known to be empty.
+    const approvals = t3Unknown || baseApprovals == null ? null : baseApprovals + (secretsCount || 0) + (t3Count || 0);
     const prSnap = connected && live && live.open_prs && typeof live.open_prs === "object" ? live.open_prs : null;
     const prOk = Boolean(prSnap && prSnap.ok === true && Array.isArray(prSnap.items)), prView = prOk ? openPrView(prSnap) : null;
     const prConflicts = prOk ? prView.conflicts.length : null, prDrafts = prOk ? prView.recent.filter((p) => p && p.isDraft).length : null;

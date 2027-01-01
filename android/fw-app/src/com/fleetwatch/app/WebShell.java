@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
@@ -62,6 +61,11 @@ final class WebShell {
         String get(String url);
 
         void set(String url, String cookie);
+    }
+
+    /** Opens a connection that may carry the session cookie. The Android one binds plain HTTP to the VPN. */
+    interface Opener {
+        HttpURLConnection open(String url) throws IOException;
     }
 
     interface Transport {
@@ -349,12 +353,13 @@ final class WebShell {
     }
 
     /** One request without redirects or caches. A redirect is a status other than 200. */
-    static Reply http(String method, String url, Map<String, String> headers) throws IOException {
-        return http(method, url, headers, MAX_MANIFEST_BYTES);
+    static Reply http(Opener opener, String method, String url, Map<String, String> headers) throws IOException {
+        return http(opener, method, url, headers, MAX_MANIFEST_BYTES);
     }
 
-    static Reply http(String method, String url, Map<String, String> headers, int limit) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+    static Reply http(Opener opener, String method, String url, Map<String, String> headers, int limit)
+            throws IOException {
+        HttpURLConnection connection = opener.open(url);
         try {
             connection.setRequestMethod(method);
             connection.setInstanceFollowRedirects(false);

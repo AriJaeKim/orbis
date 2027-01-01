@@ -257,9 +257,9 @@ pub(super) fn respond_schedules(
             if let Err(r) = require_empty_run_body(head.body) {
                 return r;
             }
-            if !crate::webhooks::admit_run(id, headers, head.body, now_ms) {
+            let Some(delivery) = crate::webhooks::admit_run(id, headers, head.body, now_ms) else {
                 return error(403, "webhook_verification_failed");
-            }
+            };
             let queued = if edit_only {
                 service.request_manual_run(id, now_ms)
             } else {
@@ -276,7 +276,13 @@ pub(super) fn respond_schedules(
                         "occurrence_id": schedule.run_history.last().map(|row| &row.occurrence_id),
                     }),
                 ),
-                Err(err) => map_schedule_error(err),
+                Err(err) => {
+                    // Only Io can follow a saved run. Its ID stays blocked so a retry cannot run twice.
+                    if !matches!(err, crate::schedules::ScheduleError::Io(_)) {
+                        delivery.release();
+                    }
+                    map_schedule_error(err)
+                }
             }
         }
         (
@@ -480,3 +486,7 @@ include!("schedule_dispatch/execution.rs");
 #[cfg(test)]
 #[path = "schedule_dispatch/prompt_thread_admission_tests.rs"]
 mod prompt_thread_admission_tests;
+
+#[cfg(test)]
+#[path = "schedule_dispatch/webhook_retry_tests.rs"]
+mod webhook_retry_tests;

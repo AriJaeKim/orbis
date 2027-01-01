@@ -156,7 +156,9 @@ fn identify_tool(
     }
 
     if hook.has_shell_tool(tool) {
-        let cmd = take_chars(&py_str(args_map.get("command")), TEXT_MAX);
+        // Classify the whole command. STDIN_MAX already bounds it, and a shorter prefix would
+        // let padding hide a send script from the ESTOP and pacing checks.
+        let cmd = py_str(args_map.get("command"));
         let cmd_cf = casefold(&cmd);
         if hook.scripts.iter().any(|s| cmd_cf.contains(&casefold(s))) {
             let titles = shell_args(&cmd, &TITLE_ARGS);
@@ -657,6 +659,42 @@ mod tests {
                 assert_eq!(check(), None);
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn send_script_after_long_padding_is_still_gated() {
+        let dir = std::env::temp_dir().join(format!("fw-dispatch-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("daemon")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"dispatch_gate":{"enabled":true,"enforce":true,
+                "pools":{"worker":{"agents":["Worker 1"],"meters":["openai/weekly"]}}}}"#,
+        )
+        .unwrap();
+        let padding = format!("# {}\n", "x".repeat(TEXT_MAX));
+        let reason = |command: String| {
+            let event = serde_json::json!({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}
+            });
+            let raw = event.to_string();
+            event_decision_with_limit(raw.as_bytes(), &dir, STDIN_MAX, Some(1_700_000_000.0), Some(&[]))
+                .map(|out| {
+                    let output = &out["hookSpecificOutput"];
+                    assert_eq!(output["permissionDecision"], "deny");
+                    output["permissionDecisionReason"].as_str().unwrap().to_owned()
+                })
+        };
+        let send = format!("{padding}powershell -File codex_send.ps1 -ExpectTitle \"Worker 1: run\"");
+        assert!(send.find("codex_send.ps1").unwrap() > TEXT_MAX);
+
+        // Pacing: the title after the padding still selects the pool, whose meter is missing.
+        assert!(reason(send.clone()).expect("pacing").contains("pool worker"));
+        std::fs::write(dir.join("daemon/ESTOP"), b"{}").unwrap();
+        assert!(reason(send).expect("ESTOP").contains("global ESTOP active"));
+        assert_eq!(reason(format!("{padding}echo done")), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

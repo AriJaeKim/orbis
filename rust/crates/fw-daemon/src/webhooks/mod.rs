@@ -63,17 +63,54 @@ impl Key {
     }
 }
 
-pub(crate) fn admit_run(schedule: &str, headers: &[u8], body: &[u8], now_ms: i64) -> bool {
+static SEEN: LazyLock<Mutex<DedupeStore>> = LazyLock::new(|| Mutex::new(DedupeStore::default()));
+
+/// An admitted run request. A signed one carries the replay key that now blocks its ID.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Delivery(Option<String>);
+
+impl Delivery {
+    /// Call only when no run was recorded, so the sender can retry with the same ID.
+    pub(crate) fn release(self) {
+        self.release_from(&SEEN);
+    }
+
+    fn release_from(self, seen: &Mutex<DedupeStore>) {
+        if let (Some(key), Ok(mut store)) = (self.0, seen.lock()) {
+            store.release(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A schedule on this test thread that requires [`test_secret`], in place of process-wide env.
+    pub(crate) static TEST_SIGNED_SCHEDULE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// None refuses the request.
+pub(crate) fn admit_run(
+    schedule: &str,
+    headers: &[u8],
+    body: &[u8],
+    now_ms: i64,
+) -> Option<Delivery> {
     // Hex preserves case-sensitive schedule identities even on Windows. A configured
     // schedule cannot downgrade to a manual run by stripping all three headers.
     let name = format!("ORBIS_WEBHOOK_RUN_{}", hex::encode(schedule));
     let secret = match std::env::var(name) {
         Ok(value) => Some(Zeroizing::new(value)),
         Err(std::env::VarError::NotPresent) => None,
-        Err(_) => return false,
+        Err(_) => return None,
     };
-    static SEEN: LazyLock<Mutex<DedupeStore>> =
-        LazyLock::new(|| Mutex::new(DedupeStore::default()));
+    #[cfg(test)]
+    let secret = if TEST_SIGNED_SCHEDULE.with_borrow(|id| id.as_deref() == Some(schedule)) {
+        Some(Zeroizing::new(test_secret()))
+    } else {
+        secret
+    };
     receive(
         schedule,
         secret.as_ref().map(|s| s.as_str()),
@@ -91,10 +128,8 @@ fn receive(
     body: &[u8],
     now_ms: i64,
     seen: &Mutex<DedupeStore>,
-) -> bool {
-    let Ok(raw) = std::str::from_utf8(headers) else {
-        return false;
-    };
+) -> Option<Delivery> {
+    let raw = std::str::from_utf8(headers).ok()?;
     let mut fields = [None; 3];
     for line in raw.split("\r\n").skip(1) {
         let Some((name, value)) = line.split_once(':') else {
@@ -105,22 +140,23 @@ fn receive(
             .position(|field| field.eq_ignore_ascii_case(name))
             && fields[i].replace(value.trim_matches([' ', '\t'])).is_some()
         {
-            return false;
+            return None;
         }
     }
     let Some(secret) = secret else {
-        return fields == [None; 3];
+        return (fields == [None; 3]).then_some(Delivery(None));
     };
     let [Some(id), Some(time), Some(signatures)] = fields else {
-        return false;
+        return None;
     };
-    let (Some(key), Ok(ms)) = (Key::parse(secret), u64::try_from(now_ms)) else {
-        return false;
-    };
-    key.verify(id, time, signatures, body, ms / 1000)
-        && seen.lock().is_ok_and(|mut store| {
-            store.check_and_insert(&format!("{schedule}\0{id}"), ms) == DedupeOutcome::Fresh
-        })
+    let key = Key::parse(secret)?;
+    let ms = u64::try_from(now_ms).ok()?;
+    if !key.verify(id, time, signatures, body, ms / 1000) {
+        return None;
+    }
+    let replay_key = format!("{schedule}\0{id}");
+    let outcome = seen.lock().ok()?.check_and_insert(&replay_key, ms);
+    (outcome == DedupeOutcome::Fresh).then_some(Delivery(Some(replay_key)))
 }
 
 #[cfg(test)]

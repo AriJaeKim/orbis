@@ -440,6 +440,32 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     assert.equal(t3Unavailable.workers.approvalsText, "Unknown");
   });
 
+  it("keeps approvals Unknown while connected when runtime requests failed to load", () => {
+    const { api, ctx, elements } = loadCockpit();
+    for (const secrets of [[], [{ id: "s1" }]]) {
+      ctx.__fwGetPendingSecrets = () => secrets;
+      for (const approvals of [null, undefined, {}, { t3: { status: "ok", items: [] } }]) {
+        const { workers } = api.buildModel({}, { approvals }, true);
+        assert.equal(workers.approvals, null);
+        assert.equal(workers.approvalsText, "Unknown");
+      }
+    }
+
+    ctx.__fwGetPendingSecrets = () => [];
+    const row = () => {
+      const html = collectText(elements.get("homeCockpit"));
+      return html.slice(html.indexOf("Pending approvals")).slice(0, 40);
+    };
+    ctx.__fwHomeCockpitAux.approvals = null;
+    api.render({ generated_at: "2026-12-30T10:15:00Z" });
+    assert.match(row(), /^Pending approvals\s*Unknown/);
+
+    // A successful empty reply is a real zero.
+    ctx.__fwHomeCockpitAux.approvals = { requests: [] };
+    api.render({ generated_at: "2026-12-30T10:16:00Z" });
+    assert.match(row(), /^Pending approvals\s*0/);
+  });
+
   it("reveals Backlog panel cleanly when navigated from Home in default mode", () => {
     const { api, elements, calls } = loadCockpit({ mode: "default", dataMode: "default" });
     const panel = elements.get("backlogPanel");

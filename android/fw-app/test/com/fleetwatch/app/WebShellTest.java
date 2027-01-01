@@ -5,8 +5,10 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -407,19 +409,20 @@ public final class WebShellTest {
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             Map<String, String> headers = new HashMap<>();
+            WebShell.Opener direct = url -> (HttpURLConnection) new URL(url).openConnection();
             headers.put("Cookie", "c=3");
             headers.put("Accept-Encoding", "identity");
-            WebShell.Reply head = WebShell.http("HEAD", base + "/", headers);
+            WebShell.Reply head = WebShell.http(direct, "HEAD", base + "/", headers);
             equal(200, head.status);
             equal(0, head.body.length);
             List<String> cookies = new ArrayList<>(head.all("set-cookie"));
             Collections.sort(cookies);
             equal(Arrays.asList("a=1", "b=2"), cookies);
-            equal(3, WebShell.http("GET", base + "/list", headers).body.length);
-            equal(302, WebShell.http("GET", base + "/moved", headers).status);
+            equal(3, WebShell.http(direct, "GET", base + "/list", headers).body.length);
+            equal(302, WebShell.http(direct, "GET", base + "/moved", headers).status);
             equal(Arrays.asList("HEAD / c=3 identity", "GET /list c=3 identity", "GET /moved c=3 identity"), seen);
             try {
-                WebShell.http("GET", base + "/large", headers);
+                WebShell.http(direct, "GET", base + "/large", headers);
             } catch (IOException expected) {
                 equal("Web manifest is too large", expected.getMessage());
                 return;
