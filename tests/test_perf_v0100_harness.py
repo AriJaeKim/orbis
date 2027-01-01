@@ -349,7 +349,13 @@ class AndroidTests(unittest.TestCase):
             other = f"{indent}u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
             for prefix in ("", "*ACTIVE* "):
                 with self.subTest(indent=indent, prefix=prefix):
-                    app = f"{indent}{prefix}u0a15:org.app:\n{indent}  +1s running, 4 wakeups: 6 alarms\n"
+                    target = f"{indent}{prefix}u0a15:org.app:\n"
+                    app = target + f"{indent}  +1s running, 4 wakeups: 6 alarms\n"
+                    zero = target + f"{indent}  0 running, 4 wakeups: 6 alarms\n"
+                    self.assertEqual(apk.alarm_count(header + other + zero, "org.app"), 4)
+                    for total in ("", f"{indent}  +1s running, bad wakeups:", f"{indent}0 running, 4 wakeups:"):
+                        with self.subTest(total=total):
+                            self.assertIsNone(apk.alarm_count(header + other + target + total, "org.app"))
                     self.assertEqual(apk.alarm_count(header + app, "org.app"), 4)
                     self.assertEqual(apk.alarm_count(header + other + app, "org.app"), 4)
                     self.assertEqual(apk.alarm_count(header + app + other, "org.other"), 7)

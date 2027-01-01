@@ -171,7 +171,7 @@ def alarm_count(text, package):
     aggregate = re.compile(
         r"^\s*(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+)\s.*\brunning,\s*(\d+)\s+wakeups:"
     )
-    package_header = re.compile(r"^(\s*)(?:\*ACTIVE\* )?\S+[:/][^\s:]+:$")
+    package_header = re.compile(r"^(\s*)(?:\*ACTIVE\* )?\S+[:/](?P<pkg>[^\s:]+):$")
     title = lines[starts[0]]
     title_indent = len(title) - len(title.lstrip())
     seen = False
@@ -179,10 +179,14 @@ def alarm_count(text, package):
     for index in range(starts[0] + 1, len(lines)):
         line = lines[index].rstrip()
         header = package_header.fullmatch(line)
-        if header and index + 1 < len(lines):
-            total = lines[index + 1]
-            if len(total) - len(total.lstrip()) > len(header[1]) and total.lstrip().startswith("+"):
+        if header:
+            total = lines[index + 1] if index + 1 < len(lines) else ""
+            if len(total) - len(total.lstrip()) > len(header[1]) and re.match(
+                r"\s*\S+ running,\s*\d+\s+wakeups:", total
+            ):
                 line = line[:-1] + " " + total.lstrip()
+            elif header["pkg"] == package:
+                return None
         match = aggregate.match(line)
         if match:
             seen = True
