@@ -2,11 +2,10 @@
 //!
 //! `verify` checks a handoff on both computers. It sends one dry-run request and starts,
 //! claims and stores nothing on either side.
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 use crate::{
     http::onboarding::{self, Context, OnboardingRoute, desired, policy, repo},
     workload_balancer::{PeerEndpoint, WorkloadBalancer, linked::SharedProject},
-    workspace_routes::WorkspaceRoots,
 };
 use fw_contract::onboarding::{
     HandoffPreflight, ONBOARDING_SCHEMA_VERSION, OnboardingState, OnboardingVerifyRequest,
@@ -28,22 +27,12 @@ fn owner(head: &Head<'_>) -> Result<(), Response> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    route: OnboardingRoute,
-    head: &Head<'_>,
-    snap: &Snapshot<'_>,
-    rw: Option<&RwOptions>,
-    sessions: Option<&SessionService>,
-    toggles: Option<&ToggleStore>,
-    docs: Option<&DesignDocStore>,
-    roots: Option<&WorkspaceRoots>,
-    balancer: Option<&WorkloadBalancer>,
-    live: Option<&crate::live_routes::LiveServices>,
-    custom_providers: Option<&CustomProviderStore>,
-    rag_policy: Option<&RagPolicyStore>,
-    now: DateTime<Utc>,
-) -> Response {
+pub(super) fn respond(route: OnboardingRoute, ctx: DispatchContext<'_>) -> Response {
+    let DispatchContext { head, rw, snap, now, services, .. } = ctx;
+    let RouteServices {
+        sessions, toggles, rag_policy, design_docs: docs, workspace_roots: roots,
+        workload_balancer: balancer, live_services: live, custom_providers, ..
+    } = services;
     if let Err(refusal) = owner(head) {
         return refusal;
     }
@@ -150,7 +139,10 @@ fn refuse(mut answer: OnboardingVerifyResponse, stage: &str, blocker: String) ->
 }
 
 /// Run every check that needs no connection. `Err` is the finished answer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connection loop passes each optional store separately"
+)]
 pub(super) fn prepare(
     head: &Head<'_>,
     svc: Option<&SessionService>,

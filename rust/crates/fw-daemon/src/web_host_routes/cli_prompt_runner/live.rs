@@ -163,7 +163,10 @@ fn write_frames(
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate process or turn setting"
+    )]
     pub(super) fn run(
         self,
         runner: &StdCliPromptRunner,
@@ -215,7 +218,10 @@ impl Session {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the live process tests pass each stream and limit separately"
+    )]
     fn exchange(
         self,
         runner: &StdCliPromptRunner,

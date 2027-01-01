@@ -1,6 +1,6 @@
 //! Only export this session’s workers and explicitly shared local projects.
 //! Never forward a local session, or aggregate remote rows into the outbound report.
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 pub(super) mod backlog_claim;
 mod audit;
 pub(super) mod preflight;
@@ -327,23 +327,9 @@ fn report(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn receive(
-    head: &Head<'_>,
-    owner: &str,
-    project_ids: &[String],
-    b: &WorkloadBalancer,
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    policy: Option<&AutoPolicyStore>,
-    live: Option<&LiveServices>,
-    telemetry: Option<&ResourceTelemetry>,
-    access: &Access,
-    roots: Option<&WorkspaceRoots>,
-    now: DateTime<Utc>,
-) -> Result<Response, Response> {
-    let mut input = preflight::admit(head, project_ids, b, svc, snap, access, roots)?;
+fn receive(task: &preflight::PeerTask<'_>, owner: &str) -> Result<Response, Response> {
+    let &preflight::PeerTask { head, b, svc, snap, toggles, policy, live, telemetry, now, .. } = task;
+    let mut input = preflight::admit(task)?;
     let id = input.id.clone().ok_or_else(|| error(400, "missing_delegate_id"))?;
     let claim = if let Some(key) = input.client_request_id.as_deref() {
         use sha2::{Digest, Sha256};
@@ -498,21 +484,12 @@ fn machine_allowed(
     matches!(links, [name] if allows(&[name, &address]))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    head: &Head<'_>,
-    token: Option<&BearerToken>,
-    balancer: Option<&WorkloadBalancer>,
-    sessions: Option<&SessionService>,
-    telemetry: Option<&ResourceTelemetry>,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    policy: Option<&AutoPolicyStore>,
-    live: Option<&LiveServices>,
-    verified: Option<&crate::peer_identity::VerifiedPeerRequest>,
-    roots: Option<&WorkspaceRoots>,
-    now: DateTime<Utc>,
-) -> Response {
+pub(super) fn respond(ctx: DispatchContext<'_>) -> Response {
+    let DispatchContext { head, token, snap, now, verified_peer: verified, services, .. } = ctx;
+    let RouteServices {
+        workload_balancer: balancer, sessions, resource_telemetry: telemetry, toggles,
+        auto_policy: policy, live_services: live, workspace_roots: roots, ..
+    } = services;
     let Some(b) = balancer else {
         return error(503, "balance_unavailable");
     };
@@ -595,6 +572,12 @@ pub(super) fn respond(
         };
         let access = || peer_names().map(|names| Access::check(b.state_dir(), &names, verified));
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
+        let peer_task = || -> Result<preflight::PeerTask<'_>, Response> {
+            Ok(preflight::PeerTask {
+                head, project_ids: &sharing.shared_project_ids, b, svc: service()?, snap, toggles,
+                policy, live, telemetry, access: access()?, roots, now,
+            })
+        };
         match (head.method, head.query) {
             ("GET", Some(query)) if query == "scope=config_sync" || crate::config_sync::ref_prefix(query).is_some() => {
                 let names = peer_names()?;
@@ -725,27 +708,12 @@ pub(super) fn respond(
             ("POST", Some(preflight::QUERY)) => {
                 owner()?;
                 bind_linked_if_present()?;
-                preflight::respond(head, &sharing.shared_project_ids, b, service()?, snap,
-                    toggles, live, telemetry, &access()?, roots, now)
+                preflight::respond(&peer_task()?)
             }
             ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => {
                 let peer = owner()?;
                 bind_linked_if_present()?;
-                receive(
-                    head,
-                    peer,
-                    &sharing.shared_project_ids,
-                    b,
-                    service()?,
-                    snap,
-                    toggles,
-                    policy,
-                    live,
-                    telemetry,
-                    &access()?,
-                    roots,
-                    now,
-                )
+                receive(&peer_task()?, peer)
             }
             _ => Err(error(400, "invalid_peer_request")),
         }

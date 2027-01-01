@@ -2,7 +2,31 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+/// One preflighted request and everything its resource handlers may use.
+///
+/// `services` leaves the wake, hook timer and secret prompt stores unset because their routes are
+/// answered before dispatch. Its provider transport and secret lookup are unset too; only
+/// `respond_preflighted` uses those.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchContext<'a> {
+    pub(super) res: Resource<'a>,
+    pub(super) estop_store: resource::EstopStore<'a>,
+    pub(super) head: &'a Head<'a>,
+    pub(super) rw: Option<&'a RwOptions>,
+    pub(super) snap: &'a Snapshot<'a>,
+    pub(super) token: Option<&'a BearerToken>,
+    pub(super) t3_quota: &'a T3QuotaConfig,
+    pub(super) token_economics: Option<&'a crate::token_economics::TokenEconomicsCache>,
+    pub(super) colab_budget_paths: Option<&'a [PathBuf]>,
+    pub(super) now: DateTime<Utc>,
+    pub(super) verified_peer: Option<&'a crate::peer_identity::VerifiedPeerRequest>,
+    pub(super) services: RouteServices<'a>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connection and route pipeline pass every optional service separately"
+)]
 pub(super) fn respond_preflighted(
     res: Resource<'_>,
     estop_store: resource::EstopStore<'_>,
@@ -161,10 +185,20 @@ pub(super) fn respond_preflighted(
     } else {
         snap
     };
-    if let Some(response) = prompt_routes::respond(
-        res, head, snap, web_host, sessions, token, custom_providers, rw, live_services,
-        auto_policy, provider_eval, ad_hoc, feature_requests, now, workload_balancer, resource_telemetry,
-    ) {
+    let ctx = DispatchContext {
+        res, estop_store, head, rw, snap, token, t3_quota, token_economics, colab_budget_paths,
+        now, verified_peer,
+        services: RouteServices {
+            host_memory, resource_telemetry, workload_balancer, environment, sessions, worktrees,
+            harness, colab, toggles, dispatch_ledger, modular_choices, rag_policy, auto_policy,
+            ad_hoc, custom_scripts, web_host, feature_requests, feature_request_dispatcher,
+            design_docs, coach_lessons_path, clarify_backend, workspace_roots, live_services,
+            tailscale_probe, standalone_cutover_paths, schedules, custom_providers, provider_eval,
+            repo_updater, preview_sessions, event_bus,
+            ..RouteServices::default()
+        },
+    };
+    if let Some(response) = prompt_routes::respond(ctx) {
         return response;
     }
     let effective_daemon_dir = rw
@@ -174,7 +208,7 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_)
         | Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
-        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry, rw.and_then(|r| r.push.as_ref()), event_bus);
+        return panels::respond(ctx, panel_dir());
     }
     if matches!(res, Resource::Blackboard | Resource::BlackboardAck) {
         return blackboard_routes::respond(res, head, panel_dir(), now.timestamp_millis(), event_bus);
@@ -428,14 +462,5 @@ pub(super) fn respond_preflighted(
     {
         return error(503, "endpoint_unavailable");
     }
-    super::preflighted_data::respond(
-        res, estop_store, head, rw, snap,
-        sessions, worktrees, colab, toggles, modular_choices,
-        rag_policy, auto_policy, web_host, feature_requests, feature_request_dispatcher,
-        design_docs, workspace_roots, live_services, tailscale_probe, standalone_cutover_paths,
-        token, t3_quota, token_economics, colab_budget_paths, coach_lessons_path,
-        schedules, custom_providers, repo_updater, environment,
-        now, host_memory, resource_telemetry, workload_balancer, verified_peer,
-        demo,
-    )
+    super::preflighted_data::respond(ctx, demo)
 }

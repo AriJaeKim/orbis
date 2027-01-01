@@ -1,44 +1,17 @@
 //! Conversation, workspace and dashboard routes after control requests.
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    res: Resource<'_>,
-    estop_store: resource::EstopStore<'_>,
-    head: &Head,
-    rw: Option<&RwOptions>,
-    snap: &Snapshot,
-    sessions: Option<&SessionService>,
-    worktrees: Option<&WorktreeService>,
-    colab: Option<&Arc<dyn ColabController>>,
-    toggles: Option<&ToggleStore>,
-    modular_choices: Option<&ModularChoicesStore>,
-    rag_policy: Option<&RagPolicyStore>,
-    auto_policy: Option<&AutoPolicyStore>,
-    web_host: Option<&WebHostConfig>,
-    feature_requests: Option<&FeatureRequestStore>,
-    feature_request_dispatcher: Option<&FeatureRequestDispatcher>,
-    design_docs: Option<&DesignDocStore>,
-    workspace_roots: Option<&crate::workspace_routes::WorkspaceRoots>,
-    live_services: Option<&crate::live_routes::LiveServices>,
-    tailscale_probe: Option<&dyn crate::tailscale::TailscaleProbe>,
-    standalone_cutover_paths: Option<&crate::standalone_cutover_route::StandaloneCutoverPaths>,
-    token: Option<&BearerToken>,
-    t3_quota: &T3QuotaConfig,
-    token_economics: Option<&crate::token_economics::TokenEconomicsCache>,
-    colab_budget_paths: Option<&[PathBuf]>,
-    coach_lessons_path: Option<&std::path::Path>,
-    schedules: Option<&ScheduleAccess>,
-    custom_providers: Option<&CustomProviderStore>,
-    repo_updater: Option<&Arc<RepoUpdater>>,
-    environment: RuntimeEnvironment,
-    now: DateTime<Utc>,
-    host_memory: Option<MemorySnapshot>,
-    resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
-    workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
-    verified_peer: Option<&crate::peer_identity::VerifiedPeerRequest>,
-    demo: bool,
-) -> Response {
+pub(super) fn respond(ctx: DispatchContext<'_>, demo: bool) -> Response {
+    let DispatchContext {
+        res, estop_store, head, rw, snap, token, t3_quota, token_economics, colab_budget_paths,
+        now, verified_peer, services, ..
+    } = ctx;
+    let RouteServices {
+        host_memory, resource_telemetry, workload_balancer, environment, sessions, worktrees,
+        colab, toggles, modular_choices, rag_policy, auto_policy, web_host, feature_requests,
+        feature_request_dispatcher, design_docs, workspace_roots, live_services, tailscale_probe,
+        standalone_cutover_paths, schedules, repo_updater, ..
+    } = services;
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
@@ -219,10 +192,7 @@ pub(super) fn respond(
     }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
     if let Resource::Onboarding(route) = res {
-        return onboarding_routes::respond(
-            route, head, snap, rw, sessions, toggles, design_docs, workspace_roots,
-            workload_balancer, live_services, custom_providers, rag_policy, now,
-        );
+        return onboarding_routes::respond(route, ctx);
     }
     if res == Resource::XWatch {
         let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
@@ -273,17 +243,14 @@ pub(super) fn respond(
             head.query, sessions, live_services, web_host, workload_balancer, toggles,
         );
     }
-    if let Some(response) = live_rag_routes::respond(
-        res, head, snap, rw, sessions, toggles, live_services, web_host, effective_daemon_dir,
-        custom_providers, coach_lessons_path, schedules, t3_quota, rag_policy, policy_dir, now,
-    ) {
+    if let Some(response) = live_rag_routes::respond(ctx, effective_daemon_dir, policy_dir) {
         return response;
     }
     if matches!(res, Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke) {
         return peer_identity_routes::respond(head, toggles, now);
     }
     if res == Resource::Peers {
-        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, verified_peer, workspace_roots, now);
+        return peers::respond(ctx);
     }
     if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
         return crate::workload_balancer::respond(

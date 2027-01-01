@@ -99,7 +99,10 @@ pub(super) fn placement_settings(
 }
 
 // Hold through the service's reservation so concurrent placements cannot take the last slot twice.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatch evaluation and the receipt tests pass each gate input separately"
+)]
 pub(super) fn reserve(
     store: Option<&crate::toggles::ToggleStore>,
     svc: &SessionService,
@@ -119,7 +122,10 @@ pub(super) fn reserve(
 /// and open-PR limits, host guards, and the 85% worker hard cap). Used by both HTTP
 /// placement and checkpoint relaunch. Set `local` when the worker must start on this
 /// computer. Otherwise the balancer applies each host's guard.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "placement and the runner checkpoint pass each store and flag separately"
+)]
 pub(crate) fn admit_delegate_launch(
     store: Option<&crate::toggles::ToggleStore>,
     svc: &SessionService,
@@ -171,7 +177,10 @@ pub(super) fn host_guard(
     limits.held_by(ram_pct, cpu_pct)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards the separate gate inputs of its callers unchanged"
+)]
 fn reserve_checked(
     store: Option<&crate::toggles::ToggleStore>,
     svc: &SessionService,

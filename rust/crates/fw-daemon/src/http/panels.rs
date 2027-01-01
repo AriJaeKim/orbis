@@ -1,5 +1,5 @@
 //! Panel resources enter here only after HTTP authentication and body preflight.
-use super::*;
+use super::{preflighted_dispatch::DispatchContext, *};
 mod skills;
 use crate::{
     approval_inbox as approvals, backlog_bookmarks as bookmarks, glasses_hud as hud,
@@ -22,19 +22,12 @@ pub(super) fn state_dir<'a>(
         .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    route: Resource<'_>,
-    head: &Head,
-    dir: Option<&Path>,
-    now: DateTime<Utc>,
-    snap: &Snapshot,
-    sessions: Option<&SessionService>,
-    live: Option<&crate::live_routes::LiveServices>,
-    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
-    push: Option<&Arc<crate::push_notify::PushSender>>,
-    events: Option<&crate::sse::EventBus>,
-) -> Response {
+pub(super) fn respond(ctx: DispatchContext<'_>, dir: Option<&Path>) -> Response {
+    let DispatchContext { res: route, head, rw, snap, now, services, .. } = ctx;
+    let RouteServices {
+        sessions, live_services: live, resource_telemetry: telemetry, event_bus: events, ..
+    } = services;
+    let push = rw.and_then(|r| r.push.as_ref());
     // Runtime requests validate their own filter query.
     if head.query.is_some_and(|q| !q.is_empty()) && !matches!(route, Resource::RuntimeRequests) {
         return error(400, "unknown_query_parameter");

@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn explicit_policy(
     auto: Option<&AutoRoutePolicy>,
     config: Option<&WebHostConfig>,

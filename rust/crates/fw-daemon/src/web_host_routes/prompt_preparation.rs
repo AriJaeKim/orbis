@@ -87,7 +87,10 @@ impl PromptAugmentation {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate result of routing or context assembly"
+)]
 pub(super) fn prepare_prompt(
     req: PromptRequest,
     services: PromptServices<'_>,

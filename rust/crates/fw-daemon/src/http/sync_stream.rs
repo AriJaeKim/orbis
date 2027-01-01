@@ -52,7 +52,10 @@ fn bundle_hash(web: &WebHostConfig) -> Result<[u8; 32], Response> {
 }
 
 impl LoopbackServer {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the connection loop hands over each socket and request part separately"
+    )]
     pub(super) fn start_sync(
         &self,
         mut stream: HttpStream,

@@ -74,7 +74,10 @@ pub(super) fn automatic_delegate<'a>(
     Some(PromptRoute::Refused)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate part of the admitted turn"
+)]
 // An unthreaded Auto console has no parent for a worker. Use the existing
 // loopback admission and preparation, but never retry on a tool-capable CLI.
 fn read_only_console<'a>(
@@ -120,11 +123,14 @@ fn read_only_console<'a>(
         req, services, &context.raw_prompt, (context.core.len() > 0).then_some(context.original_len),
         options, Some(&policy), state, selection.target, context.history_messages,
     )?;
-    let user_message = prompt_recording::record_prompt(
-        admission, None, &context.raw_prompt, &mut resolved, context.core, false, false,
-        state.map(|s| s.safety_guardrails.claude_ml_context_isolation), config,
-        services.now, None, turn, None, None,
-    )?;
+    let record = prompt_recording::PromptRecord {
+        admission, thread_id: None, raw_prompt: &context.raw_prompt,
+        has_harness: false, cli_arguments: false,
+        ml_isolation: state.map(|s| s.safety_guardrails.claude_ml_context_isolation),
+        config, now: services.now, recovery: None,
+    };
+    let user_message =
+        prompt_recording::record_prompt(record, &mut resolved, context.core, turn, None, None)?;
     turn.note_retrieval(&augmentation);
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
         return Err(denied());
@@ -153,7 +159,10 @@ pub(super) fn receipt(worker: &crate::threads::DelegateRun) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate part of the admitted turn"
+)]
 pub(super) fn delegate_turn<'a>(
     route: PromptRoute<'_>,
     req: PromptRequest,
@@ -194,21 +203,12 @@ pub(super) fn delegate_turn<'a>(
         agy_mode: Default::default(),
     };
     let mut worker_restore = None;
+    let record = prompt_recording::PromptRecord {
+        admission, thread_id: options.thread_id.as_deref(), raw_prompt: &req.prompt,
+        has_harness: false, cli_arguments: false, ml_isolation, config, now, recovery: None,
+    };
     let user_message = match prompt_recording::record_prompt(
-        admission,
-        options.thread_id.as_deref(),
-        &req.prompt,
-        &mut resolved,
-        Default::default(),
-        false,
-        false,
-        ml_isolation,
-        config,
-        now,
-        None,
-        turn,
-        None,
-        Some(&mut worker_restore),
+        record, &mut resolved, Default::default(), turn, None, Some(&mut worker_restore),
     ) {
         Ok(message) => message,
         Err(response) => return response,
@@ -619,7 +619,10 @@ pub(super) fn dispatch(
 
 // A classified turn uses its own ordered alternatives, but like ordinary Auto
 // the turn owns the one terminal event, even when an executor emits its own.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the dispatch tests pass each classification input separately"
+)]
 fn dispatch_classified(
     executor: &dyn PromptExecutor,
     resolved: &mut ResolvedPromptRequest,

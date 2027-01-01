@@ -136,7 +136,8 @@ pub(super) fn validate_and_extract_prompt_history(
 }
 
 /// Handle `POST /v1/prompt`.
-pub fn respond_api_prompt(
+#[cfg(test)]
+pub(crate) fn respond_api_prompt(
     query: Option<&str>,
     body: &[u8],
     snap: &Snapshot<'_>,
@@ -383,7 +384,10 @@ pub(super) fn prompt_message(role: &str, content: &str) -> NewMessage {
 /// Handle `POST /v1/prompt` with optional [`AutoPolicyStore`], [`ProviderEvalStore`],
 /// [`crate::ad_hoc::AdHocStore`], and [`crate::feature_requests::FeatureRequestStore`]
 /// backing decoupled Ad-Hoc detached background threads and Backlog saves.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store"
+)]
 pub fn respond_api_prompt_with_all_stores(
     query: Option<&str>,
     body: &[u8],
@@ -399,7 +403,10 @@ pub fn respond_api_prompt_with_all_stores(
         ad_hoc_store, feature_requests, now, None)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or request field"
+)]
 pub(crate) fn respond_with_delegation(
     query: Option<&str>,
     body: &[u8],
@@ -435,7 +442,10 @@ pub(crate) fn respond_with_delegation(
 /// Run a prompt turn transferring a caller-held per-thread prompt lock.
 /// Used by background wake drains so pending-wake verification and turn
 /// execution remain atomic under the thread's `.prompt.lock`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the watch drain passes its thread lock beside each optional store"
+)]
 pub(crate) fn respond_api_prompt_with_lock(
     body: &[u8],
     snap: &Snapshot<'_>,

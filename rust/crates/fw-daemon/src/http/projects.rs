@@ -171,7 +171,10 @@ fn workspace_allowed(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate optional store or request field"
+)]
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,

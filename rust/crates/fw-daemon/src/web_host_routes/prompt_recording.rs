@@ -11,23 +11,32 @@ fn wake_retry(thread: &ThreadRecord, raw_prompt: &str) -> Option<ThreadMessage> 
         .cloned()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// An admitted prompt and the settings that decide what history and holds it keeps.
+#[derive(Clone, Copy)]
+pub(super) struct PromptRecord<'r, 'a> {
+    pub(super) admission: &'r prompt_thread_admission::ThreadAdmission<'r>,
+    pub(super) thread_id: Option<&'r str>,
+    pub(super) raw_prompt: &'r str,
+    pub(super) has_harness: bool,
+    pub(super) cli_arguments: bool,
+    pub(super) ml_isolation: Option<bool>,
+    pub(super) config: Option<&'a WebHostConfig>,
+    pub(super) now: DateTime<Utc>,
+    pub(super) recovery: Option<&'r HeldPrompt>,
+}
+
 pub(super) fn record_prompt<'a>(
-    admission: &prompt_thread_admission::ThreadAdmission<'_>,
-    thread_id: Option<&str>,
-    raw_prompt: &str,
+    record: PromptRecord<'_, 'a>,
     resolved: &mut ResolvedPromptRequest,
     mut core: crate::frozen_context::Core,
-    has_harness: bool,
-    cli_arguments: bool,
-    ml_isolation: Option<bool>,
-    config: Option<&'a WebHostConfig>,
-    now: DateTime<Utc>,
-    recovery: Option<&HeldPrompt>,
     turn: &mut PromptTurn<'a>,
     explicit: Option<&mut AutoRoutePolicy>,
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
+    let PromptRecord {
+        admission, thread_id, raw_prompt, has_harness, cli_arguments, ml_isolation, config, now,
+        recovery,
+    } = record;
     let frozen_bytes = config
         .and_then(|cfg| cfg.frozen_context.as_ref())
         .map(|_| core.len());

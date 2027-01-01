@@ -38,16 +38,25 @@ pub(super) fn shared_projects(
         .collect())
 }
 
+/// One peer task and the local services that decide whether it may run here.
+pub(super) struct PeerTask<'a> {
+    pub(super) head: &'a Head<'a>,
+    pub(super) project_ids: &'a [String],
+    pub(super) b: &'a WorkloadBalancer,
+    pub(super) svc: &'a SessionService,
+    pub(super) snap: &'a Snapshot<'a>,
+    pub(super) toggles: Option<&'a ToggleStore>,
+    pub(super) policy: Option<&'a AutoPolicyStore>,
+    pub(super) live: Option<&'a LiveServices>,
+    pub(super) telemetry: Option<&'a ResourceTelemetry>,
+    pub(super) access: Access,
+    pub(super) roots: Option<&'a WorkspaceRoots>,
+    pub(super) now: DateTime<Utc>,
+}
+
 /// Check one peer task without creating, reserving or starting anything.
-pub(super) fn admit(
-    head: &Head<'_>,
-    project_ids: &[String],
-    b: &WorkloadBalancer,
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    access: &Access,
-    roots: Option<&WorkspaceRoots>,
-) -> Result<CreateDelegateBody, Response> {
+pub(super) fn admit(task: &PeerTask<'_>) -> Result<CreateDelegateBody, Response> {
+    let &PeerTask { head, project_ids, b, svc, snap, ref access, roots, .. } = task;
     let mut input: CreateDelegateBody = parse_json_body(head.body)?;
     let handoff = matches!(head.query, Some("scope=handoff" | QUERY));
     if handoff != input.remote_project_id.is_some() || head.fw_run_id.is_some() {
@@ -109,27 +118,11 @@ pub(super) fn admit(
 }
 
 /// Answer whether a handoff would be accepted right now. It holds nothing for later.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn respond(
-    head: &Head<'_>,
-    project_ids: &[String],
-    b: &WorkloadBalancer,
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    live: Option<&LiveServices>,
-    telemetry: Option<&ResourceTelemetry>,
-    access: &Access,
-    roots: Option<&WorkspaceRoots>,
-    now: DateTime<Utc>,
-) -> Result<Response, Response> {
-    let _: CreateDelegateBody = parse_json_body(head.body)?;
-    let checked = admit(head, project_ids, b, svc, snap, access, roots)
+pub(super) fn respond(task: &PeerTask<'_>) -> Result<Response, Response> {
+    let _: CreateDelegateBody = parse_json_body(task.head.body)?;
+    let checked = admit(task)
         .map_err(|r| ("admission", r))
-        .and_then(|input| {
-            placeable(&input, b, svc, snap, toggles, live, telemetry, now)
-                .map_err(|r| ("placement", r))
-        });
+        .and_then(|input| placeable(&input, task).map_err(|r| ("placement", r)));
     let (stage, blockers) = match checked {
         Ok(_) => (None, Vec::new()),
         Err((stage, refusal)) => (Some(stage.to_owned()), vec![code(&refusal)]),
@@ -147,22 +140,13 @@ pub(super) fn respond(
 }
 
 /// The placement checks `receive` reaches only after it has created its parent thread.
-#[allow(clippy::too_many_arguments)]
-fn placeable(
-    input: &CreateDelegateBody,
-    b: &WorkloadBalancer,
-    svc: &SessionService,
-    snap: &Snapshot<'_>,
-    toggles: Option<&ToggleStore>,
-    live: Option<&LiveServices>,
-    telemetry: Option<&ResourceTelemetry>,
-    now: DateTime<Utc>,
-) -> Result<(), Response> {
+fn placeable(input: &CreateDelegateBody, task: &PeerTask<'_>) -> Result<(), Response> {
     use crate::{
         threads::project_assignment::{assignment, permits},
         web_host_routes::schedule_runner::admission,
         workload_balancer::BalanceDecision,
     };
+    let &PeerTask { b, svc, snap, toggles, live, telemetry, now, .. } = task;
     let provider = input.provider.as_str();
     let model = input.model.as_deref().ok_or_else(|| error(400, "missing_model"))?;
     crate::managed::check(provider).map_err(|(status, code)| error(status, code))?;

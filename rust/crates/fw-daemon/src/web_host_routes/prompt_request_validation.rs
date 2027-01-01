@@ -55,7 +55,10 @@ pub(super) struct PromptOptions {
     pub thread_id: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate request field or policy input"
+)]
 pub(super) fn validate_prompt(
     query: Option<&str>,
     body: &[u8],

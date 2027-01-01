@@ -163,7 +163,10 @@ pub(super) fn explicit_loopback(
 }
 
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate routing input or optional store"
+)]
 pub(super) fn preferred_loopback(
     svc: &SessionService,
     snap: &Snapshot,
@@ -246,7 +249,6 @@ impl DispatchPlan {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn respond_dispatch_evaluate(
     head: &Head<'_>,
     snap: &Snapshot,
