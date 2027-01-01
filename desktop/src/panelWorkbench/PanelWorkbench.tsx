@@ -129,9 +129,13 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
     return terms.every(term => text.includes(term));
   });
   const estop = useLocalEstop(sourceKind === "live" && live, visible);
+  const stopRequest = requestedPanel?.id === "estop" ? requestedPanel.seq : undefined;
+  const focusStop = useCallback((header: HTMLElement | null) => {
+    if (stopRequest) header?.focus();
+  }, [stopRequest]);
   const workbench = visible && (
     <div className="workbench" data-testid="panel-workbench">
-      <header className="workbench-head">
+      <header className="workbench-head" tabIndex={-1} ref={focusStop}>
         <h1>Settings</h1>
         {estop}
         <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind === "live" && !live ? "stale" : sourceKind ?? "pending"}>

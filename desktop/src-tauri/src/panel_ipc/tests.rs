@@ -388,3 +388,17 @@ fn instantiates_a_blueprint_with_slot_values_only() {
         assert!(!valid_post(BLUEPRINT_INSTANTIATE, &bad), "{bad}");
     }
 }
+
+#[test]
+fn glasses_route_returns_only_changes_and_never_forwards_the_baseline() {
+    let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"activeStreams":3,"providers":[],
+        "nextApprovalAlert":"private body","approvalsVerified":true,"token":"private token"}"#));
+    let reply = daemon_request(&api(port), request(json!({
+        "method":"GET","route":"/v1/glasses/hud",
+        "previous_hud":{"streams":3,"ram":null,"disk":null,"Claude":null,"Codex":null,"Gemini":null}
+    }))).unwrap();
+    assert_eq!(reply, json!({"pending":true}));
+    let sent = handle.join().unwrap();
+    assert!(sent.starts_with("GET /v1/glasses/hud HTTP/1.1"));
+    assert!(!sent.contains("streams"));
+}

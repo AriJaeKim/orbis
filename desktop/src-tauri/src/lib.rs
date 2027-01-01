@@ -14,6 +14,7 @@ pub mod lifecycle_ipc;
 pub mod mailbox_ipc;
 mod media_ipc;
 mod media_protocol;
+mod origin;
 pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
@@ -756,6 +757,7 @@ pub fn run() {
         .manage(window_shell::ShellState::new(startup_view))
         .register_asynchronous_uri_scheme_protocol(media_protocol::SCHEME, media_protocol::handle)
         .setup(move |app| {
+            origin::create_main(app)?;
             window_shell::setup(app, instance);
             Ok(())
         })
@@ -763,7 +765,7 @@ pub fn run() {
             human_ipc::on_window_event(window, event);
             window_shell::on_window_event(window, event);
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(origin::guard(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
             daemon_schedule,
@@ -825,7 +827,7 @@ pub fn run() {
             human_ipc::owner_list_secrets, human_ipc::owner_submit_secret, human_ipc::owner_cancel_secret,
             daemon_start::start_local_daemon,
             window_shell::take_deep_link
-        ])
+        ]))
         .build(context)
         .expect("the Fleet Watch window could not start")
         .run(window_shell::on_run_event);

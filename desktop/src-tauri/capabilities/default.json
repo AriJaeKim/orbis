@@ -1,7 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window: core defaults only; the app's own read-only commands need no plugin permissions.",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Orbis main window only. No remote, shell, filesystem or core plugin access.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-main-commands"
+  ],
+  "local": true
 }
