@@ -10,6 +10,7 @@ import zipfile
 from android import build_apk as sdk_tools
 
 PACKAGE = "org.orbis.emptycontrol"
+IDLE_POLL_S = 5
 LIMIT_BYTES = 30_000_000
 MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{PACKAGE}">
@@ -144,22 +145,53 @@ def webviews(text, package):
                for name in names)
 
 
+def section(text, header):
+    lines = text.expandtabs().splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip() == header]
+    if len(starts) != 1:
+        return None
+    start = starts[0]
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    rows = []
+    for line in lines[start + 1:]:
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) <= indent:
+            break
+        rows.append(line.strip())
+    return rows
+
+
 def alarm_count(text, package):
-    # Alarm Stats uses a uid/package header followed by aggregate and per-tag rows.
-    found = re.findall(r"(?m)^[ \t]*\S+[:/]" + re.escape(package)
-                       + r":?\s+[^\n]*?\b(\d+)\s+wakeups?\b", text)
-    if len(found) == 1:
-        return int(found[0])
-    return None
+    rows = section(text, "Alarm Stats:")
+    if rows is None:
+        return None
+    header = re.compile(r"\S+[:/]" + re.escape(package) + r":?(?=\s|$)")
+    matches = [i for i, row in enumerate(rows) if header.match(row)]
+    if not matches:
+        return 0
+    if len(matches) != 1:
+        return None
+    i = matches[0]
+    aggregate = header.sub("", rows[i]).strip()
+    if not aggregate and i + 1 < len(rows) and not re.match(r"\S+[:/]", rows[i + 1]):
+        aggregate = rows[i + 1]
+    counts = re.findall(r"\b(\d+)\s+wakeups?\b", aggregate)
+    return int(counts[0]) if len(counts) == 1 else None
 
 
 def battery_count(text, package):
-    blocks = re.split(r"(?m)^[ \t]*Apk\s+", text)
-    matches = [re.search(r"(?mi)^\s*Wakeup alarm(?:s)?:\s*(\d+)\b", b)
-               for b in blocks[1:] if b.startswith(package + ":")]
-    if len(matches) == 1 and matches[0]:
-        return int(matches[0][1])
-    return None
+    rows = section(text, f"Apk {package}:")
+    if rows is None:
+        return None
+    total = 0
+    for row in rows:
+        if row.startswith("Wakeup alarm"):
+            match = re.match(r"Wakeup alarm .+: (\d+) times\b", row)
+            if not match:
+                return None
+            total += int(match[1])
+    return total
 
 
 def wakeups(shell, package):
@@ -185,8 +217,15 @@ def candidate(serial, package, sdk=None, idle_s=0, control=None):
     start = wakeups(shell, package)
     end, rate = None, None
     if idle_s:
-        time.sleep(idle_s)
-        end = wakeups(shell, package)
+        started = time.monotonic()
+        for offset in range(0, idle_s, IDLE_POLL_S):
+            target = min(offset + IDLE_POLL_S, idle_s)
+            time.sleep(max(0, started + target - time.monotonic()))
+            if target == idle_s:
+                end = wakeups(shell, package)
+            count = max(count, webviews(shell("ps", "-A", "-o", "NAME"), package))
+            if pid_of(shell, package) != pid:
+                raise ValueError("candidate restarted during idle measurement")
         changes = [end[k] - v for k, v in start.items() if v is not None and end[k] is not None]
         if changes and min(changes) >= 0:
             rate = max(changes) * 60 / idle_s

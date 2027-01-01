@@ -275,6 +275,26 @@ class GateTests(unittest.TestCase):
             failure = invoke("estop-saturate", "--port", "41000", code=1)
             self.assertEqual(failure["delivered"], 0)
 
+            self.assertEqual(failure["fill_retries"], gates.MAX_FILL_RETRIES)
+
+    @patch.object(gates, "ORDINARY_SLOTS", 1)
+    @patch.object(gates, "HTTPConnection")
+    @patch.object(gates, "request")
+    def test_fill_retry_never_repeats_post(self, request, http):
+        busy = 503, {"error": {"code": "too_many_connections"}}, 0, 0
+        for response in (OSError("lost acknowledgement"), (200, {"active": True, "reason": "x"}, 1, 2)):
+            request.reset_mock()
+            request.side_effect = [(200, {}, 0, 0), busy, response]
+            sample = {}
+            if isinstance(response, Exception):
+                with self.assertRaises(OSError):
+                    gates.saturate(41000, {}, "x", sample)
+            else:
+                self.assertEqual(gates.saturate(41000, {}, "x", sample), (1, 2))
+            self.assertEqual(sample["fill_retries"], 1)
+            self.assertEqual([c.args[2] for c in request.call_args_list], ["GET", "GET", "POST"])
+        self.assertEqual(http.return_value.close.call_count, 4)
+
     @patch.object(gates, "stop_and_wait")
     @patch.object(gates, "primary", return_value=(Path("."), {"pid": 23, "binary": __file__}, {}))
     def test_shutdown(self, primary, stop):
@@ -295,8 +315,8 @@ class AndroidTests(unittest.TestCase):
         def shell(*args):
             return {"pidof": "42", "dumpsys meminfo": " TOTAL 12345 6543 88 11 90000",
                     "cat": "VmRSS:\t21765 kB\n", "ps": "NAME\n" + package,
-                    "dumpsys alarm": " u0a15/" + package + " +1s running, 3 wakeups: 9 alarms",
-                    "dumpsys batterystats": "  Apk " + package + ":\n    Wakeup alarm: 3 times"}[
+                    "dumpsys alarm": "Alarm Stats:\n  u0a15/" + package + " +1s running, 3 wakeups: 9 alarms",
+                    "dumpsys batterystats": "  Apk " + package + ":\n    Wakeup alarm *walarm*:sync: 3 times"}[
                         " ".join(args[:2]) if args[0] == "dumpsys" else args[0]]
 
         device.return_value.side_effect = shell
@@ -308,7 +328,46 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(receipt["wakeups"], {"alarm": 3, "batterystats": 3})
         self.assertEqual(receipt["wakeups_per_min"], 0)
         device.return_value.assert_any_call("cat", "/proc/42/status")
-        sleep.assert_called_once_with(3600)
+        self.assertEqual(sleep.call_count, 3600 // apk.IDLE_POLL_S)
+
+    def test_aosp_wakeups(self):
+        alarms = "Alarm Stats:\n  u0a22:org.other +1s running, 7 wakeups: 8 alarms\n"
+        app = "  u0a15:org.app\n    +10ms running, 1 wakeups: 2 alarms\n"
+        self.assertEqual(apk.alarm_count(alarms, "org.app"), 0)
+        self.assertEqual(apk.alarm_count(alarms + app, "org.app"), 1)
+        self.assertIsNone(apk.alarm_count(alarms + app * 2, "org.app"))
+        self.assertIsNone(apk.alarm_count(alarms * 2, "org.app"))
+        empty = "  Apk org.app:\n    Service org.app.Sync:\n"
+        other = "  Apk org.other:\n    Wakeup alarm other: 9 times\n"
+        tags = "    Wakeup alarm *walarm*:sync: 2 times\n    Wakeup alarm refresh: 3 times\n"
+        self.assertEqual(apk.battery_count(empty + other, "org.app"), 0)
+        self.assertEqual(apk.battery_count(empty + tags + other, "org.app"), 5)
+        self.assertIsNone(apk.battery_count(empty + "    Wakeup alarm broken", "org.app"))
+        self.assertIsNone(apk.battery_count(empty * 2, "org.app"))
+
+    @patch.object(apk.time, "sleep")
+    @patch.object(apk, "device")
+    def test_idle_identity_and_first_alarm(self, device, sleep):
+        start = ["42", MEMINFO, "org.app", "42", "Alarm Stats:\n", "  Apk org.app:\n"]
+        end = ["Alarm Stats:\n  u0a15:org.app +1ms running, 1 wakeups: 1 alarms",
+               "  Apk org.app:\n    Wakeup alarm *walarm*:sync: 1 times"]
+        interval = apk.IDLE_POLL_S + 1
+        for pid in ("", "43"):
+            device.return_value.side_effect = start + ["org.app", pid]
+            with self.assertRaises(ValueError):
+                apk.candidate("phone", "org.app", idle_s=interval)
+        device.return_value.side_effect = start + ["org.app", "42"] + end + ["org.app", "43"]
+        with self.assertRaises(ValueError):
+            apk.candidate("phone", "org.app", idle_s=interval)
+        device.return_value.side_effect = start + ["org.app", "42"] + end + ["org.app", "42"]
+        result = apk.candidate("phone", "org.app", idle_s=interval)
+        self.assertEqual(result["wakeups_per_min"], 60 / interval)
+        self.assertEqual(result["status"], "FAIL")
+        for first, last in (("org.app\nWebView", "org.app"), ("org.app", "org.app\nWebView")):
+            device.return_value.side_effect = start + [first, "42"] + start[-2:] + [last, "42"]
+            result = apk.candidate("phone", "org.app", idle_s=interval)
+            self.assertEqual(result["webview_processes"], 1)
+            self.assertEqual(result["status"], "FAIL")
 
     def test_unavailable_data(self):
         self.assertIsNone(apk.alarm_count("no data", "app"))
@@ -352,6 +411,24 @@ class BrowserTests(unittest.TestCase):
                            event("loadingFinished")])
         return events
 
+    def test_fetched_assets_count_toward_limit(self):
+        events = self.events(7)
+        for i, kind, path, mime in ((5, "Fetch", "/bundle.js?v=1", "text/plain"),
+                                    (6, "XHR", "/assets/module", "application/wasm"),
+                                    (7, "Fetch", "/v1/live", "application/json")):
+            for j in (3*i, 3*i+1):
+                entry = json.loads(events[j]["message"])
+                params = entry["message"]["params"]
+                params["type"] = kind
+                if "request" in params:
+                    params["request"]["url"] = "https://example.org" + path
+                else:
+                    params["response"]["mimeType"] = mime
+                events[j]["message"] = json.dumps(entry)
+        result = web_boot.collect(events, lambda _: {"body": "ab", "base64Encoded": False})
+        self.assertEqual((result["static_requests"], result["raw_bytes"]), (7, 14))
+        self.assertEqual(result["status"], "FAIL")
+
     def test_bytes_and_limits(self):
         body = lambda key: {"body": "YWI=", "base64Encoded": True}
         for n in (6, 7):
@@ -375,6 +452,16 @@ class BrowserTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    @patch.object(stats, "BOOTSTRAP_DRAWS", 200)
+    def test_upper_ratio_bound(self):
+        samples = {"baseline": [10]*50, "candidate": [5]*48 + [9]*2,
+                   "order": stats.schedule(50), "throttled": False}
+        for metric in ("web_cold_ms", "web_idle_energy"):
+            result = stats.evaluate(samples, metric)
+            self.assertEqual(result["p95_ratio"], .5)
+            self.assertEqual(result["value"], .9)
+            self.assertEqual(result["status"], "FAIL")
+
     def test_ratio_and_order(self):
         samples = {"baseline": [2, 200, 4], "candidate": [1, 100, 2]}
         for order in (None, ["CB", "BC", "CB"], ["BC", "BC", "CB"], ["BC"]):
@@ -402,6 +489,7 @@ class EvidenceTests(unittest.TestCase):
                 matrix = {"required": ["phone"], "cells": {"phone": cell, "extra": {"status": "FAIL"}}}
                 manifest.write_bytes(json.dumps(matrix).encode())
                 receipt = invoke("stats", str(manifest), code=code)
+                self.assertEqual(receipt["matrix"]["ignored"], ["extra"])
                 self.assertEqual(list(receipt["matrix"]["cells"]), ["phone"])
                 path.write_bytes(raw + b" ")
                 self.assertIn("hash", invoke("stats", str(manifest), code=1)["matrix"]["details"]["phone"]["error"])

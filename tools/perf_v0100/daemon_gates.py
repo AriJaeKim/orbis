@@ -100,23 +100,39 @@ def request(port, headers, method, path, body=None):
         return response.status, data, (admitted - start) / 1e6, (end - start) / 1e6
 
 
-def saturate(port, headers, reason):
-    # Bound the load to one pool. Hold ordinary connections only during this
-    # delivery and prove capacity via the daemon's explicit overflow response.
-    with ExitStack() as stack:
-        for _ in range(ORDINARY_SLOTS):
-            conn = stack.enter_context(closing(HTTPConnection("127.0.0.1", port, timeout=5)))
-            conn.connect()
-        code, reply, *_ = request(port, headers, "GET", "/v1/status")
-        if (code != 503 or not isinstance(reply.get("error"), dict)
-                or reply["error"].get("code") != "too_many_connections"):
-            raise ValueError("ordinary connection saturation not proven")
-        code, reply, admit, total = request(
-            port, {**headers, "Content-Type": "application/json"}, "POST", "/v1/estop",
-            json.dumps({"reason": reason}))
-        if code != 200 or reply.get("active") is not True or reply.get("reason") != reason:
-            raise ValueError("ESTOP not acknowledged")
-        return admit, total
+MAX_FILL_RETRIES = 2
+FILL_RETRY_DELAY_S = 0.1
+
+
+def saturate(port, headers, reason, sample):
+    for attempt in range(MAX_FILL_RETRIES + 1):
+        sample["fill_retries"] = attempt
+        with ExitStack() as stack:
+            try:
+                for _ in range(ORDINARY_SLOTS):
+                    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                    stack.enter_context(closing(conn))
+                    conn.connect()
+                code, reply, *_ = request(port, headers, "GET", "/v1/status")
+                if (code != 503 or not isinstance(reply.get("error"), dict)
+                        or reply["error"].get("code") != "too_many_connections"):
+                    raise ValueError("ordinary connection saturation not proven")
+            except (OSError, HTTPException, ValueError):
+                if attempt == MAX_FILL_RETRIES:
+                    raise
+            else:
+                # Delivery is irreversible. Only pool preparation can be retried.
+                return deliver_estop(port, headers, reason)
+        time.sleep(FILL_RETRY_DELAY_S)
+
+
+def deliver_estop(port, headers, reason):
+    code, reply, admit, total = request(
+        port, {**headers, "Content-Type": "application/json"}, "POST", "/v1/estop",
+        json.dumps({"reason": reason}))
+    if code != 200 or reply.get("active") is not True or reply.get("reason") != reason:
+        raise ValueError("ESTOP not acknowledged")
+    return admit, total
 
 
 def estop(port, count, state=None):
@@ -124,18 +140,21 @@ def estop(port, count, state=None):
         raise ValueError("expected 1..100 deliveries")
     state, process, headers = primary(port, state)
     deliveries = []
+    retries = 0
     for index in range(count):
         reason = f"perf-{time.monotonic_ns()}-{index}"
+        sample = {}
         try:
-            admit, total = saturate(port, headers, reason)
+            admit, total = saturate(port, headers, reason, sample)
             code, reply, *_ = request(port, headers, "GET", "/v1/estop")
             if (code != 200 or reply.get("active") is not True or reply.get("corrupt") is not False
                     or reply.get("reason") != reason):
                 raise ValueError("ESTOP readback mismatch")
-            deliveries.append({"admission_upper_ms": admit, "delivery_ms": total})
+            deliveries.append({**sample, "admission_upper_ms": admit, "delivery_ms": total})
+            retries += sample["fill_retries"]
         except (OSError, HTTPException, ValueError) as exc:
             return {"status": "FAIL", "error": str(exc), "delivered": len(deliveries),
-                    "samples": deliveries}
+                    "fill_retries": retries + sample["fill_retries"], "samples": deliveries}
     if daemon.listener_pid(port) != process["pid"]:
         raise ValueError("listener changed")
     admission = percentiles([d["admission_upper_ms"] for d in deliveries])
@@ -143,7 +162,8 @@ def estop(port, count, state=None):
     passed = count == 100 and admission["p99"] <= 15 and delivery["p95"] <= 100
     return {"status": "PASS" if passed else "FAIL", "delivered": len(deliveries),
             "admission_upper_ms": admission, "delivery_ms": delivery, "role": "iso",
-            "port": port, "samples": deliveries, "samples_sha256": digest(deliveries)}
+            "port": port, "fill_retries": retries, "samples": deliveries,
+            "samples_sha256": digest(deliveries)}
 
 
 def stop_and_wait(exe, state, pid):

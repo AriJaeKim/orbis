@@ -19,7 +19,21 @@ def driver(method, path, params=None, port=9515):
         return json.loads(response.read())["value"]
 
 
+STATIC_SUFFIXES = (".js", ".mjs", ".css", ".html", ".wasm", ".woff", ".woff2", ".ttf",
+                   ".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif", ".ico", ".json",
+                   ".webmanifest", ".bin", ".map")
+
+
+def fetched_asset(path, response):
+    mime = response.get("mimeType", "").partition(";")[0].strip().lower()
+    return (path.lower().endswith(STATIC_SUFFIXES)
+            or mime.startswith(("image/", "font/", "audio/", "video/"))
+            or mime in {"text/css", "text/javascript", "application/javascript", "text/html",
+                        "application/wasm", "application/octet-stream", "application/manifest+json"})
+
+
 def collect(events, fetch):
+    fetched = {}
     pending, responses, complete = set(), {}, set()
     for entry in events:
         event = json.loads(entry["message"])["message"]
@@ -28,13 +42,18 @@ def collect(events, fetch):
         if method == "Network.requestWillBeSent":
             url = urlsplit(params["request"]["url"])
             if (url.scheme in ("http", "https") and not url.path.startswith("/v1/")
-                    and params.get("type") not in ("XHR", "Fetch", "Ping", "EventSource")):
+                    and params.get("type") not in ("Ping", "EventSource")):
                 if key in pending:
                     raise ValueError("redirected static request")
                 pending.add(key)
+                if params.get("type") in ("Fetch", "XHR"):
+                    fetched[key] = url.path
         elif key in pending:
             if method == "Network.responseReceived":
                 response = params["response"]
+                if key in fetched and not fetched_asset(fetched[key], response):
+                    pending.remove(key)
+                    continue
                 if (response["status"] != 200 or response.get("fromDiskCache")
                         or response.get("fromServiceWorker")):
                     raise ValueError("missing cold asset")

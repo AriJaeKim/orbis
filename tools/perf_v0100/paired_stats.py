@@ -56,9 +56,9 @@ GATES = {
     "wakeups_per_min": ("max", 0, 2),
     "static_requests": ("max", 6, 50),
     "raw_bytes": ("max", 420 * 1024, 50),
-    "web_cold_ms": ("p95_ratio", .60, 50),
+    "web_cold_ms": ("p95_ratio_ci95_upper", .60, 50),
     "warm_deferred_ms": ("p95", 200, 50),
-    "web_idle_energy": ("p95_ratio", .65, 50),
+    "web_idle_energy": ("p95_ratio_ci95_upper", .65, 50),
     "paint_wifi_ms": ("p95", 150, 50),
     "paint_constrained_ms": ("p95", 350, 50),
     "recovery_s": ("max", 2, 100),
@@ -96,8 +96,13 @@ def summarize(data):
 def evaluate(samples, metric):
     result = summarize(samples)
     stat, ceiling, minimum = GATES[metric]
-    value = (max(samples["candidate"]) if stat == "max" else
-             result["p95_ratio"] if stat == "p95_ratio" else result["candidate"][stat])
+    if stat == "p95_ratio_ci95_upper":
+        bounds = result["p95_ratio_ci95"]
+        value = bounds[1] if bounds is not None else None
+    elif stat == "max":
+        value = max(samples["candidate"])
+    else:
+        value = result["candidate"][stat]
     passed = (samples.get("throttled") is False and len(samples["order"]) >= minimum
               and value is not None and (value < ceiling if metric in STRICT else value <= ceiling))
     if metric not in ("rss_mib_per_hour_after_2h", "rss_growth_percent_after_2h"):
@@ -146,7 +151,7 @@ def evaluate_matrix(required, cells, root=Path(".")):
             details[key] = {"status": "FAIL", "error": str(exc)}
     verdicts = {k: v["status"] for k, v in details.items()}
     return {"status": "PASS" if all(v == "PASS" for v in verdicts.values()) else "FAIL",
-            "cells": verdicts, "details": details}
+            "cells": verdicts, "details": details, "ignored": sorted(set(cells) - set(required))}
 
 
 def run_pairs(baseline, candidate, count, cell, metric, timeout):
