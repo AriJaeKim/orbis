@@ -120,3 +120,97 @@ test("failed, missing and rejected chat navigation leave the inspector and compo
     assert.equal(document.getElementById("orchStream").textContent, "previous");
   }
 });
+
+test("renderThreadList uses a lazy O(1) schedule Set with <=500 visits and <=1000 lookups on 1000x500", t => {
+  const window = page(t, '<div id="list"></div>');
+  const { document } = window;
+  const listEl = document.getElementById("list");
+  const schedulesRaw = Array.from({ length: 500 }, (_, i) => ({ id: "sched-" + i, name: "Sched " + i }));
+  schedulesRaw[42] = { id: "42", name: "String 42" };
+  let scheduleVisits = 0;
+  const allSchedules = new Proxy(schedulesRaw, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) scheduleVisits += 1;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  let setConstructs = 0;
+  let setHasCalls = 0;
+  class CountingSet extends Set {
+    constructor(init) {
+      super(init);
+      if (init === undefined) setConstructs += 1;
+    }
+    has(v) {
+      setHasCalls += 1;
+      return super.has(v);
+    }
+  }
+  const renderCode = section("  function esc(s) {", "  function setDrawerOpen(open) {") +
+    section("let lastThreadMarkup =", "function renderScheduleHistory(");
+
+  const makeCtx = (threads) => {
+    const ctx = vm.createContext({
+      window, document, listEl, allThreads: threads, activeFilter: "all", activeThreadId: "",
+      archivedThreads: [], allSchedules, allDelegates: [], t3Page: [],
+      searchInput: { value: "" }, pendingThreadPress: null, renderedThreads: new Map(),
+      collectRunningIdSet: () => new Set(), collectSubagentEntries: () => [], mergeSubagents: () => [],
+      isRunningStatus: () => false, isFailedStatus: () => false, isMainConsoleThread: () => false,
+      isScheduledThreadRecord: () => false, normStatus: () => "completed", formatThreadSource: () => "orbis",
+      bareSubagentId: String, firstScheduledTimestampMs: () => 1, loadThread: () => {},
+      t3Recent: () => {}, Set: CountingSet,
+      THREAD_LIST_LIMIT: 1200, THREAD_LIST_MAX: 1200, MAIN_CONSOLE_ID: "main-console",
+      isDockedOrch: false, orchStream: null, streamEl: document.createElement("div"),
+      titleEl: document.createElement("div"), orchTitleEl: null, srcTagEl: document.createElement("div"),
+      setActiveChatThread: () => {}, scheduleActivity: () => null, reattachWorkingTurn: () => {},
+      scheduleRunChanged: () => false, syncRemoteWork: () => {}, fetchChatList: async () => null,
+      renderScheduleHistory: () => {},
+    });
+    vm.runInContext(renderCode, ctx);
+    return ctx;
+  };
+
+  // 0 linked rows => 0 schedule Set builds and 0 schedule visits.
+  const unlinked = [
+    { id: "u1", title: "Plain", pinned: true },
+    { id: "u2", title: "Prebound", schedule_id: "sched-1", _scheduleObj: { id: "sched-1" }, pinned: true },
+    { id: "u3", title: "Falsy empty", schedule_id: "", pinned: true },
+    { id: "u4", title: "Falsy zero", schedule_id: 0, pinned: true },
+    { id: "u5", title: "T3 override", schedule_id: "sched-2", _t3Task: true, pinned: true },
+  ];
+  const ctx0 = makeCtx(unlinked);
+  scheduleVisits = 0;
+  setConstructs = 0;
+  setHasCalls = 0;
+  ctx0.renderThreadList(unlinked, false);
+  assert.equal(setConstructs, 0, "must not build schedule Set when 0 linked rows");
+  assert.equal(scheduleVisits, 0, "must not visit allSchedules when 0 linked rows");
+  assert.equal(listEl.querySelector('[data-chat-tid="u2"]').getAttribute("data-run-schedule"), "sched-1");
+  assert.equal(listEl.querySelector('[data-chat-tid="u3"]').hasAttribute("data-run-schedule"), false);
+  assert.equal(listEl.querySelector('[data-chat-tid="u4"]').hasAttribute("data-run-schedule"), false);
+  assert.equal(listEl.querySelector('[data-chat-tid="u5"]').getAttribute("data-t3-task"), "1");
+  assert.equal(listEl.querySelector('[data-chat-tid="u5"]').hasAttribute("data-run-schedule"), false);
+
+  // 1,000 linked rows x 500 schedules => <=500 schedule visits, 1 Set build, <=1,000 Set lookups, strict string/number identity.
+  const linked = Array.from({ length: 1000 }, (_, i) => ({
+    id: "t-" + i,
+    title: "Thread " + i,
+    pinned: true,
+    schedule_id: i === 0 ? 42 : i === 1 ? "42" : "sched-" + (i % 500),
+  }));
+  const ctx1 = makeCtx(linked);
+  scheduleVisits = 0;
+  setConstructs = 0;
+  setHasCalls = 0;
+  ctx1.renderThreadList(linked, false);
+  assert.equal(setConstructs, 1);
+  assert.ok(scheduleVisits <= 500, `expected <=500 schedule visits, got ${scheduleVisits}`);
+  assert.ok(setHasCalls <= 1000, `expected <=1000 Set lookups, got ${setHasCalls}`);
+  assert.equal(listEl.querySelector('[data-chat-tid="t-0"]').hasAttribute("data-run-schedule"), false, "number 42 must not match string '42'");
+  assert.equal(listEl.querySelector('[data-chat-tid="t-1"]').getAttribute("data-run-schedule"), "42", "string '42' must match string '42'");
+  assert.equal(listEl.querySelector('[data-chat-tid="t-2"]').getAttribute("data-run-schedule"), "sched-2");
+
+  // openScheduleAsThread fallback still finds schedule by id in allSchedules.
+  ctx1.openScheduleAsThread("sched-7");
+  assert.equal(ctx1.titleEl.textContent, "Sched 7");
+});

@@ -116,3 +116,31 @@ test("optional asset failure still restores the dashboard and replays navigation
   assert.deepEqual(actions, ["settings"]);
   assert.equal(win.document.documentElement.hasAttribute("aria-busy"), false);
 });
+
+test("Now preserves quick-access button DOM and focus across empty -> live hydration", async t => {
+  const timers = [];
+  const win = open(t, {}, w => {
+    Object.defineProperty(w.document, "hidden", { value: false });
+    w.routes = { V1_ROUTES: { getLive: "/v1/live", getStatus: "/v1/status" } };
+    w.setTimeout = (callback, ms) => timers.push({ callback, ms });
+    const epoch = Math.floor(w.Date.now() / 1000);
+    w.Date.now = () => epoch * 1000;
+    w.fetch = async path => ({
+      ok: true,
+      json: async () => path === "/v1/status" ? { estop: { active: false } } : {
+        status: { meters: { claude: { ok: true, five_hour: { pct: 55, resets_at_epoch: epoch + 3600 } } } },
+      },
+    });
+  });
+  const doc = win.document;
+  const beforeBtns = [...doc.querySelectorAll("button[data-home-nav]")];
+  assert.equal(beforeBtns.length, 9);
+  beforeBtns[0].focus();
+  assert.equal(doc.activeElement, beforeBtns[0]);
+  await new Promise(resolve => setImmediate(resolve));
+  const afterBtns = [...doc.querySelectorAll("button[data-home-nav]")];
+  assert.equal(afterBtns.length, 9);
+  beforeBtns.forEach((btn, idx) => assert.equal(afterBtns[idx], btn));
+  assert.equal(doc.activeElement, beforeBtns[0]);
+  assert.ok(doc.getElementById("homeCockpit").textContent.includes("5h 55%"));
+});

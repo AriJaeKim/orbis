@@ -213,56 +213,6 @@
   }
 
   /* ──────────────────────────────────────────────────────────
-     RAG LIVE RETRIEVAL VISUALIZER
-     ────────────────────────────────────────────────────────── */
-  let ragAnimTimers = [];
-
-  function renderRagPreset(preset) {
-    $("ragQueryText").textContent = 'query: "' + preset.query + '"';
-    $("ragLatencyTag").textContent = preset.latency;
-    $("ragStage3Stat").textContent = preset.hit;
-    $("ragTokenSummary").textContent = preset.tokens;
-    $("ragBarSeg").style.width = preset.barPct + "%";
-
-    const list = $("ragChunksList");
-    list.innerHTML = "";
-    preset.chunks.forEach((ch) => {
-      const row = document.createElement("div");
-      row.className = "rag-chunk";
-      row.innerHTML =
-        '<span class="rag-chunk-path">' + escapeHtml(ch.path) + '</span>' +
-        '<span class="rag-chunk-meta"><span>' + escapeHtml(ch.kind) + '</span>' +
-        '<span class="rag-score">' + escapeHtml(ch.score) + '</span><span>' + escapeHtml(ch.tok) + '</span></span>';
-      list.appendChild(row);
-    });
-  }
-
-  function triggerRagTrace(customQuery) {
-    ragAnimTimers.forEach((t) => clearTimeout(t));
-    ragAnimTimers = [];
-
-    const base = state.ragPresets[state.ragQueryIdx % state.ragPresets.length];
-    const active = customQuery
-      ? Object.assign({}, base, { query: customQuery.slice(0, 48) })
-      : base;
-    renderRagPreset(active);
-
-    const s1 = $("ragStage1"), s2 = $("ragStage2"), s3 = $("ragStage3");
-    [s1, s2, s3].forEach((el) => el.classList.remove("is-hot"));
-    s1.classList.add("is-hot");
-
-    ragAnimTimers.push(setTimeout(() => {
-      s1.classList.remove("is-hot");
-      s2.classList.add("is-hot");
-    }, 320));
-
-    ragAnimTimers.push(setTimeout(() => {
-      s2.classList.remove("is-hot");
-      s3.classList.add("is-hot");
-    }, 680));
-  }
-
-  /* ──────────────────────────────────────────────────────────
      LIVE CUSTOMIZATION ENGINE (PROMPT BOX + SETTINGS)
      ────────────────────────────────────────────────────────── */
   function applyCustomCommand(rawText) {

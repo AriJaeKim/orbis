@@ -34,6 +34,7 @@ PURE = (
     "test_android_webview_isolation.py",
     "test_api_sunset.py",
     "test_architecture_map.py",
+    "test_atlas_sources.py",
     "test_bounded_schedule_managers.py",
     "test_check_release_docs.py",
     "test_check_tauri_bundle_config.py",

@@ -121,10 +121,17 @@
     svg.setAttribute("aria-hidden", "true"); p.setAttribute("d", d); svg.appendChild(p); return svg;
   }
   function fwHomeBadge(text, tone) { return fwHomeEl("span", "fw-hc-badge mono is-" + (tone || "unknown"), text); }
-  function fwHomeRow(label, value, tone) {
+  function fwHomeRowNodes(label, value, tone) {
     const row = fwHomeEl("div", "fw-hc-kv");
-    row.append(fwHomeEl("span", "fw-hc-k", label), fwHomeEl("span", "fw-hc-v mono is-" + (tone || "neutral"), value));
-    return row;
+    const valEl = fwHomeEl("span", "fw-hc-v mono is-" + (tone || "neutral"), value);
+    row.append(fwHomeEl("span", "fw-hc-k", label), valEl);
+    return { row, valEl };
+  }
+  function fwHomeUpdateRow(valEl, value, tone) {
+    const nextText = String(value);
+    const nextCls = "fw-hc-v mono is-" + (tone || "neutral");
+    if (valEl.textContent !== nextText) valEl.textContent = nextText;
+    if (valEl.className !== nextCls) valEl.className = nextCls;
   }
   function fwHomeCard(title, sub, bodyNodes) {
     const card = fwHomeEl("article", "panel fw-hc-card"), head = fwHomeEl("div", "fw-hc-card-head");
@@ -132,7 +139,110 @@
     if (sub) head.append(fwHomeEl("span", "fw-hc-card-sub mono", sub));
     card.append(head, ...bodyNodes); return card;
   }
-  const homeCockpitFingerprints = new WeakMap();
+  function fwHomeRemoveNode(parent, child) {
+    if (!child) return;
+    if (typeof child.remove === "function") child.remove();
+    else if (parent && typeof parent.removeChild === "function") parent.removeChild(child);
+    else if (parent && Array.isArray(parent.children)) {
+      const idx = parent.children.indexOf(child);
+      if (idx >= 0) parent.children.splice(idx, 1);
+    }
+  }
+  function fwHomeSyncApprovalsBadge(view, count) {
+    if (!view.approvalsBtn) return;
+    if (count > 0) {
+      const text = String(count);
+      if (!view.approvalsBadge) {
+        view.approvalsBadge = fwHomeBadge(text, "warn");
+        view.approvalsBtn.appendChild(view.approvalsBadge);
+      } else if (view.approvalsBadge.textContent !== text) {
+        view.approvalsBadge.textContent = text;
+      }
+    } else if (view.approvalsBadge) {
+      fwHomeRemoveNode(view.approvalsBtn, view.approvalsBadge);
+      view.approvalsBadge = null;
+    }
+  }
+  function fwHomeBuildPulse(model) {
+    const providers = model.providers.map((p) => {
+      const wrap = fwHomeEl("div", "fw-hc-meter"), top = fwHomeEl("div", "fw-hc-meter-top");
+      const badge = fwHomeBadge(p.pace, p.tone);
+      const track = fwHomeEl("div", "fw-hc-track"), fill = fwHomeEl("div", "fw-hc-fill is-" + p.tone);
+      const meta = fwHomeEl("div", "fw-hc-meter-meta mono");
+      const valEl = fwHomeEl("span", "", p.valText), resetEl = fwHomeEl("span", "", p.resetText);
+      top.append(fwHomeEl("span", "fw-hc-meter-name", p.label), badge);
+      fill.style.width = p.primaryPct != null ? Math.max(2, Math.min(100, p.primaryPct)) + "%" : "0%";
+      track.appendChild(fill);
+      meta.append(valEl, resetEl);
+      wrap.append(top, track, meta);
+      return { wrap, badge, fill, valEl, resetEl };
+    });
+    const rRam = fwHomeRowNodes("Host RAM", model.fleet.ramText, model.fleet.tone);
+    const rCpu = fwHomeRowNodes("Host CPU", model.fleet.cpuText, model.fleet.tone);
+    const rPeers = fwHomeRowNodes("Peers", model.fleet.peersText, model.fleet.peersTone);
+    const rSync = fwHomeRowNodes("Config sync", model.fleet.syncText, model.fleet.peersTone);
+    const rPrompts = fwHomeRowNodes("Active prompts", model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : (model.workers.activePrompts === 0 ? "neutral" : "unknown"));
+    const rDelegates = fwHomeRowNodes("Delegates", model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : (model.workers.delegates === 0 ? "neutral" : "unknown"));
+    const rApprovals = fwHomeRowNodes("Pending approvals", model.workers.approvalsText, model.workers.approvals > 0 ? "warn" : (model.workers.approvals === 0 ? "ok" : "unknown"));
+    const rPrs = fwHomeRowNodes("Open PRs", model.prsGate.prText, model.prsGate.prTone);
+    const rPrSub = fwHomeRowNodes("PR health", model.prsGate.prSub, model.prsGate.prTone);
+    const rGate = fwHomeRowNodes("CORE gate", model.prsGate.gateText, model.prsGate.gateTone);
+    const rGateSub = fwHomeRowNodes("Gate summary", model.prsGate.gateSub, model.prsGate.gateTone);
+    const rColab = fwHomeRowNodes("Colab GPU", model.compute.colabText, model.compute.colabTone);
+    const rLlm = fwHomeRowNodes("Local LLM", model.compute.llmText, model.compute.llmTone);
+    const rDoc = fwHomeRowNodes("Host Doctor", model.compute.docText, model.compute.docTone);
+    const pulseGrid = fwHomeEl("section", "fw-hc-pulse-grid");
+    pulseGrid.setAttribute("aria-label", "Operational pulse");
+    pulseGrid.append(
+      fwHomeCard("Provider meters", "5h / 7d", providers.map((p) => p.wrap)),
+      fwHomeCard("Fleet & peer sync", "Hosts", [rRam.row, rCpu.row, rPeers.row, rSync.row]),
+      fwHomeCard("Workers & approvals", "Live", [rPrompts.row, rDelegates.row, rApprovals.row]),
+      fwHomeCard("PRs & CORE gate", "Queue", [rPrs.row, rPrSub.row, rGate.row, rGateSub.row]),
+      fwHomeCard("Colab & local LLM", "Compute", [rColab.row, rLlm.row, rDoc.row]),
+    );
+    return {
+      pulseGrid,
+      providers,
+      rows: {
+        ram: rRam.valEl, cpu: rCpu.valEl, peers: rPeers.valEl, sync: rSync.valEl,
+        prompts: rPrompts.valEl, delegates: rDelegates.valEl, approvals: rApprovals.valEl,
+        prs: rPrs.valEl, prSub: rPrSub.valEl, gate: rGate.valEl, gateSub: rGateSub.valEl,
+        colab: rColab.valEl, llm: rLlm.valEl, doc: rDoc.valEl,
+      },
+    };
+  }
+  function fwHomeUpdatePulse(pulse, model) {
+    model.providers.forEach((p, idx) => {
+      const slot = pulse.providers[idx];
+      if (!slot) return;
+      const badgeCls = "fw-hc-badge mono is-" + (p.tone || "unknown");
+      if (slot.badge.textContent !== p.pace) slot.badge.textContent = p.pace;
+      if (slot.badge.className !== badgeCls) slot.badge.className = badgeCls;
+      const fillCls = "fw-hc-fill is-" + p.tone;
+      const width = p.primaryPct != null ? Math.max(2, Math.min(100, p.primaryPct)) + "%" : "0%";
+      if (slot.fill.className !== fillCls) slot.fill.className = fillCls;
+      if (slot.fill.style.width !== width) slot.fill.style.width = width;
+      if (slot.valEl.textContent !== p.valText) slot.valEl.textContent = p.valText;
+      if (slot.resetEl.textContent !== p.resetText) slot.resetEl.textContent = p.resetText;
+    });
+    const r = pulse.rows;
+    fwHomeUpdateRow(r.ram, model.fleet.ramText, model.fleet.tone);
+    fwHomeUpdateRow(r.cpu, model.fleet.cpuText, model.fleet.tone);
+    fwHomeUpdateRow(r.peers, model.fleet.peersText, model.fleet.peersTone);
+    fwHomeUpdateRow(r.sync, model.fleet.syncText, model.fleet.peersTone);
+    fwHomeUpdateRow(r.prompts, model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : (model.workers.activePrompts === 0 ? "neutral" : "unknown"));
+    fwHomeUpdateRow(r.delegates, model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : (model.workers.delegates === 0 ? "neutral" : "unknown"));
+    fwHomeUpdateRow(r.approvals, model.workers.approvalsText, model.workers.approvals > 0 ? "warn" : (model.workers.approvals === 0 ? "ok" : "unknown"));
+    fwHomeUpdateRow(r.prs, model.prsGate.prText, model.prsGate.prTone);
+    fwHomeUpdateRow(r.prSub, model.prsGate.prSub, model.prsGate.prTone);
+    fwHomeUpdateRow(r.gate, model.prsGate.gateText, model.prsGate.gateTone);
+    fwHomeUpdateRow(r.gateSub, model.prsGate.gateSub, model.prsGate.gateTone);
+    fwHomeUpdateRow(r.colab, model.compute.colabText, model.compute.colabTone);
+    fwHomeUpdateRow(r.llm, model.compute.llmText, model.compute.llmTone);
+    fwHomeUpdateRow(r.doc, model.compute.docText, model.compute.docTone);
+  }
+  const homeCockpitViews = new WeakMap();
+  const fwHomeNoopNav = () => false;
   function renderHomeCockpit(data) {
     const root = $("homeCockpit");
     if (!root || state.tab !== "home") return;
@@ -142,50 +252,47 @@
       updated.textContent = fwDemoActive() ? "Demo mode" : liveFetchErr ? "Offline · retry pending"
         : (connected && data.generated_at ? "Updated " + fmtClockShort(data.generated_at) : "Waiting for live data");
     }
+    const quickItems = typeof HOME_QUICK_ACCESS !== "undefined" && Array.isArray(HOME_QUICK_ACCESS) ? HOME_QUICK_ACCESS : [];
+    const navHome = typeof navigateHomeTarget === "function" ? navigateHomeTarget : fwHomeNoopNav;
+    const controlKey = quickItems.map((item) => item.id + "\0" + item.label + "\0" + item.desc + "\0" + item.icon).join("\n");
     // The model includes the quick-access approval count. Keep the timestamp outside this check.
     const fingerprint = JSON.stringify(model);
-    if (homeCockpitFingerprints.get(root) === fingerprint) return;
+    let view = homeCockpitViews.get(root);
+    const sameControls = Boolean(
+      view &&
+      view.controlKey === controlKey &&
+      view.navHome === navHome &&
+      root.firstChild === view.quickSec &&
+      root.children &&
+      root.children[1] === view.pulse.pulseGrid
+    );
+    if (sameControls && view.fingerprint === fingerprint) return;
+    if (sameControls) {
+      fwHomeSyncApprovalsBadge(view, model.workers.approvals);
+      fwHomeUpdatePulse(view.pulse, model);
+      view.fingerprint = fingerprint;
+      return;
+    }
     const quickSec = fwHomeEl("section", "fw-hc-section"), quickGrid = fwHomeEl("div", "fw-hc-quick-grid");
     quickSec.setAttribute("aria-label", "Quick access");
-    const quickItems = typeof HOME_QUICK_ACCESS !== "undefined" && Array.isArray(HOME_QUICK_ACCESS) ? HOME_QUICK_ACCESS : [];
-    const navHome = typeof navigateHomeTarget === "function" ? navigateHomeTarget : () => false;
+    let approvalsBtn = null;
+    let approvalsBadge = null;
     quickItems.forEach((item) => {
       const btn = fwHomeEl("button", "fw-hc-quick-btn"), ico = fwHomeEl("span", "fw-hc-quick-ico"), copy = fwHomeEl("span", "fw-hc-quick-copy");
       btn.type = "button"; btn.setAttribute("data-home-nav", item.id); ico.appendChild(fwHomeIcon(item.icon));
       copy.append(fwHomeEl("span", "fw-hc-quick-label", item.label), fwHomeEl("span", "fw-hc-quick-desc", item.desc));
       btn.append(ico, copy);
-      if (item.id === "approvals" && model.workers.approvals > 0) btn.appendChild(fwHomeBadge(String(model.workers.approvals), "warn"));
+      if (item.id === "approvals") {
+        approvalsBtn = btn;
+        if (model.workers.approvals > 0) {
+          approvalsBadge = fwHomeBadge(String(model.workers.approvals), "warn");
+          btn.appendChild(approvalsBadge);
+        }
+      }
       btn.addEventListener("click", () => navHome(item.id)); quickGrid.appendChild(btn);
     });
     quickSec.append(fwHomeEl("h2", "fw-hc-section-title", "Quick access"), quickGrid);
-    const provBody = model.providers.map((p) => {
-      const wrap = fwHomeEl("div", "fw-hc-meter"), top = fwHomeEl("div", "fw-hc-meter-top");
-      const track = fwHomeEl("div", "fw-hc-track"), fill = fwHomeEl("div", "fw-hc-fill is-" + p.tone), meta = fwHomeEl("div", "fw-hc-meter-meta mono");
-      top.append(fwHomeEl("span", "fw-hc-meter-name", p.label), fwHomeBadge(p.pace, p.tone));
-      fill.style.width = p.primaryPct != null ? Math.max(2, Math.min(100, p.primaryPct)) + "%" : "0%"; track.appendChild(fill);
-      meta.append(fwHomeEl("span", "", p.valText), fwHomeEl("span", "", p.resetText)); wrap.append(top, track, meta); return wrap;
-    });
-    const pulseGrid = fwHomeEl("section", "fw-hc-pulse-grid"); pulseGrid.setAttribute("aria-label", "Operational pulse");
-    pulseGrid.append(
-      fwHomeCard("Provider meters", "5h / 7d", provBody),
-      fwHomeCard("Fleet & peer sync", "Hosts", [
-        fwHomeRow("Host RAM", model.fleet.ramText, model.fleet.tone), fwHomeRow("Host CPU", model.fleet.cpuText, model.fleet.tone),
-        fwHomeRow("Peers", model.fleet.peersText, model.fleet.peersTone), fwHomeRow("Config sync", model.fleet.syncText, model.fleet.peersTone),
-      ]),
-      fwHomeCard("Workers & approvals", "Live", [
-        fwHomeRow("Active prompts", model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : (model.workers.activePrompts === 0 ? "neutral" : "unknown")),
-        fwHomeRow("Delegates", model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : (model.workers.delegates === 0 ? "neutral" : "unknown")),
-        fwHomeRow("Pending approvals", model.workers.approvalsText, model.workers.approvals > 0 ? "warn" : (model.workers.approvals === 0 ? "ok" : "unknown")),
-      ]),
-      fwHomeCard("PRs & CORE gate", "Queue", [
-        fwHomeRow("Open PRs", model.prsGate.prText, model.prsGate.prTone), fwHomeRow("PR health", model.prsGate.prSub, model.prsGate.prTone),
-        fwHomeRow("CORE gate", model.prsGate.gateText, model.prsGate.gateTone), fwHomeRow("Gate summary", model.prsGate.gateSub, model.prsGate.gateTone),
-      ]),
-      fwHomeCard("Colab & local LLM", "Compute", [
-        fwHomeRow("Colab GPU", model.compute.colabText, model.compute.colabTone),
-        fwHomeRow("Local LLM", model.compute.llmText, model.compute.llmTone), fwHomeRow("Host Doctor", model.compute.docText, model.compute.docTone),
-      ]),
-    );
-    root.replaceChildren(quickSec, pulseGrid);
-    homeCockpitFingerprints.set(root, fingerprint);
+    const pulse = fwHomeBuildPulse(model);
+    root.replaceChildren(quickSec, pulse.pulseGrid);
+    homeCockpitViews.set(root, { fingerprint, controlKey, navHome, quickSec, approvalsBtn, approvalsBadge, pulse });
   }
