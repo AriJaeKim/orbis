@@ -15,6 +15,23 @@ function dom(t, source = "") {
   return window;
 }
 
+function deliveredPreview(w, frame) {
+  assert.equal(frame.getAttribute("sandbox"), "allow-scripts");
+  assert.equal(frame.hasAttribute("srcdoc"), false);
+  const url = new URL(frame.src);
+  assert.equal(url.pathname, "/assets/preview-frame.html");
+  const deliveries = [];
+  const send = (source, preview) => w.dispatchEvent(new w.MessageEvent("message", {
+    source, origin: "null", data: { preview }, ports: [{ postMessage: html => deliveries.push(html) }],
+  }));
+  send(w, url.hash);
+  send(frame.contentWindow, "#wrong");
+  assert.equal(deliveries.length, 0);
+  send(frame.contentWindow, url.hash);
+  assert.equal(deliveries.length, 1);
+  return deliveries[0];
+}
+
 function loadVisualHelpers(w) {
   const start = html.indexOf("  const PREVIEW_MIN_HEIGHT_PX = 160;");
   const end = html.indexOf("  function appendInlineRich(parent, text) {", start);
@@ -130,12 +147,13 @@ test("dashboard uses prepared HTML only under the fixed sandbox", async (t) => {
   const card = w.__fwCreateSandboxedVisualCardEl(spec);
   await tick();
   assert.deepEqual(calls, [["/prepare", "POST", spec]]);
-  assert.equal(card.querySelector("iframe").srcdoc, w.__fwBuildSandboxedSrcdoc("<html>locked</html>"));
+  w.document.body.append(card);
+  assert.equal(deliveredPreview(w, card.querySelector("iframe")), w.__fwBuildSandboxedSrcdoc("<html>locked</html>"));
   assert.equal(card.querySelector("code").textContent, spec.html);
   sandbox = "allow-scripts allow-same-origin";
   const refused = w.__fwCreateSandboxedVisualCardEl(spec);
   await tick();
-  assert.equal(refused.querySelector("iframe").hasAttribute("srcdoc"), false);
+  assert.equal(refused.querySelector("iframe").hasAttribute("src"), false);
 });
 
 test("static cards use locked daemon output and sanitize validation-only HTML", async t => {
@@ -146,20 +164,21 @@ test("static cards use locked daemon output and sanitize validation-only HTML", 
     '<p class="fw-visual-status"></p><pre class="fw-visual-source" hidden><code></code></pre>';
   const frame = card.querySelector("iframe");
   frame.className = "fw-visual-iframe";
+  w.document.body.append(card);
   card.querySelector("code").textContent = '<html><base href="/"><p>original</p></html>';
   const srcdoc = w.__fwBuildSandboxedSrcdoc("<p>prepared</p>");
   const prepared = { ok: true, sandbox: "allow-scripts", srcdoc };
   for (const result of [{ ...prepared, sandbox: "allow-same-origin" }, { ...prepared, srcdoc: "<p>unlocked</p>" }]) {
     w.fwPrivateFetch = async () => reply(result);
     await w.loadStaticPreview(card);
-    assert.equal(frame.hasAttribute("srcdoc"), false);
+    assert.equal(frame.hasAttribute("src"), false);
   }
   w.fwPrivateFetch = async () => reply(prepared);
   await w.loadStaticPreview(card);
-  assert.equal(frame.srcdoc, srcdoc);
+  assert.equal(deliveredPreview(w, frame), srcdoc);
   w.fwPrivateFetch = async url => url.endsWith("/prepare") ? reply({}, 404) : reply({ ok: true });
   await w.loadStaticPreview(card);
-  assert.equal(frame.srcdoc, w.__fwBuildSandboxedSrcdoc("<html><p>original</p></html>"));
+  assert.equal(deliveredPreview(w, frame), w.__fwBuildSandboxedSrcdoc("<html><p>original</p></html>"));
 });
 
 test("zoom probes local image dimensions once, leaving T3 sources alone", async (t) => {

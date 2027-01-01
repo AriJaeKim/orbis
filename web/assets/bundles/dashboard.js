@@ -56,6 +56,7 @@
 //#part dashboard/49-minimized-storage-key.js
 //#part dashboard/50-load-minimized-state.js
 //#part dashboard/51-sync-swimlane-group-toggle-ui.js
+//#part boot/meters.js
 //#part dashboard/52-live-data.js
 //#part dashboard/53-build-live-inbox.js
 //#part dashboard/54-build-live-machines.js

@@ -163,7 +163,8 @@ test("workspace HTML accepts only prepared CSP, presets and fullscreen survive r
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], ["/v1/preview/html/prepare", { title: "page.htm", path: "/repo/page.htm" }]);
   const frame = root.querySelector("iframe");
-  assert.equal(frame.srcdoc, srcdoc);
+  assert.equal(new URL(frame.src).pathname, "/assets/preview-frame.html");
+  assert.equal(frame.getAttribute("sandbox"), "allow-scripts");
   assert.equal(frame.getAttribute("referrerpolicy"), "no-referrer");
   for (const width of ["390px", "768px", "100%"]) { click(width); assert.equal(frame.style.width, width); }
   click("Fullscreen");
@@ -172,7 +173,7 @@ test("workspace HTML accepts only prepared CSP, presets and fullscreen survive r
   srcdoc = "<html><script>unvalidated()</script></html>";
   click("Reload");
   await tick();
-  assert.equal(frame.hasAttribute("srcdoc"), false);
+  assert.equal(frame.hasAttribute("src"), false);
   assert.match(root.querySelector('[role="status"]').textContent, /could not be validated/);
 });
 
@@ -187,7 +188,7 @@ test("an older successful prepare cannot revive a rejected reload", async t => {
   await tick();
   pending.resolve(reply({ ok: true, sandbox: "allow-scripts", srcdoc: w.__fwBuildSandboxedSrcdoc("<p>old</p>") }));
   await tick();
-  assert.equal(root.querySelector("iframe").hasAttribute("srcdoc"), false);
+  assert.equal(root.querySelector("iframe").hasAttribute("src"), false);
 });
 
 test("workspace links keep labels and fetch once on expansion, with inert Markdown and downloads", async t => {
@@ -284,7 +285,7 @@ test("legacy HTML validation sends raw HTML only after prepare is unavailable", 
   await tick();
   assert.equal(calls[1][0], "/v1/preview/html/validate");
   assert.equal(calls[1][1], JSON.parse(calls[0][1]).html);
-  assert.match(root.querySelector("iframe").srcdoc, /Content-Security-Policy/);
+  assert.equal(new URL(root.querySelector("iframe").src).pathname, "/assets/preview-frame.html");
   assert.match(root.querySelector("small").textContent, / B$/);
   assert.equal(root.querySelector("[aria-pressed]").getAttribute("aria-pressed"), "false");
 });

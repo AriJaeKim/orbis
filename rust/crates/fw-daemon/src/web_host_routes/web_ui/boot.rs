@@ -10,6 +10,29 @@ pub(super) const CSP: &str = concat!(
     "http://127.0.0.1:*/v1/health; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 );
 
+// A fixed network document starts a new CSP context. No preview text is
+// reflected by this route, even if opened directly outside the dashboard.
+pub(super) fn preview_frame() -> super::Response {
+    let body = include_bytes!("preview-frame.html").to_vec();
+    let csp = format!(
+        "{} sandbox allow-scripts; frame-ancestors 'self'",
+        crate::preview_routes::html_prepare::CSP
+    );
+    super::Response {
+        status: 200,
+        headers: vec![
+            ("Content-Type", super::WEB_UI_CONTENT_TYPE_HTML.into()),
+            ("Content-Length", body.len().to_string()),
+            ("Content-Security-Policy", csp),
+            ("Cache-Control", "no-store".into()),
+            ("Referrer-Policy", "no-referrer".into()),
+            ("X-Content-Type-Options", "nosniff".into()),
+            ("Connection", "close".into()),
+        ],
+        body,
+    }
+}
+
 const STYLE_LINK: &str =
     r#"<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">"#;
 const STYLE_PATH: &str = "bundles/boot.css";
@@ -69,6 +92,23 @@ mod tests {
         let mut page = b"<html data-fw-boot=\"now\">\r\n   <div>\n  paragraph\n".to_vec();
         super::compact(&mut page);
         assert_eq!(page, b"<html data-fw-boot=\"now\">\r\n<div>\n  paragraph\n");
+    }
+
+    #[test]
+    fn preview_frame_has_its_own_opaque_sandbox() {
+        let cfg = WebHostConfig {
+            demo_mode: true,
+            ..WebHostConfig::new()
+        };
+        let frame = respond_web_ui_asset("preview-frame.html", None, Some(&cfg), None, None);
+        assert_eq!(frame.status, 200);
+        assert_eq!(frame.header("Content-Type"), Some(WEB_UI_CONTENT_TYPE_HTML));
+        let policy = frame.header("Content-Security-Policy").unwrap();
+        assert!(policy.contains("script-src 'unsafe-inline'"));
+        assert!(policy.contains("connect-src 'none'"));
+        assert!(policy.contains("sandbox allow-scripts; frame-ancestors 'self'"));
+        assert!(!policy.contains("allow-same-origin"));
+        assert_eq!(frame.header("Cache-Control"), Some("no-store"));
     }
 
     #[test]

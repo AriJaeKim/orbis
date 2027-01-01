@@ -4,7 +4,7 @@ const test = require("node:test");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const { rawPage, bundle } = require("./support/web_page.cjs");
 
-function open(t, prefs) {
+function open(t, prefs, setup) {
   const dom = new JSDOM(rawPage(), { runScripts: "outside-only", url: "https://orbis.test/" });
   t.after(() => dom.window.close());
   const win = dom.window;
@@ -13,8 +13,8 @@ function open(t, prefs) {
   assert.deepEqual([...doc.scripts].filter(s => s.src).map(s => [s.src, s.defer]), [
     ["https://orbis.test/assets/bundles/boot-appearance.js", true],
   ]);
-  // jsdom starts hidden. No timer, network access or automatic runtime load.
-  win.eval(bundle("boot-appearance.js"));
+  setup?.(win);
+  win.eval(bundle("boot-appearance.js").replace('import("/assets/generated/v1-routes.js")', "window.routes"));
   return win;
 }
 
@@ -58,4 +58,61 @@ test("first interaction activates every runtime dependency once and replays the 
   assert.deepEqual(actions, ["settings"]);
   assert.equal(doc.querySelectorAll("template[data-fw-runtime]").length, 0);
   assert.equal(doc.documentElement.hasAttribute("data-fw-boot"), false);
+});
+
+test("Now hydrates native meters before idle activation, even with provider config", async t => {
+  const requests = [], timers = [];
+  const win = open(t, {}, w => {
+    Object.defineProperty(w.document, "hidden", { value: false });
+    w.routes = { V1_ROUTES: { getLive: "/v1/live", getStatus: "/v1/status" } };
+    w.setTimeout = (callback, ms) => timers.push({ callback, ms });
+    const epoch = Math.floor(w.Date.now() / 1000);
+    w.Date.now = () => epoch * 1000;
+    w.fetch = async path => {
+      requests.push(path);
+      return { ok: true, json: async () => path === "/v1/status" ? { estop: { active: false } } : {
+        providers: { claude: { name: "Claude" } },
+        status: { meters: {
+          claude: { ok: true, five_hour: { pct: 42, resets_at_epoch: epoch + 7200 } },
+          codex: { ok: true, primary: { pct: 61, window_min: 10080, resets_at_epoch: epoch + 90000 } },
+          gemini: { ok: true, primary: { pct: 0 } },
+        } },
+      } };
+    };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ["/v1/live", "/v1/status"]);
+  const text = win.document.getElementById("homeCockpit").textContent;
+  for (const value of ["5h 42%", "7d 61%", "5h 0%", "2h 0m", "1d 1h"]) assert.ok(text.includes(value), value);
+  assert.equal(win.document.querySelectorAll("script[src]").length, 1);
+  const loaded = [];
+  win.HTMLTemplateElement.prototype.before = tag => { loaded.push(tag.src); tag.onload(); };
+  timers.find(timer => timer.ms === 1500).callback();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(loaded.some(src => src?.endsWith("/assets/bundles/dashboard.js")));
+  assert.equal(win.document.documentElement.hasAttribute("data-fw-boot"), false);
+});
+
+test("optional asset failure still restores the dashboard and replays navigation", async t => {
+  const win = open(t, {});
+  const warnings = [], actions = [];
+  win.console.warn = error => warnings.push(error.message);
+  win.fwHomeCockpit = { navigate: id => actions.push(id) };
+  win.document.getElementById("fwBootStyle").remove();
+  let failed = false, moduleLoaded = false;
+  win.HTMLTemplateElement.prototype.before = tag => {
+    if (!failed && tag.src?.endsWith("/assets/connect_guide.js")) {
+      failed = true;
+      tag.onerror();
+    } else {
+      if (tag.type === "module") moduleLoaded = true;
+      tag.onload();
+    }
+  };
+  win.document.querySelector('[data-home-nav="settings"]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warnings.length, 1);
+  assert.equal(moduleLoaded, true);
+  assert.deepEqual(actions, ["settings"]);
+  assert.equal(win.document.documentElement.hasAttribute("aria-busy"), false);
 });

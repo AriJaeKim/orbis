@@ -107,6 +107,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/dashboard/49-minimized-storage-key.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/50-load-minimized-state.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/51-sync-swimlane-group-toggle-ui.js"),
+        include_str!("../../../../../../web/assets/bundles/boot/meters.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/52-live-data.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/53-build-live-inbox.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/54-build-live-machines.js"),
@@ -301,6 +302,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
     ("bundles/boot-appearance.js", JS, concat!(
         include_str!("../../../../../../web/assets/bundles/boot/appearance.js"),
         include_str!("../../../../../../web/assets/bundles/boot/start.js"),
+        include_str!("../../../../../../web/assets/bundles/boot/meters.js"),
         include_str!("../../../../../../web/assets/bundles/boot/reviews.js"),
         include_str!("../../../../../../web/assets/bundles/boot/quick.js"),
         include_str!("../../../../../../web/assets/bundles/boot/cockpit.js"),

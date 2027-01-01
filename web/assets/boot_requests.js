@@ -178,7 +178,8 @@
     const shared = createCoalescer({ fetch: win.fetch.bind(win), base: doc.baseURI || win.location.href });
     win.fetch = shared.fetch;
     win.fwRequestCoalescer = shared;
-    win.addEventListener("load", () => shared.settleBoot(), { once: true });
+    if (doc.readyState === "complete") shared.settleBoot();
+    else win.addEventListener("load", () => shared.settleBoot(), { once: true });
     win.addEventListener("online", shared.wake);
     win.addEventListener("pageshow", event => { if (event.persisted) shared.wake(); });
     doc.addEventListener("visibilitychange", () => (doc.hidden ? shared.sleep() : shared.wake()));

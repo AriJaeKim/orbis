@@ -22,11 +22,23 @@
       host.before(child);
     });
   }
+  async function loadGroup(assets) {
+    const results = await Promise.allSettled(assets.map(load));
+    for (const [index, result] of results.entries()) {
+      if (result.status !== "rejected") continue;
+      if (assets[index].tag.getAttribute("src")?.split("?")[0] === "/assets/bundles/dashboard.js") {
+        throw result.reason;
+      }
+      console.warn(result.reason);
+    }
+  }
   let activating = false;
+  let pendingAction;
   let timer;
   const lifetime = new AbortController();
   const listen = (target, type, handler) => target.addEventListener(type, handler, {signal: lifetime.signal});
   async function activate(after) {
+    pendingAction ??= after;
     if (activating) return;
     activating = true;
     lifetime.abort();
@@ -36,11 +48,11 @@
     root.setAttribute("aria-busy", "true");
     try {
       const {styles, classic, deferred, modules} = plan();
-      await Promise.all(styles.map(load));
-      await Promise.all([...classic, ...deferred].map(load));
-      await Promise.all(modules.map(load));
+      await loadGroup(styles);
+      await loadGroup([...classic, ...deferred]);
+      await loadGroup(modules);
       for (const host of document.querySelectorAll("template[data-fw-runtime]")) host.remove();
-      $("fwBootStyle").remove();
+      $("fwBootStyle")?.remove();
       $("fwBootDetails")?.remove();
       delete root.dataset.fwBoot;
       root.removeAttribute("aria-busy");
@@ -55,7 +67,7 @@
       badge.textContent = "Unavailable";
       return;
     }
-    after?.();
+    pendingAction?.();
   }
   function navigateHomeTarget(id) {
     void activate(() => window.fwHomeCockpit.navigate(id));
@@ -73,7 +85,7 @@
   function shortcut(event) {
     if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
     event.preventDefault();
-    void activate(() => document.querySelector('[aria-controls="fwCmdPalette"]').click());
+    void activate(() => document.querySelector('[aria-controls="fwCmdPalette"]')?.click());
   }
   const POLL_MS = 5000;
   const TIMEOUT_MS = 12000;
@@ -110,6 +122,7 @@
       liveFetchErr = null;
       $("demoBrandBadge").textContent = safety?.estop?.active === false ? "LIVE" : "ESTOP unknown";
       $("homeHealth").textContent = "Daemon connected";
+      normalizeLiveMeters(data);
       renderHomeCockpit(data);
     } catch (error) {
       if (activating) return;
@@ -140,5 +153,9 @@
   listen(window, "online", refresh);
   listen(window, "hashchange", () => { void activate(); });
   renderHomeCockpit(null);
-  void refresh();
+  // Give Now its first render before starting the dashboard's alert and
+  // auxiliary pollers. A timer also fires in tabs without animation frames.
+  void refresh().then(() => {
+    if (!activating) setTimeout(() => void activate(), 1500);
+  });
 })();

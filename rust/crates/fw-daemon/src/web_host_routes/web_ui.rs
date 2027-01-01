@@ -542,6 +542,9 @@ pub(crate) fn respond_web_ui_asset_conditional(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
+    if rel_path == "preview-frame.html" && cfg.has_web_ui() {
+        return boot::preview_frame();
+    }
     if rel_path == manifest::MANIFEST_ASSET {
         return manifest::respond(query, cfg, accept_encoding, if_none_match);
     }

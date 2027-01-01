@@ -169,12 +169,12 @@
       }
       const result = await response.json();
       if (response.ok && result.ok === true) {
+        if (!window.fwHtmlPreview) await import("/assets/html_preview_card.js");
+        const preview = window.fwHtmlPreview;
         if (validateOnly) {
-          iframe.srcdoc = window.fwHtmlPreview
-            ? window.fwHtmlPreview.buildSandboxedSrcdoc(candidateHtml)
-            : buildSandboxedSrcdoc(rawHtml);
-        } else if (result.sandbox === "allow-scripts" && window.fwHtmlPreview.locked(result)) {
-          iframe.srcdoc = result.srcdoc;
+          preview.show(iframe, preview.buildSandboxedSrcdoc(candidateHtml));
+        } else if (preview.locked(result)) {
+          preview.show(iframe, result.srcdoc);
         } else {
           status.textContent = "HTML preview could not be validated.";
           return;
@@ -431,7 +431,7 @@
       source.hidden = !source.hidden;
       toggle.setAttribute("aria-pressed", String(!source.hidden));
       toggle.textContent = source.hidden ? "View source" : "Show preview";
-      frame.hidden = !source.hidden || !frame.hasAttribute("srcdoc");
+      frame.hidden = !source.hidden || !frame.hasAttribute("src");
       if (source.hidden && frame.hidden) loadSandboxedVisual(card);
       return;
     }

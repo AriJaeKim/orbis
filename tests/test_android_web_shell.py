@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +25,32 @@ WEB_UI_RS = ROOT / "rust" / "crates" / "fw-daemon" / "src" / "web_host_routes" /
 FIXTURE = ROOT / "tests" / "fixtures" / "web_shell"
 JAVA = fw.FW_APP / "src" / "com" / "fleetwatch" / "app"
 JAVA_TEST = fw.FW_APP / "test" / "com" / "fleetwatch" / "app" / "WebShellTest.java"
+
+
+class BootScripts(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.template_depth = 0
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "template":
+            self.template_depth += 1
+        elif tag == "script" and not self.template_depth:
+            self.scripts.append((dict(attrs), ""))
+            self.in_script = True
+
+    def handle_data(self, data):
+        if self.in_script:
+            attrs, body = self.scripts[-1]
+            self.scripts[-1] = (attrs, body + data)
+
+    def handle_endtag(self, tag):
+        if tag == "template":
+            self.template_depth -= 1
+        elif tag == "script":
+            self.in_script = False
 
 
 class WebShellBuildTests(unittest.TestCase):
@@ -82,13 +109,17 @@ class WebShellBuildTests(unittest.TestCase):
         markup = re.sub(r"<template data-fw-runtime>.*?</template>", "", page, flags=re.S)
         self.assertNotRegex(markup, r'<link [^>]*rel="(?:stylesheet|preload|modulepreload)"')
         self.assertNotRegex(page, r"(?i)\son[a-z]+\s*=")
-        scripts = sorted(re.findall(r"<script([^>]*)>(.*?)</script>", markup, re.S), key=lambda pair: " src=" in pair[0])
+        parser = BootScripts()
+        parser.feed(page)
+        parser.close()
+        scripts = sorted(parser.scripts, key=lambda pair: "src" in pair[0])
         self.assertEqual(len(scripts), 3)
-        self.assertEqual([tag.strip() for tag, _ in scripts[:2]], ['type="application/ld+json"', 'type="importmap"'])
+        self.assertEqual([tag for tag, _ in scripts[:2]], [{"type": "application/ld+json"}, {"type": "importmap"}])
         key = base64.b64encode(hashlib.sha256(scripts[1][1].replace("\r\n", "\n").encode()).digest()).decode()
         policy = (WEB_UI_RS / "boot.rs").read_text(encoding="utf-8")
         self.assertIn(f"script-src 'self' 'sha256-{key}';", policy)
-        self.assertRegex(scripts[2][0], r'^ defer src="/assets/bundles/boot-appearance\.js\?v=[0-9a-f]{16}"$')
+        self.assertEqual(set(scripts[2][0]), {"defer", "src"})
+        self.assertRegex(scripts[2][0]["src"], r'^/assets/bundles/boot-appearance\.js\?v=[0-9a-f]{16}$')
         self.assertFalse(scripts[2][1])
         boot = ("index.html", "assets/bundles/boot-appearance.js", "assets/generated/v1-routes.js")
         self.assertLessEqual(sum(len(files[name]) for name in boot), 420 * 1024)

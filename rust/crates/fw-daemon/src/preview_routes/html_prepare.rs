@@ -10,7 +10,7 @@ use std::fs::File;
 const INLINE_LIMIT: usize = 2 * 1024 * 1024;
 // A single ASCII byte may be escaped as six JSON bytes.
 pub(crate) const MAX_BODY: usize = INLINE_LIMIT * 6 + 1024;
-const CSP: &str = concat!(
+pub(crate) const CSP: &str = concat!(
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; ",
     "img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; ",
     "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"

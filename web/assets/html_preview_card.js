@@ -21,6 +21,24 @@
       ![...doc.head.children].slice(0, [...doc.head.children].indexOf(meta))
         .some(node => !node.matches("meta[charset]"));
   }
+  const documents = new WeakMap();
+  window.addEventListener("message", event => {
+    if (event.origin !== "null" || !event.ports[0] || typeof event.data?.preview !== "string") return;
+    for (const frame of document.querySelectorAll("iframe.fw-visual-iframe")) {
+      const entry = documents.get(frame);
+      if (entry && frame.contentWindow === event.source && entry.key === event.data.preview) {
+        event.ports[0].postMessage(entry.html);
+        return;
+      }
+    }
+  });
+  function show(frame, html) {
+    const key = "#" + crypto.getRandomValues(new Uint32Array(4)).join("-");
+    documents.set(frame, { key, html });
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.src = "/assets/preview-frame.html" + key;
+  }
   function render(card, spec) {
     card.replaceChildren();
     card.className = "fw-visual-card";
@@ -64,7 +82,7 @@
     }
     const toggle = action("View source", () => {
       source.hidden = !source.hidden;
-      frame.hidden = !source.hidden || !frame.hasAttribute("srcdoc");
+      frame.hidden = !source.hidden || !frame.hasAttribute("src");
       toggle.textContent = source.hidden ? "View source" : "Show preview";
       toggle.setAttribute("aria-pressed", String(!source.hidden));
     });
@@ -93,7 +111,8 @@
       const current = ++revision;
       size.textContent = "";
       frame.hidden = true;
-      frame.removeAttribute("srcdoc");
+      documents.delete(frame);
+      frame.removeAttribute("src");
       copy.disabled = download.disabled = true;
       status.hidden = false;
       status.textContent = "Checking HTML preview…";
@@ -144,7 +163,7 @@
         if (!locked(result) || (spec.path && typeof result.source !== "string")) throw window.fwArtifacts.reason(result);
         if (Number.isSafeInteger(result.byte_len)) size.textContent = " " + result.byte_len.toLocaleString() + " B";
         if (spec.path) code.textContent = result.source;
-        frame.srcdoc = result.srcdoc;
+        show(frame, result.srcdoc);
         frame.hidden = !source.hidden;
         copy.disabled = download.disabled = false;
         status.hidden = true;
@@ -159,5 +178,5 @@
     } else load();
   }
   window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
-  window.fwHtmlPreview = { render, locked, buildSandboxedSrcdoc };
+  window.fwHtmlPreview = { render, locked, buildSandboxedSrcdoc, show };
 })();

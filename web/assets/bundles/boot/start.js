@@ -10,9 +10,6 @@
   const homeAuxState = {};
   const fwDemoActive = () => root.dataset.fwDemoMode === "true";
   let liveFetchErr = null;
-  function fmtDurShort(seconds) {
-    return seconds < 60 ? seconds + "s" : Math.floor(seconds / 60) + "m";
-  }
   function fmtClockShort(iso) {
     return new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
   }
