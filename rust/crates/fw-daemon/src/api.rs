@@ -58,6 +58,44 @@ pub(crate) struct Api {
     endpoint: Endpoint,
 }
 
+// A failed readiness call falls back to the original short sleep. The
+// nonblocking accept still handles stale readiness and transient errors.
+// Round up so a fractional millisecond does not wake the loop just before
+// its deadline and force another poll for the remainder.
+#[cfg(unix)]
+fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).ok()?;
+    // SAFETY: one writable entry with a descriptor borrowed for this call.
+    let n = unsafe { libc::poll(&mut fd, 1, ms) };
+    (n >= 0).then_some(n > 0)
+}
+
+#[cfg(windows)]
+fn listener_ready(listener: &TcpListener, wait: Duration) -> Option<bool> {
+    use std::os::windows::io::AsRawSocket;
+    // The pinned windows-sys features omit WinSock. Use the same system
+    // library as fw_core::windows_host::SocketWake.
+    #[repr(C)]
+    struct PollFd { fd: usize, events: i16, revents: i16 }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+    }
+    const POLLRDNORM: i16 = 0x0100;
+    let mut fd = PollFd { fd: listener.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).ok()?;
+    // SAFETY: PollFd has WSAPOLLFD layout and the socket outlives the call.
+    let n = unsafe { WSAPoll(&mut fd, 1, ms) };
+    (n >= 0).then_some(n > 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn listener_ready(_: &TcpListener, _: Duration) -> Option<bool> {
+    None
+}
+
 // Each connection carries one newline-terminated JSON request and one status response.
 // Use one absolute deadline even if the peer trickles bytes.
 fn line(stream: &mut TcpStream, limit: usize) -> io::Result<Vec<u8>> {
@@ -179,6 +217,20 @@ impl Api {
         atomic_private(&dir.join(descriptor), &serde_json::to_vec(&endpoint)?)?;
         Ok((Self { listener, endpoint }, http, phone_pwa))
     }
+    /// Park the heartbeat on the loopback listener. Incoming probes wake it
+    /// immediately. Limit the wait for shutdown flags and other workers that
+    /// do not have a socket, even when the next meter poll is minutes away.
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+        if wait.is_zero() {
+            return true;
+        }
+        listener_ready(&self.listener, wait).unwrap_or_else(|| {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            true
+        })
+    }
+
     pub(crate) fn serve_one(&self, status: &Value) -> io::Result<()> {
         let (mut stream, _) = match self.listener.accept() {
             Ok(pair) => pair,
@@ -589,6 +641,18 @@ mod tests {
         ] {
             assert!(!is_transient_accept_error(&io::Error::from(kind)));
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn idle_listener_times_out_then_wakes_for_a_queued_probe() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener_ready(&listener, Duration::from_millis(10)), Some(false));
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert_eq!(listener_ready(&listener, Duration::from_secs(1)), Some(true));
+        listener.accept().unwrap();
+        assert_eq!(listener_ready(&listener, Duration::from_millis(10)), Some(false));
     }
 
     #[test]

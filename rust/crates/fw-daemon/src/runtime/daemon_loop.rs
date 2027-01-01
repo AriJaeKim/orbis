@@ -40,7 +40,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -653,13 +652,14 @@ where
     let mut next = Instant::now();
     let mut next_lease_poll = next;
     let mut next_refill = next;
-    let mut next_cancel_poll = Instant::now();
+    let mut next_cancel_poll = next;
     let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf())
         .with_background(background);
     let stuck_turn_watchdog = crate::t3_chat::StuckTurnWatchdog::from_env();
     let mut status_observed_at = None;
-    let mut stop_check = Instant::now();
+    let mut stop_check = next;
     let mut restarting = false;
+    let mut probe_ready = true;
     let _hygiene = (!options.shared_state).then(|| {
         let activity = http.as_ref().map(|server| server.worktree_activity.clone()).unwrap_or_default();
         crate::build_hygiene::Worker::start(dir, activity, crate::runtime::HYGIENE_SIGNALS)
@@ -768,7 +768,7 @@ where
             }
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
-        api.serve_one(&status)?;
+        if probe_ready { api.serve_one(&status)?; }
         if !options.shared_state && let Ok(permit) = gate.try_enter(WorkKind::Watch) {
             // Each started thread keeps its own permit until it ends.
             db_maintenance.spawn_tick_if_due(permit.clone());
@@ -789,12 +789,11 @@ where
         if let Some(dispatch) = &mut dispatch {
             dispatch.check()?;
         }
-        thread::sleep(
-            Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
-        );
+        let mut deadline = next.min(stop_check).min(next_cancel_poll);
+        if !options.shared_state { deadline = deadline.min(next_refill).min(next_lease_poll); }
+        probe_ready = api.wait_until(deadline);
     }
     let handoff = failover.filter(|_| !options.shared_state);
-    let (sessions, http) = (sessions.as_ref(), http.as_ref());
-    let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
+    let exit = shutdown::Exit { dir, stop, restarting, gate, sessions: sessions.as_ref(), http: http.as_ref(), handoff };
     Ok(shutdown::finish(exit, (refill_worker, coach_worker, dispatch), workers))
 }

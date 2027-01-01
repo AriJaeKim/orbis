@@ -7,6 +7,43 @@ use std::collections::BTreeMap;
 const FILE: &str = "backlog-queue.json";
 
 impl Ledger {
+    // Queue traversal already has a reader on an initialized database. Never
+    // run migrations, create a missing backlog or wait for a competing writer.
+    pub(crate) fn open_refill_cache(dir: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(
+            validate_ledger_dir(dir)?,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        Ok(Self(db, None))
+    }
+
+    // Derived data only. A missing table, lock contention, or bad payload is a
+    // cache miss. The claim still uses fresh policy and classification.
+    pub(crate) fn refill_classification(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let (bytes, digest) = self.0.query_row(
+            "SELECT result,digest FROM refill_classifications
+             WHERE fingerprint=? AND length(result)<=65536 AND length(digest)=32",
+            [key], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, [u8; 32]>(1)?)),
+        ).ok()?;
+        (blake3::keyed_hash(key, &bytes).as_bytes() == &digest).then_some(bytes)
+    }
+
+    pub(crate) fn cache_refill_classification(&mut self, key: &[u8; 32], result: &[u8]) -> Result<()> {
+        if result.len() > 65536 { return Ok(()); }
+        self.write(|tx| {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS refill_classifications(
+                fingerprint BLOB PRIMARY KEY, result BLOB NOT NULL, digest BLOB NOT NULL) STRICT")?;
+            let digest = blake3::keyed_hash(key, result);
+            tx.execute("INSERT OR REPLACE INTO refill_classifications VALUES (?,?,?)",
+                (key, result, digest.as_bytes()))?;
+            tx.execute("DELETE FROM refill_classifications WHERE rowid <=
+                (SELECT rowid FROM refill_classifications ORDER BY rowid DESC LIMIT 1 OFFSET 4096)", [])?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn project_metadata(
         &self,
         repo: &str,
@@ -259,6 +296,19 @@ mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
     use serde_json::json;
+
+    #[test]
+    fn refill_cache_reopens_and_ignores_damaged_or_oversized_rows() {
+        let dir = TempDir::new("refill-cache");
+        let key = [7; 32];
+        Ledger::open(dir.path()).unwrap().cache_refill_classification(&key, b"same").unwrap();
+        let mut db = Ledger::open(dir.path()).unwrap();
+        assert_eq!(db.refill_classification(&key).unwrap(), b"same");
+        db.0.execute("UPDATE refill_classifications SET result=?", [b"edit"]).unwrap();
+        assert!(db.refill_classification(&key).is_none());
+        db.cache_refill_classification(&key, &vec![0; 65537]).unwrap();
+        assert!(db.refill_classification(&key).is_none());
+    }
 
     #[test]
     fn peer_reconcile_excludes_live_claims_and_other_repos() {

@@ -58,14 +58,19 @@ impl ScanCacheStore for LedgerStore {
         // The old file may be malformed. Check both headers independently
         // instead of requiring a successful full load before a rebuild.
         state_store::transaction(&database, |db, fresh| {
-            if let Some(saved) = state_store::get(db, "snapshot", limit)? {
-                ScanCache::check_replaceable(&saved)?;
+            let saved = state_store::get(db, "snapshot", limit)?;
+            if let Some(saved) = &saved {
+                ScanCache::check_replaceable(saved)?;
             }
-            if let Some(export) = state_store::legacy(path, limit)? {
-                ScanCache::check_replaceable(&export)?;
-                if fresh {
-                    state_store::put(db, "snapshot", &export, true)?;
+            match state_store::export(path, limit, saved.as_deref()) {
+                Ok(export) if saved.as_deref() != Some(export.as_ref()) => {
+                    ScanCache::check_replaceable(&export)?;
+                    if fresh {
+                        state_store::put(db, "snapshot", &export, true)?;
+                    }
                 }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
             }
             Ok(())
         })?;

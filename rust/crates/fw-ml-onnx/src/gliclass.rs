@@ -4,14 +4,10 @@ use crate::runtime::{init_ort_runtime, local_path, verified_file};
 use fw_core::daemon_fs as storage;
 use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 
-const INTRA_OP_NUM_THREADS: usize = 1;
-const INTER_OP_NUM_THREADS: usize = 1;
+use crate::idle::Idle;
 const MAX_POSITIONS: usize = 8192; // ModernBERT maximum position embeddings
 const MAX_MODEL_BYTES: usize = 1024 * 1024 * 1024; // single-file base fp32 export
 const MAX_TOKENIZER_BYTES: usize = 32 * 1024 * 1024;
@@ -39,7 +35,7 @@ struct Model {
 
 /// Turns token IDs and their attention mask into one logit per label.
 enum Scorer {
-    Ort(Mutex<Session>),
+    Ort(Idle<Session>),
     /// Stands in for ONNX Runtime only, so tests run every other step.
     #[cfg(feature = "test-support")]
     Fixture(fn(&[u32]) -> Vec<f32>),
@@ -59,15 +55,16 @@ impl Scorer {
             ))
             .ok()
         };
-        let mut session = session.lock().ok()?;
-        let outputs = session
-            .run(ort::inputs![
-                "input_ids" => tensor(ids)?,
-                "attention_mask" => tensor(mask)?
-            ])
-            .ok()?;
-        let (shape, logits) = outputs.get("logits")?.try_extract_tensor::<f32>().ok()?;
-        (**shape == [1, logits.len() as i64]).then(|| logits.to_vec())
+        session.with(|session| {
+            let outputs = session
+                .run(ort::inputs![
+                    "input_ids" => tensor(ids)?,
+                    "attention_mask" => tensor(mask)?
+                ])
+                .ok()?;
+            let (shape, logits) = outputs.get("logits")?.try_extract_tensor::<f32>().ok()?;
+            (**shape == [1, logits.len() as i64]).then(|| logits.to_vec())
+        })?
     }
 }
 
@@ -129,21 +126,13 @@ impl Model {
         )?;
         let mut tokenizer = Tokenizer::from_bytes(json).ok()?;
         tokenizer.with_truncation(None).ok()?.with_padding(None);
-        let bytes = artifact(&root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
         let runtime = verified_file(&runtime)?;
         init_ort_runtime(runtime)?;
-        let session = Session::builder()
-            .ok()?
-            .with_intra_threads(INTRA_OP_NUM_THREADS)
-            .ok()?
-            .with_inter_threads(INTER_OP_NUM_THREADS)
-            .ok()?
-            .commit_from_memory(&bytes)
-            .ok()?;
+        let session = Idle::model(root.join("model.onnx"), MAX_MODEL_BYTES, model_pin)?;
         Some(Self {
             tokenizer,
             min_margin,
-            scorer: Scorer::Ort(Mutex::new(session)),
+            scorer: Scorer::Ort(session),
         })
     }
 }

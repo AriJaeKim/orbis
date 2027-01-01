@@ -78,9 +78,11 @@ pub const MIN_RAG_INJECT_BYTES: usize = 256;
 pub const RAG_STAGE_TIMEOUT_MS: u64 = 1_500;
 /// Minimum configurable RAG stage timeout (50 ms).
 pub const MIN_RAG_STAGE_TIMEOUT_MS: u64 = 50;
-/// Hard wall-clock budget (ms) for the whole vector stage: query embedding, shard scan and
-/// preview lookup. A slow or offline embedder is abandoned after this and lexical results stand.
+/// Normal vector budget for query embedding, shard scan and preview lookup.
 pub const VECTOR_STAGE_TIMEOUT_MS: u64 = 250;
+/// Permit re-verifying weights and rebuilding an evicted local session,
+/// still bounded by the remaining caller and overall RAG deadlines.
+pub(crate) const VECTOR_RELOAD_ALLOWANCE_MS: u64 = 1_000;
 
 /// Default token budget for desktop / power-user prompts.
 pub const DESKTOP_TOKEN_BUDGET: u32 = 1_500;

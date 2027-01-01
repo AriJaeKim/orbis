@@ -2,12 +2,12 @@
 use crate::{
     clock::Zone,
     pace::WINDOW_S,
-    storage::{read_bounded_into, regular, verify_dir_no_reparse},
+    storage::{regular, verify_dir_no_reparse},
     tokens::{FileIdentity, file_identity},
 };
 use std::{
     fs::OpenOptions,
-    io,
+    io::{self, Read, Seek},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -23,7 +23,7 @@ pub(crate) struct Reading {
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct History {
     pub readings: Vec<Reading>,
     pub resets: Vec<f64>,
@@ -45,30 +45,118 @@ fn pct(field: Option<&str>) -> Option<f64> {
         .filter(|p| (0.0..=100.0).contains(p))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Fingerprint {
     identity: Option<FileIdentity>,
     modified: Option<SystemTime>,
-    size: u64,
+    changed: Option<i128>,
+    offset: u64,
     digest: blake3::Hash,
+    complete: bool,
 }
 
-fn optional_file(dir: &Path, name: &str, bytes: &mut Vec<u8>) -> io::Result<Option<Fingerprint>> {
-    bytes.clear();
-    let (file, meta) = match regular(&dir.join(name), OpenOptions::new().read(true)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
-        other => other?,
+#[cfg(windows)]
+fn change_time(file: &std::fs::File, _: &std::fs::Metadata) -> Option<i128> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
     };
-    let identity = file_identity(&file, &meta);
-    read_bounded_into(file, MAX_LEDGER_BYTES, bytes)?;
-    // Hash the actual bounded read. Size and mtime alone miss in-place corrections.
-    let fingerprint = Fingerprint {
-        identity,
-        modified: meta.modified().ok(),
-        size: meta.len(),
-        digest: blake3::hash(bytes),
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: file owns the handle and info is a writable FILE_BASIC_INFO of the specified size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
     };
-    Ok(Some(fingerprint))
+    (ok != 0 && info.ChangeTime > 0).then_some(i128::from(info.ChangeTime))
+}
+
+#[cfg(unix)]
+fn change_time(_: &std::fs::File, meta: &std::fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn change_time(_: &std::fs::File, _: &std::fs::Metadata) -> Option<i128> {
+    None
+}
+
+/// Read just the suffix into the parser buffer. Validate the consumed prefix
+/// on growth so truncate-and-regrow cannot splice unrelated projections.
+fn optional_file(
+    path: &Path,
+    prior: Option<Fingerprint>,
+    bytes: &mut Vec<u8>,
+) -> io::Result<(Option<Fingerprint>, u64)> {
+    read_stable(prior, bytes, || {
+        regular(path, OpenOptions::new().read(true))
+    })
+}
+
+fn read_stable(
+    prior: Option<Fingerprint>,
+    bytes: &mut Vec<u8>,
+    mut open: impl FnMut() -> io::Result<(std::fs::File, std::fs::Metadata)>,
+) -> io::Result<(Option<Fingerprint>, u64)> {
+    let mut retry = true;
+    loop {
+        bytes.clear();
+        let (mut file, meta) = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, 0)),
+            other => other?,
+        };
+        let size = meta.len();
+        if size > MAX_LEDGER_BYTES as u64 {
+            return Err(crate::storage::invalid("ledger exceeds size limit"));
+        }
+        let identity = file_identity(&file, &meta);
+        let modified = meta.modified().ok();
+        let changed = change_time(&file, &meta);
+        let mut start = 0;
+        let mut hasher = blake3::Hasher::new();
+        if let Some(old) = prior.filter(|old| identity.is_some() && identity == old.identity) {
+            if size == old.offset
+                && modified == old.modified
+                && changed.is_some()
+                && changed == old.changed
+            {
+                return Ok((prior, size));
+            }
+            if size > old.offset && old.complete {
+                if io::copy(&mut (&mut file).take(old.offset), &mut hasher)? == old.offset
+                    && hasher.finalize() == old.digest
+                {
+                    start = old.offset;
+                } else {
+                    file.rewind()?;
+                    hasher.reset();
+                }
+            }
+        }
+        (&mut file).take(size - start + 1).read_to_end(bytes)?;
+        if bytes.len() as u64 != size - start || change_time(&file, &file.metadata()?) != changed {
+            if retry {
+                // Never promote the raced bytes to a prefix. Reopen and verify
+                // the last committed offset again, including rewrite detection.
+                retry = false;
+                continue;
+            }
+            return Err(io::Error::other("ledger changed during read"));
+        }
+        let fingerprint = Fingerprint {
+            identity,
+            modified,
+            changed,
+            offset: size,
+            digest: hasher.update(bytes).finalize(),
+            complete: size == 0 || bytes.ends_with(b"\n"),
+        };
+        return Ok((Some(fingerprint), start));
+    }
 }
 
 /// One worker owns a fixed pair of ledger paths and a fixed parsing zone.
@@ -76,6 +164,8 @@ pub(crate) struct HistoryCache {
     dir: PathBuf,
     zone: Zone,
     buffers: [Vec<u8>; 2],
+    #[cfg(test)]
+    resumed: [u64; 2],
     fingerprints: [Option<Fingerprint>; 2],
     parsed: Arc<History>,
     snapshot: Option<Arc<History>>,
@@ -88,6 +178,8 @@ impl HistoryCache {
             dir,
             zone,
             buffers: Default::default(),
+            #[cfg(test)]
+            resumed: [0; 2],
             fingerprints: [None, None],
             parsed: Arc::default(),
             snapshot: None,
@@ -98,21 +190,52 @@ impl HistoryCache {
     pub(crate) fn refresh(&mut self) -> io::Result<&History> {
         verify_dir_no_reparse(&self.dir)?;
         let [readings, ends] = &mut self.buffers;
-        let rows_key = optional_file(&self.dir, "readings.csv", readings)?;
-        let ends_key = optional_file(&self.dir, "window_ends.csv", ends).unwrap_or_else(|_| {
-            ends.clear();
-            None
-        });
+        let [old_rows, old_ends] = self.fingerprints;
+        let (rows_key, start) = optional_file(&self.dir.join("readings.csv"), old_rows, readings)?;
+        let (ends_key, end_start) =
+            optional_file(&self.dir.join("window_ends.csv"), old_ends, ends).unwrap_or_else(|_| {
+                ends.clear();
+                (None, 0)
+            });
+        #[cfg(test)]
+        {
+            self.resumed = [start, end_start];
+        }
         let fingerprints = [rows_key, ends_key];
         if self.fingerprints != fingerprints {
-            self.parsed = Arc::new(History::parse(
+            let mut delta = History::parse(
                 std::str::from_utf8(readings).map_err(io::Error::other)?,
                 &String::from_utf8_lossy(ends),
                 &self.zone,
                 f64::INFINITY,
-            ));
-            self.fingerprints = fingerprints;
+            );
             self.snapshot = None;
+            let history = Arc::make_mut(&mut self.parsed);
+            if rows_key != old_rows {
+                if start == 0 {
+                    history.readings = delta.readings;
+                    history.resets = delta.resets;
+                } else {
+                    history.readings.append(&mut delta.readings);
+                    history.resets.append(&mut delta.resets);
+                    history.readings.sort_by(|a, b| a.at.total_cmp(&b.at));
+                    history.resets.sort_by(f64::total_cmp);
+                }
+            }
+            if ends_key != old_ends {
+                if end_start == 0 {
+                    history.ends = delta.ends;
+                } else {
+                    history.ends.append(&mut delta.ends);
+                }
+            }
+            self.fingerprints = fingerprints;
+        }
+        for buf in &mut self.buffers {
+            buf.clear();
+            if buf.capacity() > 64 * 1024 {
+                buf.shrink_to(8192);
+            }
         }
         Ok(&self.parsed)
     }
@@ -368,5 +491,79 @@ mod tests {
         assert!(cache.refresh().is_err());
         fs::remove_file(path).unwrap();
         assert!(poll(&mut cache, now).readings.is_empty());
+    }
+
+    #[test]
+    fn raced_append_retries_once_from_the_last_verified_prefix() {
+        let dir = TempDir::new("ledger-append");
+        let path = dir.path().join("readings.csv");
+        fs::write(&path, FIRST).unwrap();
+        let mut bytes = Vec::new();
+        let (prior, _) = optional_file(&path, None, &mut bytes).unwrap();
+        let append = || {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(SECOND.as_bytes())
+                .unwrap()
+        };
+        append();
+        for always_race in [false, true] {
+            let mut attempts = 0;
+            let result = read_stable(prior, &mut bytes, || {
+                let snapshot = regular(&path, OpenOptions::new().read(true))?;
+                attempts += 1;
+                if always_race || attempts == 1 {
+                    append();
+                }
+                Ok(snapshot)
+            });
+            assert_eq!(attempts, 2);
+            if always_race {
+                assert!(result.is_err());
+            } else {
+                let (key, start) = result.unwrap();
+                assert_eq!(start, FIRST.len() as u64);
+                assert_eq!(bytes, SECOND.repeat(2).as_bytes());
+                assert_eq!(key.unwrap().offset, start + bytes.len() as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn resumes_both_csv_offsets_and_rebuilds_on_regrowth_and_partial_lines() {
+        let dir = TempDir::new("ledger-offsets");
+        let path = dir.path().join("readings.csv");
+        let ends = dir.path().join("window_ends.csv");
+        let mut cache = HistoryCache::new(dir.path().to_owned(), Zone::utc());
+        let append = |path: &Path, s: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(s.as_bytes())
+                .unwrap();
+        };
+        fs::write(&path, FIRST).unwrap();
+        fs::write(&ends, FIRST).unwrap();
+        cache.refresh().unwrap();
+        append(&path, SECOND);
+        append(&ends, SECOND);
+        assert_eq!(cache.refresh().unwrap().ends.len(), 2);
+        assert_eq!(cache.resumed, [FIRST.len() as u64; 2]);
+        fs::write(
+            &path,
+            format!("{}{SECOND}{FIRST}", FIRST.replace("40", "12")),
+        )
+        .unwrap();
+        assert_eq!(cache.refresh().unwrap().readings[0].weekly, Some(12.));
+        assert_eq!(cache.resumed[0], 0);
+        fs::write(&path, FIRST.trim_end()).unwrap();
+        assert_eq!(cache.refresh().unwrap().readings.len(), 1);
+        assert_eq!(cache.resumed[0], 0);
+        append(&path, &format!("\n{SECOND}"));
+        assert_eq!(cache.refresh().unwrap().readings.len(), 2);
+        assert_eq!(cache.resumed[0], 0);
     }
 }

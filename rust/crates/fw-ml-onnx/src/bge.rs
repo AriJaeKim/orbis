@@ -77,15 +77,14 @@ pub fn cls_pool_and_normalize(
 #[cfg(feature = "inference")]
 pub mod onnx_impl {
     use super::*;
+    use crate::idle::Idle;
     use fw_core::daemon_fs as storage;
     use ort::{session::Session, value::Tensor};
-    use std::sync::Mutex;
     use tokenizers::Tokenizer;
 
     pub struct OrtBgeModel {
         tokenizer: Tokenizer,
-        session: Mutex<Session>,
-        has_token_type_ids: bool,
+        session: Idle<Session>,
     }
 
     impl OrtBgeModel {
@@ -108,26 +107,14 @@ pub mod onnx_impl {
             }));
             tokenizer.with_padding(None);
 
-            let model_bytes = storage::read(model_path, MAX_BGE_MODEL_BYTES).ok()?;
             let runtime_path = crate::runtime::verified_file(&runtime_path)?;
             crate::runtime::init_ort_runtime(runtime_path)?;
-            let session = Session::builder()
-                .ok()?
-                .with_intra_threads(1)
-                .ok()?
-                .with_inter_threads(1)
-                .ok()?
-                .commit_from_memory(&model_bytes)
-                .ok()?;
-            let has_token_type_ids = session
-                .inputs()
-                .iter()
-                .any(|inp| inp.name() == "token_type_ids");
-            Some(Self {
-                tokenizer,
-                session: Mutex::new(session),
-                has_token_type_ids,
-            })
+            let session = Idle::model(model_path.to_owned(), MAX_BGE_MODEL_BYTES, None)?;
+            Some(Self { tokenizer, session })
+        }
+
+        pub fn needs_reload(&self) -> bool {
+            self.session.needs_reload()
         }
 
         pub fn embed_text(&self, text: &str, budget: Duration) -> Result<Vec<f32>, EmbedError> {
@@ -155,56 +142,63 @@ pub mod onnx_impl {
                 Tensor::from_array(([1, seq_len], ids_i64)).map_err(|_| EmbedError::Unavailable)?;
             let mask_tensor = Tensor::from_array(([1, seq_len], mask_i64))
                 .map_err(|_| EmbedError::Unavailable)?;
-            let mut session = self.session.lock().map_err(|_| EmbedError::Unavailable)?;
-            if started.elapsed() >= budget {
-                return Err(EmbedError::Timeout);
-            }
-            let outputs = if self.has_token_type_ids {
-                let type_tensor = Tensor::from_array(([1, seq_len], vec![0_i64; seq_len]))
-                    .map_err(|_| EmbedError::Unavailable)?;
-                session
-                    .run(ort::inputs![
-                        "input_ids" => id_tensor,
-                        "attention_mask" => mask_tensor,
-                        "token_type_ids" => type_tensor,
-                    ])
-                    .map_err(|_| EmbedError::Unavailable)?
-            } else {
-                session
-                    .run(ort::inputs![
-                        "input_ids" => id_tensor,
-                        "attention_mask" => mask_tensor,
-                    ])
-                    .map_err(|_| EmbedError::Unavailable)?
-            };
-            if started.elapsed() >= budget {
-                return Err(EmbedError::Timeout);
-            }
-            let extract = |val: &ort::value::Value| -> Result<Vec<f32>, EmbedError> {
-                let (shape, data) = val
-                    .try_extract_tensor::<f32>()
-                    .map_err(|_| EmbedError::Unavailable)?;
-                match shape.as_ref() {
-                    [1, s, h] if *s > 0 && *h > 0 => {
-                        cls_pool_and_normalize(data, *s as usize, *h as usize)
-                            .ok_or(EmbedError::Unavailable)
+            self.session
+                .with(|session| {
+                    if started.elapsed() >= budget {
+                        return Err(EmbedError::Timeout);
                     }
-                    [1, h] if *h > 0 => {
-                        let mut v = data.to_vec();
-                        l2_normalize(&mut v)
-                            .then_some(v)
-                            .ok_or(EmbedError::Unavailable)
+                    let outputs = if session
+                        .inputs()
+                        .iter()
+                        .any(|i| i.name() == "token_type_ids")
+                    {
+                        let type_tensor = Tensor::from_array(([1, seq_len], vec![0_i64; seq_len]))
+                            .map_err(|_| EmbedError::Unavailable)?;
+                        session
+                            .run(ort::inputs![
+                                "input_ids" => id_tensor,
+                                "attention_mask" => mask_tensor,
+                                "token_type_ids" => type_tensor,
+                            ])
+                            .map_err(|_| EmbedError::Unavailable)?
+                    } else {
+                        session
+                            .run(ort::inputs![
+                                "input_ids" => id_tensor,
+                                "attention_mask" => mask_tensor,
+                            ])
+                            .map_err(|_| EmbedError::Unavailable)?
+                    };
+                    if started.elapsed() >= budget {
+                        return Err(EmbedError::Timeout);
                     }
-                    _ => Err(EmbedError::Unavailable),
-                }
-            };
-            if let Some(val) = outputs.get("last_hidden_state") {
-                extract(val)
-            } else if let Some((_, val)) = outputs.iter().next() {
-                extract(&val)
-            } else {
-                Err(EmbedError::Unavailable)
-            }
+                    let extract = |val: &ort::value::Value| -> Result<Vec<f32>, EmbedError> {
+                        let (shape, data) = val
+                            .try_extract_tensor::<f32>()
+                            .map_err(|_| EmbedError::Unavailable)?;
+                        match shape.as_ref() {
+                            [1, s, h] if *s > 0 && *h > 0 => {
+                                cls_pool_and_normalize(data, *s as usize, *h as usize)
+                                    .ok_or(EmbedError::Unavailable)
+                            }
+                            [1, h] if *h > 0 => {
+                                let mut v = data.to_vec();
+                                l2_normalize(&mut v)
+                                    .then_some(v)
+                                    .ok_or(EmbedError::Unavailable)
+                            }
+                            _ => Err(EmbedError::Unavailable),
+                        }
+                    };
+                    if let Some(val) = outputs.get("last_hidden_state") {
+                        extract(val)
+                    } else if let Some((_, val)) = outputs.iter().next() {
+                        extract(&val)
+                    } else {
+                        Err(EmbedError::Unavailable)
+                    }
+                })
+                .ok_or(EmbedError::Unavailable)?
         }
     }
 }

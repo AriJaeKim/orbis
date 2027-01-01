@@ -54,7 +54,7 @@ fn import(dir: &Path, db: &Connection, fresh: bool) -> state_store::Result<()> {
         {
             continue;
         }
-        let bytes = storage::read(&overflow_path(dir, &key), MAX_BYTES)?;
+        let bytes = state_store::export(&overflow_path(dir, &key), MAX_BYTES, None)?;
         // Isolate malformed legacy rows. A lookup of that specific key
         // still fails closed, without preventing unrelated admissions.
         if decode(&key, &bytes).is_ok() {
@@ -90,20 +90,20 @@ pub(super) fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
         if fresh {
             import(dir, db, true)?;
         }
-        let export = legacy(&path, MAX_BYTES)?;
         if let Some(bytes) = get(db, key, MAX_BYTES)? {
             let row = decode(key, &bytes)?;
-            match export {
-                Some(other) if other != bytes => {
+            match state_store::export(&path, MAX_BYTES, Some(&bytes)) {
+                Ok(other) if other.as_ref() != bytes => {
                     return Err(storage::invalid("archived receipt mismatch").into());
                 }
-                None => storage::atomic_private(&path, &bytes)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => storage::atomic_private(&path, &bytes)?,
+                Err(err) => return Err(err.into()),
                 _ => {}
             }
             return Ok(Some(row));
         }
         // A v0.9 daemon or an interrupted spill may have published a new key.
-        let Some(bytes) = export else { return Ok(None) };
+        let Some(bytes) = legacy(&path, MAX_BYTES)? else { return Ok(None) };
         let row = decode(key, &bytes)?;
         put(db, key, &bytes, false)?;
         Ok(Some(row))

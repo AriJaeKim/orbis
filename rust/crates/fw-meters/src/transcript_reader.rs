@@ -206,14 +206,15 @@ impl ScanCache {
                 Err(_) => Self::with_status(CacheLoad::Discarded),
             };
         }
-        let bytes = match read_bounded(path) {
-            Ok(bytes) => bytes,
+        let document = match read_document::<CacheDocument>(path) {
+            Ok(Some(document)) => document,
+            Ok(None) => return Self::with_status(CacheLoad::Discarded),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Self::with_status(CacheLoad::Missing);
             }
             Err(_) => return Self::with_status(CacheLoad::Discarded),
         };
-        Self::decode(&bytes)
+        Self::from_document(document)
     }
 
     /// Decode an already bounded snapshot using the same entry validation as load.
@@ -221,13 +222,16 @@ impl ScanCache {
         if bytes.len() as u64 > MAX_CACHE_BYTES {
             return Self::with_status(CacheLoad::Discarded);
         }
-        match serde_json::from_slice::<CacheHeader>(bytes) {
-            Ok(header) if header.version == u64::from(SCAN_CACHE_VERSION) => {}
-            _ => return Self::with_status(CacheLoad::Discarded),
-        }
         let Ok(document) = serde_json::from_slice::<CacheDocument>(bytes) else {
             return Self::with_status(CacheLoad::Discarded);
         };
+        Self::from_document(document)
+    }
+
+    fn from_document(document: CacheDocument) -> Self {
+        if document.version != SCAN_CACHE_VERSION {
+            return Self::with_status(CacheLoad::Discarded);
+        }
         let mut cache = Self::new();
         let mut dropped = 0;
         for entry in document.files {
@@ -405,8 +409,8 @@ impl ScanCache {
             .truncate(false)
             .open(lock_name)?;
         lock.lock()?;
-        match read_bounded(path) {
-            Ok(existing) => Self::check_replaceable(&existing)?,
+        match read_document::<CacheHeader>(path) {
+            Ok(header) => Self::check_version(header)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -415,8 +419,11 @@ impl ScanCache {
 
     /// Corrupt or older caches can be rebuilt. Never replace a future schema.
     pub fn check_replaceable(existing: &[u8]) -> io::Result<()> {
-        if serde_json::from_slice::<CacheHeader>(existing)
-            .is_ok_and(|header| header.version > u64::from(SCAN_CACHE_VERSION))
+        Self::check_version(serde_json::from_slice(existing).ok())
+    }
+
+    fn check_version(header: Option<CacheHeader>) -> io::Result<()> {
+        if header.is_some_and(|header| header.version > u64::from(SCAN_CACHE_VERSION))
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -480,17 +487,23 @@ fn read_exact_at(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
-fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+fn read_document<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_CACHE_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CACHE_BYTES {
+    let mut reader = BufReader::new(file.take(MAX_CACHE_BYTES + 1));
+    let result = serde_json::from_reader(&mut reader);
+    // A writer can grow the file after metadata(). Even malformed exports
+    // must pass the byte bound before the save path may replace them.
+    if let Err(err) = &result && err.is_io() {
+        return Err(err.io_error_kind().unwrap_or(io::ErrorKind::Other).into());
+    }
+    io::copy(&mut reader, &mut io::sink())?;
+    if reader.into_inner().limit() == 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(bytes)
+    Ok(result.ok())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

@@ -190,12 +190,11 @@ impl AnalyticsWorker {
         let store = AnalyticsStore::for_state_dir(&state_dir);
         let handle = thread::Builder::new().name("fw-analytics-writer".into()).spawn(move || {
             while !stop_flag.load(Ordering::Acquire) {
-                match rx.recv_timeout(Duration::from_millis(50)) {
+                match rx.recv() {
                     Ok(EmitterCommand::Event(ev)) => store.apply_event_fail_open(&ev),
                     #[cfg(test)]
                     Ok(EmitterCommand::Flush(ack)) => { let _ = ack.send(()); }
-                    Ok(EmitterCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(EmitterCommand::Shutdown) | Err(_) => break,
                 }
             }
         }).ok();
@@ -211,6 +210,10 @@ impl Drop for AnalyticsWorker {
             // Drain accepted facts in FIFO order, with a bounded escape for a full queue.
             if self.emitter.tx.try_send(EmitterCommand::Shutdown).is_err() {
                 self.stop.store(true, Ordering::Release);
+                // The worker could have drained the queue and parked between
+                // the full send and the stop flag. Wake it in that case. If
+                // still full, the next receive already has work to wake it.
+                let _ = self.emitter.tx.try_send(EmitterCommand::Shutdown);
             }
             let _ = h.join();
         }

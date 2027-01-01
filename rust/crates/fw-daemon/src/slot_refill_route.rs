@@ -103,47 +103,9 @@ impl MeterUpdates {
 // shares the planning allowance so it cannot double inference load.
 pub(super) const CLASSIFICATIONS_PER_PHASE: usize = 8;
 
-#[derive(Default)]
-pub(super) struct Classifications {
-    policy: Option<AutoPolicy>,
-    entries: BTreeMap<String, (String, blake3::Hash, crate::auto_policy::AutoClassification)>,
-}
-
-impl Classifications {
-    fn classify(
-        &mut self,
-        left: &mut usize,
-        item: (&str, &str, &str),
-        policy: &AutoPolicy,
-        store: &AutoPolicyStore,
-    ) -> Option<crate::auto_policy::AutoClassification> {
-        let (id, revision, prompt) = item;
-        if self.policy.as_ref() != Some(policy) {
-            self.entries.clear();
-            self.policy = Some(policy.clone());
-        }
-        let digest = blake3::hash(prompt.as_bytes());
-        if let Some((saved, hash, result)) = self.entries.get(id)
-            && saved == revision && *hash == digest
-        {
-            return Some(result.clone());
-        }
-        *left = left.checked_sub(1)?;
-        let result = policy.classify_for_auto(Some(store), prompt, &[]);
-        self.remember(id, revision, digest, &result);
-        Some(result)
-    }
-
-    fn remember(&mut self, id: &str, revision: &str, digest: blake3::Hash, result: &crate::auto_policy::AutoClassification) {
-        if result.fallback_reason == Some("prediction_unavailable") {
-            return;
-        }
-        if self.entries.len() >= MAX_POOL_ROWS {
-            self.entries.clear();
-        }
-        self.entries.insert(id.to_owned(), (revision.to_owned(), digest, result.clone()));
-    }
-}
+#[path = "slot_refill_classifications.rs"]
+mod classifications;
+pub(super) use classifications::Classifications;
 
 pub(super) struct Selection {
     pub category: String,
@@ -174,13 +136,14 @@ impl Selection {
 pub(super) struct Routes<'a> {
     store: AutoPolicyStore,
     pub cursor: Option<(String, i64)>,
-    policy: Option<AutoPolicy>,
+    policy: std::cell::OnceCell<Option<AutoPolicy>>,
     toggles: &'a ToggleState,
     /// Live status with the saved pacing modes and caps applied.
     status: Value,
     pub providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
+    pub idle: fingerprint::IdlePlan,
     pub classifications: Classifications,
     planning_left: usize,
     pub deferred: bool,
@@ -234,18 +197,18 @@ impl<'a> Routes<'a> {
         providers: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
-        let policy = store.load().ok();
         let mut status = status.clone();
         crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, config, toggles);
         Self {
             store,
             cursor: None,
-            policy,
+            policy: Default::default(),
             toggles,
             status,
             providers,
             sample_heavy: jobs::sample,
             rows_left: MAX_SCAN_ROWS,
+            idle: Default::default(),
             classifications: Default::default(),
             planning_left: CLASSIFICATIONS_PER_PHASE,
             deferred: false,
@@ -311,7 +274,7 @@ impl<'a> Routes<'a> {
         let admitted = self.store.load().ok()?;
         self.allowed(toggles, &admitted, prompt)?;
         let classified = admitted.classify_for_auto(Some(&self.store), prompt, &[]);
-        Self::route_policy(toggles, &admitted, prompt, classified)
+        Self::route_policy(toggles, prompt, AutoRoutePolicy::from_classification(&admitted, classified, None))
     }
 
     fn allowed(&self, t: &ToggleState, admitted: &AutoPolicy, prompt: &str) -> Option<()> {
@@ -325,10 +288,8 @@ impl<'a> Routes<'a> {
     }
 
     fn route_policy(
-        t: &ToggleState, admitted: &AutoPolicy, prompt: &str,
-        classified: crate::auto_policy::AutoClassification,
+        t: &ToggleState, prompt: &str, mut policy: AutoRoutePolicy,
     ) -> Option<AutoRoutePolicy> {
-        let mut policy = AutoRoutePolicy::from_classification(admitted, classified, None);
         policy.sync_ml_isolation(Some(t));
         policy.set_task_context(prompt, &[]);
         let mut task = policy.task.take()?;
@@ -348,7 +309,9 @@ impl<'a> Routes<'a> {
         refill_mode: fw_core::elastic_pools::RefillMode,
     ) -> Option<String> {
         let t = self.toggles;
-        let admitted = self.policy.as_ref()?;
+        // An empty scan needs no routing policy. Load at most once for
+        // planning, retaining the independent claim-time reload.
+        let admitted = self.policy.get_or_init(|| self.store.load().ok()).as_ref()?;
         self.allowed(t, admitted, prompt)?;
         let Some(classified) = self.classifications.classify(
             &mut self.planning_left, (id, &revision, prompt), admitted, &self.store,
@@ -356,7 +319,7 @@ impl<'a> Routes<'a> {
             self.deferred = true;
             return None;
         };
-        let mut policy = Self::route_policy(t, admitted, prompt, classified)?;
+        let mut policy = Self::route_policy(t, prompt, classified)?;
         let task = policy.task.take()?;
         let now = chrono::Utc::now();
         if admitted.auto_adjust_capabilities {
@@ -538,14 +501,32 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_classification_survives_a_cold_planner_and_rejects_changed_inputs() {
+        let root = crate::storage::tests::TempDir::new("refill-cold-cache");
+        crate::backlog::Ledger::open(root.path()).unwrap();
+        let store = AutoPolicyStore::new(root.path());
+        let mut policy = AutoPolicy::default();
+        let item = ("id", "revision", "docs");
+        let mut cache = Classifications::default();
+        let expected = cache.classify(&mut 1, item, &policy, &store).unwrap();
+        cache.clear_memory();
+        assert_eq!(cache.classify(&mut 0, item, &policy, &store).unwrap(), expected);
+        cache.clear_memory();
+        assert!(cache.classify(&mut 0, ("id","revision","modified"), &policy, &store).is_none());
+        assert!(cache.classify(&mut 0, ("id","next","docs"), &policy, &store).is_none());
+        policy.high_risk_rules[0].patterns.push("docs".into());
+        assert!(cache.classify(&mut 0, item, &policy, &store).is_none());
+    }
+
+    #[test]
     fn slot_refill_retries_unavailable_prediction_on_next_tick() {
         let root = crate::storage::tests::TempDir::new("refill-retry");
         let store = AutoPolicyStore::new(root.path());
         let policy = AutoPolicy::default();
-        let mut cache = Classifications { policy: Some(policy.clone()), ..Default::default() };
+        let mut cache = Classifications::default();
         let mut fallback = policy.classify_for_auto(None, "docs", &[]);
         fallback.fallback_reason = Some("prediction_unavailable");
-        cache.remember("id", "rev", blake3::hash(b"docs"), &fallback);
+        cache.remember(("id", "rev", "docs"), &policy, fallback);
         let mut left = 1;
         assert!(cache.classify(&mut left, ("id", "rev", "docs"), &policy, &store).is_some());
         assert_eq!(left, 0, "a transient fallback must spend a fresh classification");

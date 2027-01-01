@@ -273,6 +273,11 @@ impl LocalBgeEmbedder {
 }
 
 impl QueryEmbedder for LocalBgeEmbedder {
+    #[cfg(feature = "onnx-decision")]
+    fn needs_reload(&self) -> bool {
+        self.model.as_ref().is_some_and(onnx_impl::OrtBgeModel::needs_reload)
+    }
+
     fn embed(&self, text: &str, budget: Duration) -> Result<QueryEmbedding, EmbedError> {
         if budget.is_zero() {
             return Err(EmbedError::Timeout);

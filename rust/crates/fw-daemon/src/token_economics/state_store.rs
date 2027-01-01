@@ -52,9 +52,58 @@ pub(crate) fn transaction<T>(
     })
 }
 
+/// Compare the rollback export in bounded chunks. Keep exact original bytes
+/// for imports and strict JSON decoding, but never allocate a second copy of a
+/// matching SQLite snapshot. Check the stream as well as the initial size.
+pub(crate) fn export<'a>(
+    path: &Path,
+    limit: usize,
+    saved: Option<&'a [u8]>,
+) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+    let (file, meta) = storage::regular(path, std::fs::OpenOptions::new().read(true))?;
+    if meta.len() > limit as u64 {
+        return Err(storage::invalid("file exceeds size limit"));
+    }
+    compare(file, limit, saved)
+}
+
+fn compare(
+    mut reader: impl io::Read,
+    limit: usize,
+    saved: Option<&[u8]>,
+) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+    let mut buf = [0; 16384];
+    let mut offset = 0;
+    let mut changed = None;
+    loop {
+        let take = buf.len().min((limit - offset).saturating_add(1));
+        let n = match reader.read(&mut buf[..take]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
+            break;
+        }
+        if n > limit - offset {
+            return Err(storage::invalid("file exceeds size limit"));
+        }
+        if changed.is_some() || saved.and_then(|s| s.get(offset..offset + n)) != Some(&buf[..n]) {
+            changed
+                .get_or_insert_with(|| saved.unwrap_or_default()[..offset].to_vec())
+                .extend_from_slice(&buf[..n]);
+        }
+        offset += n;
+    }
+    Ok(match changed {
+        Some(bytes) => Cow::Owned(bytes),
+        None => Cow::Borrowed(&saved.unwrap_or_default()[..offset]),
+    })
+}
+
 pub(crate) fn legacy(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    match storage::read(path, limit) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match export(path, limit, None) {
+        Ok(bytes) => Ok(Some(bytes.into_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -122,8 +171,12 @@ pub(crate) fn snapshot<T>(
         return Ok(None);
     }
     transaction(database, |db, _| {
-        let export = legacy(path, limit)?;
         let saved = get(db, "snapshot", limit)?;
+        let export = match export(path, limit, saved.as_deref()) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         if let Some(bytes) = export.as_deref()
             && saved.as_deref() != Some(bytes)
         {
@@ -157,11 +210,15 @@ pub(crate) fn snapshot<T>(
             db.execute("DELETE FROM pending", [])?;
             return Ok(Some(value));
         }
-        let Some(bytes) = saved else { return Ok(None) };
-        let value = decode(&bytes)?;
+        let Some(bytes) = &saved else { return Ok(None) };
+        let value = decode(bytes)?;
         if export.is_none() {
-            storage::atomic_private(path, &bytes)?;
+            storage::atomic_private(path, bytes)?;
         }
         Ok(Some(value))
     })
 }
+
+#[cfg(test)]
+#[path = "state_stream_tests.rs"]
+mod stream_tests;

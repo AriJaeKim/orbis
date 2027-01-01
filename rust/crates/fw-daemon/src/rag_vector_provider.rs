@@ -5,7 +5,7 @@
 //! a semantic score is never invented.
 use crate::{
     dynamic_rag::{
-        CompactQuery, RagHitItem, RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason,
+        CompactQuery, RagHitItem, RagVectorProvider, VectorFallbackReason,
         VectorSearch, extract_query_terms,
     },
     rag_collections::{Domain, ShardSearchError, ShardSelection, search_sharded_until},
@@ -75,6 +75,11 @@ pub enum EmbedError {
 
 /// Pluggable query embedder (local model, loopback server, or a deterministic test double).
 pub trait QueryEmbedder: Send + Sync {
+    /// Nonblocking hint for an evicted local model. Remote calls get no extension.
+    fn needs_reload(&self) -> bool {
+        false
+    }
+
     /// Embed `text`, giving up after `budget`.
     fn embed(&self, text: &str, budget: Duration) -> Result<QueryEmbedding, EmbedError>;
 }
