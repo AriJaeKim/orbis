@@ -77,6 +77,19 @@ impl Host {
         }
     }
 
+    /// Keep the open rows, then the newest recent ones.
+    fn fill(&mut self, mut rows: Vec<Thread>) {
+        rows.sort_by(|a, b| {
+            (a.status == "recent")
+                .cmp(&(b.status == "recent"))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let active = rows.partition_point(|row| row.status != "recent");
+        self.partial |= active > MAX_ROWS;
+        rows.truncate(MAX_ROWS.min(active + MAX_RECENT));
+        self.stamp(rows);
+    }
+
     fn stamp(&mut self, mut rows: Vec<Thread>) {
         for row in &mut rows {
             row.host_id.clone_from(&self.host_id);
@@ -259,16 +272,27 @@ fn local(
             host.partial = true;
         }
     }
-    rows.sort_by(|a, b| {
-        (a.status == "recent")
-            .cmp(&(b.status == "recent"))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
-    let active = rows.partition_point(|row| row.status != "recent");
-    host.partial |= active > MAX_ROWS;
-    rows.truncate(MAX_ROWS.min(active + MAX_RECENT));
-    host.stamp(rows);
+    host.fill(rows);
     host
+}
+
+/// Adds opted-in external threads. Linked machines never see them, because an older peer
+/// rejects a host with a source it does not know.
+fn add_external(host: &mut Host, dir: &std::path::Path) {
+    let read = crate::web_host_routes::connectors_routes::external_threads(dir, MAX_ROWS);
+    let (threads, complete) = read.unwrap_or_default();
+    host.partial |= !complete;
+    let mut rows = host.threads.take().unwrap_or_default();
+    rows.append(&mut host.recent);
+    for thread in threads {
+        let id = label(&format!("{}:{}", thread.connector_id, thread.external_id));
+        let state = status(&thread.status).unwrap_or("recent");
+        let mut row = Thread::new("connector", &id, &thread.title, state, &thread.updated_at);
+        row.provider = Some(thread.provider);
+        row.model = Some(thread.model);
+        rows.push(row);
+    }
+    host.fill(rows);
 }
 
 #[derive(Deserialize)]
@@ -432,6 +456,11 @@ pub(crate) fn respond(
         return error(400, "invalid_query");
     }
     let mut hosts = vec![local(sessions, live, web)];
+    if query.is_none()
+        && let Some(dir) = live.and_then(|s| s.daemon_dir.as_deref())
+    {
+        add_external(&mut hosts[0], dir);
+    }
     let mut links_available = true;
     if query.is_none()
         && let Some(b) = balancer

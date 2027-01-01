@@ -357,3 +357,35 @@ fn manual_restore_returns_409_while_restore_lock_held_and_succeeds_after_release
         );
     }
 }
+
+#[test]
+fn bookmark_restore_returns_promptly_while_delegate_reservation_held() {
+    use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("bookmark-http-delegate-reservation");
+    let root = dir.path().to_path_buf();
+    let id = "main-console";
+    let saved = request(&root, "POST", id, "bookmark", r#"{"summary":"Restore during a run"}"#, 200);
+    let _delegate = GLOBAL_COORDINATOR.reserve(&root, ReservationKind::Delegate);
+
+    // A restore that waits for the delegate never returns, so it runs on its own thread. The
+    // fastest of three keeps one slow disk flush from failing the 100 ms bound.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let started = Instant::now();
+            let restored = request(&root, "POST", id, "restore", "", 200);
+            let _ = tx.send((started.elapsed(), restored));
+        }
+    });
+    let mut fastest = Duration::MAX;
+    for _ in 0..3 {
+        let (elapsed, restored) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("restore must not wait for a delegate reservation");
+        assert_eq!(restored["content_sha256"], saved["content_sha256"]);
+        fastest = fastest.min(elapsed);
+    }
+    assert!(fastest < Duration::from_millis(100), "restore took {fastest:?}");
+}

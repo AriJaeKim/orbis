@@ -1,31 +1,18 @@
 {
   "Rust internal modules (fw-daemon)": {
     "Built / Unwired": [
-      "idle_compaction",
       "pairing_auth"
     ],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "Rust internal modules (fw-core)": {
-    "Built / Unwired": [
-      "curated_memory",
-      "diagnostics",
-      "jira_adf",
-      "pulse_spectrum",
-      "rag_directory",
-      "rag_mrl_funnel",
-      "scheduler",
-      "thread_connectors"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },
   "Rust internal modules (fw-meters)": {
-    "Built / Unwired": [
-      "credential_pool",
-      "pty_query_responder"
-    ],
+    "Built / Unwired": [],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
   },

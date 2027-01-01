@@ -40,6 +40,8 @@ pub struct PtyQueryResponder {
     pending: [u8; MAX_PENDING_ESCAPE_BYTES],
     pending_bytes: usize,
     discarded: bool,
+    /// Raw bytes of an unfinished sequence that [`Self::strip`] may still have to drop.
+    held: Vec<u8>,
 }
 
 impl Default for PtyQueryResponder {
@@ -49,6 +51,7 @@ impl Default for PtyQueryResponder {
             pending: [0; MAX_PENDING_ESCAPE_BYTES],
             pending_bytes: 0,
             discarded: false,
+            held: Vec::new(),
         }
     }
 }
@@ -69,69 +72,120 @@ impl PtyQueryResponder {
             chunk = &chunk[first..];
         }
         for &byte in chunk {
-            match self.state {
-                State::Ground if byte == ESC => self.state = State::Escape,
-                State::Ground => {}
-                State::Escape => {
-                    self.pending_bytes = 0;
-                    self.discarded = false;
-                    self.state = match byte {
-                        b'[' => State::Csi,
-                        b']' => State::ControlString {
-                            osc: true,
-                            after_escape: false,
-                        },
-                        // DCS, SOS, PM and APC can contain arbitrary query-looking bytes.
-                        b'P' | b'X' | b'^' | b'_' => State::ControlString {
-                            osc: false,
-                            after_escape: false,
-                        },
-                        ESC => State::Escape,
-                        _ => State::Ground,
-                    };
-                }
-                State::Csi => match byte {
-                    ESC => self.state = State::Escape,
-                    b'@'..=b'~' => {
-                        self.push(byte);
-                        if let Some(reply) = self.csi_reply() {
-                            replies.extend_from_slice(reply);
-                        }
-                        self.state = State::Ground;
-                    }
-                    b' '..=b'?' => self.push(byte),
-                    _ => self.state = State::Ground,
-                },
-                State::ControlString { osc, after_escape } => match byte {
-                    CAN | SUB => self.state = State::Ground,
-                    b'\\' if after_escape => {
-                        self.finish_string(osc, STRING_TERMINATOR, &mut replies);
-                    }
-                    BEL if osc => {
-                        self.discarded |= after_escape;
-                        self.finish_string(osc, BELL_TERMINATOR, &mut replies);
-                    }
-                    ESC => {
-                        self.discarded |= after_escape;
-                        self.state = State::ControlString {
-                            osc,
-                            after_escape: true,
-                        };
-                    }
-                    _ => {
-                        self.discarded |= after_escape;
-                        if osc {
-                            self.push(byte);
-                        }
-                        self.state = State::ControlString {
-                            osc,
-                            after_escape: false,
-                        };
-                    }
-                },
+            self.step(byte, &mut replies);
+        }
+        replies
+    }
+
+    /// Like [`Self::scan`], but also copies `chunk` to `output` without the queries it answers.
+    /// Every other byte is kept in order. The start of a possible query is held back until a
+    /// later chunk settles it, so call [`Self::finish`] at the end of the stream. Use either
+    /// this or `scan` on one responder, not both.
+    pub fn strip(&mut self, mut chunk: &[u8], output: &mut Vec<u8>) -> Vec<u8> {
+        let mut replies = Vec::new();
+        while !chunk.is_empty() {
+            if matches!(self.state, State::Ground) {
+                let plain = chunk.iter().position(|byte| *byte == ESC).unwrap_or(chunk.len());
+                output.extend_from_slice(&chunk[..plain]);
+                chunk = &chunk[plain..];
+            }
+            let Some((&byte, rest)) = chunk.split_first() else {
+                break;
+            };
+            chunk = rest;
+            if byte == ESC && !matches!(self.state, State::ControlString { .. }) {
+                // A new sequence abandons the unfinished one.
+                output.append(&mut self.held);
+            }
+            self.held.push(byte);
+            let answered = replies.len();
+            self.step(byte, &mut replies);
+            if replies.len() > answered {
+                self.held.clear();
+            } else if !self.may_become_query() {
+                output.append(&mut self.held);
             }
         }
         replies
+    }
+
+    /// Releases an unfinished sequence held by [`Self::strip`] when the stream ends.
+    pub fn finish(&mut self, output: &mut Vec<u8>) {
+        output.append(&mut self.held);
+        self.state = State::Ground;
+    }
+
+    fn may_become_query(&self) -> bool {
+        match self.state {
+            State::Ground => false,
+            State::Escape => true,
+            State::Csi => !self.discarded,
+            State::ControlString { osc, .. } => osc && !self.discarded,
+        }
+    }
+
+    fn step(&mut self, byte: u8, replies: &mut Vec<u8>) {
+        match self.state {
+            State::Ground if byte == ESC => self.state = State::Escape,
+            State::Ground => {}
+            State::Escape => {
+                self.pending_bytes = 0;
+                self.discarded = false;
+                self.state = match byte {
+                    b'[' => State::Csi,
+                    b']' => State::ControlString {
+                        osc: true,
+                        after_escape: false,
+                    },
+                    // DCS, SOS, PM and APC can contain arbitrary query-looking bytes.
+                    b'P' | b'X' | b'^' | b'_' => State::ControlString {
+                        osc: false,
+                        after_escape: false,
+                    },
+                    ESC => State::Escape,
+                    _ => State::Ground,
+                };
+            }
+            State::Csi => match byte {
+                ESC => self.state = State::Escape,
+                b'@'..=b'~' => {
+                    self.push(byte);
+                    if let Some(reply) = self.csi_reply() {
+                        replies.extend_from_slice(reply);
+                    }
+                    self.state = State::Ground;
+                }
+                b' '..=b'?' => self.push(byte),
+                _ => self.state = State::Ground,
+            },
+            State::ControlString { osc, after_escape } => match byte {
+                CAN | SUB => self.state = State::Ground,
+                b'\\' if after_escape => {
+                    self.finish_string(osc, STRING_TERMINATOR, replies);
+                }
+                BEL if osc => {
+                    self.discarded |= after_escape;
+                    self.finish_string(osc, BELL_TERMINATOR, replies);
+                }
+                ESC => {
+                    self.discarded |= after_escape;
+                    self.state = State::ControlString {
+                        osc,
+                        after_escape: true,
+                    };
+                }
+                _ => {
+                    self.discarded |= after_escape;
+                    if osc {
+                        self.push(byte);
+                    }
+                    self.state = State::ControlString {
+                        osc,
+                        after_escape: false,
+                    };
+                }
+            },
+        }
     }
 
     fn push(&mut self, byte: u8) {
@@ -258,6 +312,42 @@ mod tests {
             assert!(responder.discarded);
             assert!(responder.scan(&[end]).is_empty());
             assert_eq!(responder.scan(b"\x1b[5n"), DEVICE_STATUS_REPLY);
+        }
+    }
+
+    #[test]
+    fn strip_drops_only_answered_queries_at_every_chunk_boundary() {
+        let long_title = [b"\x1b]0;".as_slice(), &[b't'; MAX_PENDING_ESCAPE_BYTES * 2], b"\x07"].concat();
+        let kept: &[&[u8]] = &[
+            b"plain \xe2\x98\x83 text\r\n",
+            b"\x1b[31mred\x1b[0m",
+            b"\x1b[?6n\x1b[1;1R\x1b[6\x18n",
+            b"\x1b]0;title\x07\x1b]10;?\x1bX\x07\x1b]12;?\x1b\\",
+            b"\x1bPpayload \x1b[6n\x1b\\",
+            b"\x1b\x1b7\x1b[12;",
+            &long_title,
+        ];
+        let (mut input, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, &(query, reply)) in QUERIES.iter().enumerate() {
+            for part in [kept[n % kept.len()], query] {
+                input.extend_from_slice(part);
+            }
+            expected.extend_from_slice(kept[n % kept.len()]);
+            answers.extend_from_slice(reply);
+        }
+        // The stream ends inside a sequence that never became a query.
+        input.extend_from_slice(b"end\x1b]11;");
+        expected.extend_from_slice(b"end\x1b]11;");
+        for size in 1..=input.len() {
+            let mut responder = PtyQueryResponder::new();
+            let (mut output, mut replies) = (Vec::new(), Vec::new());
+            for chunk in input.chunks(size) {
+                replies.extend(responder.strip(chunk, &mut output));
+                assert!(responder.held.len() <= MAX_PENDING_ESCAPE_BYTES + 4);
+            }
+            responder.finish(&mut output);
+            assert_eq!(output, expected, "chunks of {size}");
+            assert_eq!(replies, answers, "chunks of {size}");
         }
     }
 

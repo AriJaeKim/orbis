@@ -204,12 +204,6 @@ impl WorkspaceCoordinator {
         })
     }
 
-    /// Runs `f` exclusively over every overlapping workspace while checkpoint files are restored.
-    pub fn with_checkpoint_restore<R>(&self, cwd: impl AsRef<Path>, f: impl FnOnce() -> R) -> R {
-        let _guard = self.reserve(cwd, ReservationKind::Restore);
-        f()
-    }
-
     /// Runs `f` after waiting out overlapping restores; turn startups never wait on each other.
     pub fn with_turn_start<R>(&self, cwd: impl AsRef<Path>, f: impl FnOnce() -> R) -> R {
         let _guard = self.reserve(cwd, ReservationKind::TurnStart);
@@ -290,11 +284,6 @@ pub(crate) static GLOBAL_COORDINATOR: LazyLock<WorkspaceCoordinator> =
 /// Runs `f` while holding the global per-`cwd` non-reentrant workspace lease.
 pub fn with_workspace_lease<R>(cwd: impl AsRef<Path>, f: impl FnOnce() -> R) -> R {
     GLOBAL_COORDINATOR.with_lease(cwd, f)
-}
-
-/// Runs `f` with an exclusive global checkpoint-restore reservation over `cwd` and overlaps.
-pub fn with_checkpoint_restore_reservation<R>(cwd: impl AsRef<Path>, f: impl FnOnce() -> R) -> R {
-    GLOBAL_COORDINATOR.with_checkpoint_restore(cwd, f)
 }
 
 /// Runs `f` with a shared global turn-start reservation over `cwd` (waits out overlapping restores).

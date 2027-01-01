@@ -427,3 +427,58 @@ fn trace_context_cold_launch_replaces_stale_environment() {
         assert_eq!(current().as_ref(), Some(worker.context()));
     }
 }
+
+#[test]
+fn headless_stream_answers_and_strips_terminal_capability_queries() {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>, bool);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.1 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    /// At most this many bytes per read, so that queries can be split across reads.
+    struct Dribble(&'static [u8], usize);
+    impl Read for Dribble {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let take = self.0.len().min(self.1).min(buf.len());
+            self.0.read(&mut buf[..take])
+        }
+    }
+    // Colors, a window title, a cursor report and a cut-off sequence are not queries.
+    const OUTPUT: &[u8] = b"\x1b[6nhi\x1b[5n\x1b[c \x1b[31mred\x1b[0m\x1b[>c\x1b]0;title\x07\x1b]10;?\x07\x1b[1;1R\x1b]11;?\x1b\\ done\n\x1b[6";
+    const STRIPPED: &[u8] = b"hi \x1b[31mred\x1b[0m\x1b]0;title\x07\x1b[1;1R done\n\x1b[6";
+    let read_all = |sink: Option<Sink>| {
+        for step in [1, 7, OUTPUT.len()] {
+            let replies = sink.clone().map(|sink| Box::new(sink) as Box<dyn Write + Send>);
+            let mut reader = pipes::TerminalQueryReader::new(Dribble(OUTPUT, step), replies);
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(out, STRIPPED, "only the queries are removed, reading {step} at a time");
+        }
+    };
+    let sink = Sink::default();
+    read_all(Some(sink.clone()));
+    let sent = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    for reply in ["\x1b[1;1R", "\x1b[0n", "\x1b[?1;2c", "\x1b[>0;0;0c", "\x1b]10;rgb:", "\x1b]11;rgb:"] {
+        assert!(sent.contains(reply), "{reply:?} missing from {sent:?}");
+    }
+    // A closed or absent reply sink never costs the prompt its output.
+    read_all(Some(Sink(Arc::default(), true)));
+    read_all(None);
+
+    let (tx, rx) = pipes::stdout_channel();
+    let activity = std::sync::atomic::AtomicU64::new(0);
+    pump_stdout_pipe(Dribble(OUTPUT, 1), 4096, false, false, Instant::now(), &activity, &tx);
+    let Ok(StdoutMsg::Done(capture)) = rx.try_recv() else {
+        panic!("expected a finished capture");
+    };
+    assert_eq!(capture.0, STRIPPED);
+}

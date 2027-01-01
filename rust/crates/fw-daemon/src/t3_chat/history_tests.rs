@@ -309,6 +309,102 @@ fn detail_metadata_exposes_allowlisted_runtime_mode() {
     }
 }
 
+#[test]
+fn detail_metadata_projects_claude_idle_compaction_window() {
+    let db = Connection::open_in_memory().unwrap();
+    let at = |minutes: i64| {
+        let time = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let (used, expires) = (at(-10), at(50));
+    db.execute_batch(&format!(
+        "CREATE TABLE orchestration_v2_projection_threads(
+            thread_id,active_provider_thread_id,deleted_at,archived_at,payload_json);
+         INSERT INTO orchestration_v2_projection_threads VALUES('t:1','pt',NULL,NULL,
+            '{{\"providerInstanceId\":\"claude-main\",\"lineage\":{{\"parentThreadId\":null}}}}');
+         CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,
+            completed_at,provider_instance_id,provider_thread_id,payload_json);
+         INSERT INTO orchestration_v2_projection_runs VALUES
+            ('run-1','t:1',1,'completed','{used}','claude-main','pt',
+             '{{\"startedAt\":\"{used}\",\"userMessageId\":\"m-1\"}}'),
+            ('run-2','t:1',2,'cancelled','{used}','claude-main','pt','{{\"userMessageId\":\"m-2\"}}');
+         CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,payload_json);
+         INSERT INTO orchestration_v2_projection_messages VALUES('m-1','t:1','{{\"text\":\"go\"}}');
+         CREATE TABLE orchestration_v2_projection_provider_threads(
+            provider_thread_id,driver,provider_instance_id,payload_json);
+         INSERT INTO orchestration_v2_projection_provider_threads
+            VALUES('pt','claudeAgent','claude-main','{{\"pendingBackgroundTasks\":[]}}');
+         CREATE TABLE orchestration_v2_projection_provider_turns(
+            provider_thread_id,ordinal,payload_json);
+         INSERT INTO orchestration_v2_projection_provider_turns VALUES('pt',1,
+            '{{\"tokenUsage\":{{\"usedTokens\":200000,\"updatedAt\":\"{used}\",
+               \"promptCacheExpiresAt\":\"{expires}\"}}}}');
+         CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,status,resolved_at);
+         CREATE TABLE orchestration_v2_projection_context_transfers(target_thread_id,type,status);
+         CREATE TABLE orchestration_v2_projection_subagents(
+            subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);"
+    ))
+    .unwrap();
+    let window = || {
+        let data = detail_metadata(&db, THREAD, &Page::default()).unwrap();
+        data.get("idle_compaction_window").cloned()
+    };
+    let end_ms = chrono::DateTime::parse_from_rfc3339(&expires).unwrap().timestamp_millis();
+    let start_ms = end_ms - crate::idle_compaction::LEAD_MS;
+    let expected = Some(json!({"run_id":"run-1","start_ms":start_ms,"end_ms":end_ms}));
+    assert_eq!(window(), expected);
+
+    // Each of these makes the thread busy, small, cold, unreadable or not a Claude thread.
+    for blocker in [
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES('t:1','pending',NULL)",
+        "INSERT INTO orchestration_v2_projection_subagents(thread_id,status) VALUES('t:1','running')",
+        "INSERT INTO orchestration_v2_projection_context_transfers VALUES('t:1','merge_back','pending')",
+        "UPDATE orchestration_v2_projection_runs SET status='running',completed_at=NULL",
+        "UPDATE orchestration_v2_projection_provider_threads SET driver='codex'",
+        "UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json='{\"pendingBackgroundTasks\":[{}]}'",
+        "UPDATE orchestration_v2_projection_provider_turns
+            SET payload_json=json_set(payload_json,'$.tokenUsage.usedTokens',199999)",
+        "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(
+            payload_json,'$.tokenUsage.promptCacheExpiresAt','2020-01-01T00:00:00.000Z')",
+        "UPDATE orchestration_v2_projection_threads SET archived_at='2026-01-01T00:00:00.000Z'",
+        "DROP TABLE orchestration_v2_projection_context_transfers",
+    ] {
+        db.execute_batch(&format!("SAVEPOINT blocked; {blocker}")).unwrap();
+        assert_eq!(window(), None, "{blocker}");
+        db.execute_batch("ROLLBACK TO blocked; RELEASE blocked").unwrap();
+    }
+    assert_eq!(window(), expected);
+
+    // A newer usage report that is incomplete hides the hint. The older one is not reused.
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_provider_turns SELECT provider_thread_id,2,
+            payload_json FROM orchestration_v2_projection_provider_turns",
+        [],
+    )
+    .unwrap();
+    assert_eq!(window(), expected);
+    for damage in [
+        "json_remove(payload_json,'$.tokenUsage.usedTokens')",
+        "json_set(payload_json,'$.tokenUsage.usedTokens',-1)",
+        "json_set(payload_json,'$.tokenUsage.usedTokens','many')",
+        "json_remove(payload_json,'$.tokenUsage.updatedAt')",
+        "json_set(payload_json,'$.tokenUsage.updatedAt','not a time')",
+        "json_remove(payload_json,'$.tokenUsage.promptCacheExpiresAt')",
+        "json_set(payload_json,'$.tokenUsage.promptCacheExpiresAt','not a time')",
+        "json_set(payload_json,'$.tokenUsage',json('{}'))",
+    ] {
+        db.execute_batch(&format!(
+            "SAVEPOINT damaged; UPDATE orchestration_v2_projection_provider_turns
+                SET payload_json={damage} WHERE ordinal=2"
+        ))
+        .unwrap();
+        assert_eq!(window(), None, "{damage}");
+        db.execute_batch("ROLLBACK TO damaged; RELEASE damaged").unwrap();
+    }
+    assert_eq!(window(), expected);
+}
+
 mod image_ref_tests {
     use super::*;
 

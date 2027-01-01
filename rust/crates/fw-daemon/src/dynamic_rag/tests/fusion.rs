@@ -365,3 +365,46 @@ fn hybrid_deduplicates_snippets_across_sources_and_threads_before_max_hits_cap()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compact_query_uses_mrl_prefix_funnel_above_threshold() {
+    use fw_core::rag_compact::{QuantizedIndex, QuantizedVector};
+    use fw_core::rag_mrl_funnel::{MIN_FUNNEL_ROWS, funnel_applies};
+    struct Wide(usize);
+    impl RagVectorProvider for Wide {
+        fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
+            let row = |prefix: f32, tail: f32| [[prefix; 64], [tail; 64]].concat();
+            let mut index = QuantizedIndex::new(128).unwrap();
+            let mut rows = Vec::new();
+            for n in 0..self.0 {
+                let (id, vector) = match n {
+                    0 => ("tail-only".to_owned(), row(0.0, 1.0)),
+                    1 => ("best".to_owned(), row(1.0, 1.0)),
+                    _ => (format!("filler-{n:02}"), row(1.0, -0.5)),
+                };
+                index.push(&vector).unwrap();
+                rows.push(candidate(&id));
+            }
+            Some(CompactQuery {
+                embedding: QuantizedVector::quantize(&row(1.0, 1.0)).unwrap(),
+                index: Arc::new(index),
+                rows: rows.into(),
+            })
+        }
+    }
+    let top = |len: usize| {
+        let applies = funnel_applies(&Wide(len).query("", None, false).unwrap().index, 3);
+        let VectorSearch::Hits(hits) = Wide(len).search("", None, false, 3) else {
+            panic!("expected hits");
+        };
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].path_or_id, "best");
+        assert!((hits[0].score - 1.0).abs() < 1e-3, "scores stay full width");
+        (applies, hits.iter().any(|hit| hit.path_or_id == "tail-only"))
+    };
+    // One row short of the minimum is still scanned in full.
+    assert_eq!(top(MIN_FUNNEL_ROWS - 1), (false, true));
+    // One more row turns on the prefix screen. It cannot see a match held only in the tail,
+    // which shows the funnel ran, and is the recall it trades for speed.
+    assert_eq!(top(MIN_FUNNEL_ROWS), (true, false));
+}

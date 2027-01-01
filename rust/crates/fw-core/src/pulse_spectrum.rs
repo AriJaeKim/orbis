@@ -1,10 +1,12 @@
 //! A deterministic snapshot of observed fleet telemetry.
 
+use serde::Serialize;
 use std::collections::BTreeSet;
 
 pub const MAX_BANDS: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PulseSpectrumStatus {
     Live,
     Partial,
@@ -35,7 +37,7 @@ pub struct PulseSpectrumTelemetry<'a> {
     pub observations: &'a [PulseBandObservation<'a>],
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PulseSpectrumBand {
     pub provider_id: String,
     pub id: String,
@@ -45,7 +47,7 @@ pub struct PulseSpectrumBand {
     pub observed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PulseSpectrumSnapshot {
     pub observed_providers: usize,
     pub total_providers: usize,

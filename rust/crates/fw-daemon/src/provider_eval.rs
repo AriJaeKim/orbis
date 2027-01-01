@@ -80,10 +80,12 @@ pub const REVISE_TARGET: f64 = 0.4;
 /// Target score pulled toward on a `fail` task outcome.
 pub const FAIL_TARGET: f64 = 0.0;
 
-/// Latency threshold (ms) at or below which liveness is considered fast.
+/// Probe latency (ms) at or below which coding/reasoning scores are kept in full.
 pub const LATENCY_FAST_MS: u64 = 500;
-/// Latency threshold (ms) above which coding/reasoning scores are penalized.
+/// Probe latency (ms) at or above which coding/reasoning scores are fully penalized.
 pub const LATENCY_SLOW_MS: u64 = 5_000;
+/// Share of the coding/reasoning scores that a slow probe keeps.
+pub const LATENCY_SLOW_FACTOR: f64 = 0.8;
 /// Score for a strict JSON/tool-calling probe that parses and matches expected keys.
 pub const JSON_PROBE_PASS_SCORE: f64 = 1.0;
 /// Score for a JSON probe that returns valid JSON without expected tool-calling keys.
@@ -351,3 +353,68 @@ pub use validation::{validate_model_id, validate_model_id_format, validate_provi
 mod tests;
 
 include!("provider_eval/store.rs");
+
+/// Share of the coding/reasoning scores kept for a probe's latency. It falls in a straight
+/// line between the two thresholds. A probe without a timing is not penalized.
+fn latency_factor(latency_ms: Option<u64>) -> f64 {
+    let latency = latency_ms.unwrap_or(0).clamp(LATENCY_FAST_MS, LATENCY_SLOW_MS);
+    let slowness =
+        (latency - LATENCY_FAST_MS) as f64 / (LATENCY_SLOW_MS - LATENCY_FAST_MS) as f64;
+    1.0 - slowness * (SCORE_MAX - LATENCY_SLOW_FACTOR)
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    /// Every probe passes, and the coding probe takes the given time.
+    struct Timed(Option<u64>);
+
+    impl ProbeRunner for Timed {
+        fn run_probe(&self, req: &ProbeRequest) -> ProbeOutcome {
+            let (latency_ms, text) = match req.kind {
+                ProbeKind::LatencyLiveness => (Some(40), "ok"),
+                ProbeKind::JsonToolSchema => (Some(LATENCY_SLOW_MS * 2), r#"{"ok":true}"#),
+                ProbeKind::CodingReasoning => (self.0, "fn f() {} because it is the answer"),
+            };
+            ProbeOutcome {
+                reachable: true,
+                latency_ms,
+                response_text: Some(text.to_owned()),
+                error: None,
+            }
+        }
+    }
+
+    #[test]
+    fn slow_coding_probe_lowers_only_coding_and_reasoning_scores() {
+        for (latency, expected) in [
+            (None, 1.0),
+            (Some(0), 1.0),
+            (Some(LATENCY_FAST_MS), 1.0),
+            (Some((LATENCY_FAST_MS + LATENCY_SLOW_MS) / 2), 0.9),
+            (Some(LATENCY_SLOW_MS), LATENCY_SLOW_FACTOR),
+            (Some(MAX_LATENCY_MS), LATENCY_SLOW_FACTOR),
+        ] {
+            let scored = evaluate_with_runner(&Timed(latency), "openai", "gpt-5", 1).unwrap();
+            let near = |score: f64, want: f64| (score - want).abs() < 1e-9;
+            assert!(near(scored.coding_score, expected), "{latency:?} {scored:?}");
+            assert!(near(scored.reasoning_score, expected), "{latency:?} {scored:?}");
+            // A correct answer in the right format stays correct, however late it came.
+            assert!(near(scored.json_tool_score, 1.0), "{latency:?}");
+            let overall = WEIGHT_JSON_TOOL + (WEIGHT_CODING + WEIGHT_REASONING) * expected;
+            assert!(near(scored.overall_score, overall), "{latency:?}");
+            scored.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn latency_factor_never_rises_as_a_probe_gets_slower() {
+        let factors: Vec<_> = (0..=LATENCY_SLOW_MS + LATENCY_FAST_MS)
+            .step_by(50)
+            .map(|ms| latency_factor(Some(ms)))
+            .collect();
+        assert!(factors.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert!(factors.iter().all(|f| (LATENCY_SLOW_FACTOR..=1.0).contains(f)));
+    }
+}

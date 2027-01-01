@@ -2,6 +2,7 @@
 
 use super::*;
 use chrono::{DateTime, Datelike, Utc};
+use fw_core::scheduler::{ScheduleKind, ScheduledJob, next_daily_occurrence_utc_ms};
 
 // Gregorian dates and weekdays repeat every 400 years (146,097 days). Searching
 // that cycle proves a cron date is impossible without an unbounded loop, while
@@ -188,6 +189,28 @@ impl ParsedCron {
     }
 }
 
+/// A plain `M H * * *` expression as a core daily job. Any other form is `None`.
+pub(super) fn daily_job(expression: &str) -> Option<ScheduledJob> {
+    let mut fields = expression.split_ascii_whitespace();
+    let minute = fields.next()?.parse().ok().filter(|minute| *minute < 60)?;
+    let hour = fields.next()?.parse().ok().filter(|hour| *hour < 24)?;
+    fields.eq(["*"; 3]).then(|| ScheduledJob {
+        id: String::new(),
+        title: String::new(),
+        kind: ScheduleKind::Daily { hour, minute },
+        enabled: true,
+        last_run_epoch_s: None,
+        prompt: String::new(),
+    })
+}
+
+/// First daily occurrence strictly after `after_ms`. `None` before 1970.
+fn next_daily_after_ms(job: &ScheduledJob, after_ms: i64) -> Option<i64> {
+    // The core search includes its start, so begin at the next whole second.
+    let from_s = after_ms.div_euclid(1000).checked_add(1)?;
+    next_daily_occurrence_utc_ms(job, u64::try_from(from_s).ok()?)
+}
+
 pub(super) fn compute_next_run_ms(
     cadence: &ScheduleCadence,
     after_ms: i64,
@@ -209,7 +232,10 @@ pub(super) fn compute_next_run_ms(
         }
         ScheduleCadence::Cron { expression } => {
             let parsed = ParsedCron::parse(expression)?;
-            parsed.next_after_ms(after_ms)
+            match daily_job(expression).and_then(|job| next_daily_after_ms(&job, after_ms)) {
+                Some(next_ms) => Ok(next_ms),
+                None => parsed.next_after_ms(after_ms),
+            }
         }
     }
 }

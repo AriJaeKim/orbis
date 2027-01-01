@@ -720,3 +720,39 @@ fn live_cache_invalidates_without_refresh_when_policy_changes() {
     drop(fixture);
     let _ = std::fs::remove_dir_all(&policy_dir);
 }
+
+#[test]
+fn live_payload_exposes_deterministic_pulse_spectrum() {
+    let now = Utc::now();
+    let pulse = |status: &Value| {
+        parse(&send_at(&stub(), status, "/v1/live", "", now))["pulse_spectrum"].take()
+    };
+    // Nothing has reported, so every reading is null. None of them is zero.
+    let empty = pulse(&json!({}));
+    assert_eq!(empty["status"], "unavailable");
+    assert_eq!(empty["bands"], json!([]));
+    for reading in ["active_agents", "cache_hit_pct", "burn_intensity"] {
+        assert!(empty[reading].is_null(), "{reading}: {empty}");
+    }
+
+    let as_of = now.to_rfc3339();
+    let status = json!({"meters": {
+        "claude": {"ok": true, "stale": false, "as_of": as_of,
+            "five_hour": {"pct": 42.0}, "seven_day": {"pct": 35.0}},
+        "codex": {"ok": true, "stale": false, "as_of": as_of,
+            "five_hour": {"pct": 0.0, "window_min": 300}, "weekly": {"pct": 55.0, "window_min": 10080}},
+        "gemini": {"ok": false, "stale": true, "as_of": as_of, "primary": {"pct": 90.0, "window_min": 300}},
+    }});
+    let observed = pulse(&status);
+    assert_eq!(observed["status"], "partial");
+    assert_eq!((&observed["observed_providers"], &observed["total_providers"]), (&json!(2), &json!(3)));
+    let bands: Vec<_> = observed["bands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|band| (band["id"].as_str().unwrap(), band["intensity"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(bands, [("claude", 0.42), ("codex", 0.55)]);
+    assert!(observed["cache_hit_pct"].is_null() && observed["active_agents"].is_null());
+    assert_eq!(pulse(&status), observed, "the same inputs give the same spectrum");
+}

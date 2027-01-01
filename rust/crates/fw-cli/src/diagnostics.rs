@@ -25,15 +25,12 @@ use crate::json_strict;
 use crate::path_safety::{self, ReadErrorKind};
 use crate::redact;
 use crate::status;
-use crate::zip_writer;
 
-pub const DIAGNOSTICS_SCHEMA: &str = "fleet-watch-diagnostics-v1";
-pub const METADATA_SCHEMA: &str = "fleet-watch-diagnostics-metadata-v1";
+pub use fw_core::diagnostics::{
+    DEFAULT_EVENTS_TAIL_BYTES, DEFAULT_EVENTS_TAIL_LINES, DEFAULT_MAX_FILE_BYTES,
+    METADATA_SCHEMA_VERSION as METADATA_SCHEMA, SCHEMA_VERSION as DIAGNOSTICS_SCHEMA,
+};
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
-
-pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
-pub const DEFAULT_EVENTS_TAIL_BYTES: usize = 64 * 1024;
-pub const DEFAULT_EVENTS_TAIL_LINES: usize = 100;
 const MAX_VERSION_FILE_BYTES: usize = 256;
 
 const JSON_SOURCES: &[(&str, &str)] = &[
@@ -756,10 +753,10 @@ pub fn run_diagnostics(
         .count();
 
     if let Some(out_path) = validated_export {
-        let zip_bytes = match zip_writer::build_deterministic_zip(&members) {
-            Ok(z) => z,
-            Err(e) => return fail_closed_diagnostics(&format!("failed to build zip archive: {e}")),
-        };
+        let mut zip_bytes = Vec::new();
+        if let Err(e) = fw_core::diagnostics::write_stored_zip(&mut zip_bytes, &members) {
+            return fail_closed_diagnostics(&format!("failed to build zip archive: {e}"));
+        }
         if let Err(msg) = write_atomic_zip(&out_path, &zip_bytes) {
             return fail_closed_diagnostics(&msg);
         }

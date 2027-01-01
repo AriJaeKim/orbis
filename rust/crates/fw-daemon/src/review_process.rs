@@ -22,14 +22,10 @@ pub(crate) const MAX_WEIGHT: f64 = 10.0;
 pub(crate) const DEFAULT_PROFILE_ID: &str = "three-model-blind";
 const DEFAULT_PROFILE_NAME: &str = "3-Model Blind Review";
 const DEFAULT_QUORUM: u32 = 2;
-const DEFAULT_EFFORT: &str = "high";
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
+pub(crate) const DEFAULT_EFFORT: &str = "high";
 pub(crate) const DELTA_RECHECK_EFFORT: &str = "low";
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_COMMITS: u32 = 5;
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_FILES: usize = 10;
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_CHANGED_LINES: usize = 400;
 /// The owner's standing rule: (id, label, provider, model, weight).
 const SEED_REVIEWERS: [(&str, &str, &str, &str, f64); 3] = [
@@ -349,7 +345,6 @@ pub(crate) struct Resolution {
 }
 
 /// Inputs describing a follow-up (R2+) review relative to a previously reviewed head.
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeltaRecheckContext<'a> {
     pub prev_reviewed_head: Option<&'a str>,
@@ -361,7 +356,6 @@ pub(crate) struct DeltaRecheckContext<'a> {
 }
 
 /// Effective reviewer effort for a review round.
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct EffortDecision {
     pub effort: String,
@@ -371,7 +365,6 @@ pub(crate) struct EffortDecision {
 
 /// Selects `low` effort when only targeted fix commits sit atop a previously
 /// reviewed head (R2+ delta re-check), otherwise keeps the configured effort.
-#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) fn effective_effort_for_round(
     configured_effort: &str,
     ctx: &DeltaRecheckContext<'_>,
@@ -421,7 +414,7 @@ pub(crate) fn effective_effort_for_round(
 
 impl Reviewer {
     /// Resolves this reviewer's effective effort for a review round.
-    #[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
+    #[cfg(test)]
     pub(crate) fn effort_for_round(&self, ctx: &DeltaRecheckContext<'_>) -> EffortDecision {
         effective_effort_for_round(&self.effort, ctx)
     }
@@ -672,5 +665,37 @@ mod tests {
             effective_effort_for_round("invalid", &initial).effort,
             DEFAULT_EFFORT
         );
+    }
+
+    /// The Python side runs the same table, so neither side can change alone.
+    #[test]
+    fn effort_decisions_match_the_table_shared_with_review_brief() {
+        let source = include_str!("../../../../tests/test_review_effort_parity.py");
+        let table = source
+            .split_once("VECTORS_JSON = \"\"\"")
+            .and_then(|(_, rest)| rest.split_once("\"\"\""))
+            .expect("shared vector table")
+            .0;
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(table).unwrap();
+        assert!(vectors.len() >= 12);
+        for vector in &vectors {
+            let count = |key: &str| vector[key].as_u64().unwrap() as usize;
+            let decision = effective_effort_for_round(
+                DEFAULT_EFFORT,
+                &DeltaRecheckContext {
+                    prev_reviewed_head: vector["prev"].as_str(),
+                    current_head: vector["head"].as_str().unwrap(),
+                    prev_head_is_ancestor: vector["ancestor"].as_bool().unwrap(),
+                    commit_count: count("commits") as u32,
+                    changed_files: count("files"),
+                    changed_lines: count("lines"),
+                },
+            );
+            assert_eq!(
+                serde_json::json!([decision.effort, decision.delta_recheck, decision.reason]),
+                vector["expect"],
+                "{vector}"
+            );
+        }
     }
 }

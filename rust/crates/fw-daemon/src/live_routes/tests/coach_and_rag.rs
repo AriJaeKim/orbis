@@ -987,3 +987,13 @@ c.close()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rag_contents_builds_sanitized_rag_directory_snapshot() {
+    let files = json!([{"path": "src/lib.rs", "chunks": 4}, {"path": "../../etc/passwd", "chunks": 1}]);
+    let (available, index_path) = (true, Some("symbols.sqlite3".into()));
+    let files = files.as_array().unwrap().clone();
+    let tree = json!(RagContentsReport { available, index_path, files, ..RagContentsReport::unavailable() });
+    assert_eq!(tree["directory"]["folders"][0]["files"], json!([{"name": "lib.rs", "chunks": 4}]));
+    assert!(tree["directory"]["total_files"].is_null() && !tree["directory"].to_string().contains("etc"));
+}

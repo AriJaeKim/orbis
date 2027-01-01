@@ -1,6 +1,7 @@
 //! Child pipe handling for [`StdCliPromptRunner`]: prompt delivery and output capture.
 
 use super::*;
+use fw_meters::pty_query_responder::PtyQueryResponder;
 
 pub(super) fn write_input(
     stdin: Option<impl Write + Send + 'static>,
@@ -61,6 +62,48 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
+/// Removes the terminal queries it recognises from the output and answers them.
+/// Every other byte passes through unchanged. Without a reply sink the queries are only
+/// removed, because a one-shot prompt closes stdin.
+pub(super) struct TerminalQueryReader<R> {
+    inner: R,
+    responder: PtyQueryResponder,
+    replies: Option<Box<dyn Write + Send>>,
+    /// Output that is ready to return but did not fit the last buffer.
+    ready: Vec<u8>,
+}
+
+impl<R: Read> TerminalQueryReader<R> {
+    pub(super) fn new(inner: R, replies: Option<Box<dyn Write + Send>>) -> Self {
+        Self { inner, responder: PtyQueryResponder::new(), replies, ready: Vec::new() }
+    }
+}
+
+impl<R: Read> Read for TerminalQueryReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A read that held only queries must not look like the end of the output.
+        while self.ready.is_empty() && !buf.is_empty() {
+            let n = self.inner.read(buf)?;
+            if n == 0 {
+                self.responder.finish(&mut self.ready);
+                break;
+            }
+            let reply = self.responder.strip(&buf[..n], &mut self.ready);
+            if !reply.is_empty()
+                && let Some(sink) = &mut self.replies
+                && sink.write_all(&reply).and_then(|()| sink.flush()).is_err()
+            {
+                // The child closed its input. Its output is still good.
+                self.replies = None;
+            }
+        }
+        let n = self.ready.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.ready[..n]);
+        self.ready.drain(..n);
+        Ok(n)
+    }
+}
+
 // Backpressure the child instead of dropping trace lines (including replay
 // blockers). The detached pump unblocks when timeout/cancellation drops rx.
 pub(super) const STDOUT_QUEUE: usize = 16;
@@ -76,7 +119,7 @@ pub(super) fn pump_stdout_pipe(
     let mut send_line = |line: &[u8]| { let _ = tx.send(StdoutMsg::Line(line.to_vec())); };
     let on_line: Option<&mut LineSink<'_>> = streaming.then_some(&mut send_line as &mut LineSink<'_>);
     let msg = match read_and_stream_stdout(
-        reader, max_out, stream_json, on_line, || { let _ = tx.send(StdoutMsg::Repetition); }, started, activity,
+        TerminalQueryReader::new(reader, None), max_out, stream_json, on_line, || { let _ = tx.send(StdoutMsg::Repetition); }, started, activity,
     ) {
         Ok(capture) => StdoutMsg::Done(capture),
         Err(capture) => StdoutMsg::ReadError(capture),

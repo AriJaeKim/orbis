@@ -487,4 +487,33 @@ impl crate::reviews::ReviewSource for WorktreeService {
     ) -> Result<crate::ports::review_diff::ReviewDiff, WorktreeError> {
         self.review_diff(input)
     }
+
+    /// Commits are content-addressed, so any configured repository that holds both heads
+    /// gives the same answer.
+    fn review_delta(&self, prev_head: &str, head: &str) -> Option<crate::reviews::ReviewDelta> {
+        if ![prev_head, head].into_iter().all(crate::reviews::valid_sha) {
+            return None;
+        }
+        self.project_paths().iter().find_map(|repo| {
+            let range = format!("{prev_head}..{head}");
+            let commits = handoff_command(repo, &["rev-list", "--count", &range, "--"])?;
+            let stat = handoff_command(
+                repo,
+                &["diff", "--shortstat", "--no-ext-diff", "--no-textconv", prev_head, head, "--"],
+            )?;
+            // " 2 files changed, 3 insertions(+), 1 deletion(-)", or nothing at all.
+            let mut counts = [0; 2];
+            for part in stat.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+                let (count, what) = part.split_once(' ')?;
+                counts[usize::from(!what.starts_with("file"))] += count.parse::<usize>().ok()?;
+            }
+            let ancestor = ["merge-base", "--is-ancestor", prev_head, head];
+            Some(crate::reviews::ReviewDelta {
+                prev_head_is_ancestor: handoff_command(repo, &ancestor).is_some(),
+                commit_count: commits.parse().ok()?,
+                changed_files: counts[0],
+                changed_lines: counts[1],
+            })
+        })
+    }
 }

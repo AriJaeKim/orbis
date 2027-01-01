@@ -175,11 +175,62 @@ fn extract_test_zip_members(archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
         let data_start = name_start + name_len + extra_len;
         let name = String::from_utf8(archive[name_start..name_start + name_len].to_vec()).unwrap();
         let comp = &archive[data_start..data_start + comp_len];
-        let mut decoder = DeflateDecoder::new(comp);
         let mut plain = Vec::new();
-        decoder.read_to_end(&mut plain).unwrap();
+        match u16::from_le_bytes(archive[pos + 8..pos + 10].try_into().unwrap()) {
+            0 => plain.extend_from_slice(comp),
+            8 => drop(DeflateDecoder::new(comp).read_to_end(&mut plain).unwrap()),
+            other => panic!("unexpected zip method {other}"),
+        }
         members.insert(name, plain);
         pos = data_start + comp_len;
     }
     members
+}
+
+#[test]
+fn diagnostics_export_uses_fw_core_deterministic_zip_contract() {
+    use fw_core::diagnostics as core;
+    assert_eq!(DIAGNOSTICS_SCHEMA_VERSION, core::SCHEMA_VERSION);
+    assert_eq!(DIAGNOSTICS_METADATA_SCHEMA_VERSION, core::METADATA_SCHEMA_VERSION);
+    assert_eq!(DIAGNOSTICS_MAX_FILE_BYTES, core::DEFAULT_MAX_FILE_BYTES);
+    assert_eq!(DIAGNOSTICS_MAX_TAIL_BYTES, core::DEFAULT_EVENTS_TAIL_BYTES);
+    assert_eq!(DIAGNOSTICS_MAX_TAIL_LINES, core::DEFAULT_EVENTS_TAIL_LINES);
+
+    let root = temp_dir("diagnostics-zip-contract");
+    let skill = root.join("skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("VERSION"), "1.2.3\n").unwrap();
+    std::fs::write(skill.join("config.json"), "{\"meters\":[\"claude\"]}").unwrap();
+    let services = LiveServices::new().with_skill_dir(&skill);
+    let (status, providers) = (json!({"version": "1.2.3"}), json!({}));
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let export = || {
+        let response = route_with_live_services(
+            &http_post(DIAGNOSTICS_EXPORT_PATH, b"{}", &auth_hdr()),
+            &snap,
+            Some(&services),
+            Some(&token),
+            Utc::now(),
+        );
+        assert_eq!(response.status, 200);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        decode_test_base64(payload["zip_base64"].as_str().unwrap())
+    };
+    let archive = export();
+    let members = extract_test_zip_members(&archive);
+    assert!(members.contains_key("manifest.json") && members.contains_key("files/VERSION"));
+
+    // Rebuilding the archive from its own members must give the same bytes.
+    let mut rebuilt = Vec::new();
+    core::write_stored_zip(&mut rebuilt, &members).unwrap();
+    assert!(rebuilt == archive, "the export must use the fw-core archive format");
+    let field = |at: usize| u16::from_le_bytes(archive[at..at + 2].try_into().unwrap());
+    assert_eq!((field(8), (field(10), field(12))), (0, core::dos_date_time()));
+    let crc = u32::from_le_bytes(archive[14..18].try_into().unwrap());
+    assert_eq!(crc, core::crc32(members.values().next().unwrap()));
+    std::fs::remove_dir_all(root).unwrap();
 }

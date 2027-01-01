@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum normalized threads collected per connector in one poll.
 pub const MAX_CONNECTOR_THREADS: usize = 500;
@@ -269,11 +269,20 @@ impl ExternalThread {
     }
 }
 
+/// Threads read from one or more connectors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadListing {
+    pub threads: Vec<ExternalThread>,
+    /// Something was left out: an unreadable source, a skipped or malformed file, or threads
+    /// past the limit.
+    pub partial: bool,
+}
+
 /// Agnostic trait implemented by every external thread source (T3 Code, Claude Code,
 /// Codex, Antigravity, custom JSONL, or third-party services).
 pub trait ThreadConnector: Send + Sync {
     fn config(&self) -> &ThreadConnectorConfig;
-    fn list_threads(&self, limit: usize) -> Result<Vec<ExternalThread>, ThreadConnectorError>;
+    fn list_threads(&self, limit: usize) -> Result<ThreadListing, ThreadConnectorError>;
 }
 
 /// Registry aggregating any number of agnostic [`ThreadConnector`] implementations.
@@ -302,21 +311,26 @@ impl ThreadConnectorRegistry {
     }
 
     /// Collects normalized, secret-scrubbed threads from every **enabled** connector,
-    /// deduplicating by `(connector_id, external_id)` and sorting newest-first.
-    pub fn collect_enabled_threads(&self, per_connector_limit: usize) -> Vec<ExternalThread> {
+    /// deduplicating by `(connector_id, external_id)` and sorting newest-first. A connector
+    /// that fails leaves the others readable and marks the listing partial.
+    pub fn collect_enabled_threads(&self, per_connector_limit: usize) -> ThreadListing {
         let cap = per_connector_limit.clamp(1, MAX_CONNECTOR_THREADS);
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut out = Vec::new();
+        let mut partial = false;
         for conn in &self.connectors {
             if !conn.config().enabled {
                 continue;
             }
-            if let Ok(threads) = conn.list_threads(cap) {
-                for thread in threads.into_iter().take(cap) {
-                    let key = (thread.connector_id.clone(), thread.external_id.clone());
-                    if seen.insert(key) {
-                        out.push(thread.scrubbed());
-                    }
+            let Ok(listing) = conn.list_threads(cap) else {
+                partial = true;
+                continue;
+            };
+            partial |= listing.partial || listing.threads.len() > cap;
+            for thread in listing.threads.into_iter().take(cap) {
+                let key = (thread.connector_id.clone(), thread.external_id.clone());
+                if seen.insert(key) {
+                    out.push(thread.scrubbed());
                 }
             }
         }
@@ -326,7 +340,7 @@ impl ThreadConnectorRegistry {
                 .then_with(|| a.connector_id.cmp(&b.connector_id))
                 .then_with(|| a.external_id.cmp(&b.external_id))
         });
-        out
+        ThreadListing { threads: out, partial }
     }
 }
 
@@ -348,43 +362,60 @@ impl ThreadConnector for JsonlThreadConnector {
         &self.config
     }
 
-    fn list_threads(&self, limit: usize) -> Result<Vec<ExternalThread>, ThreadConnectorError> {
+    fn list_threads(&self, limit: usize) -> Result<ThreadListing, ThreadConnectorError> {
         if !self.config.enabled {
             return Err(ThreadConnectorError::Disabled);
         }
         let Some(ref dir_str) = self.config.source_dir else {
-            return Ok(Vec::new());
+            return Ok(ThreadListing::default());
         };
         let dir = Path::new(dir_str);
         let entries = fs::read_dir(dir).map_err(|e| ThreadConnectorError::Io(e.to_string()))?;
         let cap = limit.clamp(1, MAX_CONNECTOR_THREADS);
-        let mut results = Vec::new();
-        for entry in entries.flatten() {
-            if results.len() >= cap {
-                break;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECTOR_FILE_BYTES
-            {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Ok(mut thread) = serde_json::from_str::<ExternalThread>(&raw) {
-                thread.connector_id = self.config.id.clone();
-                thread.adapter = self.config.adapter.as_str().to_owned();
-                results.push(thread.scrubbed());
-            }
+        let paths = entries.map(|entry| entry.ok().map(|e| e.path()));
+        let mut listing = read_thread_files(paths, cap);
+        for thread in &mut listing.threads {
+            thread.connector_id = self.config.id.clone();
+            thread.adapter = self.config.adapter.as_str().to_owned();
+            *thread = thread.scrubbed();
         }
-        Ok(results)
+        Ok(listing)
     }
+}
+
+/// Reads at most `cap` `.json` files from `paths`, where `None` is a failed directory entry.
+/// A file that fails to load still counts, so a folder of bad files cannot be read without bound.
+fn read_thread_files(paths: impl Iterator<Item = Option<PathBuf>>, cap: usize) -> ThreadListing {
+    let mut listing = ThreadListing::default();
+    let mut attempted = 0;
+    for path in paths {
+        let Some(path) = path else {
+            listing.partial = true;
+            continue;
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if attempted >= cap {
+            listing.partial = true;
+            break;
+        }
+        attempted += 1;
+        match read_thread_file(&path) {
+            Some(thread) => listing.threads.push(thread),
+            None => listing.partial = true,
+        }
+    }
+    listing
+}
+
+/// One thread file, or `None` when it is a link, too large, unreadable or malformed.
+fn read_thread_file(path: &Path) -> Option<ExternalThread> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECTOR_FILE_BYTES {
+        return None;
+    }
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -401,8 +432,11 @@ mod tests {
             &self.config
         }
 
-        fn list_threads(&self, limit: usize) -> Result<Vec<ExternalThread>, ThreadConnectorError> {
-            Ok(self.threads.iter().take(limit).cloned().collect())
+        fn list_threads(&self, limit: usize) -> Result<ThreadListing, ThreadConnectorError> {
+            Ok(ThreadListing {
+                threads: self.threads.iter().take(limit).cloned().collect(),
+                partial: self.threads.len() > limit,
+            })
         }
     }
 
@@ -420,6 +454,28 @@ mod tests {
             assert!(cfg.redact_on_ingest);
             assert!(cfg.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn malformed_json_files_count_toward_the_file_limit() {
+        let dir = std::env::temp_dir().join(format!("orbis-thread-limit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let valid = serde_json::json!({
+            "connector_id": "", "adapter": "", "external_id": "ok", "title": "t",
+            "provider": "p", "model": "m", "project_id": null, "status": "completed",
+            "created_at": "", "updated_at": "", "messages": []
+        });
+        let files = [("a.json", "{bad".to_owned()), ("b.json", "{bad".to_owned()), ("c.json", valid.to_string())];
+        for (name, body) in &files {
+            fs::write(dir.join(name), body).unwrap();
+        }
+        let read = |cap| read_thread_files(files.iter().map(|(name, _)| Some(dir.join(name))), cap);
+        let (limited, complete) = (read(2), read(3));
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Two bad files use up a limit of two, so the valid third file is never read.
+        assert_eq!((limited.threads.len(), limited.partial), (0, true));
+        assert_eq!((complete.threads.len(), complete.partial), (1, true));
     }
 
     #[test]
@@ -529,10 +585,26 @@ mod tests {
         }))
         .unwrap();
 
-        let collected = reg.collect_enabled_threads(10);
+        assert!(!reg.collect_enabled_threads(10).partial);
+        let collected = reg.collect_enabled_threads(10).threads;
         assert_eq!(collected.len(), 2);
         assert_eq!(collected[0].connector_id, "t3-code");
         assert_eq!(collected[1].connector_id, "codex");
         assert!(!collected[0].messages[0].content.contains("TESTSECRET1234567890ABCDEF"));
+
+        // A failed read is reported, and the other connectors are still listed.
+        let missing = std::env::temp_dir().join("orbis-thread-connector-that-does-not-exist");
+        let config = ThreadConnectorConfig {
+            id: "gone".into(),
+            adapter: ThreadConnectorAdapter::JsonlDir,
+            enabled: true,
+            read_only: true,
+            redact_on_ingest: true,
+            source_dir: Some(missing.to_string_lossy().into_owned()),
+            endpoint_url: None,
+        };
+        reg.register(Box::new(JsonlThreadConnector::new(config).unwrap())).unwrap();
+        let listing = reg.collect_enabled_threads(10);
+        assert_eq!((listing.threads.len(), listing.partial), (2, true));
     }
 }

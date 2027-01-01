@@ -209,11 +209,16 @@ pub(super) fn respond_pr_watch(
             };
             watcher
                 .ci_logs(id, query.run_id, query.max_bytes)
-                .map(|body| (200, if query.diagnostic == Some(true) {
-                    crate::pr_watch::diagnostic_view(body)
-                } else {
-                    body
-                }))
+                .map(|mut body| {
+                    // The diagnostic view is capped at 2 KiB and already carries class and action.
+                    if query.diagnostic == Some(true) {
+                        return (200, crate::pr_watch::diagnostic_view(body));
+                    }
+                    if let Some(advice) = watcher.ci_logs_heal_advice(id, &body) {
+                        body["heal_advice"] = advice;
+                    }
+                    (200, body)
+                })
         }
         (Resource::PrCiRerun(id), "POST") => {
             if validate_id(id).is_err() {

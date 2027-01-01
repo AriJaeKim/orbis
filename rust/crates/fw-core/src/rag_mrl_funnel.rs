@@ -22,8 +22,72 @@ use std::collections::BinaryHeap;
 pub const DEFAULT_MRL_PREFIX_DIMS: usize = 64;
 /// Default Stage-1 shortlist oversample multiplier relative to `top_k`.
 pub const DEFAULT_MRL_OVERSAMPLE_FACTOR: usize = 8;
+/// Fewest rows worth screening. A smaller index is always scanned in full.
+pub const MIN_FUNNEL_ROWS: usize = 256;
 /// Bytes per quantized `i8` level in the contiguous prefix arena.
 const PREFIX_CODE_BYTES: u64 = size_of::<i8>() as u64;
+
+/// Whether an index is wide and long enough for the prefix screen to cost less than a full scan.
+pub fn funnel_applies(index: &QuantizedIndex, top_k: usize) -> bool {
+    index.dimensions() > DEFAULT_MRL_PREFIX_DIMS
+        && index.len() >= MIN_FUNNEL_ROWS
+        && index.len() > top_k.saturating_mul(DEFAULT_MRL_OVERSAMPLE_FACTOR)
+}
+
+/// Top `top_k` rows for `query`, screened on the leading dimensions when [`funnel_applies`]
+/// and by a full scan otherwise. Returned scores are always full-width cosine scores.
+pub fn search_with_funnel(
+    index: &QuantizedIndex,
+    query: &QuantizedVector,
+    top_k: usize,
+) -> Result<Vec<SearchHit>, RagCompactError> {
+    if !funnel_applies(index, top_k) {
+        return index.search(query, top_k);
+    }
+    MrlPrefixFunnel::from_index(index, DEFAULT_MRL_PREFIX_DIMS)?.search(
+        index,
+        query,
+        top_k,
+        DEFAULT_MRL_OVERSAMPLE_FACTOR,
+    )
+}
+
+/// Whether an embedding model id names a family trained so that 64 leading dimensions rank well.
+/// Unknown ids answer `false`: cutting other embeddings short loses true matches.
+pub fn model_supports_prefixes(model_id: &str) -> bool {
+    // Registries and file names separate the same parts with `:`, `_` or `/`.
+    let id = model_id
+        .trim()
+        .to_ascii_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
+    // The first nomic release was trained at full width only, so a stated version must be 1.5.
+    let is_v1_5 = |version: &str| {
+        version
+            .strip_prefix("1.5")
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let nomic = id.split_once("nomic-embed-text").is_some_and(|(_, rest)| {
+        rest.split('-')
+            .filter_map(|part| part.trim_start_matches('.').strip_prefix('v'))
+            .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            .all(is_v1_5)
+    });
+    nomic || id.contains("text-embedding-3-") || id.contains("qwen3-embedding")
+}
+
+/// [`search_with_funnel`] for vectors of a model that supports it, a full scan for any other.
+pub fn search_for_model(
+    index: &QuantizedIndex,
+    query: &QuantizedVector,
+    top_k: usize,
+    model_id: &str,
+) -> Result<Vec<SearchHit>, RagCompactError> {
+    if model_supports_prefixes(model_id) {
+        search_with_funnel(index, query, top_k)
+    } else {
+        index.search(query, top_k)
+    }
+}
 
 /// Contiguous Stage-1 prefix-slice sidecar for [`QuantizedIndex`].
 ///
@@ -445,6 +509,48 @@ mod tests {
             assert!((approx[0].score - exact[0].score).abs() < 1e-6);
             assert_eq!(funnel.byte_size(), rows as u64 * prefix_dims as u64);
         }
+    }
+
+    #[test]
+    fn only_prefix_trained_models_use_the_funnel() {
+        for id in [
+            "nomic-ai/nomic-embed-text-v1.5",
+            "nomic-embed-text:latest",
+            "nomic-embed-text:v1.5",
+            "nomic-embed-text-v1.5.Q4_K_M.gguf",
+            "nomic-embed-text:137m-v1.5-fp16",
+            "text-embedding-3-small",
+            "Qwen/Qwen3-Embedding-0.6B",
+        ] {
+            assert!(model_supports_prefixes(id), "{id}");
+        }
+        for id in [
+            "",
+            "model",
+            "BAAI/bge-small-en-v1.5",
+            "nomic-ai/nomic-embed-text-v1",
+            "nomic-embed-text-v1:latest",
+            "nomic-embed-text-v1.Q4_K_M.gguf",
+            "Nomic_Embed_Text:V1",
+            "nomic-embed-text-v1.50",
+            "text-embedding-ada-002",
+        ] {
+            assert!(!model_supports_prefixes(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn small_indexes_are_always_scanned_in_full() {
+        let dims = 2 * DEFAULT_MRL_PREFIX_DIMS;
+        let mut index = QuantizedIndex::new(dims).unwrap();
+        for row in 1..MIN_FUNNEL_ROWS {
+            index.push(&deterministic_mrl_vector(row as u64, dims)).unwrap();
+        }
+        assert!(!funnel_applies(&index, 1));
+        index.push(&deterministic_mrl_vector(0, dims)).unwrap();
+        assert!(funnel_applies(&index, 1));
+        // A shortlist as long as the index saves nothing, however many rows there are.
+        assert!(!funnel_applies(&index, MIN_FUNNEL_ROWS / DEFAULT_MRL_OVERSAMPLE_FACTOR));
     }
 
     #[test]

@@ -355,6 +355,8 @@ fn evaluate_with_runner(
 
     let json_tool_score = score_json_probe(&json_probe);
     let (coding_score, reasoning_score) = score_coding_reasoning_probe(&coding_probe);
+    let kept = latency_factor(coding_probe.latency_ms);
+    let (coding_score, reasoning_score) = (coding_score * kept, reasoning_score * kept);
     let overall_score = compute_overall_score(json_tool_score, coding_score, reasoning_score);
     // `None` orders below every measurement, so only measured probes count.
     let latency_ms = ping
