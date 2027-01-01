@@ -12,7 +12,7 @@ describe("destination compatibility", () => {
   it("matches the native allowlist and keeps all eight legacy views reachable", () => {
     const native = readFileSync("src-tauri/src/deep_link.rs", "utf8").split("pub const VIEWS:")[1].split("];")[0];
     const accepted = [...native.matchAll(/"([a-z]+)"/g)].map(m => m[1]);
-    expect(accepted).toEqual(["home", "chats", "work", "fleet", "usage", "settings", ...LEGACY_VIEWS.map(view => view.id)]);
+    expect(accepted).toEqual(["home", "chats", "work", "fleet", "usage", "settings", ...LEGACY_VIEWS.map(view => view.id), "system"]);
     expect(LEGACY_VIEWS).toHaveLength(8);
     for (const name of accepted) expect(resolveRoute(name)).toBe(name);
     expect(destinationOf(sectionOf("overview"))).toBe("home");
