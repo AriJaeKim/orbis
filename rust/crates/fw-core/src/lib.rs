@@ -32,6 +32,7 @@ pub mod lesson_dedup;
 pub mod lesson_replay;
 #[cfg(feature = "signing")]
 pub mod license;
+pub mod loopback_client;
 pub mod managed_policy;
 pub mod maximize_usage;
 pub mod output_compactor;

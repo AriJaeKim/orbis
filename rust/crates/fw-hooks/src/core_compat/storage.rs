@@ -166,7 +166,10 @@ fn try_lock_file(file: &File) -> Result<(), LockError> {
     }
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
-        #[allow(unreachable_patterns)]
+        #[allow(
+            unreachable_patterns,
+            reason = "EAGAIN and EWOULDBLOCK are the same value on some Unix targets"
+        )]
         Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => Err(LockError::Busy),
         _ => Err(LockError::Io(err)),
     }

@@ -1362,13 +1362,6 @@ fn auto_clear_source_allowed_with_env(
         && session_id == Some(source)
 }
 
-/// Enforce `auto_clear` source/thread binding (`hooks-pack/runtime.py` `auto_clear_source_allowed`).
-#[must_use]
-pub fn auto_clear_source_allowed(event: &Map<String, Value>, ac: &AutoClearBinding) -> bool {
-    let env_hint = std::env::var(T3_THREAD_ENV).ok();
-    auto_clear_source_allowed_with_env(event, ac, env_hint.as_deref())
-}
-
 /// Per-session file-safe digest scoped by provider and session ID (`hooks-pack/runtime.py` `session_key`).
 #[must_use]
 pub fn session_key(prefix: &str, event: &Map<String, Value>) -> Option<String> {

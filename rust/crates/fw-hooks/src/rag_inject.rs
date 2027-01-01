@@ -12,14 +12,19 @@ use crate::core_compat::json::{
 };
 use crate::core_compat::storage::{abspath, read_bytes_bounded};
 use crate::inject::{self, cap_utf8};
+use fw_core::loopback_client::{percent_encode, MIN_TCP_PORT};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, Instant};
+
+pub use fw_core::loopback_client::{
+    parse_loopback_host, valid_bearer_token, validate_loopback_endpoint, MAX_BEARER_TOKEN_LEN,
+    MIN_BEARER_TOKEN_LEN,
+};
 
 /// Hook module name accepted by `fw-hook-shim --module rag_inject`.
 pub const MODULE_NAME: &str = "rag_inject";
@@ -67,14 +72,6 @@ pub const MAX_HTTP_HEADERS_BYTES: usize = 16_384;
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 128 * 1024;
 /// Read chunk size for loopback HTTP responses.
 const HTTP_READ_CHUNK_BYTES: usize = 4_096;
-/// Minimum accepted bearer token length.
-pub const MIN_BEARER_TOKEN_LEN: usize = 32;
-/// Maximum accepted bearer token length.
-pub const MAX_BEARER_TOKEN_LEN: usize = 256;
-/// Smallest valid TCP port number.
-const MIN_TCP_PORT: u16 = 1;
-/// Default HTTP port when omitted from a loopback URL authority.
-const DEFAULT_HTTP_PORT: u16 = 80;
 /// HTTP status code digit count.
 const HTTP_STATUS_CODE_LEN: usize = 3;
 /// Number of space-separated parts in an HTTP status line.
@@ -87,12 +84,6 @@ const HTTP_STATUS_OK_MAX: u16 = 299;
 const HTTP_STATUS_VALID_MIN: u16 = 100;
 /// Largest valid HTTP status code.
 const HTTP_STATUS_VALID_MAX: u16 = 599;
-/// High-nibble bit shift for percent-encoding.
-const HEX_HIGH_SHIFT: u8 = 4;
-/// Low-nibble mask for percent-encoding.
-const HEX_LOW_MASK: u8 = 0x0F;
-/// ASCII uppercase hex digits used for query percent-encoding.
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 /// End-of-headers delimiter in HTTP/1.x responses.
 const HTTP_HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 /// Ellipsis appended when trimming an individual hit snippet.
@@ -393,81 +384,6 @@ pub(crate) fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize)
     parse_strict(&raw?, strict_limits(max_bytes)).ok()
 }
 
-/// Validate a raw host string strictly as a loopback address (no DNS lookup).
-pub fn parse_loopback_host(raw: &str) -> Result<IpAddr, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() != raw.len() {
-        return Err("non_loopback_endpoint");
-    }
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-    let bare = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    let ip = IpAddr::from_str(bare).map_err(|_| "non_loopback_endpoint")?;
-    if !ip.is_loopback() {
-        return Err("non_loopback_endpoint");
-    }
-    Ok(ip)
-}
-
-/// Validate an HTTP URL strictly as a loopback endpoint (fail-closed on non-loopback).
-pub fn validate_loopback_endpoint(raw_url: &str) -> Result<SocketAddr, &'static str> {
-    let authority = raw_url
-        .strip_prefix("http://")
-        .ok_or("non_loopback_endpoint")?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
-        return Err("non_loopback_endpoint");
-    }
-    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
-        let (ipv6, after) = rest.split_once(']').ok_or("non_loopback_endpoint")?;
-        if after.is_empty() {
-            (ipv6, None)
-        } else {
-            let port_part = after.strip_prefix(':').ok_or("non_loopback_endpoint")?;
-            (ipv6, Some(port_part))
-        }
-    } else if let Some((h, p)) = authority.split_once(':') {
-        (h, Some(p))
-    } else {
-        (authority, None)
-    };
-    let port = match port_str {
-        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p
-            .parse::<u16>()
-            .ok()
-            .filter(|&port| port >= MIN_TCP_PORT)
-            .ok_or("non_loopback_endpoint")?,
-        Some(_) => return Err("non_loopback_endpoint"),
-        None => DEFAULT_HTTP_PORT,
-    };
-    let ip = parse_loopback_host(host)?;
-    let addr = SocketAddr::new(ip, port);
-    if !addr.ip().is_loopback() {
-        return Err("non_loopback_endpoint");
-    }
-    Ok(addr)
-}
-
-/// Validate that a bearer token meets length and safe ASCII character bounds.
-pub fn valid_bearer_token(token: &str) -> bool {
-    let core = token.trim_end_matches('=');
-    (MIN_BEARER_TOKEN_LEN..=MAX_BEARER_TOKEN_LEN).contains(&token.len())
-        && !core.is_empty()
-        && core
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-}
-
 /// Load and validate `<skill_dir>/daemon/local-api.json` with fail-closed loopback enforcement.
 pub fn load_local_api(skill_dir: &Path) -> Option<LocalApiEndpoint> {
     let root = abspath(skill_dir);
@@ -730,20 +646,6 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(end + SNIPPET_ELLIPSIS.len());
     out.push_str(&text[..end]);
     out.push_str(SNIPPET_ELLIPSIS);
-    out
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX_DIGITS[(byte >> HEX_HIGH_SHIFT) as usize] as char);
-            out.push(HEX_DIGITS[(byte & HEX_LOW_MASK) as usize] as char);
-        }
-    }
     out
 }
 
