@@ -122,6 +122,7 @@ PRIVATE_NETWORKS = tuple(ip_network(network) for network in (
 # Literal RFC1918 and tailnet endpoints exercise rejection/redaction or launch selection.
 # Each exception binds the complete URL to its tracked file.
 SYNTHETIC_SERVICE_URLS = {
+    b"android/fw-app/test/com/fleetwatch/app/WebShellTest.java": {b"http://" + b"100.64.0.1:8444"},
     b"tests/test_android_launch_choice.py": {b"http://" + b"pc.tail1234.ts.net"},
     b"tests/test_android_native_feed.py": {
         b"http://" + b"100.64.0.1:7777", b"http://" + b"100.64.0.2:7777",
