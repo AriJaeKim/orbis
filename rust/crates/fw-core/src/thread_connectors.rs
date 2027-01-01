@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum normalized threads collected per connector in one poll.
 pub const MAX_CONNECTOR_THREADS: usize = 500;
@@ -372,30 +372,41 @@ impl ThreadConnector for JsonlThreadConnector {
         let dir = Path::new(dir_str);
         let entries = fs::read_dir(dir).map_err(|e| ThreadConnectorError::Io(e.to_string()))?;
         let cap = limit.clamp(1, MAX_CONNECTOR_THREADS);
-        let mut listing = ThreadListing::default();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                listing.partial = true;
-                continue;
-            };
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if listing.threads.len() >= cap {
-                listing.partial = true;
-                break;
-            }
-            let Some(mut thread) = read_thread_file(&path) else {
-                listing.partial = true;
-                continue;
-            };
+        let paths = entries.map(|entry| entry.ok().map(|e| e.path()));
+        let mut listing = read_thread_files(paths, cap);
+        for thread in &mut listing.threads {
             thread.connector_id = self.config.id.clone();
             thread.adapter = self.config.adapter.as_str().to_owned();
-            listing.threads.push(thread.scrubbed());
+            *thread = thread.scrubbed();
         }
         Ok(listing)
     }
+}
+
+/// Reads at most `cap` `.json` files from `paths`, where `None` is a failed directory entry.
+/// A file that fails to load still counts, so a folder of bad files cannot be read without bound.
+fn read_thread_files(paths: impl Iterator<Item = Option<PathBuf>>, cap: usize) -> ThreadListing {
+    let mut listing = ThreadListing::default();
+    let mut attempted = 0;
+    for path in paths {
+        let Some(path) = path else {
+            listing.partial = true;
+            continue;
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if attempted >= cap {
+            listing.partial = true;
+            break;
+        }
+        attempted += 1;
+        match read_thread_file(&path) {
+            Some(thread) => listing.threads.push(thread),
+            None => listing.partial = true,
+        }
+    }
+    listing
 }
 
 /// One thread file, or `None` when it is a link, too large, unreadable or malformed.
@@ -443,6 +454,28 @@ mod tests {
             assert!(cfg.redact_on_ingest);
             assert!(cfg.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn malformed_json_files_count_toward_the_file_limit() {
+        let dir = std::env::temp_dir().join(format!("orbis-thread-limit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let valid = serde_json::json!({
+            "connector_id": "", "adapter": "", "external_id": "ok", "title": "t",
+            "provider": "p", "model": "m", "project_id": null, "status": "completed",
+            "created_at": "", "updated_at": "", "messages": []
+        });
+        let files = [("a.json", "{bad".to_owned()), ("b.json", "{bad".to_owned()), ("c.json", valid.to_string())];
+        for (name, body) in &files {
+            fs::write(dir.join(name), body).unwrap();
+        }
+        let read = |cap| read_thread_files(files.iter().map(|(name, _)| Some(dir.join(name))), cap);
+        let (limited, complete) = (read(2), read(3));
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Two bad files use up a limit of two, so the valid third file is never read.
+        assert_eq!((limited.threads.len(), limited.partial), (0, true));
+        assert_eq!((complete.threads.len(), complete.partial), (1, true));
     }
 
     #[test]
