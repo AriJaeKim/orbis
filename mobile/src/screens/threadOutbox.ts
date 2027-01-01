@@ -6,7 +6,7 @@ import type { Draft, DurableOutbox, OutboxItem, Requeued } from '../storage/type
 import type { PendingReply } from './threadPreviews';
 
 import { restoreOutbox, ID_CONFLICTS, ID_CONFLICT_TEXT,
-  type Submission, type FailedSubmission, type OutboxState } from './outboxState';
+  type Submission, type OutboxState } from './outboxState';
 export type { Submission, FailedSubmission, Notice, OutboxState } from './outboxState';
 
 const LIVE_PROBE_MS = 1_000;

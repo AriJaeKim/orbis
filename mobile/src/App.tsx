@@ -144,7 +144,7 @@ export default function App() {
               view={active} reads={reads} approvals={approvals} controller={controller}
               active={foreground} onProject={id => { setScope({ host: active.key, id }); navigate('Work'); }} />}
             {active && reads && <View key={'work:' + active.key} style={tab === 'Work' ? styles.fill : styles.hidden}>
-              <WorkScreen view={active} reads={reads} active={foreground && tab === 'Work'}
+              <WorkScreen view={active} controller={controller} reads={reads} active={foreground && tab === 'Work'}
                 scope={scope.host === active.key ? scope.id : ''} setScope={id => setScope({ host: active.key, id })}
                 openChat={id => { void controller.select(id); navigate('Chat'); }} />
             </View>}

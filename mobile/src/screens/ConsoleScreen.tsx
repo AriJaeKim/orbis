@@ -4,12 +4,13 @@ import { boundCards, type ApprovalController } from '../api/approvalController';
 import { InteractionCard } from './InteractionCard';
 import { messages as approvalMessages } from '../api/humanApprovals';
 import type { ThreadPage, ThreadSummary } from '../api/contracts';
-import { DaemonError, type DaemonClient } from '../api/daemonClient';
+import { DaemonError, MAIN_CONSOLE_THREAD_ID, type DaemonClient } from '../api/daemonClient';
 import { scoped, type DestinationReads } from '../routeRegistry';
 import { formatCount, formatListTruncation, UNKNOWN } from '../api/formatters';
-import { imageGroups, mediaBasename } from '../api/threadImages';
+import { createConversationMedia, unlistedBoxes } from '../api/consoleProjection';
+import { mediaBasename } from '../api/threadImages';
 import {
-  extractMessageRichMedia, type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
+  type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
   type MediaProbeResult, resolveThreadLinkId, type ThreadLinkRef,
 } from '../api/threadMedia';
 import { ArtifactCard } from '../components/ArtifactCard';
@@ -18,6 +19,7 @@ import { HtmlPreviewCard } from '../components/HtmlPreviewCard';
 import { ImageLightboxModal } from '../components/ImageLightboxModal';
 import { MediaAttachmentCard } from '../components/MediaAttachmentCard';
 import type { HostController, HostView } from '../components/hostController';
+import { prepareApprovalDraft } from './consoleDrafts';
 import { ThreadHistory } from './threadHistory';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
 import { Button, Card, Copy, Field, ListRow, Metric, Page, Pill, Sheet, errorText, styles, usePalette, useReading } from '../ui';
@@ -47,6 +49,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
   const threads: readonly ThreadSummary[] = (connection === 'offline' ? listing.data ?? partialThreads : undefined)
     ?? snapshot.threads;
   const activeThread = threads.find(thread => thread.id === threadId);
+  const unlisted = useMemo(() => unlistedBoxes(threads, boxes), [threads, boxes]);
   const outbox = boxes.find(box => box.threadId === threadId);
   const fallback = activeThread ? undefined : threads[0]?.id;
   useEffect(() => {
@@ -81,8 +84,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
       approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
       previews={previews} refreshThread={refreshThread} outbox={outbox}
       resolveThread={resolveThread} onSelectThread={selectResolvedThread} />}
-    {boxes.filter(box => !threads.some(thread => thread.id === box.threadId))
-      .map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
+    {unlisted.map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
   </Page>;
 }
 
@@ -236,14 +238,12 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
   useEffect(() => {
     if (reply && latest === undefined) outbox.clearReply(reply);
   }, [latest, reply, outbox]);
-  const groups = useMemo(() => imageGroups(data ?? [], latest).map((group, index) => ({
+  const [projectMedia] = useState(createConversationMedia);
+  const media = useMemo(() => projectMedia(data, latest), [projectMedia, data, latest]);
+  const groups = useMemo(() => media.groups.map((group, index) => ({
     ...group, id: data?.[index] ? 'message:' + data[index].id : 'latest',
     content: data?.[index]?.content ?? latest,
-  })), [data, latest]);
-  const richGroups = useMemo(() => [
-    ...(data ?? []).map(message => extractMessageRichMedia(message.content, message.metadata?.upload_ids)),
-    ...(latest !== undefined ? [extractMessageRichMedia(latest)] : []),
-  ], [data, latest]);
+  })), [media, data, latest]);
   useLayoutEffect(() => () => previews.pause(), [previews]);
   useLayoutEffect(() => {
     if (active) previews.show(groups);
@@ -251,7 +251,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
   }, [active, groups, previews]);
   function messageCard(index: number, title: string, content: string) {
     const { id, images } = groups[index];
-    const rich = richGroups[index];
+    const rich = media.rich[index];
     return <Card key={id} title={title} onLayout={event => {
       const y = event.nativeEvent.layout.y;
       if (images.length) previews.layout(id, 'card', y);
@@ -306,8 +306,8 @@ function ProjectMemory({ id, reads, active }: { id: string; reads: DestinationRe
   return <Card title="Memory"><Copy>{memory.data?.join('\n') || (memory.data ? 'No memories' : UNKNOWN)}</Copy></Card>;
 }
 
-export function WorkScreen({ view, reads, active, scope, setScope, openChat }: {
-  view: HostView; reads: DestinationReads; active: boolean; scope: string;
+export function WorkScreen({ view, controller, reads, active, scope, setScope, openChat }: {
+  controller: HostController; view: HostView; reads: DestinationReads; active: boolean; scope: string;
   setScope: (id: string) => void; openChat: (thread: string) => void;
 }) {
   const projects = useReading(reads.projects, undefined, active);
@@ -346,12 +346,13 @@ export function WorkScreen({ view, reads, active, scope, setScope, openChat }: {
       </Card>
       <ProjectMemory key={selected.id} id={selected.id} reads={reads} active={active} />
     </>}
-    <BacklogCard client={view.client} backlog={backlog} scope={scope} repoKeys={selected?.repoKeys} />
+    <BacklogCard client={view.client} controller={controller} openChat={openChat} backlog={backlog} scope={scope} repoKeys={selected?.repoKeys} />
     <SchedulesCard client={view.client} schedules={schedules} />
   </Page>;
 }
 
-function BacklogCard({ client, backlog, scope, repoKeys }: {
+function BacklogCard({ client, controller, openChat, backlog, scope, repoKeys }: {
+  controller: HostController; openChat: (thread: string) => void;
   repoKeys?: string[];
   scope: string;
   client: DaemonClient;
@@ -376,6 +377,13 @@ function BacklogCard({ client, backlog, scope, repoKeys }: {
     }
   }
 
+  async function draftApproval(item: Parameters<typeof prepareApprovalDraft>[1]) {
+    setNotice(undefined);
+    const { error } = await prepareApprovalDraft(controller, item);
+    if (error) setNotice({ text: error, failed: true });
+    else openChat(MAIN_CONSOLE_THREAD_ID);
+  }
+
   const items = backlog.data && scoped(backlog.data.items, scope, repoKeys);
   const truncation = backlog.data ? formatListTruncation(backlog.data.items.length, backlog.data.total) : null;
 
@@ -398,6 +406,7 @@ function BacklogCard({ client, backlog, scope, repoKeys }: {
             onPress={() => void act(item.id,
               () => client.closeBacklogItem(item.id, 'Dropped from mobile console'),
               'Dropped ' + item.id + '.')} />
+          <Button label="Draft in main console" disabled={!canAct} onPress={() => void draftApproval(item)} />
         </View>}
       </ListRow>;
     })}

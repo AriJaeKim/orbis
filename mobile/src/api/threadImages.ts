@@ -223,16 +223,23 @@ export function threadImages(content: string, uploadIds: readonly string[] = [],
 
 type ImageMessage = Pick<ThreadMessage, 'content' | 'metadata'> & Partial<Pick<T3Message, 'attachments' | 'image_refs'>>;
 
-// The console uses a non-virtualized ScrollView. Start with the newest batch.
-export function imageGroups(messages: readonly ImageMessage[], latest?: string) {
-  const groups = messages.map(message => threadImages(message.content, message.metadata?.upload_ids,
+/** The costly part: saved messages are scanned once per history change. */
+export function historyImages(messages: readonly ImageMessage[]): string[][] {
+  return messages.map(message => threadImages(message.content, message.metadata?.upload_ids,
     message.metadata?.t3_image_ids ?? t3ImageIds(message.attachments),
     message.metadata?.image_refs ?? message.image_refs));
-  groups.push(latest === undefined ? [] : threadImages(latest));
+}
+
+// The console uses a non-virtualized ScrollView. Start with the newest batch.
+export function budgetImageGroups(history: readonly string[][], latestImages: string[]) {
   let remaining = IMAGE_BATCH_SIZE;
-  return groups.reverse().map(images => {
+  return [...history, latestImages].reverse().map(images => {
     const eager = Math.min(remaining, images.length);
     remaining -= eager;
     return { images, eager };
   }).reverse();
+}
+
+export function imageGroups(messages: readonly ImageMessage[], latest?: string) {
+  return budgetImageGroups(historyImages(messages), latest === undefined ? [] : threadImages(latest));
 }
