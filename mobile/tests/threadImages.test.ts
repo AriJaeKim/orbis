@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDaemonClient } from '../src/api/daemonClient';
 import {
-  imageGroups, managedUpload, mediaBasename, normalizeLocalMediaPath, threadImages, threadImageRoute,
+  budgetImageGroups, historyImages, imageGroups, managedUpload, mediaBasename, normalizeLocalMediaPath, threadImages,
+  threadImageRoute,
 } from '../src/api/threadImages';
 import { V1_ROUTES } from '../src/generated/v1-client';
 import type { T3Message } from '../src/generated/v1-threads';
@@ -156,4 +157,20 @@ test('shared media path helpers and lightbox focus cache prioritize tapped image
   assert.deepEqual(previews.cachedResult(refs[10]), { failed: true });
   previews.focus(undefined);
   previews.pause();
+});
+
+test('the eager budget is recounted from saved history without touching it', () => {
+  const messages = Array.from({ length: 10 }, (_, i) => ({ content: '![x](output/' + i + '.png)' }));
+  const history = historyImages(messages);
+  const before = structuredClone(history);
+  for (const latest of [[], ['a', 'b'], Array.from({ length: 12 }, (_, i) => 'r' + i)]) {
+    const groups = budgetImageGroups(history, latest);
+    assert.equal(groups.length, 11);
+    assert.equal(groups.at(-1)!.eager, Math.min(8, latest.length));
+    assert.equal(groups.reduce((sum, group) => sum + group.eager, 0), 8);
+    assert.equal(groups[0].images, history[0]);
+  }
+  assert.deepEqual(history, before);
+  assert.deepEqual(imageGroups(messages, '![y](output/y.png)'),
+    budgetImageGroups(history, threadImages('![y](output/y.png)')));
 });

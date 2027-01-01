@@ -200,9 +200,6 @@ export function parseThreadPage(value: unknown, expectedId?: string): ThreadPage
   }
   return { messages, olderCursor };
 }
-export function parseThread(value: unknown) {
-  return parseThreadPage(value).messages;
-}
 
 export type Grants =
   | { status: 'verified'; content: string; sha256: string }
