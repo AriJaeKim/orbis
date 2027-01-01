@@ -1,1 +1,1 @@
-"""W0 benchmark evidence tools. No daemon writes, installation or signing."""
+"""Performance evidence tools. Only isolated fixtures permit ESTOP and stop."""
