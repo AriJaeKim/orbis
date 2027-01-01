@@ -279,6 +279,7 @@ and names passed to child processes. Values are never read.
 | `FW_CLAUDE_PERMISSION_MODE` | `fw-daemon/src/web_host_routes/claude_permission.rs` |
 | `FW_CLI_PROMPT_TIMEOUT_SECS` | `fw-daemon/src/web_host_routes.rs` |
 | `FW_COMPACT_MCP` | `fw-daemon/src/runner/command.rs`, `fw-daemon/src/runner/command/staged.rs`, `fw-daemon/src/web_host_routes/cli_command_spec.rs` |
+| `FW_DECISION_MODEL_DIR` | `fw-daemon/src/slot_refill_classifications.rs` |
 | `FW_DOCTOR_HOST_HOME` | `fw-daemon/src/context_policy/migration.rs` |
 | `FW_GITHUB_REPO` | `fw-daemon/src/live_routes/prs.rs` |
 | `FW_MCP_TOOL_PROFILE` | `fw-daemon/src/web_host_routes/cli_prompt_runner.rs`, `fw-daemon/src/web_host_routes/cli_prompt_runner/warm.rs` |
