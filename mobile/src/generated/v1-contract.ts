@@ -72,26 +72,26 @@ export type {
   PollMessagesResponse, RefusedMessageResponse, SendMessageRequest, SendMessageResponse
 } from "./v1-mailbox";
 import type {
-  AuthInitRequest, AuthInitResponse, AuthStatus, DoctorResponse, EfficiencyApply, EfficiencyReport,
-  EfficiencyRestored, EfficiencyRollback, EfficiencyStatus, HealthReport, HealthResponse,
-  HookRepairRequest, LoginRequest, PaceModel, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDeviceIssued, PairingDeviceRequest, PairingDisconnectRequest,
-  PairingDisconnected, PairingGrant, PairingSessions, ProviderAuthResponse, ProviderPacingRequest,
-  ProviderPacingResponse, ProviderSettings, ProvidersResponse, ReadyResponse, RepairReport,
-  SessionResponse
+  AuthInitRequest, AuthInitResponse, AuthStatus, BinaryDiagnostics, DoctorResponse, EfficiencyApply,
+  EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus, HealthReport,
+  HealthResponse, HookRepairRequest, LoginRequest, PaceModel, PairingApproveRequest,
+  PairingApproved, PairingBeginRequest, PairingDeviceIssued, PairingDeviceRequest,
+  PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSessions,
+  ProviderAuthResponse, ProviderPacingRequest, ProviderPacingResponse, ProviderSettings,
+  ProvidersResponse, ReadyResponse, RepairReport, SessionResponse
 } from "./v1-onboarding";
 export type {
-  AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorAuditChain, DoctorCli,
-  DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
-  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
-  EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
-  Finding, Health, HealthReport, HealthResponse, HookRepairRequest, Issue, LoginRequest, PaceModel,
-  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDevice, PairingDeviceIssued,
-  PairingDeviceRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions, Provider, ProviderAuth, ProviderAuthResponse, ProviderPacingMode,
-  ProviderPacingRequest, ProviderPacingResponse, ProviderRegistry, ProviderSettings,
-  ProvidersResponse, ReadyResponse, RepairChange, RepairError, RepairReport, Scope, SessionResponse,
-  Unrepairable
+  AuthInitRequest, AuthInitResponse, AuthStatus, BinaryDiagnostic, BinaryDiagnostics, ClientHealth,
+  DoctorAuditChain, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply,
+  EfficiencyChange, EfficiencyClaude, EfficiencyCodex, EfficiencyDiff, EfficiencyDrift,
+  EfficiencyEffort, EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
+  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport, HealthResponse,
+  HookRepairRequest, Issue, LoginRequest, PaceModel, PairingApproveRequest, PairingApproved,
+  PairingBeginRequest, PairingDevice, PairingDeviceIssued, PairingDeviceRequest,
+  PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession, PairingSessions,
+  Provider, ProviderAuth, ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest,
+  ProviderPacingResponse, ProviderRegistry, ProviderSettings, ProvidersResponse, ReadyResponse,
+  RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
 } from "./v1-onboarding";
 import type {
   OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt,
@@ -380,6 +380,7 @@ export type V1Responses = {
   postBacklogIdRelease: BacklogLeaseEnded;
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
+  getDiagnosticsBinaries: BinaryDiagnostics;
   getDoctor: DoctorResponse;
   deleteEstop: EstopStatus;
   getEstop: EstopStatus;

@@ -133,7 +133,7 @@ def contract_types(spec, routes):
             module = "v1-approvals"
         elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing", "Efficiency", "Provider")) or name in {
             "AuthInitRequest", "AuthInitResponse", "AuthStatus", "LoginRequest", "PaceModel", "SessionResponse",
-            "HealthResponse", "ReadyResponse",
+            "HealthResponse", "ReadyResponse", "BinaryDiagnostic", "BinaryDiagnostics",
         }:
             onboarding += definition
             module = "v1-onboarding"

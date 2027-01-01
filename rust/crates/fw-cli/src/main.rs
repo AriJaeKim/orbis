@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    std::hint::black_box(env!("ORBIS_GOLDEN_FRAME"));
     let outcome = fw_cli::run_os_args_streaming(std::env::args_os(), &mut io::stdout());
     if !outcome.stdout.is_empty() {
         let mut stdout = io::stdout().lock();

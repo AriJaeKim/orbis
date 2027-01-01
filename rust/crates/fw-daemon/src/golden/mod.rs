@@ -22,6 +22,7 @@ mod worker;
 
 pub use cli::main;
 pub use provenance::retain as retain_build_identity;
+pub(crate) use provenance::{MAX_BINARY_BYTES, frame_markers};
 pub use seal::{DevelopmentBundle, seal_development};
 pub use worker::worker_main;
 

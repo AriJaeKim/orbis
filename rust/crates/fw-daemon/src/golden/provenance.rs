@@ -16,7 +16,7 @@ const SIDECAR: &str = "golden-artifacts.json";
 const DAEMON: &str = "fw-daemon";
 const CLI: &str = "fw-golden";
 const WORKER: &str = "fw-golden-worker";
-const MAX_BINARY_BYTES: usize = 512 << 20;
+pub(crate) const MAX_BINARY_BYTES: usize = 512 << 20;
 const SIGNATURE_HEX_LEN: usize = 128;
 const TARGET: &str = env!("ORBIS_BUILD_TARGET");
 const COMMIT: &str = env!("ORBIS_BUILD_COMMIT");
@@ -108,15 +108,20 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Derive both markers at runtime. Extra marker literals in the executable
+// would invalidate the release verifier's uniqueness check.
+pub(crate) fn frame_markers() -> (&'static [u8], &'static [u8]) {
+    let frame = std::hint::black_box(&FRAME[..]);
+    let start = frame.iter().position(|&b| b == b'{').expect("build frame");
+    let end = frame.iter().rposition(|&b| b == b'}').expect("build frame");
+    (&frame[..start], &frame[end + 1..])
+}
+
 fn binary(dir: &Path, bin: &str, signed: Option<&Signed>) -> Result<Vec<u8>> {
     let file = name(bin);
     let bytes = read(&dir.join(&file), MAX_BINARY_BYTES)?;
-    // Use the same retained array as the handshake. Avoid a second literal frame.
-    // Slice the sentinels at runtime to keep a single copy in stripped binaries.
-    let frame = std::hint::black_box(&FRAME[..]);
-    let start = frame.iter().position(|&b| b == b'{').ok_or(UNAVAILABLE)?;
-    let end = frame.iter().rposition(|&b| b == b'}').ok_or(UNAVAILABLE)?;
-    if [frame, &frame[..start], &frame[end + 1..]]
+    let (start, end) = frame_markers();
+    if [std::hint::black_box(&FRAME[..]), start, end]
         .iter()
         .any(|needle| memchr::memmem::find_iter(&bytes, needle).count() != 1)
     {

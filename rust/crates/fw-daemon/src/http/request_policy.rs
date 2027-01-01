@@ -41,6 +41,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::SlotRefillPools
         | Resource::TailscaleStatus
         | Resource::Doctor
+        | Resource::DiagnosticsBinaries
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::ModelCatalog

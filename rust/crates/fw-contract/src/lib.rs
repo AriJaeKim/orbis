@@ -3,6 +3,7 @@
 //! intended consumer, not an access control decision.
 
 pub mod backlog_claims;
+pub mod binary_diagnostics;
 pub mod capabilities;
 pub mod delegation_contract;
 pub mod delivery;
@@ -304,6 +305,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("DELETE", "/v1/projects/{project_id}/memory/{id}", Ui, "Delete a project memory", true),
     route("POST", "/v1/providers/pacing-mode", Operator, "Set provider pacing mode", true),
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
+    route(GET, "/v1/diagnostics/binaries", Operator, "Inspect installed binary hashes and build identities", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
     route("GET", "/v1/token-efficiency/status", Operator, "Inspect provider token settings", true),

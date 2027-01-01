@@ -41,6 +41,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::SlotRefillPools
         | Resource::TailscaleStatus
         | Resource::Doctor
+        | Resource::DiagnosticsBinaries
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::ModelCatalog

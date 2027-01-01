@@ -164,6 +164,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
         crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
         crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),
+        "/v1/diagnostics/binaries" => Some(Resource::DiagnosticsBinaries),
         crate::export_import_routes::DIAGNOSTICS_EXPORT_PATH => Some(Resource::DiagnosticsExport),
         "/v1/capabilities" => Some(Resource::Capabilities),
         "/v1/push/register" => Some(Resource::PushRegister),

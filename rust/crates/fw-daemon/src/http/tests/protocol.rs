@@ -1,4 +1,24 @@
 #[test]
+fn diagnostics_binaries_requires_authentication_and_is_read_only() {
+    let path = "/v1/diagnostics/binaries";
+    let header = auth(&format!("Bearer {TOKEN}"));
+    assert_unauthorized(&send(&get(path, &header)), "no configured token");
+    assert_unauthorized(&send_auth(&get(path, "")), "missing bearer");
+    assert_unauthorized(&send_auth(&get(path, &auth("Bearer wrong"))), "bad bearer");
+    assert_eq!(send_auth(&json_request("POST", path, &header, b"{}")).status, 405);
+    let response = send_auth(&get(path, &header));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    let report: fw_contract::binary_diagnostics::BinaryDiagnostics =
+        serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(report.schema_version, 1);
+    assert_eq!(
+        report.binaries.map(|b| b.name),
+        ["fw-daemon", "fw-mcp", "fleet-watch", "fw-hook-shim"]
+    );
+}
+
+#[test]
 fn health_returns_200_json() {
     let r = send(&get("/v1/health", ""));
     assert_eq!(r.status, 200);

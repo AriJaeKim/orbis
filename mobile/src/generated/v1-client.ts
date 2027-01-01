@@ -62,6 +62,7 @@ export const V1_ROUTES = Object.freeze({
   getDelegatesId: "/v1/delegates/{id}",
   getDelegationBalance: "/v1/delegation/balance",
   putDelegationBalancePolicy: "/v1/delegation/balance/policy",
+  getDiagnosticsBinaries: "/v1/diagnostics/binaries",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",
@@ -336,6 +337,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postDelegates); },
   async getDelegatesId<T>(request: Request<"GET", string, T>, id: string) {
     return request("GET", bind(V1_ROUTES.getDelegatesId, id)); },
+  async getDiagnosticsBinaries<T>(request: Request<"GET", typeof V1_ROUTES.getDiagnosticsBinaries, T>) {
+    return request("GET", V1_ROUTES.getDiagnosticsBinaries); },
   async postDiagnosticsExport<T>(request: Request<"POST", typeof V1_ROUTES.postDiagnosticsExport, T>) {
     return request("POST", V1_ROUTES.postDiagnosticsExport); },
   async postDispatchEvaluate<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchEvaluate, T>) {

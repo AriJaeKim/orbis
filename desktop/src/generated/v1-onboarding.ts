@@ -15,6 +15,20 @@ export type AuthStatus = {
   lockout_remaining_s: number;
   owner_confirmation_available?: boolean;
 };
+export type BinaryDiagnostic = {
+  clean?: boolean | null;
+  commit_sha?: string | null;
+  exists?: boolean | null;
+  name: string;
+  path?: string | null;
+  running_from_path?: boolean | null;
+  sha256?: string | null;
+};
+export type BinaryDiagnostics = {
+  all_match: boolean;
+  binaries: Array<BinaryDiagnostic>;
+  schema_version: number;
+};
 export type ClientHealth = {
   checked: number;
   client: string;

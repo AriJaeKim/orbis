@@ -304,9 +304,12 @@ class ContractTests(unittest.TestCase):
 
     def test_core_payload_references(self):
         # A regeneration must not silently drop a request, response or nested definition.
+        rows = self.schemas["BinaryDiagnostics"]["properties"]["binaries"]
+        self.assertEqual((rows["minItems"], rows["maxItems"]), (4, 4))
+        self.assertEqual(rows["items"]["$ref"], "#/components/schemas/BinaryDiagnostic")
         reads = ("health", "ready", "status", "auth/status", "schedules", "loops/catalog",
                  "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals",
-                 "secrets/pending")
+                 "secrets/pending", "diagnostics/binaries")
         writes = ("auth/login", "schedules", "loops/toggle", "backlog", "delegates",
                   "toggles", "approvals/{id}/decide", "approvals/{id}/respond", "approvals/{id}/check",
                   "secrets/{id}/submit", "secrets/{id}/cancel", "auth/init")

@@ -252,6 +252,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
 }
 
 fn main() -> ExitCode {
+    std::hint::black_box(env!("ORBIS_GOLDEN_FRAME"));
     let config = match parse_args() {
         Ok(Some(c)) => c,
         Ok(None) => return ExitCode::SUCCESS,

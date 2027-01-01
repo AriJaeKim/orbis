@@ -222,6 +222,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus
                 | Resource::Doctor
+                | Resource::DiagnosticsBinaries
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
                 | Resource::CoachLessonsPropose
