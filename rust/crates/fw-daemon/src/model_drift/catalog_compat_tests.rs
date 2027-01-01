@@ -48,7 +48,7 @@ fn fixed_now() -> DateTime<Utc> {
 /// Frozen base `bb4a0497` `DriftConfig` schema (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
 struct FrozenBaseDriftConfig {
     enabled: bool,
     canaries_enabled: bool,
@@ -65,7 +65,7 @@ struct FrozenBaseDriftConfig {
 /// Frozen base `bb4a0497` `DriftFile` schema (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
 struct FrozenBaseDriftFile {
     schema_version: u8,
     updated_at_ms: i64,

@@ -78,7 +78,7 @@ fn resolution<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 impl ReviewReceipts {
     /// Record one complete REVISE batch. Unknown or evicted receipts cannot
     /// reserve storage. Replacing a batch never grows it beyond the cap.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests record REVISE batches today"))]
     pub(crate) fn record_revise_findings(
         &self,
         review_id: &str,
@@ -148,7 +148,7 @@ impl ReviewReceipts {
     }
 
     /// Explicitly opt in to Coach writes. No receipt lock is held during I/O.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "Coach writes are opt-in and no production caller opts in yet"))]
     pub(crate) fn propose_accepted_in_path(
         &self,
         path: &Path,

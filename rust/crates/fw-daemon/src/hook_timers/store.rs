@@ -306,44 +306,6 @@ impl HookTimerStore {
         })
     }
 
-    /// Collect all active hook timers whose `next_run_at_ms <= now_ms` and advance their
-    /// schedule state atomically before execution begins.
-    pub fn claim_due(&self, now_ms: i64) -> Result<Vec<(HookTimerRecord, u64)>, HookTimerError> {
-        if self.paused() {
-            return Ok(Vec::new());
-        }
-        self.mutate_and_persist(|staged| {
-            let mut due = Vec::new();
-            let mut changed = false;
-            for record in staged.values_mut() {
-                if record.status != HookTimerStatus::Active {
-                    continue;
-                }
-                let Some(next_at) = record.next_run_at_ms else {
-                    continue;
-                };
-                if next_at > now_ms {
-                    continue;
-                }
-                record.run_count = record.run_count.saturating_add(1);
-                record.last_run_at_ms = Some(now_ms);
-                record.updated_at_ms = now_ms;
-                let reached_max = record
-                    .max_runs
-                    .is_some_and(|max| record.run_count >= max);
-                if matches!(record.cadence, HookTimerCadence::Once { .. }) || reached_max {
-                    record.status = HookTimerStatus::Completed;
-                    record.next_run_at_ms = None;
-                } else {
-                    record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
-                }
-                due.push((record.clone(), record.run_count));
-                changed = true;
-            }
-            Ok((changed, due))
-        })
-    }
-
     /// Claim a single manual execution for `id`, incrementing `run_count` without altering
     /// `next_run_at_ms` (unless `max_runs` is reached).
     pub fn claim_manual(

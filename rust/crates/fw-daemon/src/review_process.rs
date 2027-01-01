@@ -23,13 +23,13 @@ pub(crate) const DEFAULT_PROFILE_ID: &str = "three-model-blind";
 const DEFAULT_PROFILE_NAME: &str = "3-Model Blind Review";
 const DEFAULT_QUORUM: u32 = 2;
 const DEFAULT_EFFORT: &str = "high";
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_EFFORT: &str = "low";
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_COMMITS: u32 = 5;
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_FILES: usize = 10;
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) const DELTA_RECHECK_MAX_CHANGED_LINES: usize = 400;
 /// The owner's standing rule: (id, label, provider, model, weight).
 const SEED_REVIEWERS: [(&str, &str, &str, &str, f64); 3] = [
@@ -349,7 +349,7 @@ pub(crate) struct Resolution {
 }
 
 /// Inputs describing a follow-up (R2+) review relative to a previously reviewed head.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeltaRecheckContext<'a> {
     pub prev_reviewed_head: Option<&'a str>,
@@ -361,7 +361,7 @@ pub(crate) struct DeltaRecheckContext<'a> {
 }
 
 /// Effective reviewer effort for a review round.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct EffortDecision {
     pub effort: String,
@@ -371,7 +371,7 @@ pub(crate) struct EffortDecision {
 
 /// Selects `low` effort when only targeted fix commits sit atop a previously
 /// reviewed head (R2+ delta re-check), otherwise keeps the configured effort.
-#[allow(dead_code)]
+#[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
 pub(crate) fn effective_effort_for_round(
     configured_effort: &str,
     ctx: &DeltaRecheckContext<'_>,
@@ -421,7 +421,7 @@ pub(crate) fn effective_effort_for_round(
 
 impl Reviewer {
     /// Resolves this reviewer's effective effort for a review round.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "delta re-check effort policy is exercised only by tests until review dispatch uses it"))]
     pub(crate) fn effort_for_round(&self, ctx: &DeltaRecheckContext<'_>) -> EffortDecision {
         effective_effort_for_round(&self.effort, ctx)
     }

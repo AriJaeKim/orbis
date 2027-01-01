@@ -111,7 +111,7 @@ fn repair_report(o: &Options) -> BoxResult<Value> {
 
 #[cfg(test)]
 #[path = "../../fw-hooks/src/tests/doctor_fixture.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared fixture from fw-hooks: each crate uses a different subset")]
 mod doctor_fixture;
 
 #[cfg(test)]

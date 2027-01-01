@@ -111,14 +111,6 @@ pub struct BlackboardEntry {
     pub ttl_ms: i64,
 }
 
-impl BlackboardEntry {
-    /// Return `true` when this entry has reached or passed its TTL at `now_ms`.
-    #[must_use]
-    pub const fn is_expired_at(&self, now_ms: i64) -> bool {
-        now_ms >= self.created_ms.saturating_add(self.ttl_ms)
-    }
-}
-
 /// Errors returned by blackboard validation, loop breaking, or SQLite operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlackboardError {

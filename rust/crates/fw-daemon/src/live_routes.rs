@@ -54,7 +54,7 @@ pub use gate_queue::{
     MAX_GATE_QUEUE_FILE_BYTES, MAX_GATE_QUEUE_RECENT_COMPLETED, MAX_TEAM_GATE_FILE_BYTES,
     read_gate_queue_summary, read_team_gate,
 };
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use hardware::hardware_ram_from_samples;
 pub use hardware::{
     HardwareCpuReport, HardwareDiskReport, HardwareProbeBackend, HardwareRamReport, HardwareReport,
@@ -84,7 +84,7 @@ pub use rag::{
     RagContentsReport, RagProbeHit, RagProbeReport, RagSqliteProbeRunner, RagSqliteStats,
     RawRagProbeHit, extract_rag_terms,
 };
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use rag_vectors::scan_vector_collections;
 pub(crate) use rag_vectors::vector_file_stats;
 pub use services::{LIVE_SNAPSHOT_CACHE_TTL, LIVE_SNAPSHOT_CACHE_TTL_MS, LiveServices};

@@ -1,7 +1,7 @@
 use super::*;
 
 #[path = "../../../fw-hooks/src/tests/doctor_fixture.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "shared fixture from fw-hooks: each crate uses a different subset")]
 mod doctor_fixture;
 use doctor_fixture::HookFixture;
 

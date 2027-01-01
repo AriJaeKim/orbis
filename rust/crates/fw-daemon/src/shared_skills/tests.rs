@@ -533,9 +533,9 @@ fn skills_json_rollback_compatibility_and_sibling_provenance_fail_closed() {
     struct BaseSkill {
         id: String,
         name: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         path: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         trigger_description: String,
         enabled: bool,
     }

@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::{
-    runner::{AgentRunner, CancelOutcome, RunnerError},
+    runner::RunnerError,
     threads::DelegateState,
 };
 use fw_meters::{Survivors, kill_slot_and_report, stop_and_report};
@@ -24,7 +24,7 @@ use std::{
 
 static NEXT_RUNNER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Production-grade, shell-free [`AgentRunner`] that spawns allowlisted external agent CLIs
+/// Production-grade, shell-free [`AgentRunner`](crate::runner::AgentRunner) that spawns allowlisted external agent CLIs
 /// directly via [`std::process::Command`].
 pub struct SubprocessAgentRunner {
     pub(crate) bridge_db: Option<PathBuf>,
@@ -94,50 +94,6 @@ impl SubprocessAgentRunner {
     /// Total number of run entries currently retained in memory (active + finished).
     pub fn retained_count(&self) -> usize {
         self.runs.lock().map(|r| r.entries.len()).unwrap_or(0)
-    }
-
-    /// Reap active subprocess runs whose idle duration at `now` has reached or exceeded
-    /// [`idle_reap_timeout_secs`] for their provider and persisted session state (`#49083`).
-    ///
-    /// Returns the IDs of runs that were cancelled by this sweep.
-    pub fn reap_idle_runs_at(&self, now: Instant) -> Vec<String> {
-        let candidates: Vec<String> = {
-            let Ok(runs) = self.runs.lock() else {
-                return Vec::new();
-            };
-            runs.entries
-                .iter()
-                .filter_map(|(run_id, entry)| {
-                    let is_active = entry
-                        .control
-                        .lock()
-                        .map(|c| c.terminal_state.is_none() && !c.done)
-                        .unwrap_or(false);
-                    if !is_active {
-                        return None;
-                    }
-                    let idle_for = entry
-                        .last_activity
-                        .lock()
-                        .map(|last| now.saturating_duration_since(*last))
-                        .unwrap_or(Duration::ZERO);
-                    is_idle_reap_due(entry.provider.as_str(), entry.has_session_id, idle_for)
-                        .then(|| run_id.clone())
-                })
-                .collect()
-        };
-        let mut reaped = Vec::new();
-        for run_id in candidates {
-            if matches!(self.cancel(&run_id), Ok(CancelOutcome::Cancelled)) {
-                reaped.push(run_id);
-            }
-        }
-        reaped
-    }
-
-    /// Reap active subprocess runs that are currently idle past their policy timeout.
-    pub fn reap_idle_runs(&self) -> Vec<String> {
-        self.reap_idle_runs_at(Instant::now())
     }
 
     pub(super) fn check_capacity(&self, runs: &RunsState) -> Result<(), RunnerError> {

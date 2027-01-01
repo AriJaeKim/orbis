@@ -175,11 +175,6 @@ impl LoopbackServer {
         self.colab_budget_paths = paths;
         self
     }
-    /// Override the local Coach lessons snapshot path served by `GET`/`HEAD /v1/coach/lessons`.
-    pub fn with_coach_lessons_path(mut self, path: PathBuf) -> Self {
-        self.coach_lessons_path = Some(path);
-        self
-    }
     pub fn with_license_config(mut self, license: LicenseConfig) -> Self {
         self.license = Some(license);
         self
@@ -261,44 +256,6 @@ impl LoopbackServer {
         self.toggles = Some(store);
         self
     }
-    /// Attach a [`DispatchLedgerStore`] backing `GET`/`HEAD`/`POST`/`PATCH /v1/dispatch/ledger`.
-    pub fn with_dispatch_ledger(mut self, store: DispatchLedgerStore) -> Self {
-        self.dispatch_ledger = Some(store);
-        self
-    }
-    /// Attach an explicit [`SecretPromptStore`] backing `/v1/secrets/*`.
-    pub fn with_secrets_prompt(mut self, store: Arc<SecretPromptStore>) -> Self {
-        self.secrets_prompt = store;
-        self
-    }
-    /// Attach a [`CustomProviderStore`] backing `/v1/providers/custom*` and `/v1/providers/ingest`.
-    pub fn with_custom_providers(mut self, store: CustomProviderStore) -> Self {
-        self.custom_providers = Some(store);
-        self
-    }
-    /// Attach a [`CustomScriptsStore`] backing `/v1/custom-scripts*`.
-    pub fn with_custom_scripts(mut self, store: CustomScriptsStore) -> Self {
-        self.custom_scripts = Some(store);
-        self
-    }
-    /// Attach a [`ProviderEvalStore`] backing `/v1/providers/capabilities`, `/v1/providers/eval`, and `/v1/providers/outcome`.
-    pub fn with_provider_eval(mut self, store: ProviderEvalStore) -> Self {
-        self.provider_eval = Some(store);
-        self
-    }
-    /// Attach an injectable [`ProviderIngestTransport`] for `POST /v1/providers/ingest`.
-    pub fn with_provider_ingest_transport(
-        mut self,
-        transport: Arc<dyn ProviderIngestTransport>,
-    ) -> Self {
-        self.provider_ingest_transport = Some(transport);
-        self
-    }
-    /// Attach an injectable [`SecretLookup`] for custom provider key status and ingestion.
-    pub fn with_provider_secret_lookup(mut self, secrets: Arc<dyn SecretLookup>) -> Self {
-        self.provider_secret_lookup = Some(secrets);
-        self
-    }
     /// Attach a [`ModularChoicesStore`] backing `/v1/rag/engine`, `/v1/loops/catalog`, and `/v1/loops/toggle`.
     pub fn with_modular_choices(mut self, store: ModularChoicesStore) -> Self {
         self.modular_choices = Some(store);
@@ -377,11 +334,6 @@ impl LoopbackServer {
     /// Set the single-file web UI `index.html` path served by `GET /`.
     pub fn with_web_ui_index_path(mut self, path: PathBuf) -> Self {
         self.web_host.web_ui_index_path = Some(path);
-        self
-    }
-    /// Set the built Vite/Tauri web UI bundle directory (`desktop/dist/`) served by `GET /` and `/assets/*`.
-    pub fn with_web_ui_dir(mut self, path: PathBuf) -> Self {
-        self.web_host.ui_dir = Some(path);
         self
     }
     /// Set the injectable [`PromptExecutor`] backing `POST /v1/prompt`.

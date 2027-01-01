@@ -14,15 +14,15 @@ fn clear_events_are_capped_and_stored_in_rollback_compatible_sidecar() {
     #[serde(deny_unknown_fields)]
     struct LegacyThreadRecord {
         id: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         title: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         provider: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         model: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         created_at: String,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         updated_at: String,
         messages: Vec<ThreadMessage>,
     }

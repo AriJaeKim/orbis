@@ -44,8 +44,6 @@ pub const WORKSPACE_GIT_PATH: &str = "/v1/workspace/git";
 
 /// Maximum directory entries returned by `/v1/workspace/tree`.
 pub const MAX_WORKSPACE_TREE_ENTRIES: usize = 500;
-/// Backwards-compatible alias for [`MAX_WORKSPACE_TREE_ENTRIES`].
-pub const MAX_TREE_ENTRIES: usize = MAX_WORKSPACE_TREE_ENTRIES;
 /// Maximum file bytes read by `/v1/workspace/file` (128 KiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 128 * 1024;
 /// Backwards-compatible alias for [`MAX_WORKSPACE_FILE_BYTES`].

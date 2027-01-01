@@ -1,4 +1,4 @@
-#![allow(dead_code)] // Each integration test binary uses a different subset.
+#![allow(dead_code, reason = "each integration test binary uses a different subset")]
 use std::{
     fs,
     io::Write,

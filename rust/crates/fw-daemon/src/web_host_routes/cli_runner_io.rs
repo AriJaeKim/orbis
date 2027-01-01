@@ -178,7 +178,7 @@ impl StdCliPromptRunner {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "some callers are platform-gated tests")]
     pub(crate) fn with_path_override(mut self, path: impl Into<OsString>) -> Self {
         self.path_override = Some(path.into());
         self

@@ -518,14 +518,14 @@ fn channel_policy_isolates_dev_cache_and_hides_ineligible_cached_notice() {
     #[derive(Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct StrictV1UpdaterState {
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         schema_version: u8,
         latest_version: Option<String>,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         last_checked_at: Option<String>,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         rollback_sha: Option<String>,
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
         release_url: Option<String>,
     }
     let state_bytes = fs::read(stable.state_path()).unwrap();

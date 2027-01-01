@@ -397,7 +397,7 @@ fn checkpointed_and_continued_delegates_deserialize_on_base_bb4a0497_rollback() 
     /// (no `checkpoint` field).
     #[derive(Debug, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "frozen legacy schema: unread fields still enforce deny_unknown_fields rollback compatibility")]
     struct BaseBb4a0497DelegateRun {
         id: String,
         parent_thread_id: String,
@@ -435,7 +435,7 @@ fn checkpointed_and_continued_delegates_deserialize_on_base_bb4a0497_rollback() 
 
     /// Frozen copy of base `bb4a0497`'s `StoredDelegate` envelope.
     #[derive(Debug, serde::Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "frozen legacy envelope: unread fields pin the stored shape for rollback compatibility")]
     struct BaseBb4a0497StoredDelegate {
         #[serde(default)]
         pending_delivery: bool,
