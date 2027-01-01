@@ -148,6 +148,14 @@ pub struct DoctorDaemon {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DoctorAuditChain {
+    /// Emergency stop log: `verified`, `legacy_prefix`, `absent`, `invalid` or `unknown`.
+    pub estop: String,
+    /// Operator outcome log, with the same values.
+    pub operator: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct DoctorResponse {
     pub schema_version: u8,
     pub os: String,
@@ -155,4 +163,6 @@ pub struct DoctorResponse {
     pub provider_clis: Vec<DoctorCli>,
     pub memory: DoctorResource,
     pub disk: DoctorResource,
+    /// SHA-256 chain check of the local audit logs. See `docs/ERROR_CODES.md`.
+    pub audit_chain: DoctorAuditChain,
 }

@@ -175,7 +175,7 @@
     {
       "id": "live-install-doctor",
       "status": "Live & Wired",
-      "summary": "**Installation diagnostics** · {status}. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.",
+      "summary": "**Installation diagnostics** · {status}. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. GET /v1/doctor reports SHA-256 chain verification for emergency stops and operator actions under [audit_chain](ERROR_CODES.md). The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.",
       "title": "Installation diagnostics",
       "wiring_checks": [
         [
@@ -185,6 +185,14 @@
         [
           "tools/rust_live_doctor.py",
           "check_daemon_probe(probe_daemon_url"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/doctor_route.rs",
+          "crate::estop::audit::chain_status(&dir)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/doctor_route.rs",
+          "crate::operator_outcomes::chain_status(&dir)"
         ],
         [
           "tools/doctor_probe.py",

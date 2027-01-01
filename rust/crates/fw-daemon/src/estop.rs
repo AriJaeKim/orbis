@@ -285,7 +285,7 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
         match sentinel {
             Some(s) if s.scope == "global" => {
                 if let Some(actor) = clean_text(s.activated_by) {
-                    status.reason = s.reason.and_then(clean_text);
+                    status.reason = s.reason.as_deref().and_then(crate::audit_text::clean_reason);
                     status.activated_at = Some(s.activated_at.to_rfc3339());
                     status.activated_by = Some(actor);
                 } else {
@@ -325,7 +325,7 @@ fn write_pause(
     dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
 ) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
-        reason: reason.and_then(clean_text),
+        reason: reason.as_deref().and_then(crate::audit_text::clean_reason),
         activated_at: now,
         activated_by: actor.into(),
         scope: "global".into(),

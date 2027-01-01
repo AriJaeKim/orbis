@@ -22,6 +22,7 @@ const DOCTOR: DoctorResponse = {
   ],
   memory: { status: "ok", level: "ok", total_bytes: 32 * GIB, available_bytes: 8 * GIB, used_percent: 75 },
   disk: { status: "unknown", level: "unknown", total_bytes: null, available_bytes: null, used_percent: null },
+  audit_chain: { estop: "verified", operator: "absent" },
 };
 
 let root: Root | null = null;

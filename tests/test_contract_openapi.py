@@ -56,6 +56,15 @@ class ContractTests(unittest.TestCase):
             [*COMMAND, "--features", "serde_json/preserve_order", "--", "--stdout"], cwd=ROOT)
         self.assertEqual(self.generated, generated)
 
+    def test_doctor_reports_both_audit_chains(self):
+        doctor = self.schemas["DoctorResponse"]
+        self.assertIn("audit_chain", doctor["required"])
+        self.assertEqual(doctor["properties"]["audit_chain"]["$ref"], "#/components/schemas/DoctorAuditChain")
+        chain = self.schemas["DoctorAuditChain"]
+        self.assertCountEqual(chain["required"], ["estop", "operator"])
+        for field in chain["required"]:
+            self.assertEqual(chain["properties"][field]["type"], "string")
+
     def test_token_efficiency_requires_unique_providers_and_returns_restore_point(self):
         providers = self.schemas["EfficiencyApply"]["properties"]["providers"]
         self.assertIs(providers["uniqueItems"], True)

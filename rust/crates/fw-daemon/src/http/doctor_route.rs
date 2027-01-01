@@ -12,12 +12,15 @@ use std::{
     },
     time::Duration,
 };
-use fw_contract::pairing::{DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse};
+use fw_contract::pairing::{
+    DoctorAuditChain, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse,
+};
 
 /// Independent timeout applied to each disk and PATH probe on `/v1/doctor`.
 const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Upper bound on detached doctor probe threads so hung mounts never exhaust threads.
-const MAX_IN_FLIGHT_PROBES: usize = 8;
+/// Upper bound on detached doctor probe threads so hung mounts never exhaust threads:
+/// 5 probes per request (disk, 3 CLIs, audit chain) for 2 overlapping requests.
+const MAX_IN_FLIGHT_PROBES: usize = 10;
 static IN_FLIGHT_PROBES: AtomicUsize = AtomicUsize::new(0);
 
 struct ProbeSlot;
@@ -101,6 +104,12 @@ fn unknown_resource() -> DoctorResource {
     DoctorResource { status: UNKNOWN.into(), total_bytes: None, available_bytes: None, used_percent: None, level: UNKNOWN.into() }
 }
 
+fn unknown_audit_chain() -> DoctorAuditChain {
+    DoctorAuditChain { estop: UNKNOWN.into(), operator: UNKNOWN.into() }
+}
+
+type AuditProbe = Box<dyn FnOnce() -> Option<DoctorAuditChain> + Send>;
+
 fn memory_resource(memory: Option<MemorySnapshot>) -> DoctorResource {
     memory.map_or_else(unknown_resource, |m| DoctorResource {
         status: if m.pressure == MemoryPressure::Normal { "ok" } else { "low" }.into(),
@@ -161,6 +170,7 @@ pub(super) fn build(
         provider_clis,
         memory: memory_resource(memory),
         disk: disk_resource(disk),
+        audit_chain: unknown_audit_chain(),
     }
 }
 
@@ -175,6 +185,7 @@ pub(super) fn build_with_timeouts(
     environment: RuntimeEnvironment,
     memory: Option<MemorySnapshot>,
     disk_probe: Option<Box<dyn FnOnce() -> Option<DiskSnapshot> + Send>>,
+    audit_probe: Option<AuditProbe>,
     cli_probe: impl Fn(&'static [&'static str]) -> Box<dyn FnOnce() -> Option<bool> + Send>,
     timeout: Duration,
 ) -> DoctorResponse {
@@ -182,11 +193,15 @@ pub(super) fn build_with_timeouts(
     // PATH entry cannot consume the other probes' budgets or stall the response.
     let deadline = std::time::Instant::now() + timeout;
     let disk = disk_probe.map(PendingProbe::spawn);
+    let audit = audit_probe.map(PendingProbe::spawn);
     let cli_probes: Vec<_> = PROVIDER_CLIS
         .iter()
         .map(|(id, label, binaries)| (*id, *label, PendingProbe::spawn(cli_probe(binaries))))
         .collect();
     let disk = disk.and_then(|probe| probe.wait_until(deadline));
+    let audit_chain = audit
+        .and_then(|probe| probe.wait_until(deadline))
+        .unwrap_or_else(unknown_audit_chain);
     let provider_clis = cli_probes
         .into_iter()
         .map(|(id, label, probe)| DoctorCli {
@@ -214,6 +229,7 @@ pub(super) fn build_with_timeouts(
         provider_clis,
         memory: memory_resource(memory),
         disk: disk_resource(disk),
+        audit_chain,
     }
 }
 
@@ -235,11 +251,21 @@ pub(super) fn respond(
         Box::new(move || crate::host::sample_disk(&dir))
             as Box<dyn FnOnce() -> Option<DiskSnapshot> + Send>
     });
+    let audit_probe = state_dir.map(|dir| {
+        let dir = dir.to_path_buf();
+        Box::new(move || {
+            Some(DoctorAuditChain {
+                estop: crate::estop::audit::chain_status(&dir).into(),
+                operator: crate::operator_outcomes::chain_status(&dir).into(),
+            })
+        }) as AuditProbe
+    });
     let response = build_with_timeouts(
         snapshot,
         environment,
         memory,
         disk_probe,
+        audit_probe,
         |binaries| Box::new(move || on_path(binaries)),
         DOCTOR_PROBE_TIMEOUT,
     );
@@ -249,6 +275,34 @@ pub(super) fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_audit_is_lazy_and_reports_only_chain_status() {
+        let tmp = crate::storage::tests::TempDir::new("doctor-audit");
+        let dir = tmp.path();
+        let report = || {
+            let response = respond(
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                RuntimeEnvironment::Production, None, Some(dir), Utc::now(),
+            );
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()["audit_chain"].clone()
+        };
+        assert_eq!(report(), json!({"estop":"absent", "operator":"absent"}));
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        let secret = "example-private-value";
+        let reason = format!("Authorization: Bearer {secret}");
+        crate::estop::audit::mutate(dir, true, Some(reason), Utc::now()).unwrap();
+        let path = dir.join(crate::estop::audit::AUDIT_FILE);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(secret));
+        assert_eq!(report()["estop"], "verified");
+        std::fs::write(&path, raw.replace("engage", "clear")).unwrap();
+        std::fs::write(dir.join(crate::operator_outcomes::OUTCOMES_FILE), secret).unwrap();
+        assert_eq!(report(), json!({"estop":"invalid", "operator":"invalid"}));
+        assert!(crate::estop::audit::mutate(dir, false, None, Utc::now()).is_err());
+        assert!(crate::estop::active(dir));
+    }
 
     #[test]
     fn unmeasured_values_are_unknown_never_zero() {
@@ -265,6 +319,7 @@ mod tests {
         let clis = value["provider_clis"].as_array().unwrap();
         assert_eq!(clis.len(), PROVIDER_CLIS.len());
         assert!(clis.iter().all(|cli| cli["status"] == "unknown"));
+        assert_eq!(value["audit_chain"], json!({"estop": "unknown", "operator": "unknown"}));
     }
 
     #[test]
@@ -327,12 +382,19 @@ mod tests {
                 let _ = disk_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
                 Some(disk_snap)
             })),
+            Some(Box::new(|| {
+                Some(DoctorAuditChain { estop: "verified".into(), operator: "absent".into() })
+            })),
             |binaries| Box::new(move || Some(binaries.contains(&"codex"))),
             Duration::from_millis(60),
         );
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(response.disk.status, "unknown");
         assert!(response.disk.total_bytes.is_none());
+        assert_eq!(
+            (response.audit_chain.estop.as_str(), response.audit_chain.operator.as_str()),
+            ("verified", "absent")
+        );
         let status = |resp: &DoctorResponse, id: &str| {
             resp.provider_clis.iter().find(|cli| cli.id == id).unwrap().status.clone()
         };
@@ -348,6 +410,10 @@ mod tests {
             RuntimeEnvironment::Production,
             None,
             Some(Box::new(move || Some(disk_snap))),
+            Some(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                Some(DoctorAuditChain { estop: "verified".into(), operator: "verified".into() })
+            })),
             |binaries| {
                 let rx = std::sync::Arc::clone(&cli_rx);
                 Box::new(move || {
@@ -363,6 +429,8 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(response.disk.status, "ok");
+        assert_eq!(response.audit_chain.estop, "unknown");
+        assert_eq!(response.audit_chain.operator, "unknown");
         assert_eq!(status(&response, "claude"), "unknown");
         assert_eq!(status(&response, "codex"), "found");
         assert_eq!(status(&response, "gemini"), "missing");

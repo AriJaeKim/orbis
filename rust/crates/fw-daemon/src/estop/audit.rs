@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
 
 pub(crate) const AUDIT_FILE: &str = "estop-audit.jsonl";
-const AUDIT_BACKUP_FILE: &str = "estop-audit.jsonl.1";
-const MAX_AUDIT_FILE_BYTES: u64 = 256 * 1024;
+const LOG: crate::audit_chain::Log = crate::audit_chain::Log(AUDIT_FILE, "estop-audit.jsonl.1");
 const MAX_AUDIT_REASON_BYTES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,21 +28,12 @@ pub(crate) struct EstopAuditRecord {
     pub prior_activated_by: Option<String>,
 }
 
-fn bound_utf8(text: String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+pub(crate) fn chain_status(dir: &Path) -> &'static str {
+    LOG.status::<EstopAuditRecord>(dir)
 }
 
 fn sanitize_field(value: Option<String>) -> Option<String> {
-    value
-        .and_then(super::clean_text)
-        .map(|s| bound_utf8(s, MAX_AUDIT_REASON_BYTES))
+    value.as_deref().and_then(|s| crate::audit_text::sanitize_bounded(s, MAX_AUDIT_REASON_BYTES))
 }
 
 /// Verify audit target and backup entries are not redirected before a destructive clear.
@@ -54,7 +44,7 @@ fn preflight_audit(dir: &Path) -> io::Result<()> {
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
     state_vdir.regular_exists(AUDIT_FILE)?;
-    state_vdir.regular_exists(AUDIT_BACKUP_FILE)?;
+    state_vdir.regular_exists(LOG.1)?;
     Ok(())
 }
 
@@ -75,9 +65,6 @@ fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
     record.reason = sanitize_field(record.reason);
     record.prior_activated_by = sanitize_field(record.prior_activated_by);
     record.error = sanitize_field(record.error);
-    let mut line = serde_json::to_string(&record)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    line.push('\n');
     storage::verify_dir_no_reparse(&paths.absolute)?;
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
@@ -86,12 +73,7 @@ fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
     if FAIL_APPEND.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    state_vdir.rotating_append(
-        AUDIT_FILE,
-        AUDIT_BACKUP_FILE,
-        MAX_AUDIT_FILE_BYTES,
-        line.as_bytes(),
-    )?;
+    LOG.append_locked(&state_vdir, &record)?;
     super::sync_verified_dir(&state_vdir)
 }
 
@@ -196,4 +178,52 @@ fn mutate_as(
     }
     result?;
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_after_rotation_requires_an_intact_backup() {
+        for corrupt in [false, true] {
+            let tmp = storage::tests::TempDir::new("estop-clear-rotation");
+            let dir = tmp.path();
+            mutate(dir, true, None, chrono::Utc::now()).unwrap();
+            let backup = dir.join(LOG.1);
+            std::fs::rename(dir.join(AUDIT_FILE), &backup).unwrap();
+            if corrupt {
+                std::fs::write(&backup, b"{").unwrap();
+            }
+            let clear = mutate(dir, false, None, chrono::Utc::now());
+            if corrupt {
+                assert!(clear.is_err());
+                assert!(crate::estop::active(dir));
+                assert!(!dir.join(AUDIT_FILE).exists());
+                assert_eq!(chain_status(dir), "invalid");
+            } else {
+                assert!(!clear.unwrap().active);
+                assert_eq!(chain_status(dir), "verified");
+            }
+        }
+    }
+
+    #[test]
+    fn estop_audit_redacts_tab_and_newline_separated_bearer_tokens() {
+        let tmp = storage::tests::TempDir::new("estop-audit-bearer");
+        let dir = tmp.path();
+        let secret = "example-private-value";
+        let engaged = mutate(dir, true, Some(format!("Bearer\t{secret}")), chrono::Utc::now()).unwrap();
+        // The clear record copies the sentinel reason, so the sentinel must keep the boundary too.
+        assert_eq!(engaged.reason.as_deref(), Some("Bearer example-private-value"));
+        mutate(dir, false, None, chrono::Utc::now()).unwrap();
+        mutate(dir, true, Some(format!("Bearer\r\n{secret}")), chrono::Utc::now()).unwrap();
+        mutate(dir, false, None, chrono::Utc::now()).unwrap();
+        let raw = std::fs::read_to_string(dir.join(AUDIT_FILE)).unwrap();
+        // engage, clear intent, clear ok; twice.
+        assert_eq!(raw.lines().count(), 6, "{raw}");
+        assert!(!raw.contains(secret), "{raw}");
+        assert_eq!(raw.matches("Bearer <redacted>").count(), 6);
+        assert_eq!(chain_status(dir), "verified");
+    }
 }

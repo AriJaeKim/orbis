@@ -764,11 +764,11 @@ mod estop_tests {
             .collect();
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!((rows[0]["action"].as_str(), rows[0]["outcome"].as_str(), rows[0]["reason"].as_str()),
-            (Some("engage"), Some("ok"), Some("incident42")));
+            (Some("engage"), Some("ok"), Some("incident 42")));
         assert_eq!(rows[1]["outcome"], "intent");
         assert_eq!((rows[2]["action"].as_str(), rows[2]["outcome"].as_str(), rows[2]["active"].as_bool()),
             (Some("clear"), Some("ok"), Some(false)));
-        assert_eq!(rows[2]["reason"].as_str(), Some("incident42"));
+        assert_eq!(rows[2]["reason"].as_str(), Some("incident 42"));
         assert_eq!(rows[2]["prior_activated_by"].as_str(), Some("local_api"));
         assert!(rows[2]["prior_activated_at"].is_string());
         assert_eq!((rows[3]["action"].as_str(), rows[3]["outcome"].as_str(), rows[3]["error"].as_str()),

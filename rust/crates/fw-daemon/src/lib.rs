@@ -51,6 +51,7 @@ pub mod dispatch_mode_limit;
 pub mod due_hint;
 pub mod dynamic_rag;
 pub mod engine_limits_gate;
+mod audit_chain;
 mod audit_text;
 mod estop;
 pub mod experiment_engine;
