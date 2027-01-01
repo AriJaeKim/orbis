@@ -111,7 +111,7 @@
 :root[data-design-theme="instrument"] { --fw-control-radius: var(--fw-space-1); }
 :root[data-design-theme="material"] { --fw-control-radius: 999px; }
 
-#orbStageShell:not(:has(#fw5VizModeSelect)) #fwxVizModes { display: flex !important; }
+#orbStageShell:not(.fw-has-viz-select) #fwxVizModes { display: flex !important; }
 #orb-title-bar .fw5-viz-head { gap: var(--fw-space-2); }
 #fw5VizModeSelect, #fwxVizModes .fwx-viz-btn, #settingsSheetBody [data-design-theme-pick] {
   border-radius: var(--fw-control-radius);

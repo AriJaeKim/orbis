@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { dashboardPage } from "./support/web_page.cjs";
+import { dashboardPage, pageStylesheet } from "./support/web_page.cjs";
 
 const html = dashboardPage();
 const script = html.match(/<script id="fwTokenEconChartsScript">([\s\S]*?)<\/script>/)[1];
@@ -225,7 +225,7 @@ test("gauge goal supports local override and ignores invalid values", () => {
 });
 
 test("mobile Token Economics cards reserve right padding for floating controls", () => {
-  const style = html.match(/<style id="fwTokenEconChartsStyle">([\s\S]*?)<\/style>/)[1];
+  const style = pageStylesheet("assets/bundles/token-econ-charts.css");
   assert.match(style, /@media\s*\(max-width:\s*768px\)/);
   assert.match(style, /\.fwte-card,\s*\.fwte-toolbar\s*\{[^}]*padding-right:/);
 });

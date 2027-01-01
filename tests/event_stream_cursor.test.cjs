@@ -122,7 +122,7 @@ test("W6 a replayed event is applied once", async () => {
 
 test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat does not", async () => {
   const c = client();
-  const names = ["thread_message_delta", "model_catalog_drift", "local_reading_updated", "heartbeat", "daemon_draining",
+  const names = ["thread_message_delta", "model_catalog_drift", "blackboard_posted", "ui_theme_changed", "local_reading_updated", "heartbeat", "daemon_draining",
     "harness_prompt_started", "harness_prompt_finished"];
   for (const [i, name] of names.entries()) {
     const id = "a-" + (i + 1);

@@ -235,9 +235,7 @@ test("RUN_STATE_POLL_MS is gated on active runs/queues instead of constant idle 
 });
 
 test("#orchStream cards have content-visibility: auto and no streaming subtree childList observers", () => {
-  const cssStart = INDEX_HTML.indexOf('<style id="fwWaveHPerfCss">');
-  const cssEnd = INDEX_HTML.indexOf("</style>", cssStart);
-  const perfCss = INDEX_HTML.slice(cssStart, cssEnd);
+  const perfCss = require("./support/web_page.cjs").pageStylesheet("assets/bundles/wave-h-perf.css");
   assert.match(perfCss, /#orchStream > \.orch-entry[\s\S]*?content-visibility:\s*auto;/);
   assert.match(perfCss, /contain-intrinsic-size:\s*auto 120px;/);
   assert.match(perfCss, /#orchStream > \.orch-entry\[data-streaming="true"\][\s\S]*?content-visibility:\s*visible;/);

@@ -30,7 +30,7 @@ test("enabled accent labels and composited state badges reach 4.5 in both themes
     const x = luminance(a), y = luminance(b);
     return (Math.max(x, y) + .05) / (Math.min(x, y) + .05);
   }
-  const ink = new Function("themeObj", "contrastRatio", section("const accentInk = contrastRatio", 's.setProperty("--bg", themeObj.bg)') + "return accentInk;");
+  const ink = new Function("themeObj", "contrastRatio", section("const pickOnColor", "const violet =") + "return accentInk;");
   for (const accent of ["#5a8dee", "#225ce0", "#8ab4f8", "#777777", "#757575", "#000000", "#eeeeee"]) {
     assert.ok(ratio(ink({ accent }, ratio), accent) >= 4.5, accent);
   }
@@ -205,7 +205,8 @@ test("conflict copy preserves edits made while POST is outstanding", async () =>
       if (method === "POST") await gate.promise;
       return { project: { revision: method === "POST" ? 1 : 2 } };
     }};
-  vm.runInNewContext(section("function serialize(job)", "async function addProject(raw)"), ctx);
+  vm.runInNewContext(section("const isDemoMode", "function loadProjects()") +
+    section("function serialize(job)", "async function addProject(raw)"), ctx);
   const sync = ctx.syncProjects();
   await tick();
   local.goal = "second";

@@ -565,7 +565,7 @@ test("live polls revalidate, and an unchanged snapshot keeps the last data", asy
 
   const first = await poll(live(200, { n: 1 }, 'W/"a"'));
   assert.equal(known(), undefined);
-  const unchanged = await poll(live(304));
+  const unchanged = await poll(live(304, null, 'W/"a"'));
   assert.equal(known(), 'W/"a"');
   assert.equal(unchanged.data, first.data);
   assert.equal(unchanged.tag, 'W/"a"');
@@ -576,14 +576,17 @@ test("live polls revalidate, and an unchanged snapshot keeps the last data", asy
     await poll(live(200, {}, 'W/"other"'), url);
     assert.equal(known(), undefined, url);
   }
-  await poll(live(304));
+  await poll(live(304, null, 'W/"b"'));
   assert.equal(known(), 'W/"b"');
   ctx.fwPanelReadsInvalidate();
   await poll(live(200, { n: 3 }, 'W/"c"'));
   assert.equal(known(), undefined, "a mutation drops the baseline");
   // Without a baseline a 304 has nothing to return.
   ctx.fwPanelReadsInvalidate();
-  await assert.rejects(poll(live(304)), /HTTP 304/);
+  await assert.rejects(poll(live(304, null, 'W/"c"')), /Unvalidated live response/);
+  // A 304 must repeat the validator it confirms.
+  await poll(live(200, { n: 4 }, 'W/"d"'));
+  await assert.rejects(poll(live(304)), /Unvalidated live response/);
 });
 
 test("a 401 never replays a Request whose body was already sent", async t => {

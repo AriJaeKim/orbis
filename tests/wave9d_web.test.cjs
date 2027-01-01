@@ -281,7 +281,9 @@ test("agent image paths handle workspace names, relative files, and standalone p
     "workspace://repo/%2e%2e/x.png", "https://bad/a.jpg", "file:///bad%zz.png", "x.svg"]) {
     assert.equal(window.fwThreadMedia.append(root, path, "bad"), false, path);
   }
-  assert.match(html, /window\.fwRenderRichText\(bodyDiv, txt\)/);
+  // Opened threads render through the chat transcript; the inspector renders its own message list.
+  assert.match(html, /window\.fwRenderRichText\(body, message\)/);
+  assert.match(html, /window\.fwRenderRichText\(mb, txt\)/);
 });
 
 test("decision engine off routes Auto to a selected provider and preserves explicit pins", () => {

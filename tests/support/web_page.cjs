@@ -27,6 +27,14 @@ function stylesheetImports(path, read = readWeb) {
   return [...read(path).matchAll(/^@import url\("\/(assets\/(?:styles|bundles)\/[\w.-]+\.css)"\);/gm)].map(m => m[1]);
 }
 
+/** Text of one stylesheet the page loads, by its path under web/. Throws if the page does not load it. */
+function pageStylesheet(path, read = readWeb) {
+  const loaded = [...read("index.html").matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/[^"]+)"[^>]*>/g)]
+    .flatMap(([, entry]) => [...(entry.startsWith("assets/styles/") ? stylesheetImports(entry, read) : []), entry]);
+  if (!loaded.includes(path)) throw new Error("the page does not load " + path);
+  return path.startsWith("assets/bundles/") ? bundle(path.slice("assets/bundles/".length), read) : read(path);
+}
+
 /** web/index.html with every bundle inline, including the ones loaded on demand. */
 function dashboardPage(read = readWeb) {
   // Tests run page code with web/index.html as the file name, so imports must be relative to it.
@@ -38,7 +46,8 @@ function dashboardPage(read = readWeb) {
     .replace(/<template data-fw-runtime>([\s\S]*?)<\/template>/g, "$1")
     .replace(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/styles\/[^"]+)"[^>]*>/g,
       (link, path) => stylesheetImports(path, read).map(dep => dep.startsWith("assets/bundles/")
-        ? '<style>' + bundle(dep.slice("assets/bundles/".length), read) + '</style>' : "").join("") + link)
+        ? '<style>' + bundle(dep.slice("assets/bundles/".length), read) + '</style>'
+        : '<link rel="stylesheet" href="' + dep + '">').join("") + link)
     .replace(/<script\b([^>]*) src="\/assets\/bundles\/([^"]+)"><\/script>/g,
       (tag, attrs, name) => attrs.includes("defer") ? tag : `<script${id(attrs)}>${inlineScript(name)}</script>`)
     .replace(/<link\b([^>]*) href="\/assets\/bundles\/([^"]+)">/g, (_, attrs, name) => name.endsWith(".css")
@@ -64,4 +73,4 @@ function scriptBlocks(html) {
   return blocks;
 }
 
-module.exports = { stylesheetImports, bundle, dashboardPage, rawPage, scriptBlocks };
+module.exports = { stylesheetImports, bundle, pageStylesheet, dashboardPage, rawPage, scriptBlocks };

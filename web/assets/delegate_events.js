@@ -10,7 +10,8 @@
   const COALESCE_MS = 250;
   // Every sequenced event moves the cursor, also those nothing here reacts to.
   const CURSOR_ONLY = ["thread_message_delta", "model_catalog_drift",
-    "harness_prompt_started", "harness_prompt_finished"];
+    "harness_prompt_started", "harness_prompt_finished",
+    "blackboard_posted", "ui_theme_changed"];
   const RETRY_MIN_MS = 5000;
   const RETRY_MAX_MS = 60000;
 

@@ -29,7 +29,8 @@ test("RAG refresh clears both panels and Apply never resubmits stale fields", as
   const sent = [];
   const data = {
     engine: "external_http", external_url: "", external_adapter: null,
-    external_collection: "", external_api_key_env: null, external_timeout_ms: null, bge_model_dir: ""
+    external_collection: "", external_api_key_env: null, external_timeout_ms: null, bge_model_dir: "",
+    send_local_bge_query_vector: false
   };
   const { load, apply, field } = setup(t, async () => ({ ok: true, data }), async (path, options) => {
     sent.push(JSON.parse(options.body));
@@ -42,12 +43,15 @@ test("RAG refresh clears both panels and Apply never resubmits stale fields", as
     }
   }
   for (const id of inputs) field(id).value = "1234";
+  for (const prefix of panels) field(prefix + "SendBgeVec").checked = true;
   await load();
   for (const id of inputs) assert.equal(field(id).value, "", id);
+  for (const prefix of panels) assert.equal(field(prefix + "SendBgeVec").checked, false);
   field("fwEngineRagCustomUrl").value = "http://127.0.0.1:6333";
   await apply("external_http", true);
   assert.deepEqual(sent, [{
-    engine: "external_http", external_url: "http://127.0.0.1:6333", external_adapter: "generic"
+    engine: "external_http", external_url: "http://127.0.0.1:6333", external_adapter: "generic",
+    send_local_bge_query_vector: false
   }]);
   for (const prefix of panels) assert.equal(field(prefix + "ExternalTimeoutMs").value, "0");
   assert.equal(field("fwEngineRagCustomUrl").value, "http://127.0.0.1:6333", "omitted fields are preserved");
