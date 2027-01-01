@@ -266,6 +266,19 @@ fn antigravity_keeps_gemini_and_claude_buckets_separate() {
 }
 
 #[test]
+fn antigravity_skips_a_bucket_without_a_window() {
+    let mut fixture = gemini_fixture();
+    fixture["response"]["groups"][0]["buckets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("window");
+    let quota = document(fixture.to_string().as_bytes()).unwrap();
+    let (short, weekly) = windows(antigravity(quota, NOW, NOW, false).unwrap());
+    assert!(short.is_none());
+    assert_eq!(weekly.unwrap().usage_percent, 75.0);
+}
+
+#[test]
 fn antigravity_rejects_implausible_resets_duplicate_windows_and_invalid_fractions() {
     for (key, value) in [
         ("resetTime", json!("2027-01-16T08:00:01Z")),

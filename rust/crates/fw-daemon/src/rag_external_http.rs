@@ -14,7 +14,7 @@ use crate::{
     rag_config::{
         DEFAULT_EXTERNAL_RAG_COLLECTION, DEFAULT_EXTERNAL_RAG_TIMEOUT_MS, ExternalRagAdapter,
         MAX_EXTERNAL_RAG_TIMEOUT_MS, MIN_EXTERNAL_RAG_TIMEOUT_MS, RagEngineConfig,
-        validate_external_rag_url, validate_rag_api_key_env,
+        validate_external_collection, validate_external_rag_url, validate_rag_api_key_env,
     },
     ports::retrieval::DEFAULT_EMBED_MODEL,
 };
@@ -246,6 +246,7 @@ pub(crate) fn response_content_length(
 fn read_http_response<R: Read>(
     stream: &mut R,
     deadline: Instant,
+    mut set_timeout: impl FnMut(&R, Duration) -> io::Result<()>,
 ) -> Result<(u16, Vec<u8>), ExternalRagError> {
     let mut buf = Vec::with_capacity(READ_CHUNK_BYTES);
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -277,6 +278,7 @@ fn read_http_response<R: Read>(
                 return Ok((status, buf[header_len..total].to_vec()));
             }
         }
+        set_timeout(stream, time_left(deadline)?).map_err(map_io_err)?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -307,6 +309,11 @@ fn send_http_request(
     adapter: ExternalRagAdapter,
     deadline: Instant,
 ) -> Result<(u16, Vec<u8>), ExternalRagError> {
+    if path.contains(|c: char| c.is_whitespace() || c.is_control())
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(ExternalRagError::InvalidUrl);
+    }
     let addrs = resolve_safe_addrs(endpoint, deadline)?;
     let mut last_err = ExternalRagError::TransportFailed;
     let mut tcp = None;
@@ -354,7 +361,9 @@ fn send_http_request(
     match endpoint.scheme {
         Scheme::Http => {
             stream.write_all(&wire).map_err(map_io_err)?;
-            read_http_response(&mut stream, deadline)
+            read_http_response(&mut stream, deadline, |tcp, remaining| {
+                tcp.set_read_timeout(Some(remaining))
+            })
         }
         Scheme::Https => {
             let roots =
@@ -372,7 +381,9 @@ fn send_http_request(
                 .map_err(|_| ExternalRagError::TransportFailed)?;
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
             tls_stream.write_all(&wire).map_err(map_io_err)?;
-            read_http_response(&mut tls_stream, deadline)
+            read_http_response(&mut tls_stream, deadline, |tls, remaining| {
+                tls.get_ref().set_read_timeout(Some(remaining))
+            })
         }
     }
 }
@@ -459,7 +470,7 @@ fn resolve_chroma_collection(
             let id = parsed
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '?', '#']))
+                .filter(|s| validate_external_collection(s))
                 .ok_or(ExternalRagError::InvalidResponse)?
                 .to_owned();
             if let Ok(mut guard) = cache.lock() {
@@ -493,7 +504,8 @@ fn external_reader_rejects_ambiguous_or_invalid_lengths() {
         assert_eq!(
             read_http_response(
                 &mut response.as_bytes(),
-                Instant::now() + Duration::from_secs(1)
+                Instant::now() + Duration::from_secs(1),
+                |_, _| Ok(()),
             ),
             Err(ExternalRagError::InvalidResponse),
             "{value:?}"

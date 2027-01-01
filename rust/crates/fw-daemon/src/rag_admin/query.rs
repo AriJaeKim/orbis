@@ -35,7 +35,10 @@ pub(crate) fn respond_query(
     };
     let terms = extract_query_terms(query);
     let search = Instant::now();
-    let raw = match backend {
+    // Local indexes can still contain withdrawn files. The validated request
+    // limit bounds each candidate list to at most 4 * MAX_HIT_LIMIT.
+    let candidate_limit = input.limit * 4;
+    let (mut primary, mut secondary) = match backend {
         RagQueryBackend::ExternalHttp => {
             let Some(cfg) = engine_cfg.as_ref() else {
                 return error(503, "rag_settings_unavailable");
@@ -60,7 +63,7 @@ pub(crate) fn respond_query(
                 input.limit,
                 query_vec.as_deref(),
             ) {
-                Ok(hits) => hits,
+                Ok(hits) => (hits, Vec::new()),
                 Err(err) => return error(503, err.as_code()),
             }
         }
@@ -69,11 +72,11 @@ pub(crate) fn respond_query(
                 .map(|s| {
                     crate::rag_binary_compact::BinaryCompactStore::for_state_dir(s.state_dir())
                 })
-                .and_then(|store| store.search_text(query, project_id, input.limit).ok())
+                .and_then(|store| store.search_text(query, project_id, candidate_limit).ok())
                 .unwrap_or_default();
             let lexical = services
                 .and_then(|live| live.rag.as_deref())
-                .and_then(|index| index.search_local(&terms, project_id, input.limit))
+                .and_then(|index| index.search_local(&terms, project_id, candidate_limit))
                 .unwrap_or_default();
             if persisted.is_empty()
                 && lexical.is_empty()
@@ -81,18 +84,13 @@ pub(crate) fn respond_query(
             {
                 return error(503, "rag_query_unavailable");
             }
-            crate::rag_binary_compact::rescore_and_fuse_binary(
-                query,
-                persisted,
-                lexical,
-                input.limit,
-            )
+            (lexical, persisted)
         }
         RagQueryBackend::HybridBgeSmall => {
             let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
                 return error(503, "rag_query_unavailable");
             };
-            let Some(lexical) = index.search_local(&terms, project_id, input.limit) else {
+            let Some(lexical) = index.search_local(&terms, project_id, candidate_limit) else {
                 return error(503, "rag_query_unavailable");
             };
             let semantic = query_bge_semantic_hits(
@@ -102,48 +100,34 @@ pub(crate) fn respond_query(
                 index.sync_path(),
                 query,
                 project_id,
-                input.limit,
+                candidate_limit,
             );
-            crate::rag_bge_embedder::fuse_hybrid_rrf(lexical, semantic, input.limit)
+            (lexical, semantic)
         }
         RagQueryBackend::Sqlite | RagQueryBackend::TreeIndex | RagQueryBackend::Hybrid => {
             let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
                 return error(503, "rag_query_unavailable");
             };
-            let lexical = || index.search_local(&terms, project_id, input.limit);
+            let lexical = || index.search_local(&terms, project_id, candidate_limit);
             let tree = || {
                 crate::rag_sqlite::documents::tree_search(
                     index.symbol_rebuild_path()?,
                     query,
                     &terms,
                     project_id,
-                    input.limit,
+                    candidate_limit,
                 )
             };
-            let found = match backend {
-                RagQueryBackend::Sqlite => lexical(),
-                RagQueryBackend::TreeIndex => tree(),
-                RagQueryBackend::Hybrid => match (tree(), lexical()) {
-                    (Some(mut sections), Some(hits)) => {
-                        for hit in hits {
-                            if !sections.iter().any(|s| {
-                                s.kind == "tree_index"
-                                    && s.source == hit.source
-                                    && s.path == hit.path
-                            }) {
-                                sections.push(hit);
-                            }
-                        }
-                        Some(sections)
-                    }
-                    (sections, hits) => sections.or(hits),
-                },
+            let (hits, sections) = match backend {
+                RagQueryBackend::Sqlite => (lexical(), None),
+                RagQueryBackend::TreeIndex => (tree(), None),
+                RagQueryBackend::Hybrid => (lexical(), tree()),
                 _ => unreachable!(),
             };
-            let Some(found) = found else {
+            if hits.is_none() && sections.is_none() {
                 return error(503, "rag_query_unavailable");
-            };
-            found
+            }
+            (hits.unwrap_or_default(), sections.unwrap_or_default())
         }
     };
 
@@ -152,13 +136,23 @@ pub(crate) fn respond_query(
         .and_then(|live| live.rag.as_deref())
         .and_then(|index| index.sync_path());
     let is_external = backend == RagQueryBackend::ExternalHttp;
-    let policy = if is_external {
-        None
-    } else {
-        match crate::file_policy::Disclosure::current(policy_dir, db) {
-            Some(p) => Some(p),
-            None => return error(503, "rag_query_unavailable"),
+    if !is_external {
+        let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
+            return error(503, "rag_query_unavailable");
+        };
+        for candidates in [&mut primary, &mut secondary] {
+            candidates.retain(|hit| policy.allows(&hit.source, &hit.path));
         }
+    }
+    let raw = match backend {
+        RagQueryBackend::BinaryCompact1Bit => crate::rag_binary_compact::rescore_and_fuse_binary(
+            query, secondary, primary, input.limit,
+        ),
+        RagQueryBackend::HybridBgeSmall => {
+            crate::rag_bge_embedder::fuse_hybrid_rrf(primary, secondary, input.limit)
+        }
+        RagQueryBackend::Hybrid => rank_hybrid(primary, secondary),
+        _ => primary,
     };
     let home = default_home_dir();
     let home = home.as_ref().map(|path| path.to_string_lossy());
@@ -170,11 +164,6 @@ pub(crate) fn respond_query(
     };
     let hits: Vec<_> = raw
         .into_iter()
-        .filter(|hit| {
-            policy
-                .as_ref()
-                .is_none_or(|p| p.allows(&hit.source, &hit.path))
-        })
         .take(input.limit)
         .map(|hit| {
             let clean_source = clean(&hit.source);
@@ -217,6 +206,24 @@ pub(crate) fn respond_query(
         serde_json::to_vec(&result).expect("JSON value"),
         "private, no-cache",
     )
+}
+
+fn rank_hybrid(
+    lexical: Vec<crate::live_routes::RawRagProbeHit>,
+    mut sections: Vec<crate::live_routes::RawRagProbeHit>,
+) -> Vec<crate::live_routes::RawRagProbeHit> {
+    // Keep the section citation when both indexes return the same file.
+    let tree_count = sections.len();
+    for hit in lexical {
+        if !sections[..tree_count]
+            .iter()
+            .any(|section| section.source == hit.source && section.path == hit.path)
+        {
+            sections.push(hit);
+        }
+    }
+    sections.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
+    sections
 }
 
 pub(crate) fn respond_source_update(
@@ -285,6 +292,65 @@ pub(crate) fn respond_document(
 mod stage_rrf_tests {
     use super::*;
     use crate::dynamic_rag::RagHitItem;
+
+    #[test]
+    fn query_replaces_withdrawn_top_hit_before_applying_limit() {
+        use crate::{live_routes::LocalRagBackend, rag_indexer, storage::tests::TempDir};
+        use std::{fs, sync::Arc};
+
+        let repo = rag_indexer::Fixture::new();
+        let state = TempDir::new("fw-rag-admin-withdrawn");
+        let db = state.path().join("symbols.sqlite3");
+        let policy = RagPolicyStore::new(state.path());
+        repo.create_symbols_index(&db);
+        for dir in ["one", "two"] {
+            let root = repo.0.join(dir);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("guide.md"), "# Quasaranchor\nDetails").unwrap();
+        }
+        rag_indexer::reindex(&db, &policy, None).unwrap();
+        let live = LiveServices::new().with_rag(Arc::new(LocalRagBackend::new(&db)));
+        let request = concat!(
+            "POST /v1/rag/query HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            r#"{"query":"quasaranchor","limit":1}"#
+        );
+        let head = fw_http_proto::parse_head(request.as_bytes()).unwrap();
+        let query = || {
+            let response = respond_query(&head, None, Some(&live), Some(state.path()));
+            assert_eq!(response.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["hit_count"], 1);
+            body["hits"][0]["path"].as_str().unwrap().to_owned()
+        };
+        let first = query();
+        let withdrawn = repo.0.join(Path::new(&first).parent().unwrap());
+        policy
+            .replace_sources(vec![withdrawn.display().to_string()], vec![], 1)
+            .unwrap();
+        policy.replace_sources(vec![], vec![], 2).unwrap();
+        let second = query();
+        assert_ne!(first, second);
+        assert!(second.ends_with("guide.md"));
+    }
+
+    #[test]
+    fn hybrid_ranks_lexical_and_tree_hits_together_and_keeps_citations() {
+        let hit = |path: &str, kind: &str, score: f64| {
+            serde_json::from_value(json!({"path": path, "kind": kind, "score": score})).unwrap()
+        };
+        let ranked = rank_hybrid(
+            vec![hit("top", "text", 0.9), hit("shared", "text", 0.5)],
+            vec![
+                hit("shared", "tree_index", 0.7),
+                hit("last", "tree_index", 0.2),
+            ],
+        );
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].path, "top");
+        assert_eq!(ranked[1].path, "shared");
+        assert_eq!(ranked[1].kind, "tree_index");
+        assert_eq!(ranked[2].path, "last");
+    }
 
     fn item(source: &str, path: &str, score: f64) -> RagHitItem {
         RagHitItem {

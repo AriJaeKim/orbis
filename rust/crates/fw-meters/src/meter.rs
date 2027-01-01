@@ -573,10 +573,9 @@ fn antigravity(
             if bucket.pool(name) != target {
                 continue;
             }
-            let window = bucket.window.as_deref().ok_or(MeterError::InvalidData)?;
-            let (slot, minutes) = match window {
-                "5h" => (&mut five_hour, FIVE_HOUR),
-                "weekly" => (&mut weekly, WEEKLY),
+            let (slot, minutes) = match bucket.window.as_deref() {
+                Some("5h") => (&mut five_hour, FIVE_HOUR),
+                Some("weekly") => (&mut weekly, WEEKLY),
                 _ => continue,
             };
             let window = if bucket.reset_passed || bucket.active == Some(false) {
