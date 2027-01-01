@@ -1,4 +1,5 @@
 //! Unix signal calls for [`super::ChildGuard`]. Policy lives in `stop.rs`.
+#![allow(unsafe_code, reason = "audited FFI module: sends signals through libc")]
 
 /// Sends `SIGTERM` to one process. The caller must own `pid` as an unreaped child.
 pub(super) fn terminate_process(pid: u32) -> bool {

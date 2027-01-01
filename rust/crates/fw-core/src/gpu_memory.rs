@@ -171,6 +171,7 @@ fn probe_adapters() -> Result<Vec<GpuAdapter>, String> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: loads DXGI at run time and calls its COM interfaces")]
 mod dxgi {
     use super::{GpuAdapter, MAX_ADAPTERS, measured};
     use std::{ffi::c_void, sync::OnceLock};

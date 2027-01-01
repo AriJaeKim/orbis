@@ -150,19 +150,19 @@ pub fn compute_snapshot(input: &TurnMeterInput) -> TurnMeterSnapshot {
         sanitize_non_negative_f64(input.quota_used_pct).map(|q| q.clamp(0.0, 100.0));
     let normalized_pace = normalize_pace_state(input.pace_state.as_deref()).to_string();
 
-    let compact_line = format_compact_line(
-        input.turn_index,
-        input.context_tokens_used,
+    let compact_line = format_compact_line(&CompactLineContext {
+        turn_index: input.turn_index,
+        context_tokens_used: input.context_tokens_used,
         context_tokens_limit,
         context_pct,
         total_session_tokens,
         cache_hit_pct,
         session_cost_usd,
-        input.elapsed_secs,
+        elapsed_secs: input.elapsed_secs,
         quota_used_pct,
-        &normalized_pace,
-        input.reset_in_secs,
-    );
+        normalized_pace: &normalized_pace,
+        reset_in_secs: input.reset_in_secs,
+    });
 
     let minimal_hud = format_minimal_hud(
         input.turn_index,
@@ -214,8 +214,8 @@ pub fn render_structured_json(input: &TurnMeterInput) -> Result<String, serde_js
     serde_json::to_string(&snapshot)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_compact_line(
+/// Sanitized values shown by [`format_compact_line`].
+struct CompactLineContext<'a> {
     turn_index: u32,
     context_tokens_used: Option<u64>,
     context_tokens_limit: Option<u64>,
@@ -225,9 +225,24 @@ fn format_compact_line(
     session_cost_usd: Option<f64>,
     elapsed_secs: Option<u64>,
     quota_used_pct: Option<f64>,
-    normalized_pace: &str,
+    normalized_pace: &'a str,
     reset_in_secs: Option<u64>,
-) -> String {
+}
+
+fn format_compact_line(context: &CompactLineContext<'_>) -> String {
+    let &CompactLineContext {
+        turn_index,
+        context_tokens_used,
+        context_tokens_limit,
+        context_pct,
+        total_session_tokens,
+        cache_hit_pct,
+        session_cost_usd,
+        elapsed_secs,
+        quota_used_pct,
+        normalized_pace,
+        reset_in_secs,
+    } = context;
     let mut out = String::with_capacity(MAX_COMPACT_LINE_BYTES);
     let _ = write!(out, "[FW t{turn_index}] ");
 

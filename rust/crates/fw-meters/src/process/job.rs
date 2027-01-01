@@ -1,4 +1,5 @@
 //! Windows process containment using a kill-on-close Job Object.
+#![allow(unsafe_code, reason = "audited FFI module: Win32 job objects, threads and waits")]
 
 use std::ffi::c_void;
 use std::io;
@@ -530,10 +531,8 @@ mod tests {
             .expect("NtGetNextThread should inspect suspended child")
             .expect("NtGetNextThread should return the sole initial thread on Windows");
         // SAFETY: `thread` is a valid owned handle with `THREAD_QUERY_LIMITED_INFORMATION`.
-        assert_eq!(
-            unsafe { GetProcessIdOfThread(thread.as_raw_handle()) },
-            child.id()
-        );
+        let owner = unsafe { GetProcessIdOfThread(thread.as_raw_handle()) };
+        assert_eq!(owner, child.id());
         // SAFETY: `thread` is a valid owned handle with `THREAD_SUSPEND_RESUME`.
         assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
         let status = child.wait().expect("wait resumed child");

@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "audited FFI module: libc calls on borrowed descriptors")]
 use super::*;
 use std::{
     ffi::CString,
@@ -24,6 +25,8 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
         Mode::Stage | Mode::Legacy => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         Mode::Sidecar => libc::O_RDWR | libc::O_CREAT,
     };
+    // SAFETY: `parent` keeps its descriptor open, and the temporary CString stays
+    // NUL-terminated and alive until `openat` returns. `O_CREAT` gets its mode argument.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -40,6 +43,8 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
             e
         })
     } else {
+        // SAFETY: `openat` just returned this non-negative descriptor and nothing else
+        // owns it, so `File` becomes its only owner.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
@@ -64,6 +69,8 @@ fn ok(code: i32) -> io::Result<()> {
     }
 }
 pub(super) fn rename(parent: &File, src: &str, _: &File, dst: &str) -> io::Result<()> {
+    // SAFETY: `parent` keeps its descriptor open, and both temporary CStrings live
+    // until `renameat` returns. The call only reads the names.
     ok(unsafe {
         libc::renameat(
             parent.as_raw_fd(),
@@ -81,6 +88,8 @@ pub(super) fn remove(parent: &File, src: &str, _: &File) -> io::Result<()> {
     if FAIL_UNLINK.replace(false) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // SAFETY: `parent` keeps its descriptor open, and the temporary CString lives
+    // until `unlinkat` returns.
     ok(unsafe { libc::unlinkat(parent.as_raw_fd(), name(src)?.as_ptr(), 0) })
 }
 pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Result<()> {
@@ -88,10 +97,14 @@ pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Resul
     let src = name(stage)?;
     let dst = name(dst)?;
     #[cfg(target_os = "linux")]
+    // SAFETY: `fd` borrows from `parent`, and `src` and `dst` are live CStrings. The five
+    // arguments match the `renameat2(int, char*, int, char*, unsigned)` syscall.
     let renamed = ok(unsafe {
         libc::syscall(libc::SYS_renameat2, fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_NOREPLACE) as i32
     });
     #[cfg(target_os = "macos")]
+    // SAFETY: `fd` borrows from `parent`, and `src` and `dst` are live CStrings that
+    // the call only reads.
     let renamed = ok(unsafe {
         libc::renameatx_np(fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_EXCL)
     });
@@ -100,14 +113,18 @@ pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Resul
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL)) => {}
         result => return result,
     }
+    // SAFETY: `fd` borrows from `parent`, and `src` and `dst` are live CStrings.
     ok(unsafe { libc::linkat(fd, src.as_ptr(), fd, dst.as_ptr(), 0) })?;
+    // SAFETY: `fd` borrows from `parent`, and `src` is a live CString.
     ok(unsafe { libc::unlinkat(fd, src.as_ptr(), 0) })
 }
 
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
+    // SAFETY: `file` keeps its descriptor open for the call. `flock` takes no pointers.
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
 }
 pub(super) fn unlock(file: &File) -> io::Result<()> {
+    // SAFETY: `file` keeps its descriptor open for the call. `flock` takes no pointers.
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) })
 }
 /// `/proc/<pid>/stat` field 22 (starttime) counted from field 3, the first after `comm`.
@@ -133,6 +150,7 @@ pub(super) fn start_time_s(pid: u32) -> Option<u64> {
         .trim()
         .parse()
         .ok()?;
+    // SAFETY: `sysconf` takes an integer name and touches no caller memory.
     let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
         .ok()
         .filter(|&hz| hz > 0)?;
@@ -172,6 +190,8 @@ pub(super) fn start_time_s(_: u32) -> Option<u64> {
 pub(super) fn dead(pid: u32) -> bool {
     i32::try_from(pid).is_ok_and(|pid| {
         pid > 0
+            // SAFETY: plain integer arguments. Signal 0 only checks that `pid` exists, and
+            // `pid > 0` rules out process groups.
             && unsafe { libc::kill(pid, 0) } < 0
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     })
@@ -208,8 +228,11 @@ pub(super) fn local(dir: &File, _: &Path) -> bool {
 }
 #[cfg(target_os = "macos")]
 pub(super) fn host() -> Option<String> {
+    // SAFETY: `timeval` holds only integers, so all-zero bytes are a valid value.
     let mut boot: libc::timeval = unsafe { std::mem::zeroed() };
     let mut size = std::mem::size_of_val(&boot);
+    // SAFETY: the name is a NUL-terminated literal, `boot` is writable for the `size`
+    // bytes passed in, and a null new value with length 0 makes this a read.
     if unsafe {
         libc::sysctlbyname(
             c"kern.boottime".as_ptr(),
@@ -229,7 +252,10 @@ pub(super) fn host() -> Option<String> {
 }
 #[cfg(target_os = "macos")]
 pub(super) fn local(dir: &File, _: &Path) -> bool {
+    // SAFETY: `statfs` holds only integers and integer arrays, so all-zero bytes are valid.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` keeps its descriptor open and `st` is a writable `statfs`. `&&` reads
+    // `f_fstypename` only after success, when the kernel has NUL-terminated it in `st`.
     unsafe {
         libc::fstatfs(dir.as_raw_fd(), &mut st) == 0
             && st.f_flags & libc::MNT_LOCAL as u32 != 0

@@ -6,6 +6,7 @@
 //! nothing from its directory and stays readable by both elevated (Session 0
 //! `S4U`) and non-elevated processes of the same user account. The policy
 //! travels with the file through the atomic rename.
+#![allow(unsafe_code, reason = "audited FFI module: owner-only files through the Win32 security API")]
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::path::Path;

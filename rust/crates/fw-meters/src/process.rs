@@ -274,6 +274,7 @@ impl ChildGuard {
     /// Create a new session without a controlling terminal. The child also leads
     /// its own process group, so timeout cleanup works as in `spawn_in_tree`.
     #[cfg(unix)]
+    #[allow(unsafe_code, reason = "`pre_exec` is unsafe: the child must lead its own session")]
     pub fn spawn_in_session(cmd: &mut Command) -> std::io::Result<Self> {
         use std::os::unix::process::CommandExt;
 
@@ -335,6 +336,7 @@ impl ChildGuard {
     ///
     /// On Windows, the Job Object already handles process-tree teardown atomically,
     /// so this delegates directly to `Child::try_wait()`.
+    #[allow(unsafe_code, reason = "`waitid` looks at the child without reaping it")]
     pub fn try_wait_exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         #[cfg(windows)]
         {
@@ -348,7 +350,10 @@ impl ChildGuard {
 
             use std::os::unix::process::ExitStatusExt;
 
-            #[allow(clippy::useless_conversion)]
+            #[allow(
+                clippy::useless_conversion,
+                reason = "`id_t` is `u32` on some Unix targets and another type on others"
+            )]
             if let Ok(pid) = libc::id_t::try_from(self.child.id())
                 && pid > 0
             {
@@ -373,6 +378,8 @@ impl ChildGuard {
                         if si_pid == 0 {
                             return Ok(None);
                         }
+                        // SAFETY: as above, and `si_pid != 0` confirms `waitid` filled in a child
+                        // state change, the case in which `si_status` is set.
                         let si_status = unsafe { siginfo.si_status() };
                         let raw = match siginfo.si_code {
                             libc::CLD_EXITED => Some((si_status & 0xff) << 8),
@@ -414,6 +421,7 @@ impl ChildGuard {
     }
 
     /// Terminates the entire child process tree without blocking on `wait()`.
+    #[allow(unsafe_code, reason = "signals the child process group through libc")]
     pub fn terminate_tree(&mut self) {
         // Closing the job / killing the process group kills every process still in it,
         // including grandchildren that outlive a direct child which already exited.
@@ -519,6 +527,7 @@ mod tests {
     }
 }
 
+#[allow(unsafe_code, reason = "tests inspect real processes and jobs through Win32")]
 #[cfg(all(test, windows))]
 mod windows_job_tests {
     use std::ffi::c_void;
@@ -779,6 +788,7 @@ mod windows_job_tests {
     }
 }
 
+#[allow(unsafe_code, reason = "tests inspect real sessions and process groups through libc")]
 #[cfg(all(test, unix))]
 mod unix_pgid_tests {
     use std::process::{Command, Stdio};

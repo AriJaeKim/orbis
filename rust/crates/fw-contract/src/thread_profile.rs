@@ -1,5 +1,4 @@
 //! Shared wire and persistence types for per-thread settings.
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

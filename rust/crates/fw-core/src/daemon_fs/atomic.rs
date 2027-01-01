@@ -163,6 +163,7 @@ pub fn repair_private_acl(path: &Path) -> io::Result<()> {
     private_file::OwnerOnly::new()?.repair_existing(path)
 }
 
+#[allow(unsafe_code, reason = "replaces the target through `MoveFileExW`")]
 fn replace_with<T>(
     path: &Path,
     perms: Option<Permissions>,
@@ -224,6 +225,7 @@ fn replace_with<T>(
             || probe_target_version(path),
             || {
                 validate()?;
+                // SAFETY: `src` and `dst` are NUL-terminated UTF-16 buffers that outlive the call.
                 if unsafe {
                     MoveFileExW(
                         src.as_ptr(),

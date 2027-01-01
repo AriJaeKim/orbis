@@ -134,6 +134,7 @@ pub use process_stats::{ProcessHandle, ProcessTimesAndMemory};
 pub use socket_wake::SocketWake;
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: Win32 directory change notifications")]
 mod dir_watch {
     use std::{
         fmt, io,
@@ -249,6 +250,7 @@ mod dir_watch {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: Win32 process handles, times and memory")]
 mod process_stats {
     use std::{
         io,
@@ -392,6 +394,7 @@ mod process_stats {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: Winsock events and Win32 waits")]
 mod socket_wake {
     use std::{
         io, net::TcpStream,
@@ -433,9 +436,9 @@ mod socket_wake {
             if !self.attached {
                 return true;
             }
+            let raw = self.socket.as_raw_socket() as usize;
             // SAFETY: socket and event outlive the association. With a zero
             // event mask Winsock ignores the event handle.
-            let raw = self.socket.as_raw_socket() as usize;
             self.attached = unsafe { WSAEventSelect(raw, null_mut(), 0) } != 0;
             !self.attached && self.socket.set_nonblocking(false).is_ok()
         }
@@ -495,6 +498,7 @@ mod socket_wake {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: system directory and processor architecture from Win32")]
 mod native {
     use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf, sync::OnceLock};
     use windows_sys::Win32::{

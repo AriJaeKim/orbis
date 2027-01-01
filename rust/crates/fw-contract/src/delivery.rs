@@ -2,7 +2,6 @@
 //! (`/v1/messages/deliveries`, `/v1/messages/dead-targets`, `/v1/messages/loop-guard`).
 //!
 //! No type here carries message text, credentials or a raw upstream error.
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -281,6 +281,7 @@ fn stale_partial_record_with_open_writer_is_retried() {
 }
 #[cfg(windows)]
 #[test]
+#[allow(unsafe_code, reason = "marks a file delete-pending through `SetFileInformationByHandle`")]
 fn delete_pending_legacy_lock_is_retried_but_directory_is_refused() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -298,6 +299,8 @@ fn delete_pending_legacy_lock_is_retried_but_directory_is_refused() {
         .unwrap();
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     assert_ne!(
+        // SAFETY: `held` keeps its handle open with DELETE access, and `disposition` is
+        // readable for the size passed and outlives the call.
         unsafe {
             SetFileInformationByHandle(
                 held.as_raw_handle(),

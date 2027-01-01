@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "audited FFI module: NT and Win32 file, lock and process calls")]
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{

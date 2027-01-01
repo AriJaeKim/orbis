@@ -1,5 +1,4 @@
 //! Wire schemas and bounds for the unified cross-provider thread mailbox (`/v1/messages`).
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

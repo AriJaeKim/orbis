@@ -105,6 +105,7 @@ pub(super) fn check_entry(
 // An operator can redirect Documents to a differently named folder. Resolve
 // the shell setting without walking through the directory it points to.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "reads the Documents folder through `RegGetValueW`")]
 fn documents() -> io::Result<PathBuf> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,

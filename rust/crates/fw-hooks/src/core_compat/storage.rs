@@ -1,5 +1,6 @@
 //! OS-interoperable sidecar locks, atomic JSON replacement, bounded snapshot reader
 //! (`mcp_sources.py` parity), and handle-relative verified directory storage (`gate_storage.py` parity).
+#![allow(unsafe_code, reason = "audited FFI module: file locks and handle-relative storage on libc and Win32")]
 
 use crate::core_compat::json::{parse_strict, JsonLimits, NonFinitePolicy};
 use regex::Regex;
@@ -143,7 +144,9 @@ fn verify_opened_lock_regular(file: &File) -> io::Result<()> {
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT,
     };
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` holds only integers, so all-zero bytes are valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps its handle open for the call and `info` is a writable out-pointer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -160,6 +163,7 @@ fn verify_opened_lock_regular(file: &File) -> io::Result<()> {
 #[cfg(unix)]
 fn try_lock_file(file: &File) -> Result<(), LockError> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` keeps its descriptor open for the call. `flock` takes no pointers.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
         return Ok(());
@@ -178,6 +182,7 @@ fn try_lock_file(file: &File) -> Result<(), LockError> {
 #[cfg(unix)]
 fn unlock_file(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` keeps its descriptor open for the call. `flock` takes no pointers.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
     if rc == 0 {
         Ok(())
@@ -195,7 +200,11 @@ fn try_lock_file(file: &File) -> Result<(), LockError> {
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
+    // SAFETY: all-zero bytes are a valid `OVERLAPPED`: integers and a null event handle,
+    // which here means offset 0 and no completion event.
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps its handle open. The handle is synchronous and the lock fails
+    // immediately, so the kernel does not use `ov` after the call returns.
     let ok = unsafe {
         LockFileEx(
             file.as_raw_handle() as HANDLE,
@@ -224,7 +233,11 @@ fn unlock_file(file: &File) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
+    // SAFETY: all-zero bytes are a valid `OVERLAPPED`: integers and a null event handle,
+    // which here means offset 0 and no completion event.
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps its handle open. The handle is synchronous, so the kernel
+    // does not use `ov` after the call returns.
     let ok = unsafe { UnlockFileEx(file.as_raw_handle() as HANDLE, 0, 1, 0, &mut ov) };
     if ok != 0 {
         Ok(())
@@ -336,6 +349,7 @@ fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     src_w.push(0);
     let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
     dst_w.push(0);
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers that outlive the call.
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     if ok != 0 {
         Ok(())
@@ -597,7 +611,10 @@ fn stat_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<(bo
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT,
     };
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` holds only integers, so all-zero bytes are valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a writable out-pointer. Both callers hold `handle` open for the
+    // call, and the API only reads metadata through it.
     let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -629,6 +646,8 @@ fn stat_path_nofollow(path: &Path) -> io::Result<(bool, FileStamp)> {
     };
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call. The
+    // security attributes and template handle may be null.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -644,6 +663,8 @@ fn stat_path_nofollow(path: &Path) -> io::Result<(bool, FileStamp)> {
         return Err(io::Error::last_os_error());
     }
     let res = stat_handle(handle);
+    // SAFETY: `CreateFileW` returned this valid handle, this function is its only owner,
+    // and nothing uses it afterwards.
     unsafe {
         CloseHandle(handle);
     }
@@ -919,10 +940,12 @@ pub struct VerifiedDir {
 impl Drop for VerifiedDir {
     fn drop(&mut self) {
         #[cfg(unix)]
+        // SAFETY: `fd` was opened for this value, which is its only owner, and `drop` runs once.
         unsafe {
             libc::close(self.fd);
         }
         #[cfg(windows)]
+        // SAFETY: `handle` was opened for this value, which is its only owner, and `drop` runs once.
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.handle);
         }
@@ -962,7 +985,9 @@ fn open_verified_dir_platform(path: &Path) -> io::Result<VerifiedDir> {
     use std::os::unix::ffi::OsStrExt;
 
     fn posix_dir_ok(fd: libc::c_int) -> io::Result<()> {
+        // SAFETY: `stat` holds only integers, so all-zero bytes are a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is a writable `stat`. Callers pass the descriptor of a live `VerifiedDir`.
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -977,6 +1002,7 @@ fn open_verified_dir_platform(path: &Path) -> io::Result<VerifiedDir> {
 
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY;
     let root_c = CString::new("/").unwrap();
+    // SAFETY: `root_c` is a live NUL-terminated string. Without `O_CREAT` no mode is read.
     let root_fd = unsafe { libc::open(root_c.as_ptr(), flags) };
     if root_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -988,6 +1014,8 @@ fn open_verified_dir_platform(path: &Path) -> io::Result<VerifiedDir> {
         if let Component::Normal(name) = comp {
             let c_name = CString::new(name.as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+            // SAFETY: `dir` keeps its descriptor open and `c_name` is a live NUL-terminated
+            // string. Without `O_CREAT` no mode is read.
             let next = unsafe { libc::openat(dir.fd, c_name.as_ptr(), flags) };
             if next < 0 {
                 return Err(io::Error::last_os_error());
@@ -1008,7 +1036,10 @@ impl VerifiedDir {
                 "unverified gate storage object",
             ));
         }
-        #[allow(clippy::unnecessary_cast)]
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "the widths and signs of these `stat` fields differ between Unix targets"
+        )]
         Ok(((st.st_dev as u64, st.st_ino as u64), st.st_size as u64))
     }
 
@@ -1017,7 +1048,10 @@ impl VerifiedDir {
         validate_component(name)?;
         let c_name = CString::new(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in component"))?;
+        // SAFETY: `stat` holds only integers, so all-zero bytes are a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `self` keeps its descriptor open, `c_name` is a live NUL-terminated string,
+        // and `st` is a writable `stat`.
         let rc =
             unsafe { libc::fstatat(self.fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
         if rc != 0 {
@@ -1059,6 +1093,7 @@ impl VerifiedDir {
 
         if let Some((cur_id, cur_size)) = self.leaf(name)? {
             if cur_size > limit as u64 {
+                // SAFETY: `self` keeps its descriptor open and `c_name` is a live NUL-terminated string.
                 let rfd = unsafe {
                     libc::openat(
                         self.fd,
@@ -1071,7 +1106,9 @@ impl VerifiedDir {
                     return Err(io::Error::last_os_error());
                 }
                 let rotate_res = (|| -> io::Result<()> {
+                    // SAFETY: `stat` holds only integers, so all-zero bytes are a valid value.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: `rfd` stays open until this closure returns and `st` is a writable `stat`.
                     if unsafe { libc::fstat(rfd, &mut st) } != 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -1081,6 +1118,8 @@ impl VerifiedDir {
                     }
                     let _ = self.leaf(keep)?;
                     self.verify_leaf(name, id)?;
+                    // SAFETY: `self` keeps its descriptor open, and `c_name` and `c_keep` are live
+                    // NUL-terminated strings that the call only reads.
                     if unsafe { libc::renameat(self.fd, c_name.as_ptr(), self.fd, c_keep.as_ptr()) }
                         != 0
                     {
@@ -1088,11 +1127,14 @@ impl VerifiedDir {
                     }
                     Ok(())
                 })();
+                // SAFETY: `rfd` came from `openat` above, has no other owner, and is not used again.
                 unsafe { libc::close(rfd) };
                 rotate_res?;
             }
         }
 
+        // SAFETY: `self` keeps its descriptor open and `c_name` is a live NUL-terminated
+        // string. `O_CREAT` gets its mode argument.
         let afd = unsafe {
             libc::openat(
                 self.fd,
@@ -1108,8 +1150,12 @@ impl VerifiedDir {
         if afd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `openat` just returned this non-negative descriptor and nothing else owns
+        // it, so `file` becomes its only owner.
         let mut file = unsafe { File::from_raw_fd(afd) };
+        // SAFETY: `stat` holds only integers, so all-zero bytes are a valid value.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` keeps `afd` open and `st` is a writable `stat`.
         if unsafe { libc::fstat(afd, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1201,12 +1247,16 @@ mod win_gate {
     }
 
     fn nt_err(status: NTSTATUS) -> io::Error {
+        // SAFETY: the call converts one integer status and touches no caller memory.
         let dos = unsafe { RtlNtStatusToDosError(status) };
         io::Error::from_raw_os_error(dos as i32)
     }
 
     fn verified_info(handle: HANDLE, directory: bool) -> io::Result<((u32, u64), u64)> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` holds only integers, so all-zero bytes are valid.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a writable out-pointer. Every caller holds `handle` open for the
+        // call, and the API only reads metadata through it.
         let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -1269,6 +1319,10 @@ mod win_gate {
             } else {
                 FILE_NON_DIRECTORY_FILE
             };
+        // SAFETY: `attrs`, `ustr` and the `utf16` buffer they point to all outlive the call,
+        // `byte_len` is the exact size of that buffer, and `handle` and `iosb` are writable.
+        // `FILE_SYNCHRONOUS_IO_NONALERT` means the kernel is done with `iosb` on return.
+        // Callers keep `parent` open for the call.
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
@@ -1312,6 +1366,8 @@ mod win_gate {
         wide.push(0);
         let access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call. The
+        // security attributes and template handle may be null.
         let mut handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -1327,6 +1383,7 @@ mod win_gate {
             return Err(io::Error::last_os_error());
         }
         if let Err(e) = verified_info(handle, true) {
+            // SAFETY: `handle` is open, owned only by this function, and not used after the return.
             unsafe { CloseHandle(handle) };
             return Err(e);
         }
@@ -1335,19 +1392,25 @@ mod win_gate {
                 continue;
             };
             let name = os_name.to_str().ok_or_else(|| {
+                // SAFETY: `handle` is open, owned only by this function, and `?` returns right
+                // after this closure, so it is not used again.
                 unsafe { CloseHandle(handle) };
                 io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path component")
             })?;
             let next = match open_at(handle, name, access, share, FILE_OPEN, true) {
                 Ok(h) => h,
                 Err(e) => {
+                    // SAFETY: `handle` is open, owned only by this function, and not used after the return.
                     unsafe { CloseHandle(handle) };
                     return Err(e);
                 }
             };
+            // SAFETY: `next` is open, so the parent is no longer needed. This function is its
+            // only owner, and the next line replaces the closed value.
             unsafe { CloseHandle(handle) };
             handle = next;
             if let Err(e) = verified_info(handle, true) {
+                // SAFETY: `handle` is open, owned only by this function, and not used after the return.
                 unsafe { CloseHandle(handle) };
                 return Err(e);
             }
@@ -1369,6 +1432,7 @@ mod win_gate {
             Err(e) => return Err(e),
         };
         let res = verified_info(h, false);
+        // SAFETY: `open_at` returned this handle to this function alone, and it is not used again.
         unsafe { CloseHandle(h) };
         res.map(Some)
     }
@@ -1410,14 +1474,15 @@ mod win_gate {
         }
         let words = total.div_ceil(std::mem::size_of::<u64>());
         let mut buf = vec![0u64; words];
-        let header = FileRenameInfo {
-            replace_if_exists: 1,
-            root_directory: dir,
-            file_name_length: name_bytes as u32,
-            file_name: [0],
-        };
+        let info = buf.as_mut_ptr().cast::<FileRenameInfo>();
+        // SAFETY: `buf` is zeroed, aligned for `FileRenameInfo` (asserted above) and at
+        // least `total` bytes long, which covers both the structure and the name at
+        // `name_offset`. Writing fields one by one keeps the zeroed padding initialized.
+        // `utf16` holds `name_bytes` readable bytes in a separate allocation.
         unsafe {
-            std::ptr::write(buf.as_mut_ptr().cast::<FileRenameInfo>(), header);
+            (*info).replace_if_exists = 1;
+            (*info).root_directory = dir;
+            (*info).file_name_length = name_bytes as u32;
             std::ptr::copy_nonoverlapping(
                 utf16.as_ptr().cast::<u8>(),
                 buf.as_mut_ptr().cast::<u8>().add(name_offset),
@@ -1433,6 +1498,9 @@ mod win_gate {
             status: 0,
             information: 0,
         };
+        // SAFETY: `buf` is 8-byte aligned, holds at least `total` bytes laid out as the
+        // rename structure, and outlives the call. `iosb` is writable. `open_at` opens
+        // handles for synchronous I/O, so the kernel is done with both on return.
         let status = unsafe {
             NtSetInformationFile(
                 handle,
@@ -1482,6 +1550,7 @@ mod win_gate {
                     verify_leaf(dir, name, id)?;
                     replace(dir, rh, keep)
                 })();
+                // SAFETY: `open_at` returned `rh` to this function alone, and it is not used again.
                 unsafe { CloseHandle(rh) };
                 rot_res?;
             }
@@ -1499,6 +1568,9 @@ mod win_gate {
             verify_leaf(dir, name, id)?;
             let bytes = text.as_bytes();
             let mut written: u32 = 0;
+            // SAFETY: `ah` is open until after this closure, `bytes` is readable for the length
+            // passed, and `written` is writable. A null OVERLAPPED is valid because `open_at`
+            // opens the handle for synchronous I/O.
             let ok = unsafe {
                 WriteFile(
                     ah,
@@ -1513,6 +1585,7 @@ mod win_gate {
             }
             Ok(())
         })();
+        // SAFETY: `open_at` returned `ah` to this function alone, and it is not used again.
         unsafe { CloseHandle(ah) };
         app_res
     }
@@ -1559,6 +1632,9 @@ mod tests {
             assert!(buf.len() * std::mem::size_of::<u64>() >= total);
             let expected_utf16: Vec<u16> = dest.encode_utf16().collect();
             let expected_bytes = expected_utf16.len() * 2;
+            // SAFETY: `buf` outlives the slice and holds at least `total` bytes (asserted above).
+            // The vector starts zeroed and only whole fields are written over it, so every
+            // byte, padding included, is initialized.
             let raw_bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), total) };
             assert_eq!(raw_bytes[0], 1);
             let name_slice = &raw_bytes[name_offset..name_offset + expected_bytes];
@@ -1578,8 +1654,10 @@ mod tests {
         use std::ffi::{CString, OsStr};
         use std::os::unix::ffi::OsStrExt;
         let dev_null = CString::new("/dev/null").unwrap();
+        // SAFETY: `dev_null` is a live NUL-terminated string. Without `O_CREAT` no mode is read.
         let probe_before = unsafe { libc::open(dev_null.as_ptr(), libc::O_RDONLY) };
         assert!(probe_before >= 0);
+        // SAFETY: `open` above returned this descriptor, and it is not used as a file again.
         unsafe { libc::close(probe_before) };
 
         // Canonicalize temp_dir so symlinked ancestors (e.g. macOS `/tmp` -> `/private/tmp`)
@@ -1591,8 +1669,10 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 
+        // SAFETY: `dev_null` is a live NUL-terminated string. Without `O_CREAT` no mode is read.
         let probe_after = unsafe { libc::open(dev_null.as_ptr(), libc::O_RDONLY) };
         assert!(probe_after >= 0);
+        // SAFETY: `open` above returned this descriptor, and it is not used as a file again.
         unsafe { libc::close(probe_after) };
         assert!(
             probe_after < probe_before + 64,

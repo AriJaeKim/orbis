@@ -1,5 +1,4 @@
 //! Wire types for the persisted tool-call and subagent trace history.
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

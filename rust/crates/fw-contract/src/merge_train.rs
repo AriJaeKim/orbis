@@ -1,6 +1,5 @@
 //! Wire and planning contracts for Self-Healing CI repair drafting and
 //! Rollup Merge Train planning and building (v0.7.0 F4.3–F4.5).
-#![forbid(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

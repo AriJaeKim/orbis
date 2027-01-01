@@ -142,6 +142,7 @@ fn local_drive_type(kind: u32) -> bool {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "asks Win32 for the drive type")]
 fn drive_type(letter: u8) -> u32 {
     let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
     // SAFETY: root is a NUL-terminated UTF-16 drive root valid for this call.

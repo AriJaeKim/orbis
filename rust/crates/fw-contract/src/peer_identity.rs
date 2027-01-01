@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 //! Contract types for the Ed25519 signed peer mesh (F5.0-F5.3).
 //!
 //! Private signing keys never appear in any contract type. All public views
