@@ -152,6 +152,73 @@ fn qdrant_adapter_sends_document_inference_object_or_vector_never_bare_string() 
 }
 
 #[test]
+fn chroma_rejects_invalid_ids_before_caching() {
+    for id in [
+        "a\r\nb", "a b", ".", "..", "a..b", "a|b", "a\0b", "a/b", "a%2fb",
+    ] {
+        let (url, _, server) = start_mock_sequence(vec![(
+            "200 OK",
+            json!({ "id": id }).to_string(),
+            Duration::ZERO,
+        )]);
+        let endpoint = parse_endpoint(&url).unwrap();
+        let result = resolve_chroma_collection(
+            &endpoint,
+            "invalid_id_test",
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        server.join().unwrap();
+        assert_eq!(result, Err(ExternalRagError::InvalidResponse), "{id:?}");
+        let key = chroma_cache_key(&endpoint, "invalid_id_test");
+        let cache = CHROMA_COLLECTION_CACHE.get().unwrap().lock().unwrap();
+        assert!(!cache.contains_key(&key));
+    }
+}
+
+#[test]
+fn request_rejects_invalid_path_before_connecting() {
+    let endpoint = parse_endpoint("http://127.0.0.1").unwrap();
+    for path in ["/a\r\nb", "a b", "/../query", "/a/.", "/a\tb", "/a\x7fb"] {
+        assert_eq!(
+            send_http_request(
+                &endpoint,
+                "GET",
+                path,
+                None,
+                None,
+                ExternalRagAdapter::Generic,
+                Instant::now(),
+            ),
+            Err(ExternalRagError::InvalidUrl),
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn fragmented_socket_reads_refresh_the_remaining_timeout() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let mut stream = DeadlineTcpStream {
+        stream: socket,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    let mut fragment = [0; 2];
+    peer.write_all(&[0x16, 0x03]).unwrap();
+    stream.read_exact(&mut fragment).unwrap();
+    assert_eq!(fragment, [0x16, 0x03]);
+    let first = stream.stream.read_timeout().unwrap().unwrap();
+
+    thread::sleep(Duration::from_millis(25));
+    peer.write_all(&[0x03, 0x00]).unwrap();
+    stream.read_exact(&mut fragment).unwrap();
+    assert_eq!(fragment, [0x03, 0x00]);
+    assert!(stream.stream.read_timeout().unwrap().unwrap() < first);
+}
+
+#[test]
 fn chroma_adapter_supports_v2_primary_and_automatic_v1_fallback() {
     let uuid = "123e4567-e89b-12d3-a456-426614174000";
     let lookup_reply = json!({ "id": uuid, "name": "orbis_docs" }).to_string();

@@ -15,6 +15,26 @@ pub(super) struct Profile {
     model: PathBuf,
 }
 
+fn validate_link(manifest: &Path, first: &Path) -> io::Result<()> {
+    let data = read(manifest, MAX_CONFIG_BYTES)?;
+    let link: Value = serde_json::from_slice(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data))?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let shard = Path::new(link["gguf"].as_str().ok_or_else(invalid)?);
+    if link["format"] != "colibri-gguf-v1"
+        || link["mode"] != "link"
+        || link["parts"] != 2
+        || shard.components().next() != first.components().next()
+    {
+        return Err(invalid());
+    }
+    validate_regular_file_path(first)?;
+    validate_regular_file_path(shard)?;
+    if fs::canonicalize(shard)? != fs::canonicalize(first)? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(super) fn profile(root: &Path, config: &Config) -> Result<Option<Profile>, ApiError> {
     if !cfg!(windows) || *config != Config::default() {
         return Ok(None);
@@ -45,17 +65,7 @@ pub(super) fn profile(root: &Path, config: &Config) -> Result<Option<Profile>, A
         return Ok(None);
     }
     let first = base.join("UD-IQ4_XS").join(FIRST);
-    let link = read(&model.join("gguf.json"), MAX_CONFIG_BYTES)
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-        .ok_or_else(unavailable)?;
-    if link["format"] != "colibri-gguf-v1"
-        || link["mode"] != "link"
-        || link["parts"] != 2
-        || link["gguf"].as_str().map(Path::new) != Some(first.as_path())
-    {
-        return Err(unavailable());
-    }
+    validate_link(&model.join("gguf.json"), &first).map_err(|_| unavailable())?;
     for file in [
         manager.clone(),
         root.join("tools/gpu_swap_lock.py"),
@@ -64,7 +74,6 @@ pub(super) fn profile(root: &Path, config: &Config) -> Result<Option<Profile>, A
         model.join("config.json"),
         model.join("tokenizer.json"),
         first.with_file_name(FIRST.replace("-00001-", "-00002-")),
-        first,
     ] {
         validate_regular_file_path(&file).map_err(|_| unavailable())?;
     }
@@ -130,6 +139,21 @@ impl Profile {
 mod tests {
     use super::*;
     use crate::storage::tests::temp_root;
+
+    #[test]
+    fn link_accepts_utf8_bom_and_windows_path_casing() {
+        let root = crate::storage::tests::TempDir::new("fw-colibri-link");
+        let first = root.path().join(FIRST);
+        fs::write(&first, "GGUF").unwrap();
+        let manifest = root.path().join("gguf.json");
+        let link = json!({
+            "format": "colibri-gguf-v1", "mode": "link", "parts": 2,
+            "gguf": root.path().join(FIRST.to_ascii_lowercase())
+        });
+        fs::write(&manifest, format!("\u{feff}{link}")).unwrap();
+        validate_link(&manifest, &first).unwrap();
+    }
+
     #[test]
     fn default_card_uses_linked_colibri_profile_instead_of_shard_one() {
         let root = temp_root("fw-local-llm-colibri");
