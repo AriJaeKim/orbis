@@ -114,7 +114,6 @@ mod operator_outcomes;
 mod pace;
 mod packs;
 pub mod pairing;
-pub mod pairing_auth;
 pub mod peer_identity;
 pub mod peer_reconcile;
 mod personal_rag;

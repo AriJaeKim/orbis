@@ -1,30 +1,8 @@
 # Internal Rust modules without a production caller
 
-These `fw-daemon` and `fw-core` modules compile and have tests, but nothing in a shipped binary calls them. Their behavior is not a product feature. `python -m tools.internal_module_callers --check` compares the list with [the wiring debt file](internal_module_wiring_debt.json), which may only shrink.
+No top-level module in `fw-daemon`, `fw-core` or `fw-meters` is currently listed as lacking a production caller. `python -m tools.internal_module_callers --check` compares the source with [the wiring debt file](internal_module_wiring_debt.json), which may only shrink. It is a static reference check, so it does not show that a feature works end to end.
 
-When you wire a module, remove it from that file and from this page.
-
-## fw-daemon
-
-| Module | What it holds | What wiring needs |
-| --- | --- | --- |
-| `idle_compaction` | Decides when an idle Claude thread should compact before its prompt cache expires | A policy decision to compact threads automatically, plus a source for each thread's last request time |
-| `pairing_auth` | In-memory pairing and authorization primitives | A decision to replace or extend `pairing`, which already serves browser pairing |
-
-## fw-core
-
-| Module | What it holds | What wiring needs |
-| --- | --- | --- |
-| `connectors` | Connector configuration rules and outbound notification boundaries | A sink or work tracker implementation and consent to send data out |
-| `curated_memory` | Per-session memory snapshots and staged updates | A decision on how it relates to the daemon's project memory store |
-| `diagnostics` | Redacted support bundle export | Nothing new. `fleet-watch diagnostics` ships its own exporter, so one of the two should be retired |
-| `jira_adf` | Jira rich text to and from Markdown | A Jira client |
-| `pulse_spectrum` | A telemetry snapshot for visual display | A route and a view |
-| `rag_directory` | A display-safe tree of indexed folders | A route and a view |
-| `rag_mrl_funnel` | Two-stage vector retrieval | Recall measurements on real embeddings. Only a benchmark calls it now |
-| `remote_refill` | Refill planning across hosts | Capacity reports from remote hosts |
-| `scheduler` | Basic schedule due checks | Nothing new. The daemon runs `schedules`, so this is a candidate for removal |
-| `thread_connectors` | Contracts for reading conversations from other tools | A per-source opt-in and a reader for each source |
+Wire a new module to a shipped binary in the change that adds it.
 
 ## Unused helpers
 
