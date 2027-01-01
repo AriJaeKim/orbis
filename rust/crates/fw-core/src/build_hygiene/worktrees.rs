@@ -303,30 +303,42 @@ fn eligible(
     })
 }
 
+pub(super) const INSUFFICIENT_WORKTREE_RESERVE: &str =
+    "insufficient sweep time remaining for worktree removal";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorktreeClean {
+    Done,
+    DeferredForReserve,
+}
+
 pub(super) fn clean_old_worktrees(
     path: &Path,
     age: u64,
     excluded_dirs: &[String],
     budget: &Budget<'_>,
     report: &mut BuildHygieneReport,
-) -> io::Result<()> {
+) -> io::Result<WorktreeClean> {
     let checkout = eligible(path, age, excluded_dirs, budget)?;
     if !report.dry_run {
-        let ensure_remove_reserve = |report: &mut BuildHygieneReport| -> io::Result<()> {
+        let has_remove_reserve = |report: &mut BuildHygieneReport| -> io::Result<bool> {
             budget.check()?;
             if budget.remaining() < budget.worktree_remove_reserve {
                 report.budget_exhausted = true;
-                return Err(reject(
-                    "insufficient sweep time remaining for worktree removal",
-                ));
+                report.skip(path, reject(INSUFFICIENT_WORKTREE_RESERVE));
+                return Ok(false);
             }
-            Ok(())
+            Ok(true)
         };
-        ensure_remove_reserve(report)?;
+        if !has_remove_reserve(report)? {
+            return Ok(WorktreeClean::DeferredForReserve);
+        }
         if eligible(path, age, excluded_dirs, budget)? != checkout || budget.check().is_err() {
             return Err(reject("changed or stopped"));
         }
-        ensure_remove_reserve(report)?;
+        if !has_remove_reserve(report)? {
+            return Ok(WorktreeClean::DeferredForReserve);
+        }
         #[cfg(windows)]
         {
             // Git can unlink individual files before discovering a process
@@ -335,10 +347,12 @@ pub(super) fn clean_old_worktrees(
             fs::rename(path, &probe)?;
             if let Err(e) = fs::rename(&probe, path) {
                 report.partial(&probe, e);
-                return Ok(());
+                return Ok(WorktreeClean::Done);
             }
         }
-        ensure_remove_reserve(report)?;
+        if !has_remove_reserve(report)? {
+            return Ok(WorktreeClean::DeferredForReserve);
+        }
         // Once removal starts with sufficient reserve, let git worktree remove
         // finish under its own dedicated limit instead of killing it mid-flight
         // on the shared sweep deadline.
@@ -350,9 +364,9 @@ pub(super) fn clean_old_worktrees(
                 return Err(error);
             }
             report.partial(path, error);
-            return Ok(());
+            return Ok(WorktreeClean::Done);
         }
     }
     report.record(path, checkout.bytes, false);
-    Ok(())
+    Ok(WorktreeClean::Done)
 }

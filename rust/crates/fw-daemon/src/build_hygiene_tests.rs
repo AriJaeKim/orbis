@@ -171,7 +171,9 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
     estop::engage(dir, None, Utc::now()).unwrap();
     run(false, 409);
     run(true, 409);
-    tick(dir, &Arc::default(), &mut false, || estop::active(dir));
+    tick(dir, &Arc::default(), &mut LowDiskState::default(), || {
+        estop::active(dir)
+    });
     assert_eq!(status()["last_report"]["reason"], "test");
     let other = tmp.path().join("available");
     fs::create_dir(&other).unwrap();
@@ -207,10 +209,10 @@ fn hygiene_pressure_crossing_bypasses_schedule_once() {
         true,
         200,
     );
-    let mut low = false;
+    let mut low = LowDiskState::default();
     tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir)["reason"], "scheduled");
-    low = false;
+    low.reset();
     tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir)["reason"], "low_disk");
     let before = last(dir);
@@ -373,7 +375,7 @@ fn single_root_exhausted_sweep_advances_child_cursor_and_respects_attempt_backof
         ..Default::default()
     };
     let activity = Arc::default();
-    let mut low = false;
+    let mut low = LowDiskState::default();
     let t0 = 1_700_000_000;
     let root_key = pool.to_string_lossy().into_owned();
 
@@ -429,16 +431,18 @@ fn low_disk_exhausted_targets_sweep_keeps_pressure_unhandled_and_advances_cursor
         200,
     );
     let t0 = 1_700_000_000;
-    // Seed a recent full sweep so scheduled Scope::All is not due yet.
+    let root_key = pool.to_string_lossy().into_owned();
+    // Seed unfinished scheduled Scope::All progress so we can verify low-disk
+    // Scope::Targets neither postpones last_attempt nor discards Scope::All cursors.
     save(
         &dir,
         REPORT,
         &json!({
             "finished_at": t0,
-            "last_full_sweep": t0,
+            "last_full_sweep": t0 - 3600,
             "last_attempt": t0,
             "next_root": 0,
-            "child_cursors": {}
+            "child_cursors": { (&root_key): "/pending-wt" }
         }),
     )
     .unwrap();
@@ -448,29 +452,182 @@ fn low_disk_exhausted_targets_sweep_keeps_pressure_unhandled_and_advances_cursor
         ..Default::default()
     };
     let activity = Arc::default();
-    let mut low = false;
-    let root_key = pool.to_string_lossy().into_owned();
+    let mut low = LowDiskState::default();
 
-    // First low-disk Scope::Targets sweep exhausts on aaa-huge: was_low must stay false and cursor must advance.
+    // First low-disk Scope::Targets sweep exhausts on aaa-huge: low-disk state keeps
+    // pressure unhandled and advances its own cursor without clobbering Scope::All progress.
     tick_at(&dir, &activity, &mut low, t0 + 10, limits, || false);
     let first = last(&dir);
     assert_eq!(first["reason"], "low_disk", "{first}");
     assert_eq!(first["budget_exhausted"], true);
-    assert_eq!(first["child_cursors"][&root_key], "aaa-huge");
-    assert_eq!(first["last_full_sweep"], t0);
-    assert!(!low, "exhausted low-disk sweep must not mark was_low handled");
+    assert_eq!(low.child_cursors.get(&root_key).map(String::as_str), Some("aaa-huge"));
+    assert_eq!(first["last_full_sweep"], t0 - 3600);
+    assert_eq!(first["last_attempt"], t0, "low_disk must not postpone scheduled Scope::All");
+    assert_eq!(first["child_cursors"][&root_key], "/pending-wt");
+    assert!(!low.handled, "exhausted low-disk sweep must not mark pressure handled");
     assert!(small.exists());
 
-    // Next tick resumes Scope::Targets past aaa-huge, removes zzz-small, and marks was_low handled.
+    // Next tick resumes Scope::Targets past aaa-huge, removes zzz-small, and marks low-disk handled
+    // while still preserving scheduled Scope::All progress.
     tick_at(&dir, &activity, &mut low, t0 + 25, limits, || false);
     let second = last(&dir);
     assert_eq!(second["reason"], "low_disk", "{second}");
     assert_eq!(second["budget_exhausted"], false);
-    assert_eq!(second["child_cursors"], json!({}));
-    assert_eq!(second["last_full_sweep"], t0);
-    assert!(low, "completed low-disk sweep should mark was_low handled");
+    assert_eq!(second["last_full_sweep"], t0 - 3600);
+    assert_eq!(second["last_attempt"], t0);
+    assert_eq!(second["child_cursors"][&root_key], "/pending-wt");
+    assert!(low.handled, "completed low-disk sweep should mark pressure handled");
     assert!(huge.exists());
     assert!(!small.exists());
+
+    // Manual Scope::Targets sweep must also preserve scheduled Scope::All progress.
+    let manual = execute_with(
+        &dir,
+        &load(&dir).unwrap(),
+        Request {
+            dry_run: false,
+            scope: Scope::Targets,
+            reason: "manual-targets".into(),
+        },
+        None,
+        &activity,
+        || t0 + 40,
+        limits,
+        None,
+        || false,
+    )
+    .ok()
+    .unwrap()
+    .0;
+    assert_eq!(manual["last_attempt"], t0);
+    assert_eq!(manual["child_cursors"][&root_key], "/pending-wt");
+}
+
+#[test]
+fn three_root_persistent_low_disk_continuation_completes_without_15s_spin() {
+    let tmp = TempDir::new("hygiene-lowdisk-3roots");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pool_a = tmp.path().join("pool-a");
+    let pool_b = tmp.path().join("pool-b");
+    let pool_c = tmp.path().join("pool-c");
+    for pool in [&pool_a, &pool_b, &pool_c] {
+        fs::create_dir(pool).unwrap();
+    }
+    // Every root has an exhausting child plus a small cleanable target; completing one root
+    // consumes enough of max_entries=20 that the next root exhausts mid-way, which previously
+    // wrapped back around to already-completed roots and spun every 15s forever.
+    let huge_a = create_aged_target_project(&pool_a, "aaa-huge", 30);
+    let small_a = create_aged_target_project(&pool_a, "zzz-small", 1);
+    let huge_b = create_aged_target_project(&pool_b, "aaa-huge", 30);
+    let small_b = create_aged_target_project(&pool_b, "zzz-small", 1);
+    let huge_c = create_aged_target_project(&pool_c, "aaa-huge", 30);
+    let small_c = create_aged_target_project(&pool_c, "zzz-small", 1);
+    send(
+        &dir,
+        "PATCH",
+        "config",
+        json!({
+            "enabled": true,
+            "roots": [pool_a, pool_b, pool_c],
+            "interval_minutes": 60,
+            "target_min_age_minutes": 10,
+            "low_disk_target_min_age_minutes": 10,
+            "min_free_gb": 10000000
+        }),
+        true,
+        200,
+    );
+    let t0 = 1_700_000_000;
+    let key_a = pool_a.to_string_lossy().into_owned();
+    save(
+        &dir,
+        REPORT,
+        &json!({
+            "finished_at": t0,
+            "last_full_sweep": t0,
+            "last_attempt": t0,
+            "next_root": 2,
+            "child_cursors": { (&key_a): "/keep-wt" }
+        }),
+    )
+    .unwrap();
+    let limits = SweepLimits {
+        max_entries: 20,
+        max_duration: Duration::from_secs(15),
+        ..Default::default()
+    };
+    let activity = Arc::default();
+    let mut low = LowDiskState::default();
+
+    let mut runs = 0usize;
+    for step in 1..=10 {
+        let before = last(&dir);
+        tick_at(&dir, &activity, &mut low, t0 + step * 15, limits, || false);
+        let after = last(&dir);
+        if after != before {
+            runs += 1;
+            assert_eq!(after["reason"], "low_disk", "{after}");
+            assert_eq!(after["last_attempt"], t0);
+            assert_eq!(after["next_root"], 2);
+            assert_eq!(after["child_cursors"][&key_a], "/keep-wt");
+        }
+    }
+    assert!(low.handled, "3-root low-disk cycle must finish and stop spinning");
+    assert!(runs <= 7, "expected bounded low-disk ticks across 3 roots, got {runs}");
+    assert!(!small_a.exists() && !small_b.exists() && !small_c.exists());
+    assert!(huge_a.exists() && huge_b.exists() && huge_c.exists());
+
+    // Subsequent 15s ticks under persistent low disk must not run again.
+    let settled = last(&dir);
+    tick_at(&dir, &activity, &mut low, t0 + 180, limits, || false);
+    tick_at(&dir, &activity, &mut low, t0 + 195, limits, || false);
+    assert_eq!(last(&dir), settled, "persistent low disk must not spin every 15s after cycle");
+}
+
+#[test]
+fn finished_at_is_captured_after_sweep_completes() {
+    let tmp = TempDir::new("hygiene-finished-at");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let pool = tmp.path().join("pool");
+    fs::create_dir(&pool).unwrap();
+    create_aged_target_project(&pool, "project", 1);
+    send(
+        &dir,
+        "PATCH",
+        "config",
+        json!({"enabled": true, "roots": [pool], "target_min_age_minutes": 10, "low_disk_target_min_age_minutes": 10}),
+        true,
+        200,
+    );
+    let activity = Arc::default();
+    let cfg = load(&dir).unwrap();
+    let sweep_ran = std::cell::Cell::new(false);
+    let (report, _) = execute_with(
+        &dir,
+        &cfg,
+        Request {
+            dry_run: true,
+            scope: Scope::Targets,
+            reason: "clock-check".into(),
+        },
+        None,
+        &activity,
+        || {
+            assert!(sweep_ran.get(), "finished_at clock must be invoked after sweep runs");
+            1_700_000_123
+        },
+        SweepLimits::default(),
+        None,
+        || {
+            sweep_ran.set(true);
+            false
+        },
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(report["finished_at"], 1_700_000_123);
 }
 
 #[test]

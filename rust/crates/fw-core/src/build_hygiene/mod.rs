@@ -4,7 +4,7 @@ mod rust_targets;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_hygiene;
+mod hygiene_tests;
 mod worktrees;
 
 pub use config::Config;
@@ -64,6 +64,22 @@ pub struct BuildHygieneReport {
     pub skipped: Vec<Skipped>,
     pub partially_removed: Vec<Skipped>,
     pub child_cursors: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub completed_roots: Vec<PathBuf>,
+}
+
+const RESUME_AT_PREFIX: &str = "/";
+
+fn resume_at_cursor(name: &str) -> String {
+    format!("{RESUME_AT_PREFIX}{name}")
+}
+
+fn should_skip_child(name: &str, cursor: &str) -> bool {
+    if let Some(target) = cursor.strip_prefix(RESUME_AT_PREFIX) {
+        name < target
+    } else {
+        name <= cursor
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -281,6 +297,7 @@ pub fn sweep_with_options<P>(
         ..Default::default()
     };
     let mut next_cursors = cursors.clone();
+    let mut processed_any_child = false;
     'roots: for root in &config.roots {
         if let Err(e) = budget.check() {
             report.skip(root, e);
@@ -296,6 +313,7 @@ pub fn sweep_with_options<P>(
             Ok(items) => items,
             Err(error) => {
                 report.skip(root, error);
+                report.completed_roots.push(root.clone());
                 continue;
             }
         };
@@ -314,13 +332,15 @@ pub fn sweep_with_options<P>(
             }
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
-        let resume_after = next_cursors.get(&root_key).cloned();
+        let resume_cursor = next_cursors.get(&root_key).cloned();
         let mut last_started: Option<String> = None;
+        let mut first_reserve_skipped: Option<String> = None;
+        let mut resume_at_exhausted: Option<String> = None;
         let mut completed_root = true;
         for (name, path) in children {
-            if resume_after
+            if resume_cursor
                 .as_deref()
-                .is_some_and(|cursor| name.as_str() <= cursor)
+                .is_some_and(|cursor| should_skip_child(name.as_str(), cursor))
             {
                 continue;
             }
@@ -342,10 +362,8 @@ pub fn sweep_with_options<P>(
                 && budget.remaining() < budget.worktree_remove_reserve
             {
                 report.budget_exhausted = true;
-                report.skip(
-                    &path,
-                    reject("insufficient sweep time remaining for worktree removal"),
-                );
+                report.skip(&path, reject(worktrees::INSUFFICIENT_WORKTREE_RESERVE));
+                first_reserve_skipped.get_or_insert_with(|| name.clone());
                 completed_root = false;
                 break;
             }
@@ -355,7 +373,7 @@ pub fn sweep_with_options<P>(
                 report.skip(&path, reject("worktree reserved"));
                 continue;
             };
-            last_started = Some(name);
+            last_started = Some(name.clone());
             if scope != Scope::Worktrees {
                 rust_targets::clean_old_rust_targets(
                     &path,
@@ -365,27 +383,38 @@ pub fn sweep_with_options<P>(
                     &mut report,
                 );
             }
-            if scope != Scope::Targets
-                && !budget.exhausted()
-                && let Err(error) = worktrees::clean_old_worktrees(
+            if scope != Scope::Targets && !budget.exhausted() && first_reserve_skipped.is_none() {
+                match worktrees::clean_old_worktrees(
                     &path,
                     config.worktree_min_age_minutes,
                     &config.excluded_dirs,
                     &budget,
                     &mut report,
-                )
-            {
-                report.skip(&path, error);
+                ) {
+                    Ok(worktrees::WorktreeClean::Done) => (),
+                    Ok(worktrees::WorktreeClean::DeferredForReserve) => {
+                        first_reserve_skipped = Some(name.clone());
+                        completed_root = false;
+                    }
+                    Err(error) => report.skip(&path, error),
+                }
             }
             if budget.exhausted() || (budget.stopped)() {
+                if processed_any_child || (budget.stopped)() {
+                    resume_at_exhausted = Some(name);
+                }
                 completed_root = false;
                 break;
             }
+            processed_any_child = true;
         }
         if completed_root {
             next_cursors.remove(&root_key);
+            report.completed_roots.push(root.clone());
         } else {
-            if let Some(child) = last_started {
+            if let Some(child) = first_reserve_skipped.or(resume_at_exhausted) {
+                next_cursors.insert(root_key, resume_at_cursor(&child));
+            } else if let Some(child) = last_started {
                 next_cursors.insert(root_key, child);
             }
             break 'roots;

@@ -8,9 +8,15 @@ use fw_core::{
 use fw_http_proto::{Head, Response, error, json_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::{io, path::Path, sync::mpsc, thread, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 #[cfg(test)]
 #[path = "build_hygiene_tests.rs"]
@@ -125,7 +131,7 @@ fn record_progress(
     value["last_attempt"] = previous["last_attempt"].clone();
     value["next_root"] = previous["next_root"].clone();
     value["child_cursors"] = json!(saved_cursors(previous, cfg));
-    if applied {
+    if applied && scope == Scope::All {
         value["last_attempt"] = json!(now);
         if value["budget_exhausted"] == true {
             value["next_root"] = json!((start + 1) % cfg.roots.len().max(1));
@@ -133,9 +139,117 @@ fn record_progress(
         } else {
             value["next_root"] = json!(0);
             value["child_cursors"] = json!({});
-            if scope == Scope::All {
-                value["last_full_sweep"] = json!(now);
+            value["last_full_sweep"] = json!(now);
+        }
+    }
+}
+
+#[derive(Default)]
+struct LowDiskState {
+    handled: bool,
+    roots: Vec<PathBuf>,
+    next_root: usize,
+    child_cursors: BTreeMap<String, String>,
+    finished_roots: BTreeSet<String>,
+}
+
+impl LowDiskState {
+    fn reset(&mut self) {
+        self.handled = false;
+        self.roots.clear();
+        self.next_root = 0;
+        self.child_cursors.clear();
+        self.finished_roots.clear();
+    }
+
+    fn mark_handled(&mut self) {
+        self.reset();
+        self.handled = true;
+    }
+
+    fn sync_roots(&mut self, roots: &[PathBuf]) {
+        if self.roots != roots {
+            self.roots = roots.to_vec();
+            self.next_root = 0;
+            self.child_cursors.clear();
+            self.finished_roots.clear();
+        }
+    }
+
+    fn pending_config(&mut self, cfg: &Config) -> Option<(Config, Vec<usize>)> {
+        self.sync_roots(&cfg.roots);
+        if cfg.roots.is_empty() {
+            return None;
+        }
+        let start = self.next_root % cfg.roots.len();
+        let mut order: Vec<usize> = (0..cfg.roots.len()).collect();
+        order.rotate_left(start);
+        let pending: Vec<usize> = order
+            .into_iter()
+            .filter(|&idx| {
+                let key = cfg.roots[idx].to_string_lossy();
+                !self.finished_roots.contains(key.as_ref())
+            })
+            .collect();
+        if pending.is_empty() {
+            self.mark_handled();
+            return None;
+        }
+        let mut sweep_cfg = cfg.clone();
+        sweep_cfg.roots = pending.iter().map(|&idx| cfg.roots[idx].clone()).collect();
+        Some((sweep_cfg, pending))
+    }
+
+    fn apply_outcome(
+        &mut self,
+        cfg: &Config,
+        pending: &[usize],
+        prev_cursors: &BTreeMap<String, String>,
+        report: &build_hygiene::BuildHygieneReport,
+    ) {
+        for path in &report.completed_roots {
+            let key = path.to_string_lossy().into_owned();
+            self.finished_roots.insert(key.clone());
+            self.child_cursors.remove(&key);
+        }
+        let allowed: BTreeSet<String> = cfg
+            .roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.child_cursors = report
+            .child_cursors
+            .iter()
+            .filter(|(k, _)| allowed.contains(*k) && !self.finished_roots.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !report.budget_exhausted {
+            self.mark_handled();
+            return;
+        }
+        let stopped_idx = pending.iter().copied().find(|&idx| {
+            let key = cfg.roots[idx].to_string_lossy();
+            !self.finished_roots.contains(key.as_ref())
+        });
+        if let Some(first_idx) = stopped_idx {
+            let first_key = cfg.roots[first_idx].to_string_lossy().into_owned();
+            if report.completed_roots.is_empty()
+                && self.child_cursors.get(&first_key) == prev_cursors.get(&first_key)
+            {
+                self.finished_roots.insert(first_key.clone());
+                self.child_cursors.remove(&first_key);
             }
+            if cfg
+                .roots
+                .iter()
+                .all(|p| self.finished_roots.contains(p.to_string_lossy().as_ref()))
+            {
+                self.mark_handled();
+            } else {
+                self.next_root = (first_idx + 1) % cfg.roots.len().max(1);
+            }
+        } else {
+            self.mark_handled();
         }
     }
 }
@@ -154,10 +268,12 @@ fn execute(
         req,
         run_id,
         activity,
-        Utc::now().timestamp(),
+        || Utc::now().timestamp(),
         SweepLimits::default(),
+        None,
         stopped,
     )
+    .map(|(value, _)| value)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,10 +283,11 @@ fn execute_with(
     req: Request,
     run_id: Option<&str>,
     activity: &Arc<Activity>,
-    now: i64,
+    finished_clock: impl FnOnce() -> i64,
     limits: SweepLimits,
+    continuation: Option<(Config, BTreeMap<String, String>)>,
     stopped: impl Fn() -> bool,
-) -> Result<Value, Response> {
+) -> Result<(Value, build_hygiene::BuildHygieneReport), Response> {
     if stopped() {
         return Err(error(409, "estop_active"));
     }
@@ -178,14 +295,21 @@ fn execute_with(
         return Err(error(409, "hygiene_disabled"));
     }
     let previous = last(dir);
-    let (rotated, start) = rotated_config(cfg, &previous);
-    let cursors = if req.dry_run {
-        BTreeMap::new()
+    let (sweep_cfg, start, cursors) = if let Some((override_cfg, override_cursors)) = continuation {
+        (override_cfg, 0, override_cursors)
+    } else if req.scope == Scope::All {
+        let (rotated, start) = rotated_config(cfg, &previous);
+        let cursors = if req.dry_run {
+            BTreeMap::new()
+        } else {
+            saved_cursors(&previous, cfg)
+        };
+        (rotated, start, cursors)
     } else {
-        saved_cursors(&previous, cfg)
+        (cfg.clone(), 0, BTreeMap::new())
     };
     let report = build_hygiene::sweep_with_options(
-        &rotated,
+        &sweep_cfg,
         req.scope,
         req.dry_run,
         &cursors,
@@ -195,12 +319,13 @@ fn execute_with(
         |path| activity.remove(path.file_name()?.to_str()?).ok(),
     )
     .map_err(|_| error(503, "hygiene_unavailable"))?;
+    let finished_at = finished_clock();
     let mut value = json!(report);
     value["reason"] = json!(req.reason);
     if let Some(id) = run_id {
         value["run_id"] = json!(id);
     }
-    value["finished_at"] = json!(now);
+    value["finished_at"] = json!(finished_at);
     record_progress(
         &mut value,
         &previous,
@@ -208,10 +333,10 @@ fn execute_with(
         start,
         req.scope,
         !req.dry_run && !stopped(),
-        now,
+        finished_at,
     );
     save(dir, REPORT, &value)?;
-    Ok(value)
+    Ok((value, report))
 }
 
 fn save(dir: &Path, name: &str, value: &Value) -> Result<(), Response> {
@@ -334,28 +459,47 @@ pub(crate) fn respond(
     }
 }
 
-fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl Fn() -> bool) {
-    tick_at(
+fn tick(
+    dir: &Path,
+    activity: &Arc<Activity>,
+    low_state: &mut LowDiskState,
+    stopping: impl Fn() -> bool,
+) {
+    tick_with(
         dir,
         activity,
-        was_low,
+        low_state,
         Utc::now().timestamp(),
+        || Utc::now().timestamp(),
         SweepLimits::default(),
         stopping,
     );
 }
 
+#[cfg(test)]
 fn tick_at(
     dir: &Path,
     activity: &Arc<Activity>,
-    was_low: &mut bool,
+    low_state: &mut LowDiskState,
     now: i64,
+    limits: SweepLimits,
+    stopping: impl Fn() -> bool,
+) {
+    tick_with(dir, activity, low_state, now, || now, limits, stopping);
+}
+
+fn tick_with(
+    dir: &Path,
+    activity: &Arc<Activity>,
+    low_state: &mut LowDiskState,
+    now: i64,
+    finished_clock: impl FnOnce() -> i64,
     limits: SweepLimits,
     stopping: impl Fn() -> bool,
 ) {
     let Ok(cfg) = load(dir) else { return };
     if !cfg.enabled || cfg.roots.is_empty() {
-        *was_low = false;
+        low_state.reset();
         return;
     }
     if stopping() || cfg.validate().is_err() {
@@ -364,9 +508,9 @@ fn tick_at(
     let low = cfg.under_pressure(minimum(dir, &cfg));
     let scheduled = due(&cfg, &last(dir), now).is_some_and(|t| t <= now);
     if !low {
-        *was_low = false;
+        low_state.reset();
     }
-    if !scheduled && (!low || *was_low) {
+    if !scheduled && (!low || low_state.handled) {
         return;
     }
     let Ok(Some(_lock)) = storage::lock(&dir.join("build_hygiene.lock")) else {
@@ -377,6 +521,15 @@ fn tick_at(
     if json!(cfg) != json!(current) {
         return;
     }
+    let low_plan = if !scheduled {
+        let Some((sweep_cfg, pending)) = low_state.pending_config(&current) else {
+            return;
+        };
+        let prev_cursors = low_state.child_cursors.clone();
+        Some((sweep_cfg, pending, prev_cursors))
+    } else {
+        None
+    };
     let req = Request {
         dry_run: false,
         scope: if scheduled {
@@ -386,10 +539,31 @@ fn tick_at(
         },
         reason: if scheduled { "scheduled" } else { "low_disk" }.into(),
     };
-    if let Ok(report) = execute_with(dir, &current, req, None, activity, now, limits, stopping)
-        && report["budget_exhausted"] != true
-    {
-        *was_low = low;
+    let continuation = low_plan
+        .as_ref()
+        .map(|(sweep_cfg, _, prev_cursors)| (sweep_cfg.clone(), prev_cursors.clone()));
+    if let Ok((value, report)) = execute_with(
+        dir,
+        &current,
+        req,
+        None,
+        activity,
+        finished_clock,
+        limits,
+        continuation,
+        &stopping,
+    ) {
+        if let Some((_, pending, prev_cursors)) = low_plan {
+            if !stopping() {
+                low_state.apply_outcome(&current, &pending, &prev_cursors, &report);
+            }
+        } else if value["budget_exhausted"] != true && !stopping() {
+            if low {
+                low_state.mark_handled();
+            } else {
+                low_state.reset();
+            }
+        }
     }
 }
 
@@ -407,7 +581,7 @@ impl Worker {
         let handle = thread::Builder::new()
             .name("build-hygiene".into())
             .spawn(move || {
-                let mut low = false;
+                let mut low = LowDiskState::default();
                 loop {
                     let stopping = || {
                         if rx.try_recv().is_ok() {

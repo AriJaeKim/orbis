@@ -347,3 +347,77 @@ fn empty_orbis_retirement_dirs_are_cleaned_while_nonempty_markerless_dirs_surviv
         "{guarded:?}"
     );
 }
+
+#[test]
+fn scope_all_worktree_reserve_skip_records_resume_at_cursor_and_resumes_at_child() {
+    let f = TempPool::new();
+    // aaa-target is a plain repo (not a linked worktree) whose target gets cleaned first.
+    let target_a = f.git_project("aaa-target", 1);
+    // bbb-wt and ccc-wt are eligible linked worktrees; ccc-wt also has a Cargo target.
+    let wt_b = f.linked_checkout("bbb-wt", 1);
+    let wt_c = f.linked_checkout("ccc-wt", 1);
+    let root_key = f.cfg.roots[0].to_string_lossy().into_owned();
+
+    // First Scope::All sweep has enough time for target cleanup, but less than
+    // worktree_remove_reserve so bbb-wt's worktree removal is deferred.
+    let tight = SweepLimits {
+        max_entries: 50_000,
+        max_duration: Duration::from_secs(5),
+        worktree_remove_reserve: Duration::from_secs(15),
+        worktree_remove_limit: Duration::from_secs(30),
+    };
+    let first = sweep_with_options(
+        &f.cfg,
+        Scope::All,
+        false,
+        &BTreeMap::new(),
+        tight,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(first.budget_exhausted, "{first:?}");
+    assert!(!target_a.exists(), "aaa-target should have been cleaned");
+    assert!(wt_b.exists() && wt_c.exists(), "worktrees must not be removed under reserve");
+    assert!(first.removed_worktrees.is_empty(), "{first:?}");
+    assert!(first.completed_roots.is_empty(), "{first:?}");
+    assert_eq!(
+        first.child_cursors.get(&root_key).map(String::as_str),
+        Some("/bbb-wt"),
+        "must record first reserve-skipped child as resume-at cursor: {first:?}"
+    );
+    assert!(
+        first
+            .skipped
+            .iter()
+            .any(|s| s.path == wt_b && s.reason == worktrees::INSUFFICIENT_WORKTREE_RESERVE),
+        "{first:?}"
+    );
+
+    // Next Scope::All sweep with ample reserve resumes AT bbb-wt (not past it!)
+    // and removes both bbb-wt and ccc-wt, clearing the cursor.
+    let ample = SweepLimits {
+        max_entries: 50_000,
+        max_duration: Duration::from_secs(30),
+        worktree_remove_reserve: Duration::from_secs(1),
+        worktree_remove_limit: Duration::from_secs(30),
+    };
+    let second = sweep_with_options(
+        &f.cfg,
+        Scope::All,
+        false,
+        &first.child_cursors,
+        ample,
+        |_| Some(100 * GIB),
+        || false,
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(!second.budget_exhausted, "{second:?}");
+    assert!(second.child_cursors.is_empty(), "{second:?}");
+    assert_eq!(second.completed_roots, f.cfg.roots);
+    assert!(!wt_b.exists(), "bbb-wt must be removed on resume");
+    assert!(!wt_c.exists(), "ccc-wt must be removed on resume");
+    assert_eq!(second.removed_worktrees, vec![wt_b, wt_c]);
+}
