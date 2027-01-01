@@ -18,7 +18,7 @@ def main():
         "git", "log", "-z", "--no-show-signature",
         "--format=%H%x00%(trailers:key=Co-authored-by,valueonly,unfold)",
         "--end-of-options", f"{args.base_sha}..{args.head_sha}", "--",
-    ]).decode("utf-8", errors="replace")
+    ], timeout=30).decode("utf-8", errors="replace")
     fields = iter(log.split("\0"))
     failed = False
     for sha, trailers in zip(fields, fields):

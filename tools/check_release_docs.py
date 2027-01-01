@@ -128,7 +128,7 @@ def parse_native_versions(manifest_xml, project_yml, info_plist_bytes=None):
 
 
 def _default_git(root, *args):
-    return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8", errors="replace")
+    return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8", errors="replace", timeout=30)
 
 
 def check_native_versions(root=ROOT, expected_version=None, *, baseline_ref=None, strict=False,

@@ -5,13 +5,13 @@ import json
 from pathlib import Path
 import re
 
-from tools import atlas_inventory, catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
-from tools import internal_module_callers, probe_callers
+from tools import atlas_inventory, catalog_wiring, feature_reality_callers, generate_architecture_map as atlas, internal_module_callers, probe_callers
 from tools.feature_reality_manifest import apply_advisories, apply_gaps
 from tools.daemon_routes import ROUTE, code, resource_aliases, rust, uncalled_resource_aliases
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
 from tools.wiring_ratchet import DEBT_BASELINE, check_base_debt, check_shrink_only, check_wiring, wiring_debt
+__all__ = ["DEBT_BASELINE", "check_base_debt", "check_shrink_only", "check_wiring", "wiring_debt"]
 INTERNAL_DEBT_BASELINE = internal_module_callers.DEBT_BASELINE
 internal_modules = internal_module_callers.classify
 check_internal_wiring = internal_module_callers.check_internal_wiring

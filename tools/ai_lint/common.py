@@ -1,0 +1,205 @@
+"""Shared diagnostic types, CRLF normalization, and git helpers for tools.ai_lint."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BASELINE_PATH = Path(__file__).resolve().with_name("baseline.json")
+GIT_TIMEOUT_S = 30
+
+RULE_ALIASES = {
+    "Q101": "FWL001",
+    "FWL001": "Q101",
+    "Q201": "FWL004",
+    "Q301": "FWL003",
+    "FWL003": "Q301",
+    "Q401": "FWL002",
+    "FWL002": "Q401",
+}
+
+
+class LintError(RuntimeError):
+    """Raised on malformed input, missing git base, or inventory failure (exit 2)."""
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """Single deterministic lint finding."""
+
+    rule: str
+    severity: str  # "error" | "advisory" | "report"
+    path: str
+    line: int
+    column: int
+    symbol: str
+    fix: str
+    alias: str = ""
+    base: object = None
+    actual: object = None
+    baselined: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "rule": self.rule,
+            "alias": self.alias or RULE_ALIASES.get(self.rule, ""),
+            "severity": self.severity,
+            "path": self.path.replace("\\", "/"),
+            "line": int(self.line),
+            "column": int(self.column),
+            "symbol": self.symbol,
+            "base": self.base,
+            "actual": self.actual,
+            "baselined": bool(self.baselined),
+            "fix": self.fix,
+        }
+
+    def sort_key(self) -> tuple[str, str, int, int, str, str]:
+        return (
+            self.rule,
+            self.path.replace("\\", "/"),
+            int(self.line),
+            int(self.column),
+            self.symbol,
+            self.severity,
+        )
+
+    def format_text(self) -> str:
+        rel = self.path.replace("\\", "/")
+        tag = f"{self.rule}/{self.alias}" if (self.alias or RULE_ALIASES.get(self.rule)) else self.rule
+        sym = f" [{self.symbol}]" if self.symbol else ""
+        return f"{tag} {self.severity} {rel}:{self.line}:{self.column}{sym}: {self.fix}"
+
+
+def normalize_newlines(text: str) -> str:
+    """Normalize CRLF/CR to LF so diagnostics are byte-identical across line endings."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_text_lf(path: Path) -> str:
+    """Read UTF-8 text with LF normalization; raise LintError on decode/IO failure."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise LintError(f"cannot read {path}: {exc}") from exc
+    try:
+        return normalize_newlines(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise LintError(f"invalid UTF-8 in {path}: {exc}") from exc
+
+
+def format_jsonl(diagnostics: list[Diagnostic]) -> str:
+    """Render diagnostics as deterministic sorted JSONL."""
+    ordered = sorted(diagnostics, key=lambda d: d.sort_key())
+    lines = [json.dumps(d.to_dict(), sort_keys=True, ensure_ascii=True, separators=(",", ":")) for d in ordered]
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def rel_posix(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def git_run(root: Path, *args: str, check: bool = True) -> str:
+    """Run git in root with a bounded timeout and normalized LF output."""
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LintError(f"git {' '.join(args)} failed: {exc}") from exc
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise LintError(f"git {' '.join(args)} exited {proc.returncode}: {detail}")
+    return normalize_newlines(proc.stdout)
+
+
+def resolve_commit(root: Path, rev: str) -> str:
+    """Resolve and validate a git revision to a full commit SHA, or raise LintError."""
+    if not rev or not rev.strip():
+        raise LintError("empty git revision")
+    sha = git_run(root, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+    if len(sha) != 40:
+        raise LintError(f"invalid commit SHA for {rev!r}: {sha!r}")
+    return sha
+
+
+def git_show_text(root: Path, rev: str, rel_path: str) -> str | None:
+    """Read a file from a git revision as LF text, returning None if absent."""
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{rel_path}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=GIT_TIMEOUT_S,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return normalize_newlines(proc.stdout)
+
+
+def git_changed_files(root: Path, base_sha: str, head_sha: str | None = None) -> list[str]:
+    """Return sorted POSIX paths changed between base_sha and head_sha (or working tree)."""
+    args = ["diff", "--name-only", "--no-renames", base_sha]
+    if head_sha:
+        args.append(head_sha)
+    raw = git_run(root, *args)
+    return sorted({line.strip().replace("\\", "/") for line in raw.splitlines() if line.strip()})
+
+
+def load_baseline(path: Path = BASELINE_PATH) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(read_text_lf(path))
+    except ValueError as exc:
+        raise LintError(f"malformed baseline JSON at {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise LintError(f"baseline JSON at {path} must be an object")
+    return data
+
+
+def save_baseline(data: dict[str, object], path: Path = BASELINE_PATH) -> None:
+    text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def line_col_at(text: str, offset: int) -> tuple[int, int]:
+    """Return 1-based (line, column) for a character offset in LF-normalized text."""
+    line = text.count("\n", 0, offset) + 1
+    nl = text.rfind("\n", 0, offset)
+    col = offset + 1 if nl < 0 else offset - nl
+    return line, col
+
+
+def iter_files(root: Path, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) -> list[Path]:
+    """List sorted non-generated source files under the given repo-relative directories."""
+    skip_dirs = {".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"}
+    found: list[Path] = []
+    for sub in subdirs:
+        base = root / sub
+        if not base.exists():
+            continue
+        if base.is_file():
+            if base.suffix in suffixes:
+                found.append(base)
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix not in suffixes:
+                continue
+            if any(part in skip_dirs for part in path.relative_to(root).parts):
+                continue
+            found.append(path)
+    return sorted(found)

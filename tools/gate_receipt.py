@@ -22,17 +22,14 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-from codecs import BOM_UTF8, BOM_UTF16_LE
-import hashlib
 import json
-import math
-import ntpath
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from runpy import run_path as _run_path
-import re
 import stat
 import time
+
+__all__ = ["os", "stat", "inspect_gate", "check_bound_receipt", "main"]
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
@@ -51,29 +48,6 @@ with _sibling_imports(globals(), 'receipt_input', 'receipt_scope', 'receipt_bind
         required_suite_scope, _valid_required_scope, executed, passed_scenarios, scope_problem)
     from .receipt_binding import (receipt_digest, binding_options, build_sidecar, _identity, sha_matches,
         _bound)
-
-
-def read_failed_receipt(receipt_file, *, expect_merge=None):
-    """Return checked bytes for negative evidence from a sidecar-less failed run, if available."""
-    try:
-        data = _read_file(receipt_file, MAX_RECEIPT_BYTES)
-        path = Path(receipt_file)
-        sidecar = path.with_name(path.name + SIDECAR_SUFFIX)
-        row = _receipt_row(data)
-        if row["status"] != "failed" or row["dirty"]:
-            return None
-        if expect_merge is not None and not sha_matches(row["head"].lower(), expect_merge):
-            return None
-        _suite_scope(row)
-        _bytecode_failed(row)
-        # lstat also detects dangling links and reparse points. Any sidecar precludes this fallback.
-        try:
-            sidecar.lstat()
-        except FileNotFoundError:
-            return data
-    except (InputError, OSError, ValueError):
-        return None
-    return None
 
 
 def _progress(path, now_ns):
