@@ -377,11 +377,6 @@
     }
     window.__fwAdoptWorkingTurn = fwAdoptStore;
 
-    function fmtWorkElapsed(ms) {
-      const secs = Math.max(0, Math.floor((ms || 0) / 1000));
-      return Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0");
-    }
-
     function fmtTraceDuration(ms) {
       const secs = Math.max(0, Math.floor((ms || 0) / 1000));
       return Math.floor(secs / 60) + "m " + (secs % 60) + "s";

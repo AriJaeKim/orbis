@@ -32,7 +32,6 @@
   const KIND_LABEL = { provider: "Providers", agent: "Agents", pr: "Open PRs", gate: "Gate Queue", shipped: "Shipped", rag: "RAG Server" };
   const HIST_CACHED = "#10b981", HIST_REST = "#38bdf8";
   const fw5Notify = (kind, value) => { try { const h = window.fwW5; if (h && typeof h.on === "function") h.on(kind, value); } catch (err) { console.warn("[FW] W5 hook failed", err); } };
-  const RAG_EXPLAINER = "Keeps local repo docs, code symbols, and lessons indexed locally so agents retrieve exact context in ms instead of burning tokens re-reading files";
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -435,29 +434,6 @@
         "Active agents + running gates · " + measured + " live sample" + (measured === 1 ? "" : "s"), sparkSvg(conc, "#34d399", (v) => String(Math.round(v)))) +
       card("Cache hit ratio", m.cacheHit == null ? "unknown" : fmtPct(m.cacheHit),
         hist.length ? "Cached input share per " + unit + " · " + rlabel : "No token buckets reported", sparkSvg(hit, "#10b981", fmtPct));
-  }
-
-  /* ═════════ RAG Server view ═════════ */
-  function renderRag() {
-    const box = $("fwxRag");
-    if (!box) return;
-    const r = state.data && state.data.rag_server && typeof state.data.rag_server === "object" ? state.data.rag_server : null;
-    const st = r ? String(r.status || "unknown") : "unknown";
-    const tone = st === "online" ? "ok" : st === "offline" ? "bad" : "warn";
-    const when = r && r.corpus_updated_at ? (() => { const t = Date.parse(r.corpus_updated_at); return isFinite(t) ? new Date(t).toLocaleString() : "unknown"; })() : "unknown";
-    const stat = (label, value) => '<div class="fwx-rag-stat"><span>' + esc(label) + "</span><b>" + esc(value) + "</b></div>";
-    const stages = ["Local Corpus", "Embeddings/BM25 Index", "Hybrid Retrieval", "Context Injection"];
-    box.innerHTML =
-      '<div class="fwx-rag-head"><span class="fwx-rag-dot is-' + tone + '"></span><span class="fwx-rag-title">RAG Server</span><span class="tag mono">' + esc(st) + "</span>" +
-      (FWX_W3_DEMO ? '<span class="tag mono">sanitized demo</span>' : "") + "</div>" +
-      '<p class="fwx-rag-explain">' + esc(RAG_EXPLAINER) + "</p>" +
-      '<div class="fwx-rag-stats">' +
-      stat("Health", r ? st : "unknown") + stat("Port", unknown(r && num(r.port))) + stat("Indexed docs", unknown(r && num(r.indexed_docs), (v) => v.toLocaleString("en-US"))) +
-      stat("Chunks", unknown(r && num(r.indexed_chunks), (v) => v.toLocaleString("en-US"))) + stat("Last query latency", unknown(r && num(r.last_query_ms), (v) => v + " ms")) +
-      stat("Corpus updated", when) + "</div>" +
-      (r && r.backend ? '<div class="fwx-rag-backend mono">' + esc(r.backend) + (r.mode ? " · " + esc(r.mode) : "") + "</div>" : "") +
-      '<ol class="fwx-rag-pipe' + (st === "online" ? " is-live" : "") + '" aria-label="RAG pipeline">' +
-      stages.map((s, i) => '<li><span class="fwx-rag-step">' + (i + 1) + "</span>" + esc(s) + "</li>").join("") + "</ol>";
   }
 
   /* ═════════ Live hook ═════════ */

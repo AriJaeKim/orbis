@@ -46,6 +46,11 @@ function createFakeEl(tag, id = "") {
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     append(...nodes) { children.push(...nodes); },
     appendChild(node) { children.push(node); return node; },
+    removeChild(node) {
+      const idx = children.indexOf(node);
+      if (idx >= 0) children.splice(idx, 1);
+      return node;
+    },
     replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
     addEventListener(type, fn) { listeners.set(type, fn); },
     dispatch(type, ev = {}) { listeners.get(type)?.(ev); },
@@ -82,18 +87,24 @@ function loadCockpit(options = {}) {
   ensure("fwApprovalInbox", "details");
   ensure("peerNodes", "details");
 
-  const calls = { switchTab: [], switchFleetSub: [], openSettings: [], openSetup: 0, fetch: [] };
+  const calls = { switchTab: [], switchFleetSub: [], openSettings: [], openSetup: 0, fetch: [], createEl: [] };
   const docListeners = new Map();
   const winListeners = new Map();
   const state = { tab: options.tab ?? "home", mode: options.mode ?? "engineer" };
   const docElAttrs = new Map(options.dataMode ? [["data-mode", options.dataMode]] : []);
   const document = {
     hidden: Boolean(options.hidden),
+    activeElement: null,
     documentElement: {
       getAttribute: (k) => (docElAttrs.has(k) ? docElAttrs.get(k) : null),
       setAttribute: (k, v) => docElAttrs.set(k, String(v)),
     },
-    createElement: (tag) => createFakeEl(tag),
+    createElement: (tag) => {
+      calls.createEl.push(String(tag).toLowerCase());
+      const el = createFakeEl(tag);
+      el.focus = function () { this.focused = true; document.activeElement = this; };
+      return el;
+    },
     createElementNS: (_ns, tag) => createFakeEl(tag),
     getElementById: (id) => elements.get(id) || null,
     addEventListener: (type, fn) => docListeners.set(type, fn),
@@ -480,5 +491,124 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     assert.deepEqual(Array.from(ctx.window.fwHomeCockpit.HOME_QUICK_ACCESS), []);
     assert.equal(ctx.window.fwHomeCockpit.navigate("backlog"), false);
     assert.doesNotThrow(() => ctx.window.fwHomeCockpit.render(null));
+  });
+
+  it("allocates quick-access buttons once across 100 meter updates with preserved focus and 0 -> 3 -> 0 badge transitions", () => {
+    const { api, ctx, elements, calls, document } = loadCockpit();
+    const root = elements.get("homeCockpit");
+    const buttons = () => collectByAttr(root, "data-home-nav");
+    const approvalsBtn = () => buttons().find((b) => b.getAttribute("data-home-nav") === "approvals");
+
+    // 1. Empty initial render allocates 9 quick buttons once.
+    api.render(null);
+    const initialButtons = buttons();
+    assert.equal(initialButtons.length, 9);
+    const buttonAllocsAfterMount = calls.createEl.filter((t) => t === "button").length;
+    assert.equal(buttonAllocsAfterMount, 9);
+    initialButtons[5].focus();
+    assert.equal(document.activeElement, initialButtons[5]);
+    assert.equal(approvalsBtn().children.length, 2, "0 approvals => no badge");
+
+    // 2. 100 live meter updates reuse the exact same button DOM nodes and keep focus.
+    for (let i = 1; i <= 100; i++) {
+      api.render({
+        generated_at: "2026-12-30T10:15:00Z",
+        providers: {
+          claude: { ok: true, session_pct: i % 99, weekly_pct: 50, session_left_s: 3600 },
+          codex: { ok: true, session_pct: (i * 2) % 99, weekly_pct: 40, weekly_left_s: 7200 },
+          gemini: { ok: true, session_pct: (i * 3) % 99, weekly_pct: 30, session_left_s: 1800 },
+        },
+      });
+    }
+    assert.equal(calls.createEl.filter((t) => t === "button").length, 9, "must not reallocate buttons across 100 meter updates");
+    buttons().forEach((b, idx) => assert.equal(b, initialButtons[idx]));
+    assert.equal(document.activeElement, initialButtons[5]);
+    assert.ok(collectText(root).includes("5h 1%"), "pulse text updated in place");
+
+    // 3. Approval badge transitions 0 -> 3 -> 0 without reallocating buttons.
+    ctx.__fwHomeCockpitAux.approvals = {
+      requests: [{ state: "waiting_for_input" }, { state: "waiting_for_input" }, { state: "waiting_for_input" }],
+    };
+    api.render({ generated_at: "2026-12-30T10:16:00Z" });
+    assert.equal(approvalsBtn(), initialButtons[5]);
+    assert.equal(approvalsBtn().children.length, 3);
+    assert.equal(approvalsBtn().children[2].textContent, "3");
+
+    ctx.__fwHomeCockpitAux.approvals = { requests: [] };
+    api.render({ generated_at: "2026-12-30T10:17:00Z" });
+    assert.equal(approvalsBtn(), initialButtons[5]);
+    assert.equal(approvalsBtn().children.length, 2, "0 approvals removes badge");
+    assert.equal(calls.createEl.filter((t) => t === "button").length, 9);
+    assert.equal(document.activeElement, initialButtons[5]);
+  });
+
+  it("gates burn-goals 30s re-renders while document.hidden and refreshes once on visibilitychange", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const burnSrc = readLf("web/assets/bundles/w4-controls-suite/03b-burn-goals.js");
+    const docListeners = new Map();
+    let renderClears = 0;
+    const doc = {
+      hidden: true,
+      addEventListener(type, fn) { docListeners.set(type, fn); },
+      removeEventListener(type, fn) { if (docListeners.get(type) === fn) docListeners.delete(type); },
+    };
+    const makeNode = (tag) => {
+      const node = createFakeEl(tag);
+      node.isConnected = true;
+      node.value = "";
+      return node;
+    };
+    const rootWin = {
+      document: doc,
+      setTimeout,
+      clearTimeout,
+      fetch: async () => ({ ok: false, json: async () => null }),
+    };
+    const ctx = vm.createContext({
+      root: rootWin,
+      cfg: { toggleUrl: "/v1/toggles" },
+      MODEL_CATALOG: [],
+      CONTROL_RE: /[\u0000-\u001f]/,
+      isObj: (v) => Boolean(v && typeof v === "object" && !Array.isArray(v)),
+      isDemo: () => false,
+      lsGet: () => null,
+      lsSet: () => {},
+      ensureStyle: () => {},
+      hashBase36: () => "test",
+      clear: (el) => {
+        if (el && el._isBurnList) renderClears += 1;
+        if (el && Array.isArray(el.children)) el.children.length = 0;
+      },
+      h: (tag, attrs, children) => {
+        const node = makeNode(tag);
+        if (attrs && attrs.class === "fw4-stack" && !children) node._isBurnList = true;
+        if (Array.isArray(children)) children.forEach((c) => node.appendChild(c));
+        return node;
+      },
+      Date, Object, Array, Number, String, Boolean, Math, Set, Promise, RegExp, JSON,
+    });
+    vm.runInContext(burnSrc + "\nthis.mountBurnTimeGoals = mountBurnTimeGoals;", ctx);
+    const container = makeNode("div");
+    const handle = ctx.mountBurnTimeGoals(
+      container,
+      { codex: { enabled: true, mode: "by_deadline", target_reset_at: new Date(Date.now() + 3600000).toISOString(), target_pct: 95 } },
+      { codex: { status: "burning", remaining_secs: 3600 } },
+      [],
+    );
+    assert.equal(renderClears, 1, "initial mount renders once");
+    t.mock.timers.tick(90000);
+    assert.equal(renderClears, 1, "hidden document skips 30s re-renders");
+
+    doc.hidden = false;
+    docListeners.get("visibilitychange")?.();
+    assert.equal(renderClears, 2, "unhiding refreshes once immediately");
+
+    t.mock.timers.tick(30000);
+    assert.equal(renderClears, 3, "visible document resumes 30s cadence");
+
+    handle.el.isConnected = false;
+    t.mock.timers.tick(60000);
+    assert.equal(renderClears, 3, "disconnected card stops timer");
+    assert.equal(docListeners.has("visibilitychange"), false, "disconnected card removes listener");
   });
 });

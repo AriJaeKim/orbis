@@ -151,10 +151,6 @@
     }
   ];
 
-  function cloneDefaultProviders() {
-    return DEFAULT_PROVIDERS_CATALOG.map((p) => Object.assign({}, p));
-  }
-
   function escapeHtml(val) {
     return String(val == null ? "" : val)
       .replace(/&/g, "&amp;")

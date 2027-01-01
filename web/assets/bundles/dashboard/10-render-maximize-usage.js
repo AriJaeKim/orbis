@@ -186,10 +186,6 @@
   /* ──────────────────────────────────────────────────────────
      PASS #5: IMPORTANT-ONLY INBOX (fw_live_inbox_v1)
      ────────────────────────────────────────────────────────── */
-  function cloneDefaultInbox() {
-    return DEFAULT_INBOX_ITEMS.map((item) => Object.assign({}, item));
-  }
-
   function fwNormalizeWorktrees(raw) {
     if (Array.isArray(raw)) return { items: raw, total: raw.length, partial: false, unavailable: false };
     if (raw && typeof raw === "object" && Array.isArray(raw.items)) {
