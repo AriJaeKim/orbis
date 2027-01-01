@@ -17,6 +17,7 @@ import {
   type ProviderPacing,
   type ProviderPacingConfig,
 } from "./providerPacingModel";
+import { InlineSparkline } from "../TufteMicroCharts";
 import "./providerPacing.css";
 
 const platforms = { windows: ".ps1", unix: ".sh" } as const;
@@ -96,10 +97,12 @@ export interface ProviderPacingAndInstallPanelProps {
   onDraftChange?: (draft: ProviderPacingConfig) => void;
   onApply?: (value: ProviderPacingConfig) => void;
   platform?: InstallPlatform;
+  /// Used % per provider, oldest first. A provider without real readings shows `—`.
+  usageHistory?: Readonly<Record<string, readonly (number | null)[] | undefined>>;
 }
 
 export function ProviderPacingAndInstallPanel({
-  value, draft: suppliedDraft, onDraftChange, onApply, platform = "windows",
+  value, draft: suppliedDraft, onDraftChange, onApply, platform = "windows", usageHistory,
 }: ProviderPacingAndInstallPanelProps) {
   const [localValue, setLocalValue] = useState(createDefaultProviderPacing);
   const [localDraft, setLocalDraft] = useState<ProviderPacingConfig>();
@@ -140,6 +143,11 @@ export function ProviderPacingAndInstallPanel({
         return (
           <fieldset key={id} data-provider-id={id}>
             <legend>{providerDisplayName(id)}</legend>
+            <div className="provider-pacing-history">
+              <span>Usage history </span>
+              <InlineSparkline values={usageHistory?.[id]} max={100}
+                label={`${providerDisplayName(id)} usage history`} unknownReason="No usage history available" />
+            </div>
             <div className="provider-pacing-controls">
               <div>
                 <span id={`${heading}-${id}-mode`}>Pace mode</span>

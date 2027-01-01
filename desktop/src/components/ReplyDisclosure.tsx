@@ -1,7 +1,9 @@
-import { useCallback, useId, useState, type ReactNode } from "react";
+import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
 import "./replyDisclosure.css";
 
 const ORCH_COLLAPSE_PREVIEW_CHARS = 120;
+
+const replyKey = (thread: string, id: string) => JSON.stringify([thread, id]);
 
 function ReplyPreview({ text }: { text: string }) {
   const lines = text.split(/\r\n?|\n/);
@@ -16,12 +18,19 @@ function ReplyPreview({ text }: { text: string }) {
   );
 }
 
-export function useReplyDisclosure(thread: string, replies: { id: string; streaming?: boolean }[]) {
+export function useReplyDisclosure(thread: string, replies: readonly { id: string; streaming?: boolean }[]) {
   const [collapsed, setCollapsed] = useState(new Set<string>());
-  const key = (id: string) => JSON.stringify([thread, id]);
-  const streamingIds = new Set(replies.filter(reply => reply.streaming).map(reply => reply.id));
-  const ready = replies.filter(reply => !reply.streaming).map(reply => key(reply.id));
-  const allCollapsed = ready.length > 0 && ready.every(id => collapsed.has(id));
+  // One pass per `replies` reference: a caller that memoizes it pays nothing on unrelated re-renders.
+  const { streamingIds, ready } = useMemo(() => {
+    const streamingIds = new Set<string>();
+    const ready: string[] = [];
+    for (const reply of replies) {
+      if (reply.streaming) streamingIds.add(reply.id);
+      else ready.push(replyKey(thread, reply.id));
+    }
+    return { streamingIds, ready };
+  }, [thread, replies]);
+  const allCollapsed = useMemo(() => ready.length > 0 && ready.every(id => collapsed.has(id)), [ready, collapsed]);
 
   const toggle = useCallback((ids: string[], expand: boolean) => {
     setCollapsed(previous => {
@@ -42,8 +51,8 @@ export function useReplyDisclosure(thread: string, replies: { id: string; stream
       </button>
     ),
     props(id: string): ReplyToggle {
-      const hidden = collapsed.has(key(id));
-      return { hidden, streaming: streamingIds.has(id), disclosureKey: key(id), toggle };
+      const disclosureKey = replyKey(thread, id);
+      return { hidden: collapsed.has(disclosureKey), streaming: streamingIds.has(id), disclosureKey, toggle };
     },
   };
 }

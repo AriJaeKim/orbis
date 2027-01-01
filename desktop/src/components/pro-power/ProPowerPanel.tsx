@@ -41,6 +41,11 @@ import type {
 } from "./types";
 import "./pro-power.css";
 import { startVisibleInterval } from "../../useIdlePreload";
+import { api, orbisFromStatus } from "../../api";
+import { LiveFeed } from "../../panelWorkbench/LiveFeed";
+import { CoreGateWaterfall, type CoreGateRun } from "../CoreGateWaterfall";
+
+const MS_PER_SECOND = 1000;
 
 export interface ProPowerPanelViewProps {
   airGapControl?: ReactNode;
@@ -71,6 +76,38 @@ export interface ProPowerPanelViewProps {
   onToggleAirGap: (enabled: boolean) => void;
   onCreateSnapshot: () => void;
   onDryRunRollback: () => void;
+}
+
+/// The daemon status `gate_queue` as waterfall rows; `null` when the queue is absent or unavailable.
+export function gateRunsFromQueue(queue: unknown): CoreGateRun[] | null {
+  const root = queue as Record<string, unknown> | null | undefined;
+  if (!root || root.available === false) return null;
+  const sections = [["recent_completed", null], ["running", "running"], ["queued", "queued"]] as const;
+  if (!sections.some(([name]) => Array.isArray(root[name]))) return null;
+  const text = (value: unknown) => (typeof value === "string" && value !== "" ? value : null);
+  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  return sections.flatMap(([name, fixedStatus]) => {
+    const entries: unknown = root[name];
+    return (Array.isArray(entries) ? entries : []).map((entry, index): CoreGateRun => {
+      const raw = (entry ?? {}) as Record<string, unknown>;
+      const pr = count(raw.pr);
+      const seconds = count(raw.duration_s) ?? count(raw.elapsed_s);
+      return {
+        id: `${name}:${count(raw.id) ?? index}`,
+        label: pr === null ? "CORE gate" : `PR #${pr}`,
+        sha: text(raw.head_short) ?? text(raw.head),
+        status: fixedStatus ?? text(raw.state) ?? "unknown",
+        durationMs: seconds === null ? null : seconds * MS_PER_SECOND,
+        testsRan: count(raw.ran),
+        testsFailed: count(raw.failed),
+        startedAt: text(raw.started_at),
+      };
+    });
+  });
+}
+
+async function loadGateRuns(): Promise<CoreGateRun[] | null> {
+  return gateRunsFromQueue(orbisFromStatus(await api.orbisSnapshot())?.gate_queue);
 }
 
 /// Pure view for deterministic SSR testing and stateful panel rendering.
@@ -153,6 +190,9 @@ export function ProPowerPanelView(props: ProPowerPanelViewProps) {
           telemetry={props.tokenTelemetry}
           nowMs={props.nowMs}
         />
+
+        <LiveFeed source="CORE gate queue" load={loadGateRuns}
+          render={(runs) => <CoreGateWaterfall runs={runs} />} />
 
         <AirGapAndRollbackCard
           airGapControl={props.airGapControl}

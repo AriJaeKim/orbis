@@ -9,6 +9,7 @@ import { LiveChatComposerView } from "./LiveChatComposerPanel";
 import { createInitialLiveChatState } from "./liveChatState";
 import { ChatTarget } from "./ChatTarget";
 import { WorkbenchChatContext } from "./WorkbenchChatContext";
+import type { ChatMessage } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -127,4 +128,28 @@ it("groups the rail by computer after pinning, keeps remote children and searche
   expect(ids()).toEqual(["b", "child"]);
   fireEvent.click(view.container.querySelector('[data-thread-id="child"]')!);
   expect(select).toHaveBeenCalledWith("child");
+});
+
+it("does not re-project 2,000 stable messages across 100 draft edits", () => {
+  const STABLE_MESSAGES = 2000, DRAFT_EDITS = 100, MIDDLE = 1000;
+  let reads = 0;
+  const counted = <T extends object>(target: T, counts: (key: PropertyKey) => boolean) => new Proxy(target, {
+    get(source, key, receiver) {
+      if (counts(key)) reads += 1;
+      return Reflect.get(source, key, receiver);
+    },
+  });
+  const rows = Array.from({ length: STABLE_MESSAGES }, (_, index): ChatMessage => ({
+    id: `m${index}`, role: index % 2 ? "user" : "assistant", text: `message ${index}`, createdAt: "",
+  }));
+  // A middle row sits outside the rendered tail and the list ends, so only a whole-list pass touches it.
+  rows[MIDDLE] = counted(rows[MIDDLE], () => true);
+  const state = createInitialLiveChatState("a", { messages: counted(rows, key => key === String(MIDDLE)) });
+  const view = (draft: string) => <LiveChatComposerView state={{ ...state, draft }} dispatch={vi.fn()} onSend={vi.fn()} />;
+  const rendered = render(view(""));
+  expect(reads).toBeGreaterThan(0);
+  reads = 0;
+  for (let edit = 1; edit <= DRAFT_EDITS; edit += 1) rendered.rerender(view("x".repeat(edit)));
+  expect(screen.getByDisplayValue("x".repeat(DRAFT_EDITS))).toBeTruthy();
+  expect(reads).toBe(0);
 });

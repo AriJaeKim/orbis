@@ -1,5 +1,6 @@
 import type { OrbisFlowSnapshot } from "../orbis-flowchart/orbisFlowchartState";
 import { barWidth, UNAVAILABLE } from "../../format";
+import { SkeletonRowList } from "../StateViews";
 import type { DashboardSnapshot, ProviderConfig } from "../../types";
 import {
   deriveMeterPulses,
@@ -100,6 +101,8 @@ export function HomeCockpit({
   onNavigate,
 }: HomeCockpitProps) {
   const s = signals ?? EMPTY_HOME_SIGNALS;
+  // The shell passes `null` until its first live signal request settles; offline it stays `null`.
+  const hostLoading = live && signals === null;
   const meterPulses = deriveMeterPulses(snapshot, providers, nowMs);
   const meterTone = meterPulses.length > 0
     ? worstTone(meterPulses.map((m) => toneForPace(m.paceKey)))
@@ -234,26 +237,32 @@ export function HomeCockpit({
               </span>
               <JumpButton label="Peers" target="peers" onNavigate={onNavigate} />
             </div>
-            <div
-              className="home-pulse__primary"
-              data-state={ramPct === null ? "unknown" : "known"}
-            >
-              {ramPct !== null ? `RAM ${formatPctOrUnknown(ramPct)}` : UNAVAILABLE}
-            </div>
-            <ul className="home-pulse__rows">
-              <li className="home-pulse__row">
-                <span>CPU</span>
-                <strong>{formatPctOrUnknown(cpuPct)}</strong>
-              </li>
-              <li className="home-pulse__row">
-                <span>Disk free</span>
-                <strong>{formatGbOrUnknown(diskFreeGb)}</strong>
-              </li>
-              <li className="home-pulse__row">
-                <span>Peer sync</span>
-                <strong>{peersLabel}</strong>
-              </li>
-            </ul>
+            {hostLoading ? (
+              <SkeletonRowList rows={3} showMeta={false} ariaLabel="Loading host load and peers" />
+            ) : (
+              <>
+                <div
+                  className="home-pulse__primary"
+                  data-state={ramPct === null ? "unknown" : "known"}
+                >
+                  {ramPct !== null ? `RAM ${formatPctOrUnknown(ramPct)}` : UNAVAILABLE}
+                </div>
+                <ul className="home-pulse__rows">
+                  <li className="home-pulse__row">
+                    <span>CPU</span>
+                    <strong>{formatPctOrUnknown(cpuPct)}</strong>
+                  </li>
+                  <li className="home-pulse__row">
+                    <span>Disk free</span>
+                    <strong>{formatGbOrUnknown(diskFreeGb)}</strong>
+                  </li>
+                  <li className="home-pulse__row">
+                    <span>Peer sync</span>
+                    <strong>{peersLabel}</strong>
+                  </li>
+                </ul>
+              </>
+            )}
           </article>
 
           {/* 3. Active workers & pending approvals */}

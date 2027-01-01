@@ -9,6 +9,8 @@ import {
   HonestEmptyState,
   SkeletonRowList,
 } from "./StateViews";
+import { HomeCockpit } from "./home/HomeCockpit";
+import { EMPTY_HOME_SIGNALS } from "./home/homeCockpitModel";
 
 afterEach(() => {
   cleanup();
@@ -118,5 +120,20 @@ describe("StateViews", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(onAction).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SkeletonRowList in the home cockpit", () => {
+  const home = (live: boolean, signals: typeof EMPTY_HOME_SIGNALS | null) => (
+    <HomeCockpit snapshot={null} providers={null} nowMs={0} live={live} signals={signals} />
+  );
+
+  it("shows skeleton rows only while the first live signals are loading", () => {
+    const view = render(home(true, null));
+    expect(screen.getAllByTestId("fw-skeleton-row").length).toBe(3);
+    view.rerender(home(true, EMPTY_HOME_SIGNALS));
+    expect(screen.queryByTestId("fw-skeleton-row")).toBeNull();
+    view.rerender(home(false, null));
+    expect(screen.queryByTestId("fw-skeleton-row")).toBeNull();
   });
 });

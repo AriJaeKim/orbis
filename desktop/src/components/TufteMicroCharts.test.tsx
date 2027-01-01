@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { EnvelopeBulletGraph, InlineSparkline } from "./TufteMicroCharts";
+import { ProviderPacingAndInstallPanel } from "./provider-pacing/ProviderPacingAndInstallPanel";
 
 afterEach(() => {
   cleanup();
@@ -101,5 +102,16 @@ describe("EnvelopeBulletGraph", () => {
     expect(screen.getByLabelText("VRAM: unavailable").textContent).toBe("—");
     expect(container.querySelector(".fw-bullet-value")).toBeNull();
     expect(container.textContent).not.toContain("0 /");
+  });
+});
+
+describe("InlineSparkline in provider pacing", () => {
+  it("plots supplied usage history and stays unknown for providers without it", () => {
+    render(<ProviderPacingAndInstallPanel usageHistory={{ claude: [10, 40, 70] }} />);
+    const claude = screen.getByLabelText(/^Claude.*usage history/);
+    expect(claude.querySelector("polyline")).toBeTruthy();
+    const codex = screen.getByLabelText(/^Codex.*usage history/);
+    expect(codex.querySelector("polyline")).toBeNull();
+    expect(codex.textContent).toBe("—");
   });
 });

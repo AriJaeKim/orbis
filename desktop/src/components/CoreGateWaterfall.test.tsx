@@ -2,6 +2,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreGateWaterfall, type CoreGateRun } from "./CoreGateWaterfall";
+import { api } from "../api";
+import { gateRunsFromQueue, ProPowerPanel } from "./pro-power/ProPowerPanel";
 
 afterEach(() => {
   cleanup();
@@ -122,5 +124,29 @@ describe("CoreGateWaterfall", () => {
     const dashes = container.querySelectorAll(".fw-waterfall-unknown");
     expect(dashes.length).toBeGreaterThanOrEqual(2);
     expect(container.textContent).not.toContain("0ms");
+  });
+});
+
+describe("CoreGateWaterfall in Pro Power", () => {
+  it("shows the daemon gate queue with completed and running runs", async () => {
+    vi.spyOn(api, "orbisSnapshot").mockResolvedValue({ gate_queue: {
+      running: [{ id: 2, pr: 12, head_short: "bbbbbbb", elapsed_s: 5 }],
+      queued: [],
+      recent_completed: [
+        { id: 1, pr: 11, head_short: "aaaaaaa", state: "passed", ran: 142, failed: 0, duration_s: 60 },
+      ],
+    } });
+    render(<ProPowerPanel />);
+    expect(await screen.findByText("PR #11")).toBeTruthy();
+    expect(screen.getByText("PR #12")).toBeTruthy();
+    expect(screen.getByText("142 ran")).toBeTruthy();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps an unavailable or unrecognised queue unknown", () => {
+    expect(gateRunsFromQueue(undefined)).toBeNull();
+    expect(gateRunsFromQueue({ available: false, running: [] })).toBeNull();
+    expect(gateRunsFromQueue({})).toBeNull();
+    expect(gateRunsFromQueue({ running: [] })).toEqual([]);
   });
 });
