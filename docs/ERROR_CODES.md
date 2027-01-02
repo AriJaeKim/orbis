@@ -275,6 +275,7 @@ including constants and names passed to child processes. Values are never read.
 | `FLEET_WATCH_SKILL_DIR` | `fw-core/src/skill_dir.rs` |
 | `FW_BGE_MODEL_SHA256` | `fw-ml-onnx/src/bge.rs` |
 | `FW_BGE_TOKENIZER_SHA256` | `fw-ml-onnx/src/bge.rs` |
+| `FW_CHILD_CHECKPOINT_CADENCE_TOKENS` | `fw-core/src/child_checkpoint.rs` |
 | `FW_CHILD_CHECKPOINT_DIR` | `fw-core/src/child_checkpoint.rs` |
 | `FW_CHILD_CHECKPOINT_SEQUENCE` | `fw-core/src/child_checkpoint.rs` |
 | `FW_CHILD_CHECKPOINT_TOKENS` | `fw-core/src/child_checkpoint.rs` |

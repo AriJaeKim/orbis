@@ -1,7 +1,8 @@
 use fw_core::child_checkpoint::{
-    CheckpointContinue, ChildCheckpoint, CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV,
-    CHECKPOINT_TOKENS_ENV, DEFAULT_CHILD_CHECKPOINT_TOKENS, MAX_CHECKPOINT_ARTIFACT_BYTES,
-    RUN_ID_ENV,
+    CheckpointContinue, CheckpointReason, ChildCheckpoint, CHECKPOINT_CADENCE_TOKENS_ENV,
+    CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV,
+    DEFAULT_CHILD_CHECKPOINT_TOKENS, MAX_CHECKPOINT_ARTIFACT_BYTES, RUN_ID_ENV,
+    YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS,
 };
 use fw_hooks::child_checkpoint::{run_io, RENEW_AFTER_TOKENS, UNMANAGED_DIR};
 use serde_json::{json, Value};
@@ -447,4 +448,77 @@ fn managed_session_pin_blocks_nested_cli_and_config_parent_fallback_works() {
         fs::read_dir(unmanaged.root.join(UNMANAGED_DIR)).unwrap().count(),
         1
     );
+}
+
+#[test]
+fn young_daly_cadence_writes_silent_preempt_yield_and_never_suppresses_context_threshold() {
+    let mut child = Child::managed("young-daly-cadence");
+    child.env.insert(
+        CHECKPOINT_CADENCE_TOKENS_ENV,
+        YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS.to_string(),
+    );
+
+    // Below first Young-Daly cadence: no checkpoint file and no hook message.
+    child.reply(
+        YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS - 1,
+        json!([{"type":"text","text":"Early work"}]),
+    );
+    assert_eq!(child.fire(), json!({}));
+    assert!(!child.checkpoints().join("del_1.json").exists());
+
+    // At first cadence (26_600): silently persists PreemptYield without stopping child.
+    child.reply(
+        YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS,
+        json!([{"type":"text","text":"Stage 1"}]),
+    );
+    assert_eq!(child.fire(), json!({}));
+    let first = child.load();
+    assert_eq!(first.reason, CheckpointReason::PreemptYield);
+    assert_eq!(first.sequence, 1);
+    assert_eq!(first.tokens, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS);
+
+    // Below second cadence (53_199): no duplicate write.
+    child.reply(
+        YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS * 2 - 1,
+        json!([{"type":"text","text":"Still stage 1"}]),
+    );
+    assert_eq!(child.fire(), json!({}));
+    assert_eq!(child.load().sequence, 1);
+
+    // At second cadence (53_200): silently advances PreemptYield checkpoint to sequence 2.
+    child.reply(
+        YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS * 2,
+        json!([{"type":"text","text":"Stage 2"}]),
+    );
+    assert_eq!(child.fire(), json!({}));
+    let second = child.load();
+    assert_eq!(second.reason, CheckpointReason::PreemptYield);
+    assert_eq!(second.sequence, 2);
+    assert_eq!(second.tokens, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS * 2);
+
+    // A PreemptYield within RENEW_AFTER_TOKENS (10k) of the 100k threshold must NEVER
+    // suppress the real ContextThreshold CONTINUE stop at 100k.
+    let near_limit = LIMIT - 5_000;
+    child.reply(near_limit, json!([{"type":"text","text":"Stage 3"}]));
+    assert_eq!(child.fire(), json!({}));
+    let near = child.load();
+    assert_eq!(near.reason, CheckpointReason::PreemptYield);
+    assert_eq!(near.sequence, 3);
+    assert_eq!(near.tokens, near_limit);
+
+    child.reply(LIMIT, json!([{"type":"text","text":"Hit context limit"}]));
+    let out = child.fire();
+    let context = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("real ContextThreshold must not be suppressed by prior PreemptYield");
+    assert!(context.contains("CONTINUE"), "{context}");
+    let at_limit = child.load();
+    assert_eq!(at_limit.reason, CheckpointReason::ContextThreshold);
+    assert_eq!(at_limit.sequence, 4);
+    assert_eq!(at_limit.tokens, LIMIT);
+
+    // Duplicate ContextThreshold within 10k is still suppressed as before.
+    child.reply(LIMIT + RENEW_AFTER_TOKENS - 1, json!([]));
+    assert_eq!(child.fire(), json!({}));
+    assert_eq!(child.load().sequence, 4);
 }

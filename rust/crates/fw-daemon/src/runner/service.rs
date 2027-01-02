@@ -194,6 +194,9 @@ impl CompletionSink for CoordinatedSink {
     }
 
     fn emit_output(&self, event: OutputChunk) {
+        if let Some(service) = self.checkpoints.service_ref() {
+            service.observe_checkpoint_output(&event);
+        }
         let slots = self
             .subscribers
             .lock()

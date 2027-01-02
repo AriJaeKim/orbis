@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod cancel;
 mod ends;
+mod preempt;
 
 const THRESHOLD: u64 = 100_000;
 
@@ -547,7 +548,20 @@ fn the_installed_hook_writes_the_checkpoint_the_daemon_relaunches_from() {
             &|key| env.get(key).cloned(),
         )
     };
+    assert_eq!(
+        fire(fw_core::child_checkpoint::YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS - 1),
+        serde_json::json!({})
+    );
+    assert!(!f.root.join("child-checkpoints/first.json").exists());
+    // Above cadence but below threshold: silently writes proactive PreemptYield (seq 1)
+    // without telling the child to stop, and must NOT suppress the real threshold stop.
     assert_eq!(fire(THRESHOLD - 1), serde_json::json!({}));
+    let proactive = ChildCheckpoint::load(&f.root.join("child-checkpoints"), "first").unwrap();
+    assert_eq!(
+        proactive.reason,
+        fw_core::child_checkpoint::CheckpointReason::PreemptYield
+    );
+    assert_eq!(proactive.sequence, 1);
     let told = fire(THRESHOLD);
     let told = told["hookSpecificOutput"]["additionalContext"]
         .as_str()
@@ -559,7 +573,7 @@ fn the_installed_hook_writes_the_checkpoint_the_daemon_relaunches_from() {
     let view = first.checkpoint.as_ref().unwrap();
     assert_eq!(
         (view.checkpoint_sequence, view.checkpoint_tokens),
-        (Some(1), Some(THRESHOLD))
+        (Some(2), Some(THRESHOLD))
     );
     let prompt = f.plan(&successor(&first)).stdin_prompt.unwrap();
     assert!(prompt.contains("The lexer is ported"), "{prompt}");

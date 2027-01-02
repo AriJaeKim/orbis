@@ -77,6 +77,7 @@ impl Launch {
                 return Err(refused.unwrap_or(ServiceError::Runner(err)));
             }
         };
+        sink.checkpoints.activate(&created.id);
         let final_run = {
             let store = sink
                 .store
