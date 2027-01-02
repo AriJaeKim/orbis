@@ -18,7 +18,7 @@ Preview without writing files using `ORBIS_DRY_RUN=1` (or `& ([scriptblock]::Cre
 
 ## Get started from source
 
-From the repository root, build the four native executables with a Rust toolchain that supports edition 2024.
+From the repository root, build the six native executables (`fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-hook-shim`, `fw-golden`, and `fw-golden-worker`) with a Rust toolchain that supports edition 2024.
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
@@ -142,8 +142,8 @@ three variables and restart to disable it. The existing loopback HTTP endpoint r
 available for local clients.
 
 In Settings under Network security, choose the policy for new native TLS 1.3 handshakes
-and outbound peer probes and dispatches. The authenticated /api/toggles endpoint accepts
-a JSON POST with a pq_tls field.
+and outbound peer probes and dispatches. The authenticated `/v1/toggles` endpoint accepts
+a JSON `PATCH` or `POST` with a `pq_tls` field.
 
 - hybrid_preferred (default) prefers X25519MLKEM768 and permits X25519 or secp256r1.
 - hybrid_required accepts only X25519MLKEM768. Classical clients receive a handshake
@@ -217,9 +217,13 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 
 ## Read-only MCP without a watcher
 
-Configure a standalone client's stdio server to run the trusted local `fw-mcp` executable with `--tool-profile research`.
-The default `implementation` profile includes tools that can make changes when permissions allow.
-The research profile limits the client to read-only tools plus `message_ack` to mark received messages as read.
+Configure a standalone client's stdio server to run the trusted local `fw-mcp` executable with `--tool-profile research` or `--tool-profile review`.
+`fw-mcp` supports three catalog profiles (ordered from widest to strictest: `implementation`, `review`, `research`):
+
+- `implementation` (default): exposes the full catalog when caller permissions allow.
+- `review`: exposes tools declaring `annotations.readOnlyHint == true` plus `message_ack` (to complete `message_poll`), excludes the `device_*`, `preview_*`, and `html_*` tool families, and keeps read-only pull-request tools (`pr_list`, `ci_logs`).
+- `research`: keeps the same lean read-only catalog as `review` (plus `message_ack`, minus `device_*`, `preview_*`, and `html_*`) and drops every pull-request tool.
+
 Keep this entry separate from [provider configs used by Orbis](#provider-tool-permissions).
 
 For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
@@ -312,9 +316,11 @@ watches and CI re-runs, device and preview actions, secrets, themes and
 the read-only hint. Read-only, supervised and unrecognized modes also leave blocked tools
 out of the tool list.
 
-`fw-mcp` uses the stricter of `--tool-profile` and `FW_MCP_TOOL_PROFILE`, and always
-`research` for read-only, supervised and unrecognized modes. A flag saved in a client config
-can narrow the tool list but not widen it.
+`fw-mcp` resolves the strictest of `--tool-profile`, `FW_MCP_TOOL_PROFILE` (`implementation`,
+`review`, or `research`; any unrecognized value clamps to `research`), and `FW_PERMISSION_MODE`
+(always `research` for read-only, `supervised`, blank, or unrecognized modes). A flag saved in a
+client config can narrow the tool list (for example from `implementation` to `review` or
+`research`) but can never widen it.
 
 A client config can still replace those variables before `fw-mcp` starts. Orbis handles that
 in three places:
@@ -447,14 +453,23 @@ sign-ins and Codex API profiles use their existing setup.
 
 ## Hook and review settings
 
-Installing the shim does not register client events. Check the client's hook
-registration, executable, event and exact config path separately. The dashboard
-has no host registration or invocation evidence.
+Installing the shim does not register client events automatically. Register client hooks
+with `fleet-watch hooks install --client claude|codex|antigravity [--module NAME]`, and
+inspect or repair host registrations with `fleet-watch hooks doctor`, `fleet-watch hooks repair`,
+`GET /v1/hooks/health`, and `POST /v1/hooks/repair` (`{"apply": true}`, local sessions only;
+empty body previews). Health scans inspect `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`),
+`~/.codex/hooks.json` (or `$CODEX_HOME`), `~/.gemini/config/hooks.json`, and up to 64 T3
+Antigravity provider homes under `~/.t3/userdata/providers/antigravity/`. In `/v1/live`,
+`hooks.registry` reports `configured`, `enabled`, `registered` (from scanned host files), and
+`observed` / `last_observed` independently; unobserved signals stay `null` (unknown), never `false`.
 
-* Safety saves three guard switches in `daemon/hooks_toggles.json`. The
-  `PreToolUse` shim reads this overlay beside `hooks-guard-config.json` or
-  `hooks-config.json`. The dashboard prefers the former when both exist.
-  The selected file still needs global enablement and valid rules. A standalone
+* Safety saves switches for the six `PreToolUse` guards (`guard_protected_branches`,
+  `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`,
+  `write_security_scan`) plus the opt-in `polymath_research` hook (`UserPromptSubmit` /
+  `PreInvocation`) in `daemon/hooks_toggles.json` via `POST /v1/hook-modules/toggle`.
+  The shim reads this overlay when pointed at `hooks-config.json` or `hooks-guard-config.json`;
+  the daemon prefers `hooks-config.json` first and falls back to `hooks-guard-config.json`.
+  The selected file still needs top-level `enabled: true` and valid rules. A standalone
   config with another name uses its own switches.
 * Open Hook Timers & Custom Scripts in Engine to load both lists using the
   signed-in dashboard session. Hook timers require `daemon_hook_timers.enabled`
@@ -505,16 +520,16 @@ Download the archive for your platform, verify it against the published SHA256SU
 
 ## Package footprints and RAM
 
-Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Core archive binaries (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) are what `tools/release.py` packages in the release zip; UI/mobile/desktop packages and runtime data are installed or generated separately.
+Pre-golden pure-Rust v0.1.0 reference footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Workspace builds compile six native executables (`fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-hook-shim`, `fw-golden`, `fw-golden-worker`). `tools/release.py` packages `fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-golden`, and `fw-golden-worker` in `headless` (plus `golden-artifacts.json`), and adds `fw-hook-shim` in `barebones`, `essential`, and `full`, recording exact per-release byte sizes in the signed manifest while keeping the pre-golden core binary sizes (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) below for reference; UI/mobile/desktop packages and runtime data are installed or generated separately.
 
 | Profile | Core archive binaries (in zip) | Separately installed / optional add-ons | Core archive size | Total with add-ons | Live RAM | Recommended min RAM |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Headless Server** (`headless`) | `fw-daemon` (8.27 MB) + `fleet-watch` CLI (2.49 MB) + `fw-mcp` (3.45 MB) | None (headless service unit via systemd / Task Scheduler / launchd) | 14.2 MB uncompressed (8.27 + 2.49 + 3.45 = 14.21 MB; ~5.5 MB zip) | 14.2 MB | ~38-45 MB live RSS RAM | 128 MB |
 | **Barebones** (`barebones`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + pacing/burn gates + Auto router & fallback chain | 16.6 MB uncompressed (14.21 + 2.37 = 16.58 MB; ~6.4 MB zip) | 19.9 MB (16.58 + 3.34 = 19.92 MB) | ~40-60 MB daemon RSS RAM | 256 MB |
-| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + Coach Loop + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
+| **Pared Down (Essential)** (`essential`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Main Console Web UI (3.34 MB) + Android APK (0.12 MB) + safety/guard hooks + local SQLite repo RAG index + [Coach lessons (L2.5)](COACH_LESSONS.md) + starter 24/7 loops & skills | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 20.0 MB (20.04 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS RAM | 256-512 MB |
 | **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
 
-Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach Loop, and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.
+Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach lessons (L2.5), and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.
 
 ## Offline storage retention
 

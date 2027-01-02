@@ -2,6 +2,36 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+### Daemon/Core
+
+- **Collab blackboard HTTP & MCP:** Exposed `blackboard.sqlite3` over `GET`/`POST /v1/blackboard`, `POST /v1/blackboard/ack`, and MCP tools `blackboard_post`, `blackboard_read`, and `blackboard_ack` (77 canonical MCP tools total), with ordered delivery and expired backlog lease fencing. (#892, #902)
+- **SQLite WAL & idle CPU:** Migrated daemon state to SQLite WAL with `0.9` rollback snapshots, bounded reader caches, corrupt derived-index quarantine, on-demand HTTP listener wakeups, bounded connection reuse, and lower idle CPU and ESTOP admission latency. (#885, #888, #895, #904, #907, #915, #942, #959)
+- **OBP/1 WebSocket sync:** Added OBP/1 frame and scalar delta codecs with golden vectors and `/v1/sync/stream` WebSocket sync with TLS 1.3 session resumption. (#882, #905, #920)
+- **Binary diagnostics & version:** Added `fw-daemon --version`, build-frame stamping across native binaries, and `GET /v1/diagnostics/binaries` (`fleet-watch ops diagnostics-binaries`). (#917, #924)
+- **Pacing & caps:** Honored explicit per-provider `hard_cap_pct` up to `95%` in worker dispatch and slot refill (`85%` default when unset), hardened clock-skew-immune quota window validation and monotonic burn-rate intervals, and rejected stale or invalid `team_gate.json` snapshots in `/v1/live`. (#871, #910, #931, #955)
+- **Async build hygiene, RAG & Coach:** Moved `POST /v1/hygiene/run` sweeps to background workers with persisted root/child cursors, bounded local Git reads and RAG retrieval (skipping cue-free lookups and capping first-turn pointers at 1,536 bytes), added session SHA-256 RAG dedup in hooks, and added SimHash-64/BM25 Coach pre-proposal dedup. (#869, #872, #891, #906, #912, #954)
+
+### CLI & MCP
+
+- **21 CLI commands:** Standardized CLI JSON envelopes and exit codes and added `fleet-watch completions` and `fleet-watch config`. (#893)
+- **Compact & deferred MCP:** Defaulted `fw-mcp` to compact text responses without duplicate JSON and deferred MCP tool discovery (`tool_search` / `tool_call`) with ranked compact signatures. (#867, #897, #920)
+
+### Security/Auth
+
+- **Private push alerts & webhooks:** Added revocable opaque push registrations (`POST /v1/push/register`, `POST /v1/push/unregister`), signed webhook triggers with bounded retries, SHA-256 audit-chain verification in `doctor`, and ONNX artifact SHA-256 pinning with canonical path checks. (#886, #896, #909, #914, #922, #953)
+
+### Web/Desktop/Mobile
+
+- **Four-tab navigation:** Consolidated navigation into `Now`, `Chat`, `Work`, and `System` across Web, Desktop, and Expo Mobile, starting `Now` with three static requests and blocking inline scripts. (#877, #878, #880, #900, #908)
+- **Desktop IPC & HUD:** Restricted desktop IPC, added tray navigation, and sent compact XREAL HUD diffs. (#911)
+- **Android native shell:** Opened `com.fleetwatch.app` on native `Now` with Keystore session storage, staged verified dashboard generations, UnifiedPush alert deduplication, and VPN reconnect hardening. (#883, #884, #886, #898, #923, #930, #953)
+
+### Tooling/CI
+
+- **Service templates, benchmarks & lints:** Added opt-in `deploy/systemd/orbis-daemon.service.txt` and `deploy/launchd/com.orbis.daemon.plist` user service templates, `tools/perf_v0100` paired benchmarks, `tools/ai_lint` static checks, generated `docs/ERROR_CODES.md`, and zeroed internal module wiring debt. (#875, #889, #914, #916, #927, #950, #956)
+
 ## [0.9.0] - 2026-12-31
 
 **Before you upgrade:** The daemon now offers stable releases only. Drafts, prereleases and tags marked `dev`, `rc`, `beta`, `nightly` or similar no longer appear as updates. The new collab blackboard is storage only, with no API or caller until `0.10.0`.

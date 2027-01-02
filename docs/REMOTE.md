@@ -1,50 +1,50 @@
-# Remote desktop: reaching this PC from your phone
+# Remote access and desktop control from your phone
 
-This guide sets up a phone so it can show and control this Windows PC's whole screen. It uses three free tools:
+Orbis supports two distinct remote paths over a private [Tailscale](https://tailscale.com/download) network:
 
-- **Tailscale** (on the PC and the phone) makes a private network between your own devices. Nothing is opened to
-  the internet.
-- **Remote Desktop**, built into Windows, is the host on the PC.
-- **Windows App**, Microsoft's Remote Desktop app, is the viewer on the phone.
+1. **Private Orbis dashboard & daemon API (`fw-daemon` + Tailscale Serve):** reach `Now`, `Chat`, `Work`, and `System` from the native Android app (`com.fleetwatch.app`), the [iOS WebView shell](../ios/README.md), Expo Mobile, or a phone browser without exposing ports to the public internet.
+2. **Whole-screen Windows Remote Desktop (manual OS setup):** control the host PC's desktop directly over Tailscale using Microsoft's **Remote Desktop** host and **Windows App** viewer. Screen and keyboard traffic travel directly between the phone and Windows, never through `fw-daemon`.
 
-The screen and the keyboard never travel through Orbis. The phone talks to the PC directly, over
-Tailscale.
-
-**What this version of Orbis does: a link check, a connect alert and an Android phone button** (see
-[Checking a link](#checking-a-link), [The connect alert](#the-connect-alert) and
-[The phone button](#the-phone-button)). Everything else below is setup you do yourself, and it works without
-Orbis.
+See [Native `fw-daemon` polling and Tailscale Serve](#native-fw-daemon-polling-and-tailscale-serve), [Checking a link](#checking-a-link), and [The phone button](#the-phone-button) for what Orbis ships.
 
 ## What Orbis never does
 
-- It never changes the firewall, Remote Desktop, power, sign-in or Tailscale settings. You run every command in
-  this guide yourself.
-- It never opens a port, starts a service or installs anything for remote access.
-- It never stores or sends a Windows password or a user name.
-- It never sends a remote-desktop link over the network. The phone app keeps its link on the phone and hands it
-  only to Windows App (see [The phone button](#the-phone-button)).
+- It never changes Windows firewall, Remote Desktop, power, sign-in, or Tailscale Serve configuration automatically. You run every network and OS command yourself.
+- It never opens a public port, starts an OS remote-desktop service, or stores Windows account credentials.
+- It never polls Windows RDP session state (`remote_desktop` and `remote_alert` from the pre-Rust Python runtime are retired) and never sends hostnames, usernames, or prompt text in push alerts.
+- It never sends a saved `rdp://` link over the network; the legacy Android companion keeps its link on the phone and hands it only to Windows App.
 
-## What you need
+## Native `fw-daemon` polling and Tailscale Serve
 
-- **Windows 10 or 11 Pro, Enterprise or Education** on the PC. Windows Home can't host Remote Desktop; use
-  [Chrome Remote Desktop](#chrome-remote-desktop) instead.
+`fw-daemon` binds its HTTP listener to loopback (`127.0.0.1`, e.g. `fw-daemon --run --web --port 39180`). To expose the dashboard privately to devices on your tailnet:
+
+1. **Initialize Orbis login locally:** run `fleet-watch auth init` in a terminal on the host computer and store the one-time recovery codes offline (see [Browser sign-in](SETUP.md#browser-sign-in)).
+2. **Enable Tailscale Serve HTTPS:** map a private tailnet HTTPS port (default `8444`) to the loopback daemon port:
+   ```sh
+   tailscale serve --bg --https=8444 http://127.0.0.1:39180
+   ```
+3. **Inspect status via `GET /v1/tailscale/status` (or `fw-daemon --doctor`):** `fw-daemon` polls the local `tailscaled` LocalAPI read-only (Windows named pipe `\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled` or Unix `/var/run/tailscale/tailscaled.sock`, with a bounded 2-second timeout and 2 MiB response cap; macOS GUI installs fall back to the bundled `Tailscale` CLI only when no socket exists). The route reports connection state, online/total peer counts, the redacted `.ts.net` MagicDNS hostname, active HTTPS Serve ports, a derived `https://<pc>.<tailnet>.ts.net:8444` pairing URL, and setup `next_steps`.
+4. **Pair mobile clients and sync:** phones exchange a pairing token (`POST /v1/pairing/device`) for an encrypted, individually revocable device key that survives restarts and expires after 90 idle days. Connected clients receive live updates over `/v1/events/stream` (SSE), `/v1/sync/stream` (OBP/1 WebSocket), and ETag-cached `GET /v1/live` polls.
+5. **Optional opaque push alerts (`POST /v1/push/register` / `POST /v1/push/unregister`):** register a private HTTPS or UnifiedPush/ntfy relay endpoint under **System → Push alerts** (or pair the Android app to register UnifiedPush automatically; restrict tailnet relays with `ORBIS_PUSH_TAILNET_RELAYS`). On ESTOP activation, high-risk/critical approvals, or critical memory pressure, `fw-daemon` sends only a random event ID and severity — never hostnames, usernames, or thread contents.
+
+---
+
+## Whole-screen Windows Remote Desktop
+
+### What you need
+
+- **Windows 10 or 11 Pro, Enterprise, or Education** on the PC. Windows Home cannot host Remote Desktop; use [Chrome Remote Desktop](#chrome-remote-desktop) instead.
 - An iPhone or an Android phone.
-- One Tailscale account for both devices, with two-factor sign-in turned on.
+- One Tailscale account for both devices, with two-factor authentication enabled.
 
-## 1. Set up the PC (once)
+### 1. Set up the PC (once)
 
-1. **Tailscale.** Install it from <https://tailscale.com/download> and sign in. Then:
-   - Turn on two-factor for the account you sign in to Tailscale with. That account is what protects the private
-     network.
-   - Optional: in the Tailscale admin console, turn off key expiry for this PC. Otherwise it drops off the
-     network when its key expires (every 180 days by default) until you sign in to Tailscale again.
-   - Leave **Run Unattended** off (Tailscale tray icon > Preferences). The PC is then reachable only while you are
-     signed in at it. A locked screen still counts as signed in. After a restart, nobody can connect until you
-     sign in at the PC. Turn it on only if you need to reach the PC after a restart.
-2. **Turn on Remote Desktop.** Settings > System > Remote Desktop, then turn it on. Windows asks for admin
-   approval. Keep **Require devices to use Network Level Authentication to connect** on.
-3. **Limit the firewall to Tailscale.** When Remote Desktop is turned on, Windows' rules for it accept connections
-   from any address. In an admin PowerShell (Start, type PowerShell, then Run as administrator):
+1. **Tailscale.** Install from <https://tailscale.com/download> and sign in:
+   - Enable two-factor authentication on your Tailscale identity provider.
+   - Optional: disable key expiry for this PC in the Tailscale admin console (keys expire every 180 days by default).
+   - Leave **Run Unattended** off (Tailscale tray icon → Preferences) unless you need access after a reboot before local sign-in. A locked screen still counts as signed in.
+2. **Turn on Remote Desktop.** Open **Settings → System → Remote Desktop**, enable it, and keep **Require devices to use Network Level Authentication to connect** enabled.
+3. **Restrict the firewall to Tailscale.** Default Windows RDP firewall rules allow any interface. In an elevated PowerShell:
 
    ```powershell
    Set-NetFirewallRule -Name RemoteDesktop-UserMode-In-TCP,RemoteDesktop-UserMode-In-UDP `
@@ -52,16 +52,9 @@ Orbis.
    Disable-NetFirewallRule -Name RemoteDesktop-Shadow-In-TCP,RemoteDesktop-In-TCP-WSS
    ```
 
-   - The rule names don't depend on the Windows language.
-   - Both limits matter. 100.64.0.0/10 is Tailscale's address range, but other networks use it too, for example
-     some mobile and home internet providers. The `-InterfaceAlias Tailscale` part accepts only connections that
-     arrive through Tailscale's own adapter, which is usually named `Tailscale`. Run `Get-NetAdapter` to see
-     the name on your PC, and use that if it differs.
-   - The second line keeps two rules off that this setup doesn't use: session shadowing and the websocket port
-     3392.
+   - Both `-InterfaceAlias Tailscale` and `-RemoteAddress` are required (`100.64.0.0/10` is shared CGNAT space; check `Get-NetAdapter` if your Tailscale adapter has a different alias).
    - Never forward port 3389 on your router.
-   - To check the result, run this. Run it again after a large Windows update, or after you turn Remote Desktop
-     off and on:
+   - Verify the rules (and re-verify after major Windows updates or toggling Remote Desktop):
 
      ```powershell
      Get-NetFirewallRule -Name RemoteDesktop-* | Format-Table Name, Enabled, Profile
@@ -69,120 +62,59 @@ Orbis.
      Get-NetFirewallRule -Name RemoteDesktop-UserMode-In-TCP | Get-NetFirewallInterfaceFilter
      ```
 
-4. **Sign-in with a password.** Remote Desktop needs your Windows account password; a PIN or a face won't do.
-   - Check Settings > Accounts > Sign-in options for **For improved security, only allow Windows Hello sign-in
-     for Microsoft accounts on this device**. If it is on, turn it off.
-   - Sign in once with the password.
-5. **Stay awake while plugged in.** A sleeping PC can't be reached, and Remote Desktop can't wake it. Go to
-   Settings > System > Power (Power & battery on a laptop) > Screen, sleep & hibernate timeouts. Set **When
-   plugged in, put my device to sleep after** to **Never**. The screen may still turn off and lock; that's fine.
-6. **Optional:** a Tailscale access rule that lets only your phone reach this PC on port 3389. It goes in the
-   admin console, under Access controls.
+4. **Sign in once with your Windows password.** Remote Desktop requires a password rather than a Windows Hello PIN/biometric. In **Settings → Accounts → Sign-in options**, turn off **For improved security, only allow Windows Hello sign-in for Microsoft accounts on this device** if enabled, then sign in once with the password.
+5. **Prevent sleep on AC power.** In **Settings → System → Power → Screen, sleep & hibernate timeouts**, set **When plugged in, put my device to sleep after** to **Never**. Screen lock/turn-off remains safe.
+6. **Optional Tailscale ACL.** Restrict port `3389` on this PC to your phone's node in the Tailscale admin Access Controls.
 
-## 2. Set up the phone (once)
+### 2. Set up the phone (once)
 
-1. **Tailscale.** Install it and sign in with the same account. It has to be on whenever you connect.
-2. **Windows App.** Install it from the App Store (id714464092) or Google Play (`com.microsoft.rdc.androidx`).
-3. **Add the PC:**
-   - For the PC name, use the PC's **full Tailscale name**, `<pc>.<tailnet>.ts.net`, or its Tailscale address,
-     which starts with `100.`. The Tailscale app shows both.
-   - Don't use a short name like `<pc>`. On public Wi-Fi a short name can reach a different machine that pretends
-     to be yours and collects the password.
-   - Leave the user account on "ask every time", and don't save the password on the phone.
-4. **First connection.** Windows App shows the PC's certificate; accept it. If it ever warns later that the
-   certificate changed, stop and check the PC before you type the password.
+1. Install **Tailscale** and sign in to the same tailnet.
+2. Install **Windows App** from the App Store (`id714464092`) or Google Play (`com.microsoft.rdc.androidx`).
+3. Add the PC using its **full MagicDNS hostname** (`<pc>.<tailnet>.ts.net`) or `100.x.y.z` Tailscale IP — never a bare short name `<pc>`. Leave credentials set to ask every time.
+4. Accept the PC's certificate on first connection. Stop and inspect the PC if Windows App ever reports a certificate change later.
 
-## 3. Connecting
+### 3. Connecting and troubleshooting
 
-1. Turn on Tailscale on the phone.
-2. Open Windows App and tap the PC.
-3. Type your Windows password.
+1. Enable Tailscale on the phone, open Windows App, tap the PC, and enter your Windows password.
+2. Connecting locks the physical PC monitor and takes over the desktop session; signing in locally at the PC ends the phone session.
 
-- **If the PC is locked,** your session opens on the phone, and the PC's own screen stays locked.
-- **Connecting takes over the session.** If you're signed in at the PC, it locks. If someone signs in at the PC
-  while you're connected, your phone session ends.
+If connection fails, verify: the PC is awake and signed in (or Unattended mode is enabled), Tailscale is active on both devices, the target uses the full `.ts.net` name or `100.` IP, the step 1.3 firewall filters still match the Tailscale adapter, and Windows Hello-only sign-in is off.
 
-### When it doesn't connect
+### Other tools
 
-- The PC is asleep, turned off, offline, or restarted with nobody signed in yet.
-- Tailscale is off on the phone, or the Tailscale app doesn't list the PC as connected.
-- The PC name isn't the full `.ts.net` name or the `100.` address.
-- The firewall rules aren't what step 1.3 set, or the adapter name in them is wrong. Run the check there.
-- Windows Hello-only sign-in is still on (step 1.4).
+#### Chrome Remote Desktop
 
-## Other tools
+Use on Windows Home or without Tailscale: set up at <https://remotedesktop.google.com/access> with Google 2-Step Verification and a PIN. Runs as a system service and works before local sign-in after a reboot.
 
-### Chrome Remote Desktop
+#### Not covered
 
-Use it on Windows Home, or if you'd rather not use Tailscale.
-- Set it up at <https://remotedesktop.google.com/access> on the PC, and use the Chrome Remote Desktop app on the
-  phone.
-- It is protected by your Google account's 2-step verification and a PIN.
-- Unlike the setup above, it runs as a service, so it can reach the PC after a restart, before anyone signs in.
-
-### Not covered
-
-- **RustDesk.** It could show the Windows sign-in screen. But a known flaw (CVE-2026-30797) lets a `rustdesk://`
-  link silently switch the app to someone else's server, and its links can carry a password.
-- **AnyDesk, TeamViewer, Parsec, Phone Link and in-browser RDP gateways.** Each needs an account with another
-  service or more setup, for one PC.
-- **Waking a sleeping PC.** Wake-on-LAN needs a second device on the same home network that is always on.
+- **RustDesk** (`rustdesk://` server-switch vulnerability CVE-2026-30797 and password-bearing links).
+- **AnyDesk, TeamViewer, Parsec, Phone Link, and browser RDP gateways** (extra third-party accounts/relays).
+- **Wake-on-LAN** (requires an always-on LAN relay).
 
 ## Checking a link
 
-The Android companion validates a saved link offline before offering to open it in Windows App. Its self-test uses the shared link fixtures.
+The legacy Android link-launcher companion (`cuw.companion`) validates saved links offline against shared fixtures before handing them to Windows App. It accepts only:
 
-It accepts only these links:
-
-- `rdp://full%20address=s:<pc>.<tailnet>.ts.net[:port]`, or the same link with a Tailscale `100.` address in place
-  of the name;
+- `rdp://full%20address=s:<pc>.<tailnet>.ts.net[:port]` (or a `100.` Tailscale IPv4 address);
 - `https://remotedesktop.google.com/access`.
 
-It refuses links with a user name, a password, a gateway, other settings, a short name, an address outside
-Tailscale's range or any other scheme. Exit status 0 means accepted, 1 refused.
-
-## The connect alert
-
-Set `"remote_desktop": true` in `config.json`. The daemon then checks on each poll whether this PC's session is
-an active Remote Desktop one. Each time one starts, it alerts "Remote desktop session started on this PC".
-
-- The alert appears on the PC and, if you set up ntfy, on your phone.
-- It names no PC, address or user, because anyone who guesses a public ntfy topic can read it.
-- If the daemon starts while a remote session is already open, it alerts then too.
-- The check runs once per poll (`interval_s`, 2 minutes by default), so a session shorter than that can be
-  missed.
-- `"remote_alert": false` keeps only the event line in `daemon/events.jsonl`, with no alert.
-- The check only reads the session's state from Windows. It changes no setting, and the daemon records only
-  `remote`, `local` or `unknown` and the start time in `status.json`.
+Links containing usernames, passwords, gateways, extra RDP parameters, short hostnames, non-Tailscale IPs, or other URI schemes are rejected (exit `0` accepted, `1` refused).
 
 ## The phone button
 
-A small Android app with one **Remote into desktop** button. You build it on your PC and install it yourself.
-The mobile source is in the Fleet Watch source repository, not in the release zip.
-Build instructions are in [android/README.md](../android/README.md).
+Alongside the main Orbis Android app (`com.fleetwatch.app`), the repository includes a separate offline single-button **Remote into desktop** companion (`cuw.companion`). Build instructions for both APKs are in [android/README.md](../android/README.md).
 
-- It opens Windows App with your PC's `rdp://` link. The link is stored only on the phone. Fleet Watch never logs, backs
-  up or sends it, each tap hands it to Windows App only, and the app has no internet permission.
-- It drops spaces and line breaks around what you type, then checks the link the same way the desktop link check
-  does, before it saves it and on every tap.
-- Whether Windows App opens `rdp://` links on each phone is not confirmed yet. If it doesn't, the app tells you to
-  open Windows App and tap your PC, with a button that opens it. The hint also shows when you come back after a
-  tap, in case Windows App opened without your PC.
-- After the first tap that reaches Windows App, the app asks once: "Did Windows App open your PC?" The answer is
-  kept on the phone only. After **No**, the button opens Windows App itself, with no link, and tells you to tap
-  your PC there; that works even with no link saved.
-- Screenshots and the Recents preview of the app stay blank.
-- The phone won't show the PC's status (on, locked, ready) in the first version.
+- It stores the validated `rdp://` link on the phone only, declares no internet permission, sets `FLAG_SECURE` so screenshots and Recents stay blank, and hands the URI solely to Windows App.
+- After the first tap that reaches Windows App, the app asks once: "Did Windows App open your PC?" After **No**, the button opens Windows App directly without a link and reminds you to tap the saved PC entry there.
+- The phone won't show the PC's status (on, locked, or ready).
 
 ### On iPhone
 
-The [iOS companion](../ios/FleetWatchApp/) displays the Orbis web dashboard in a SwiftUI web view.
-It has no **Remote into desktop** button. To control your PC, open Windows App directly.
-See the [iOS guide](../ios/README.md) for build and signing instructions.
-[FWDashboardSample.swift](../ios/FWDashboardSample.swift) is a separate offline sample with fixed rows.
+The [iOS companion](../ios/FleetWatchApp/) displays the Orbis web dashboard in a SwiftUI `WKWebView` over local/tailnet networking and has no **Remote into desktop** button; open Windows App directly for full-screen RDP. See the [iOS guide](../ios/README.md) for signing and installation. [FWDashboardSample.swift](../ios/FWDashboardSample.swift) is a separate offline SwiftUI sample with fixed rows.
 
 ## If you lose your phone
 
-1. Remove the phone in the Tailscale admin console, under Machines. Without Tailscale, the phone can't reach the
-   PC at all.
-2. If a Windows password was ever saved in Windows App, change it.
+1. Remove the phone under **Machines** in the Tailscale admin console so it can no longer reach your tailnet.
+2. Revoke the phone's paired Orbis device session and any push alert registration under **System** (`POST /v1/pairing/disconnect`, `POST /v1/push/unregister`), or reset auth (`fleet-watch auth --help`) to revoke all browser/device sessions.
+3. If a Windows password was ever saved in Windows App, rotate the Windows password immediately.
