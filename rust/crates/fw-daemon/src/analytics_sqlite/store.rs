@@ -331,8 +331,8 @@ fn advance_watermark(tx: &Transaction<'_>, tier: &str, val: i64) -> Result<(), A
 fn merge_sketch_into_blob(existing: Option<&[u8]>, incoming: &QuantileSketch) -> Vec<u8> {
     if let Some(bytes) = existing
         && let Ok(mut dst) = QuantileSketch::from_bytes(bytes)
+        && dst.merge(incoming).is_ok()
     {
-        let _ = dst.merge(incoming);
         return dst.to_bytes();
     }
     incoming.to_bytes()

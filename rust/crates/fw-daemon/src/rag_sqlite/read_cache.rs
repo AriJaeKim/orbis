@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::mem::size_of_val;
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -139,9 +139,9 @@ impl Hash for dyn KeyParts + '_ {
     }
 }
 
-impl<'a> Borrow<dyn KeyParts + 'a> for OwnedKey {
+impl<'a> Borrow<dyn KeyParts + 'a> for Arc<OwnedKey> {
     fn borrow(&self) -> &(dyn KeyParts + 'a) {
-        self
+        &**self
     }
 }
 
@@ -155,7 +155,7 @@ struct Entry {
 }
 
 struct Node {
-    key: OwnedKey,
+    key: Arc<OwnedKey>,
     entry: Entry,
     prev: Option<usize>,
     next: Option<usize>,
@@ -165,7 +165,7 @@ struct Node {
 /// intrusive doubly-linked list backed by a reusable slot vector.
 #[derive(Default)]
 struct LruCache {
-    map: HashMap<OwnedKey, usize>,
+    map: HashMap<Arc<OwnedKey>, usize>,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
     /// Least recently used node (evicted first).
@@ -282,10 +282,12 @@ impl LruCache {
     }
 
     fn insert(&mut self, key: OwnedKey, entry: Entry) {
-        if let Some(&existing_idx) = self.map.get(&key) {
+        let lookup: &dyn KeyParts = &key;
+        if let Some(&existing_idx) = self.map.get(lookup) {
             self.remove_idx(existing_idx);
         }
-        while (self.map.len() >= MAX_ENTRIES || self.total_bytes + entry.bytes > MAX_CACHE_BYTES)
+        while (self.map.len() >= MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry.bytes) > MAX_CACHE_BYTES)
             && let Some(lru) = self.head
         {
             self.remove_idx(lru);
@@ -294,8 +296,9 @@ impl LruCache {
             self.nodes.push(None);
             self.nodes.len() - 1
         });
+        let key = Arc::new(key);
         self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
-        self.map.insert(key.clone(), idx);
+        self.map.insert(Arc::clone(&key), idx);
         self.nodes[idx] = Some(Node {
             key,
             entry,
@@ -390,11 +393,18 @@ impl SearchCache {
         });
         let hits = query()?;
         let post_check = guard.map(reader::CaptureGuard::finish);
-        // Charge the cloned strings and their containers, including empty fields.
-        let bytes = size_of::<Entry>()
+        // Charge the shared Arc<OwnedKey> (including path/term/project allocations),
+        // the node slot, map entry, and cloned hit payloads.
+        let key_bytes = size_of::<OwnedKey>()
+            + 2 * size_of::<usize>()
+            + index.as_os_str().len()
+            + docs.map_or(0, |p| p.as_os_str().len())
             + size_of_val(terms)
             + terms.iter().map(String::len).sum::<usize>()
-            + project.map_or(0, str::len)
+            + project.map_or(0, str::len);
+        let bytes = size_of::<Option<Node>>()
+            + size_of::<(Arc<OwnedKey>, usize)>()
+            + key_bytes
             + size_of_val(hits.as_slice())
             + hits
                 .iter()

@@ -475,13 +475,46 @@ fn batched_doc_and_symbol_removal_uses_constant_statements_and_preserves_sibling
     fx.sync().unwrap();
 
     let mut db = Connection::open(&fx.path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE edges(repo TEXT NOT NULL, caller_file TEXT NOT NULL);
+         CREATE INDEX edges_source ON edges(repo, caller_file);
+         INSERT INTO edges VALUES ('demo', 'doc0.md'), ('demo', 'keep.md');",
+    )
+    .unwrap();
+    // Seed enough unrelated rows so SQLite's cost model prefers index seeks over single-page scans.
+    let seed = db.transaction().unwrap();
+    for i in 0..200 {
+        let pad = format!("pad{i}.rs");
+        seed.execute(
+            "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test,parse_error) \
+             VALUES ('filler',?,'rust','sha',0,1,0,'')",
+            [&pad],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,\
+             is_private,is_test,sha,name_words) \
+             VALUES ('filler',?,'sym','sym','fn',1,1,'fn sym()',0,0,'sha','sym')",
+            [&pad],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO edges(repo,caller_file) VALUES ('filler',?)",
+            [&pad],
+        )
+        .unwrap();
+    }
+    seed.commit().unwrap();
+    db.execute_batch("ANALYZE;").unwrap();
     let traced = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = Arc::clone(&traced);
     db.trace_v2(
         TraceEventCodes::SQLITE_TRACE_STMT,
         Some(move |ev: TraceEvent<'_>| {
-            if let TraceEvent::Stmt(_, sql) = ev {
-                sink.lock().unwrap().push(sql.to_owned());
+            if let TraceEvent::Stmt(stmt, _) = ev
+                && let Some(expanded) = stmt.expanded_sql()
+            {
+                sink.lock().unwrap().push(expanded);
             }
         }),
     )
@@ -493,10 +526,13 @@ fn batched_doc_and_symbol_removal_uses_constant_statements_and_preserves_sibling
         .map(|f| (PROJECT, f.as_str()))
         .collect();
     let tx = db.transaction().unwrap();
-    super::purge::remove_many(&tx, &pairs, false).unwrap();
+    super::purge::remove_many(&tx, &pairs, true).unwrap();
     tx.commit().unwrap();
 
-    let sqls = traced.lock().unwrap();
+    let sqls = traced.lock().unwrap().clone();
+    drop(traced);
+    db.trace_v2::<fn(TraceEvent<'_>)>(TraceEventCodes::empty(), None)
+        .unwrap();
     let deletes = sqls
         .iter()
         .filter(|s| s.contains("DELETE FROM fw_doc_"))
@@ -507,7 +543,40 @@ fn batched_doc_and_symbol_removal_uses_constant_statements_and_preserves_sibling
         .filter(|s| s.contains("DELETE FROM symbols "))
         .count();
     assert_eq!(sym_deletes, 1, "expected 1 batched symbols DELETE statement, got {sym_deletes}");
-    drop(sqls);
+
+    for table in ["symbols", "files", "edges"] {
+        let needle = format!("DELETE FROM {table} ");
+        let matches: Vec<&String> = sqls.iter().filter(|s| s.contains(&needle)).collect();
+        assert_eq!(matches.len(), 1, "expected 1 batched delete for {table}, got {matches:?}");
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", matches[0]))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let alias = &table[..1];
+        assert!(
+            plan.iter().any(|l| l.contains("SEARCH ") && l.contains(table)),
+            "expected SEARCH on {table} in remove_many plan, got {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with(&format!("SEARCH {alias} "))),
+            "expected indexed subquery SEARCH on alias {alias} for {table}, got {plan:?}"
+        );
+        let bad_scan = |l: &str| {
+            let up = l.to_ascii_uppercase();
+            up == format!("SCAN {}", table.to_ascii_uppercase())
+                || up.starts_with(&format!("SCAN {} ", table.to_ascii_uppercase()))
+                || up == format!("SCAN {}", alias.to_ascii_uppercase())
+                || up.starts_with(&format!("SCAN {} ", alias.to_ascii_uppercase()))
+        };
+        assert!(
+            !plan.iter().any(|l| bad_scan(l)),
+            "unexpected SCAN on {table} in remove_many plan, got {plan:?}"
+        );
+    }
 
     let remaining_docs: Vec<String> = db
         .prepare("SELECT file FROM fw_doc_files ORDER BY file")
@@ -518,11 +587,19 @@ fn batched_doc_and_symbol_removal_uses_constant_statements_and_preserves_sibling
         .unwrap();
     assert_eq!(remaining_docs, ["keep.md"]);
     let remaining_files: Vec<String> = db
-        .prepare("SELECT file FROM files ORDER BY file")
+        .prepare("SELECT file FROM files WHERE repo='demo' ORDER BY file")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(remaining_files, ["keep.md"]);
+    let remaining_edges: Vec<String> = db
+        .prepare("SELECT caller_file FROM edges WHERE repo='demo' ORDER BY caller_file")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining_edges, ["keep.md"]);
 }

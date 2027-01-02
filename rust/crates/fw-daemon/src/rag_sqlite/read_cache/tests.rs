@@ -362,3 +362,59 @@ fn cache_miss_reuses_stamp_and_detects_concurrent_mutation() {
     assert!(cache.0.lock().unwrap().total_bytes() <= MAX_CACHE_BYTES);
     reader::FIXTURE_POOL.take();
 }
+
+#[test]
+fn cache_shares_arc_key_and_accounts_for_key_paths() {
+    reader::FIXTURE_POOL.set(Some(Default::default()));
+    let dir = crate::storage::tests::TempDir::new("rag-cache-key-bytes");
+    let sym_path = dir.path().join("symbols.sqlite3");
+    let docs_path = dir.path().join("docs.sqlite3");
+    for p in [&sym_path, &docs_path] {
+        rusqlite::Connection::open(p)
+            .unwrap()
+            .execute_batch("CREATE TABLE symbols(name TEXT)")
+            .unwrap();
+    }
+    let cache = SearchCache::default();
+    let terms = ["alpha".to_owned(), "beta".to_owned()];
+    let project = "my-project";
+    let hit = RawRagProbeHit {
+        path: "src/lib.rs".into(),
+        symbol: "alpha".into(),
+        snippet: "fn alpha() {}".into(),
+        source: "orbis".into(),
+        kind: "symbol".into(),
+        lines: 1,
+        score: Some(1.0),
+        tokens_est: 4,
+        file_tokens_est: Some(10),
+    };
+    let key = Key {
+        index: &sym_path,
+        docs: Some(&docs_path),
+        terms: &terms,
+        limit: 4,
+        project: Some(project),
+        mode: Mode::Excerpts,
+    };
+    cache.get_or_query(key, || Some(vec![hit])).unwrap();
+    let guard = cache.0.lock().unwrap();
+    let node = guard.nodes[guard.head.unwrap()].as_ref().unwrap();
+    assert_eq!(Arc::strong_count(&node.key), 2, "map and node must share one Arc<OwnedKey>");
+    let expected_min = size_of::<Option<Node>>()
+        + size_of::<(Arc<OwnedKey>, usize)>()
+        + size_of::<OwnedKey>()
+        + 2 * size_of::<usize>()
+        + sym_path.as_os_str().len()
+        + docs_path.as_os_str().len()
+        + project.len()
+        + terms.iter().map(String::len).sum::<usize>();
+    assert!(
+        guard.total_bytes() >= expected_min,
+        "total_bytes {} < expected minimum {expected_min}",
+        guard.total_bytes()
+    );
+    assert!(guard.total_bytes() <= MAX_CACHE_BYTES);
+    drop(guard);
+    reader::FIXTURE_POOL.take();
+}

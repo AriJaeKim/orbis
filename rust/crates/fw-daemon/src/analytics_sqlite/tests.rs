@@ -458,3 +458,45 @@ fn dim_cache_clears_on_error_and_stays_bounded() {
     assert!(writer.conn.is_none());
     assert_eq!(writer.dims.len, 0);
 }
+
+#[test]
+fn invalid_ci_run_leaves_no_orphan_dims_and_scale_mismatch_keeps_incoming_sketch() {
+    let mut existing = QuantileSketch::with_scale(SketchScale::CycleMinutes);
+    existing.observe(10);
+    let mut incoming = QuantileSketch::with_scale(SketchScale::WideLatencyMs);
+    incoming.observe(500);
+    let merged = merge_sketch_into_blob(Some(&existing.to_bytes()), &incoming);
+    assert_eq!(merged, incoming.to_bytes());
+
+    let dir = TempDir::new("analytics-invalid-ci-run");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut writer = WriterState::default();
+    let bad_op = vec![Box::new(AnalyticsEvent::OpMetric(OpMetricFact {
+        ci_run: Some((0, "abc123".into())),
+        ts_ms: 1_000,
+        op_kind: OpKind::CiJob,
+        provider: "orphan-prov".into(),
+        model: "orphan-model".into(),
+        repo: "orphan-repo".into(),
+        task_class: "orphan-task".into(),
+        node: "orphan-node".into(),
+        duration_ms: 42,
+        failed: false,
+        tokens_in: 0,
+        tokens_cached: 0,
+        tokens_write: 0,
+        tokens_out: 0,
+        cost_micro_usd: 0,
+        cache_save_micro_usd: 0,
+        priced_complete: true,
+    }))];
+    store.apply_batch_on(&mut writer, &bad_op).unwrap();
+    let dim_rows: i64 = writer
+        .conn
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM dim_dict", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dim_rows, 0, "invalid ci_run must not insert orphan dim_dict rows");
+    assert_eq!(writer.dims.len, 0);
+}

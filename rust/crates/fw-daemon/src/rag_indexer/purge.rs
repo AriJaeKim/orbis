@@ -138,14 +138,18 @@ pub(super) fn remove_many(
         tx.execute(
             &format!(
                 "WITH wanted(repo,file) AS (VALUES {values})
-                 DELETE FROM symbols WHERE (repo COLLATE BINARY,file COLLATE BINARY) IN (SELECT repo,file FROM wanted)"
+                 DELETE FROM symbols WHERE rowid IN (
+                     SELECT s.rowid FROM symbols s
+                     JOIN wanted w ON s.repo COLLATE BINARY=w.repo AND s.file COLLATE BINARY=w.file)"
             ),
             args(),
         )?;
         tx.execute(
             &format!(
                 "WITH wanted(repo,file) AS (VALUES {values})
-                 DELETE FROM files WHERE (repo COLLATE BINARY,file COLLATE BINARY) IN (SELECT repo,file FROM wanted)"
+                 DELETE FROM files WHERE rowid IN (
+                     SELECT f.rowid FROM files f
+                     JOIN wanted w ON f.repo COLLATE BINARY=w.repo AND f.file COLLATE BINARY=w.file)"
             ),
             args(),
         )?;
@@ -153,7 +157,9 @@ pub(super) fn remove_many(
             tx.execute(
                 &format!(
                     "WITH wanted(repo,file) AS (VALUES {values})
-                     DELETE FROM edges WHERE (repo COLLATE BINARY,caller_file COLLATE BINARY) IN (SELECT repo,file FROM wanted)"
+                     DELETE FROM edges WHERE rowid IN (
+                         SELECT e.rowid FROM edges e
+                         JOIN wanted w ON e.repo COLLATE BINARY=w.repo AND e.caller_file COLLATE BINARY=w.file)"
                 ),
                 args(),
             )?;

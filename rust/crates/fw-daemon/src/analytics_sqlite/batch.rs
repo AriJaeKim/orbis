@@ -176,6 +176,15 @@ impl BatchAccumulator {
         if f.ts_ms < 0 {
             return Err(AnalyticsError::InvalidInput);
         }
+        let ci_run = if let Some((pr, head)) = &f.ci_run {
+            if f.op_kind != OpKind::CiJob || head.is_empty() || *pr == 0 {
+                return Err(AnalyticsError::InvalidInput);
+            }
+            let pr = i64::try_from(*pr).map_err(|_| AnalyticsError::InvalidInput)?;
+            Some((pr, head.as_str()))
+        } else {
+            None
+        };
         let (prov, model, repo, task, node) = (
             intern_dim_cached(tx, dims, staged, DimKind::Provider, &f.provider)?,
             intern_dim_cached(tx, dims, staged, DimKind::Model, &f.model)?,
@@ -183,20 +192,15 @@ impl BatchAccumulator {
             intern_dim_cached(tx, dims, staged, DimKind::TaskClass, &f.task_class)?,
             intern_dim_cached(tx, dims, staged, DimKind::Node, &f.node)?,
         );
-        if let Some((pr, head)) = &f.ci_run {
-            if f.op_kind != OpKind::CiJob || head.is_empty() || *pr == 0 {
-                return Err(AnalyticsError::InvalidInput);
-            }
-            let pr = i64::try_from(*pr).map_err(|_| AnalyticsError::InvalidInput)?;
-            if tx
+        if let Some((pr, head)) = ci_run
+            && tx
                 .prepare_cached(
                     "INSERT INTO ci_observations VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
                 )?
                 .execute(params![repo, pr, head, f.failed, f.ts_ms])?
                 == 0
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         let b5 = (f.ts_ms / BUCKET_5M_MS) * BUCKET_5M_MS;
         let b1h = (f.ts_ms / BUCKET_1H_MS) * BUCKET_1H_MS;
