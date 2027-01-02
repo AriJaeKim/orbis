@@ -6,8 +6,8 @@ use fw_daemon::{
     http::{BearerToken, LoopbackServer, Snapshot},
     runner::SessionService,
     schedules::{RecordOnlyDispatcher, ScheduleAccess, ScheduleService, ScheduleStore},
-    threads::{DelegateState, NewDelegate, NewThread, ThreadStore},
-    web_host_routes::WebHostConfig,
+    threads::{DelegateState, NewDelegate, NewThread, ThreadKey, ThreadStore},
+    web_host_routes::{PromptSteerQueue, WebHostConfig},
     worktrees::WorktreeService,
 };
 use fw_mcp::protocol::{ERR_INVALID_PARAMS, McpServer, ServerConfig};
@@ -34,6 +34,7 @@ struct ParityFixture {
     store: ThreadStore,
     sessions: Arc<SessionService>,
     schedules: Arc<ScheduleService>,
+    steer_queue: Arc<PromptSteerQueue>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -64,10 +65,12 @@ impl ParityFixture {
             Box::new(RecordOnlyDispatcher),
         ));
         let worktrees = Arc::new(WorktreeService::new(&wt_root, &repo_dir).unwrap());
+        let web_host = WebHostConfig::new();
+        let steer_queue = Arc::clone(&web_host.prompt_steer_queue);
         let server = LoopbackServer::bind(0, Some(BearerToken::new(TEST_TOKEN).unwrap()))
             .unwrap()
             .with_schedules(ScheduleAccess::Ready(Arc::clone(&schedules)))
-            .with_web_host(WebHostConfig::new());
+            .with_web_host(web_host);
         let port = server.local_addr().unwrap().port();
         fs::write(
             daemon_dir.join("local-api.json"),
@@ -107,6 +110,7 @@ impl ParityFixture {
             store,
             sessions,
             schedules,
+            steer_queue,
             stop,
             worker: Some(worker),
         }
@@ -261,7 +265,8 @@ fn read_only_and_auto_permission_gates_block_mutations_and_allow_reads_live() {
         let (is_error, body) = tool_payload(&call_proxy(&mut read_only, 10, name, args));
         assert!(!is_error, "{name} should succeed in read_only: {body}");
     }
-    // Mixed read/write sub-action `schedule_notepad` `action=get` passes permission gate live.
+    // Mixed read/write sub-actions (`schedule_notepad` get, `thread_bookmark` get, and
+    // non-draining `thread_steer` get) pass the permission gate live.
     let (notepad_err, notepad_body) = tool_payload(&call_proxy(
         &mut read_only,
         11,
@@ -271,6 +276,17 @@ fn read_only_and_auto_permission_gates_block_mutations_and_allow_reads_live() {
     assert!(notepad_err);
     assert_eq!(notepad_body["reason"], "not_found", "{notepad_body}");
 
+    for (id_num, name, args) in [
+        (12, "thread_bookmark", json!({"id": "main-console", "action": "get"})),
+        (13, "thread_steer", json!({"id": "main-console", "action": "get"})),
+        (14, "thread_steer", json!({"id": "main-console", "action": "get", "drain": false})),
+    ] {
+        for srv in [&mut read_only, &mut auto] {
+            let (err, body) = tool_payload(&call_proxy(srv, id_num, name, args.clone()));
+            assert!(!err, "{name} get should succeed under limited permission: {body}");
+        }
+    }
+
     let mutations = [
         ("schedule_task", json!({"name": "Blocked", "prompt": "noop", "cron": "0 * * * *"})),
         ("schedule_task", json!({"schedule_id": "missing-sch", "run_now": true})),
@@ -279,7 +295,9 @@ fn read_only_and_auto_permission_gates_block_mutations_and_allow_reads_live() {
         ("thread_organize", json!({"id": "main-console", "starred": true})),
         ("thread_bookmark", json!({"id": "main-console", "action": "save", "summary": "blocked"})),
         ("thread_restore", json!({"id": "main-console"})),
+        ("thread_steer", json!({"id": "main-console", "action": "get", "drain": true})),
         ("thread_steer", json!({"id": "main-console", "action": "send", "message": "blocked"})),
+        ("thread_steer", json!({"id": "main-console", "action": "ack", "ack_ids": ["steer_blocked_1"]})),
         ("worktree_create", json!({"id": "wt-blocked", "branch": "feat/blocked"})),
         ("worktree_remove", json!({"id": "wt-blocked"})),
         ("task_cancel", json!({"task_id": "missing-del", "reason": "blocked"})),
@@ -299,6 +317,13 @@ fn read_only_and_auto_permission_gates_block_mutations_and_allow_reads_live() {
     // Confirm zero mutating requests changed daemon state.
     assert!(fx.schedules.store().list().unwrap().is_empty());
     assert!(!fx.sessions.get_thread("main-console").unwrap().starred);
+    assert!(
+        fx.store
+            .load_bookmark(&ThreadKey::parse("main-console").unwrap())
+            .unwrap()
+            .is_none()
+    );
+    assert!(fx.steer_queue.list("main-console").is_empty());
     assert!(!fx.wt_root.join("wt-blocked").exists());
 }
 
@@ -473,7 +498,7 @@ fn schedule_delegate_thread_and_worktree_round_trips_match_daemon_contracts() {
         &mut mcp,
         206,
         "thread_restore",
-        json!({"id": "thr-parity", "expected_sha256": sha}),
+        json!({"id": "thr-parity", "expected_sha256": sha.to_ascii_uppercase()}),
     ));
     assert!(!res_err, "{restored}");
     assert_eq!(restored["last_restore_sha"], sha);
@@ -499,6 +524,35 @@ fn schedule_delegate_thread_and_worktree_round_trips_match_daemon_contracts() {
     assert!(!steer_get_err, "{steer_list}");
     assert_eq!(steer_list["queued_count"], 1);
     assert_eq!(steer_list["steers"][0]["message"], "Focus on parity");
+
+    let (steer_drain_err, steer_claimed) = tool_payload(&call_rpc(
+        &mut mcp,
+        209,
+        "thread_steer",
+        json!({"id": "thr-parity", "action": "get", "drain": true}),
+    ));
+    assert!(!steer_drain_err, "{steer_claimed}");
+    assert_eq!(steer_claimed["drained"], true);
+    assert_eq!(steer_claimed["ack_required"], true);
+    let claimed_id = steer_claimed["steers"][0]["id"].as_str().unwrap().to_owned();
+
+    let (steer_ack_err, steer_acked) = tool_payload(&call_rpc(
+        &mut mcp,
+        210,
+        "thread_steer",
+        json!({"id": "thr-parity", "action": "ack", "ack_ids": [claimed_id]}),
+    ));
+    assert!(!steer_ack_err, "{steer_acked}");
+    assert_eq!(steer_acked["acknowledged"], 1);
+
+    let (steer_after_err, steer_after) = tool_payload(&call_rpc(
+        &mut mcp,
+        211,
+        "thread_steer",
+        json!({"id": "thr-parity", "action": "get", "drain": true}),
+    ));
+    assert!(!steer_after_err, "{steer_after}");
+    assert_eq!(steer_after["queued_count"], 0);
 
     // 3. Delegates: task_list cursor pagination + task_cancel reason.
     let base_time = Utc::now() - ChronoDuration::seconds(30);
@@ -542,13 +596,13 @@ fn schedule_delegate_thread_and_worktree_round_trips_match_daemon_contracts() {
         &mut mcp,
         302,
         "task_cancel",
-        json!({"task_id": "del-newer", "reason": "superseded by parity test"}),
+        json!({"task_id": "del-newer", "reason": "superseded:\n\tparity test"}),
     ));
     assert!(!cancel_err, "{cancelled}");
     assert_eq!(cancelled["result"]["delegate"]["state"], "cancelled");
     assert_eq!(
         cancelled["result"]["delegate"]["summary"],
-        "superseded by parity test"
+        "superseded:\n\tparity test"
     );
 
     // 4. Worktrees: create, list, diff (full + stat_only), remove.

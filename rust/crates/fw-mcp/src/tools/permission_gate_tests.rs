@@ -172,6 +172,9 @@ fn mixed_tool_read_only_sub_actions_pass_while_mutations_stay_denied() {
         ("mcp_server_update", json!({"action": "list"})),
         ("mcp_server_update", json!({"action": "list", "targets": ["codex"]})),
         ("theme_set", json!({"action": "get"})),
+        ("thread_bookmark", json!({"id": "thr-1", "action": "get"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": false})),
     ];
     let denied = [
         ("mcp_server_update", json!({"action": "upsert", "name": server, "command": "fw-mcp", "targets": ["codex"]})),
@@ -182,6 +185,13 @@ fn mixed_tool_read_only_sub_actions_pass_while_mutations_stay_denied() {
         ("theme_set", json!({"action": "reset"})),
         ("theme_set", json!({})),
         ("theme_set", json!({"theme_preset": "obsidian"})),
+        ("thread_bookmark", json!({"id": "thr-1", "action": "save", "summary": "checkpoint"})),
+        ("thread_bookmark", json!({"id": "thr-1"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": true})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": "true"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "send", "message": "focus"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "ack", "ack_ids": ["steer_abc_1"]})),
+        ("thread_steer", json!({"id": "thr-1"})),
     ];
     for mode in LIMITED {
         for (tool, args) in &allowed {

@@ -105,6 +105,31 @@ fn optional_text(
     }
 }
 
+/// Optional bounded string allowing `\t`, `\n`, and `\r`, without other control characters (`None` when absent).
+fn optional_multiline_text(
+    args: &Map<String, Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, BadArguments> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some(text)
+            if !text.trim().is_empty()
+                && text.len() <= max_bytes
+                && !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) =>
+        {
+            Ok(Some(text.to_owned()))
+        }
+        _ => Err(BadArguments(format!(
+            "{key} must be a non-empty string without non-whitespace control characters within its length limit"
+        ))),
+    }
+}
+
 /// Parse and validate the arguments for delegate tool `name`.
 pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRequest, BadArguments> {
     match name {
@@ -215,7 +240,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             reject_unknown_args(args, &["task_id", "reason"])?;
             Ok(DelegateRequest::Cancel {
                 task_id: required_id(args, "task_id")?,
-                reason: optional_text(args, "reason", MAX_CANCEL_REASON_BYTES)?,
+                reason: optional_multiline_text(args, "reason", MAX_CANCEL_REASON_BYTES)?,
             })
         }
         RULES => {

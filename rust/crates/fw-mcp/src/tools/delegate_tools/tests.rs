@@ -305,6 +305,18 @@
 
     #[test]
     fn task_status_gets_delegate_by_id() {
+        let schema = task_status_descriptor();
+        assert_eq!(schema["inputSchema"], task_id_schema());
+        assert!(schema["inputSchema"]["properties"].get("reason").is_none());
+        let dir_reject = TempDir::new("status-no-reason");
+        assert!(
+            handle_call_in(
+                TASK_STATUS,
+                &args(json!({"task_id": "del_1", "reason": "not allowed"})),
+                &dir_reject.0
+            )
+            .is_err()
+        );
         let (dir, server) = mock_daemon(
             "status",
             "HTTP/1.1 200 OK",
@@ -358,6 +370,26 @@
         assert!(captured.body.is_empty());
         assert!(!out.is_error);
         assert_eq!(out.payload["result"]["delegate"]["state"], "cancelled");
+
+        let multiline = "superseded:\n\t- line one\r\n\t- line two";
+        let req = parse_request(
+            TASK_CANCEL,
+            &args(json!({"task_id": "del_1", "reason": multiline})),
+        )
+        .unwrap();
+        let sent: Value = serde_json::from_str(&req.http_parts().2).unwrap();
+        assert_eq!(sent["reason"], multiline);
+
+        for bad_reason in ["\n\t  ", "bad\u{0000}nul", "bad\u{0007}bell"] {
+            assert!(
+                parse_request(
+                    TASK_CANCEL,
+                    &args(json!({"task_id": "del_1", "reason": bad_reason})),
+                )
+                .is_err(),
+                "{bad_reason:?}"
+            );
+        }
     }
 
     #[test]

@@ -47,12 +47,16 @@ pub fn open_to_limited_callers(descriptor: &Value) -> bool {
 /// Whether `args` selects an explicit read-only sub-action on a mixed read/write tool.
 /// Mutating, omitted, or unrecognized actions stay strictly denied.
 pub fn is_read_only_sub_action(name: &str, args: &Map<String, Value>) -> bool {
-    matches!(
-        (name, args.get("action").and_then(Value::as_str)),
+    match (name, args.get("action").and_then(Value::as_str)) {
         ("schedule_notepad", Some("get"))
-            | ("mcp_server_update", Some("list"))
-            | ("theme_set", Some("get"))
-    )
+        | ("mcp_server_update", Some("list"))
+        | ("theme_set", Some("get"))
+        | ("thread_bookmark", Some("get")) => true,
+        ("thread_steer", Some("get")) => {
+            matches!(args.get("drain"), None | Some(Value::Bool(false)))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a limited caller may invoke the tool with these specific arguments.

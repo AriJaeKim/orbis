@@ -401,26 +401,7 @@ fn task_status_descriptor() -> Value {
         "name": TASK_STATUS,
         "description": "Read one delegated task's state from the local fw-daemon (GET /v1/delegates/<id>).",
         "annotations": read_only_annotations(),
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["task_id"],
-            "properties": {
-                "task_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_ID_BYTES,
-                    "pattern": SAFE_ID_PATTERN,
-                    "description": "Delegate id returned by delegate_task."
-                },
-                "reason": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_CANCEL_REASON_BYTES,
-                    "description": "Optional cancellation reason stored as the delegate summary."
-                }
-            }
-        }
+        "inputSchema": task_id_schema()
     })
 }
 
