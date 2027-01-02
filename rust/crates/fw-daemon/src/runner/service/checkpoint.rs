@@ -36,6 +36,8 @@ const RELAUNCH_CAPACITY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 }
 const RELAUNCH_POLL: Duration = Duration::from_millis(if cfg!(test) { 25 } else { 100 });
 /// Part of the finished child's own report repeated to the fresh child.
 const MAX_HANDOVER_REPORT_BYTES: usize = 4 * 1024;
+/// Earlier checkpoints a fresh child is given, newest kept.
+const MAX_TRAIL_ENTRIES: usize = MAX_CHILD_CHECKPOINT_RELAUNCHES as usize + 1;
 const SURVIVOR_NOTE_MARK: &str = "; cleanup: ";
 
 const CAP_REACHED: &str = "checkpoint_relaunch_cap_reached";
@@ -62,15 +64,19 @@ struct Launch {
     last_checkpoint_tokens: Option<u64>,
     /// Latest context token count observed from live output for this child.
     observed_tokens: u64,
-    /// True once observed tokens crossed the current Young-Daly cadence interval.
-    cadence_due: bool,
-    /// Reason attached to the most recent checkpoint in this chain.
+    /// The runner accepted this child. A successor still waiting to relaunch has no run to
+    /// preempt.
+    active: bool,
+    /// Why the previous child was replaced: `PreemptYield` only when the daemon preempted it,
+    /// whatever reason the on-disk checkpoint carries.
     last_reason: CheckpointReason,
     /// Explicit scheduling priority of this active run (higher = more urgent).
     /// `None` until explicitly configured via `set_run_preemption_context` or priority dispatch.
     priority: Option<i32>,
     /// Estimated remaining wall-clock seconds, used by the 90s Gittins preemption shield.
     estimated_remaining_secs: Option<u64>,
+    /// Estimate from the latest hook checkpoint, for a child that prints no usage while it runs.
+    checkpoint_remaining_secs: Option<u64>,
     /// Monotonic timestamp when this child run started, used to estimate burn rate.
     started_at: Instant,
     /// A preemption-yield checkpoint write is currently in flight for this run.
@@ -244,7 +250,8 @@ impl SessionService {
                 existing.cadence_tokens = cadence;
                 existing.last_checkpoint_tokens = None;
                 existing.observed_tokens = 0;
-                existing.cadence_due = false;
+                existing.active = false;
+                existing.checkpoint_remaining_secs = None;
                 existing.started_at = Instant::now();
             }
             Entry::Vacant(entry) => {
@@ -257,10 +264,11 @@ impl SessionService {
                     cadence_tokens: cadence,
                     last_checkpoint_tokens: None,
                     observed_tokens: 0,
-                    cadence_due: false,
+                    active: false,
                     last_reason: CheckpointReason::ContextThreshold,
                     priority: None,
                     estimated_remaining_secs: None,
+                    checkpoint_remaining_secs: None,
                     started_at: Instant::now(),
                     yielding: false,
                     preempt_yielded: false,
@@ -359,11 +367,10 @@ impl CoordinatedSink {
                 return false;
             }
         };
-        // PreemptYield relaunches are involuntary slot yields and do not consume
-        // the 3-relaunch context-threshold cap.
-        if checkpoint.reason == CheckpointReason::ContextThreshold
-            && view.relaunch_count >= MAX_CHILD_CHECKPOINT_RELAUNCHES
-        {
+        // Only a daemon preemption is an involuntary slot yield that skips the relaunch cap.
+        // A hook's cadence checkpoint is also marked `PreemptYield`, so the file cannot say.
+        let preempted = launch.preempt_yielded;
+        if !preempted && view.relaunch_count >= MAX_CHILD_CHECKPOINT_RELAUNCHES {
             let stop = Stop::blocked(
                 CAP_REACHED,
                 format!("{MAX_CHILD_CHECKPOINT_RELAUNCHES} fresh children already ran"),
@@ -402,10 +409,15 @@ impl CoordinatedSink {
         // The summary and the prompt outlive the file, so only `latest_checkpoint_path` names it.
         let raw = event.summary.clone().unwrap_or_default();
         let report = without_path(strip_survivor_note(&raw), &run.id, &outcome.checkpoint_path);
-        let reason_tag = if checkpoint.reason.is_default() {
+        let reason = if preempted {
+            CheckpointReason::PreemptYield
+        } else {
+            CheckpointReason::ContextThreshold
+        };
+        let reason_tag = if reason.is_default() {
             String::new()
         } else {
-            format!(" ({})", checkpoint.reason)
+            format!(" ({reason})")
         };
         let summary = format!(
             "{CONTINUE_OUTCOME}: checkpoint {} written at {} tokens{reason_tag}. Fresh child {next} carries the task on.\n\n{report}",
@@ -428,13 +440,17 @@ impl CoordinatedSink {
             outcome.sequence,
             without_path(&checkpoint.render(), &run.id, &outcome.checkpoint_path)
         ));
-        launch.last_reason = checkpoint.reason;
+        // Preemptions are not capped, so the chain's history has to be.
+        let excess = launch.trail.len().saturating_sub(MAX_TRAIL_ENTRIES);
+        launch.trail.drain(..excess);
+        launch.last_reason = reason;
         // A fresh successor starts in an empty context window, so its Young-Daly cadence
         // resets to 0 instead of inheriting its predecessor's token watermark.
         launch.last_checkpoint_tokens = None;
         launch.observed_tokens = 0;
-        launch.cadence_due = false;
+        launch.active = false;
         launch.estimated_remaining_secs = None;
+        launch.checkpoint_remaining_secs = None;
         launch.started_at = Instant::now();
         launch.yielding = false;
         launch.preempt_yielded = false;

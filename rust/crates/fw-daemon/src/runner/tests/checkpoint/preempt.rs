@@ -11,6 +11,8 @@ use fw_core::child_checkpoint::{
 use sha2::{Digest, Sha256};
 use std::sync::{Barrier, Mutex};
 
+mod review;
+
 fn sample_draft(stage: &str) -> CheckpointDraft {
     CheckpointDraft {
         goal: "Port the parser".into(),

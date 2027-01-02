@@ -2,7 +2,7 @@
 //! 90-second Gittins near-completion shielding for checkpoint-tracked children.
 
 use super::super::*;
-use super::Checkpoints;
+use super::{Checkpoints, Launch};
 use super::files::checkpoint_dir;
 use crate::runner::{AgentRunner, CancelOutcome, OutputChunk, OutputStream, RunnerError, RunnerPermit};
 use crate::storage::remove_if_present;
@@ -32,7 +32,27 @@ impl Drop for PreemptSlotHold {
     }
 }
 
+impl Launch {
+    /// Live output is fresher than the last hook checkpoint, so it wins.
+    fn remaining_secs(&self) -> Option<u64> {
+        self.estimated_remaining_secs
+            .or(self.checkpoint_remaining_secs)
+    }
+
+    /// Whether preemption may consider this child at all.
+    fn preemptible(&self) -> bool {
+        self.active && !self.handing_over && !self.yielding && !self.preempt_yielded
+    }
+}
+
 impl Checkpoints {
+    /// The runner accepted the child, so preemption may now select it.
+    pub(in super::super) fn activate(&self, run_id: &str) {
+        if let Some(launch) = self.launches().get_mut(run_id) {
+            launch.active = true;
+        }
+    }
+
     pub(super) fn acquire_preempt_hold(self: &Arc<Self>, victim_id: &str) -> PreemptSlotHold {
         let mut holds = self
             .preempt_holds
@@ -173,13 +193,36 @@ impl SessionService {
             return false;
         };
         launch.last_checkpoint_tokens = Some(tokens);
-        launch.cadence_due = false;
         true
+    }
+
+    /// Headless children print usage only when they finish, so take their progress from the
+    /// latest checkpoint their hook saved. The daemon's own writes are not progress.
+    fn refresh_checkpoint_progress(&self, run_id: &str) {
+        let Some(dir) = self.read_store().ok().and_then(|s| checkpoint_dir(&s)) else {
+            return;
+        };
+        let Ok(checkpoint) = ChildCheckpoint::load(&dir, run_id) else {
+            return;
+        };
+        let mut launches = self.checkpoints.launches();
+        let Some(launch) = launches.get_mut(run_id) else {
+            return;
+        };
+        if checkpoint.sequence <= launch.allocated_sequence {
+            return;
+        }
+        launch.observed_tokens = launch.observed_tokens.max(checkpoint.tokens);
+        launch.checkpoint_remaining_secs = estimated_remaining_secs_from_tokens(
+            checkpoint.tokens,
+            launch.threshold_tokens,
+            launch.started_at.elapsed().as_secs(),
+        );
     }
 
     /// Evaluate whether `incoming_priority` may preempt a tracked run, honoring the
     /// 90-second remaining-work Gittins shield. Returns `None` when `run_id` is not
-    /// tracked, is currently yielding, or is already handing over.
+    /// tracked, is not running yet, is currently yielding, or is already handing over.
     #[must_use]
     pub fn evaluate_run_preemption(
         &self,
@@ -187,12 +230,13 @@ impl SessionService {
         incoming_priority: i32,
         estimated_remaining_secs_override: Option<u64>,
     ) -> Option<PreemptDecision> {
+        self.refresh_checkpoint_progress(run_id);
         let launches = self.checkpoints.launches();
         let launch = launches.get(run_id)?;
-        if launch.handing_over || launch.yielding || launch.preempt_yielded {
+        if !launch.preemptible() {
             return None;
         }
-        let remaining = estimated_remaining_secs_override.or(launch.estimated_remaining_secs);
+        let remaining = estimated_remaining_secs_override.or(launch.remaining_secs());
         Some(evaluate_preemption(
             launch.priority.unwrap_or(0),
             incoming_priority,
@@ -202,29 +246,37 @@ impl SessionService {
 
     /// Select the best tracked preemption victim for work arriving at `incoming_priority`.
     ///
-    /// Runs that are already handing over, currently yielding, have priority
-    /// `>= incoming_priority`, or are protected by the 90-second Gittins shield are skipped.
+    /// Runs that are not running yet, are already handing over, are currently yielding, have
+    /// priority `>= incoming_priority`, or are protected by the 90-second Gittins shield are
+    /// skipped.
     /// Among eligible victims, picks the lowest priority, then the largest remaining work
     /// (unknown treated as unbounded), then lexical run ID for determinism.
     #[must_use]
     pub fn select_preemption_victim(&self, incoming_priority: i32) -> Option<String> {
+        // Checkpoint files are read without holding `launches`.
+        let candidates: Vec<String> = self
+            .checkpoints
+            .launches()
+            .iter()
+            .filter(|(_, launch)| launch.preemptible())
+            .map(|(run_id, _)| run_id.clone())
+            .collect();
+        for run_id in &candidates {
+            self.refresh_checkpoint_progress(run_id);
+        }
         let launches = self.checkpoints.launches();
         let mut best: Option<(&str, i32, u64)> = None;
         for (run_id, launch) in launches.iter() {
-            if launch.handing_over || launch.yielding || launch.preempt_yielded {
+            if !launch.preemptible() {
                 continue;
             }
             let running_priority = launch.priority.unwrap_or(0);
-            if !evaluate_preemption(
-                running_priority,
-                incoming_priority,
-                launch.estimated_remaining_secs,
-            )
-            .should_preempt()
+            let remaining = launch.remaining_secs();
+            if !evaluate_preemption(running_priority, incoming_priority, remaining).should_preempt()
             {
                 continue;
             }
-            let remaining_rank = launch.estimated_remaining_secs.unwrap_or(u64::MAX);
+            let remaining_rank = remaining.unwrap_or(u64::MAX);
             let better = match best {
                 None => true,
                 Some((best_id, best_prio, best_rem)) => {
@@ -280,17 +332,21 @@ impl SessionService {
         let _io_guard = write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.refresh_checkpoint_progress(run_id);
 
         let (threshold_tokens, allocated_sequence) = {
             let mut launches = self.checkpoints.launches();
             let Some(launch) = launches.get_mut(run_id) else {
                 return Ok(PreemptYieldOutcome::NotPreemptible);
             };
-            if launch.handing_over {
+            if launch.handing_over || !launch.active {
                 return Ok(PreemptYieldOutcome::NotPreemptible);
             }
             let effective_priority = launch.priority.unwrap_or(running_priority);
-            let effective_remaining = launch.estimated_remaining_secs.or(estimated_remaining_secs);
+            let effective_remaining = launch
+                .estimated_remaining_secs
+                .or(estimated_remaining_secs)
+                .or(launch.checkpoint_remaining_secs);
             match evaluate_preemption(effective_priority, incoming_priority, effective_remaining) {
                 PreemptDecision::InsufficientPriority => {
                     return Ok(PreemptYieldOutcome::InsufficientPriority);
@@ -326,25 +382,31 @@ impl SessionService {
             (run.id, dir, base)
         };
 
-        let prior_sequence = ChildCheckpoint::load(&dir, &run_key)
-            .ok()
-            .map_or(0, |prior| prior.sequence);
-        let sequence = prior_sequence
+        // The child's hook writes this file from another process. Never replace its progress
+        // with an older or emptier daemon draft.
+        let prior = ChildCheckpoint::load(&dir, &run_key).ok();
+        let sequence = prior
+            .as_ref()
+            .map_or(0, |prior| prior.sequence)
             .max(base_sequence)
             .max(allocated_sequence)
             .checked_add(1)
             .ok_or_else(|| ServiceError::Conflict("checkpoint sequence overflow".into()))?;
 
+        let tokens = prior
+            .as_ref()
+            .map_or(current_tokens, |prior| prior.tokens.max(current_tokens));
         let mut checkpoint = ChildCheckpoint::from_draft_with_reason(
             &run_key,
             sequence,
-            current_tokens,
+            tokens,
             threshold_tokens,
             CheckpointReason::PreemptYield,
             now.to_rfc3339(),
-            draft,
+            &merged_draft(prior.as_ref(), draft),
             None,
         );
+        checkpoint.truncated |= prior.is_some_and(|prior| prior.truncated);
         let checkpoint_path = checkpoint.write(&dir).map_err(StoreError::Io)?;
 
         // Re-verify the run did not transition to terminal while writing; clean up if it did.
@@ -363,9 +425,7 @@ impl SessionService {
             if let Some(launch) = launches.get_mut(run_id)
                 && !launch.handing_over
             {
-                launch.last_checkpoint_tokens = Some(current_tokens);
-                launch.cadence_due = false;
-                launch.last_reason = CheckpointReason::PreemptYield;
+                launch.last_checkpoint_tokens = Some(tokens);
                 launch.preempt_yielded = true;
                 launch.allocated_sequence = sequence;
                 launch.yielding = false;
@@ -383,7 +443,7 @@ impl SessionService {
         Ok(PreemptYieldOutcome::Yielded {
             checkpoint_path,
             sequence,
-            tokens: current_tokens,
+            tokens,
         })
     }
 
@@ -422,10 +482,8 @@ impl SessionService {
         } else if let (Some(prio), Some(rem)) = (priority, existing_remaining) {
             let _ = self.set_run_preemption_context(&event.run_id, prio, Some(rem));
         }
-        let due = self.is_cadence_checkpoint_due(&event.run_id, tokens);
-        if due && let Some(launch) = self.checkpoints.launches().get_mut(&event.run_id) {
-            launch.cadence_due = true;
-        }
+        // Called for its persistent compaction reset.
+        let _ = self.is_cadence_checkpoint_due(&event.run_id, tokens);
     }
 
     /// Reserve runner capacity for an incoming delegate, preempting a lower-priority
@@ -498,7 +556,12 @@ impl SessionService {
         }) else {
             return Ok(None);
         };
-        let draft = self.preempt_draft_for_victim(&victim_id, &prompt);
+        // Used only for what the child's own checkpoint does not record.
+        let draft = CheckpointDraft {
+            goal: prompt,
+            progress: "Yielded runner slot for higher-priority preemption.".into(),
+            ..CheckpointDraft::default()
+        };
         let outcome = self.request_preempt_yield(
             &victim_id,
             victim_priority,
@@ -523,36 +586,22 @@ impl SessionService {
             }
         }
     }
+}
 
-    /// Reuse any richer on-disk checkpoint written by `fw-hooks` (files, remaining steps,
-    /// branch, progress) when constructing a daemon-initiated `PreemptYield` draft.
-    fn preempt_draft_for_victim(&self, victim_id: &str, prompt: &str) -> CheckpointDraft {
-        let prior = self
-            .read_store()
-            .ok()
-            .and_then(|store| checkpoint_dir(&store))
-            .and_then(|dir| ChildCheckpoint::load(&dir, victim_id).ok());
-        if let Some(prior) = prior {
-            CheckpointDraft {
-                goal: if prior.goal.is_empty() {
-                    prompt.to_owned()
-                } else {
-                    prior.goal
-                },
-                progress: prior.progress,
-                remaining: prior.remaining,
-                files: prior.files,
-                branch: prior.branch,
-            }
-        } else {
-            CheckpointDraft {
-                goal: prompt.to_owned(),
-                progress: "Yielded runner slot for higher-priority preemption.".into(),
-                remaining: Vec::new(),
-                files: Vec::new(),
-                branch: None,
-            }
-        }
+/// `draft` with every field the child already recorded taken from `prior`.
+fn merged_draft(prior: Option<&ChildCheckpoint>, draft: &CheckpointDraft) -> CheckpointDraft {
+    let Some(prior) = prior else {
+        return draft.clone();
+    };
+    let text = |old: &String, new: &String| if old.is_empty() { new } else { old }.clone();
+    let list =
+        |old: &Vec<String>, new: &Vec<String>| if old.is_empty() { new } else { old }.clone();
+    CheckpointDraft {
+        goal: text(&prior.goal, &draft.goal),
+        progress: text(&prior.progress, &draft.progress),
+        remaining: list(&prior.remaining, &draft.remaining),
+        files: list(&prior.files, &draft.files),
+        branch: prior.branch.clone().or_else(|| draft.branch.clone()),
     }
 }
 
