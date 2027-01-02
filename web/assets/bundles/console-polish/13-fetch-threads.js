@@ -79,10 +79,23 @@
   // Keyboard `g` chords (g c -> Chats, g p -> Project, g o -> Orbis, g f -> Fleet)
   let gPending = false;
   let gTimer = null;
+  const resetGChord = () => { gPending = false; clearTimeout(gTimer); };
   document.addEventListener("keydown", (e) => {
-    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-    if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const target = e.target;
+    const tag = (target && target.tagName) ? target.tagName.toLowerCase() : "";
+    const editable = tag === "input" || tag === "textarea" || tag === "select"
+      || Boolean(target && (target.isContentEditable || target.closest?.('[contenteditable="true"]')));
+    const modalOpen = Boolean(
+      document.querySelector?.(
+        "dialog[open]:not(#orchPageOverlay), #fwModelSheet.is-open, #settingsBackdrop.is-open, " +
+        "[aria-modal='true'].is-open, .fw4-overlay, #fwAuthLoginOverlay"
+      ) || target?.closest?.("[aria-modal='true']")
+    );
+    if (editable || modalOpen || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
+      if (gPending) resetGChord();
+      return;
+    }
     const k = String(e.key || "").toLowerCase();
     if (k === "g" && !gPending) {
       gPending = true;
@@ -91,8 +104,7 @@
       return;
     }
     if (gPending) {
-      gPending = false;
-      clearTimeout(gTimer);
+      resetGChord();
       const map = { c: "chats", p: "project", o: "constellation", m: "monitor", f: "fleet" };
       if (map[k] && typeof window.switchTab === "function") {
         e.preventDefault();

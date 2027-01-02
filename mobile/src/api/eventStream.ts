@@ -9,19 +9,20 @@ const CURSOR = /^[a-zA-Z0-9_-]{1,128}-[0-9]{1,20}$/;
 const IDLE_MS = 90_000;
 
 function parse(frame: string): Frame | null {
-  let id = null;
+  let id: string | null = null;
   let event = 'message';
   const data: string[] = [];
   for (const line of frame.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) continue;
     const colon = line.indexOf(':');
-    if (colon < 1) continue;
-    const field = line.slice(0, colon);
-    const value = line.slice(colon + 1).replace(/^ /, '');
-    if (field === 'event') event = value;
+    const field = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') event = value || 'message';
     if (field === 'data') data.push(value);
     if (field === 'id') {
-      if (!CURSOR.test(value)) throw new InvalidDaemonResponse();
-      id = value;
+      if (!value) id = null;
+      else if (!CURSOR.test(value)) throw new InvalidDaemonResponse();
+      else id = value;
     }
   }
   return data.length ? { id, event, data: data.join('\n') } : null;
@@ -52,6 +53,7 @@ export async function streamOnce(
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let firstChunk = true;
     try {
       // Subscribe before taking the snapshot to avoid losing concurrent changes.
       await connected();
@@ -60,7 +62,13 @@ export async function streamOnce(
         const { value, done } = await reader.read();
         clearTimeout(timer);
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        if (value && value.byteLength > MAX_FRAME_CHARS * 4) throw new InvalidDaemonResponse();
+        let chunk = decoder.decode(value, { stream: true });
+        if (firstChunk && chunk.length > 0) {
+          firstChunk = false;
+          if (chunk.startsWith('\uFEFF')) chunk = chunk.slice(1);
+        }
+        buffer += chunk;
         let boundary;
         while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
           if (boundary.index > MAX_FRAME_CHARS) throw new InvalidDaemonResponse();
