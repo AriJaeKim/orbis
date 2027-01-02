@@ -38,7 +38,7 @@ If you run more than one AI coding tool, you end up juggling tabs, burning throu
 
 - **Native Rust runtime.** Run the daemon, CLI, hooks, and MCP tools locally. The Tauri desktop app reads live status or saved snapshots.
 - **Usage and pacing.** Track configured provider meters, reset windows, and available headroom. Missing readings stay unknown.
-- **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. Switch between Main Console and Subs, manage threads with long-press actions, and attach files from the composer. Voice input is available on supported clients.
+- **Mobile over Tailscale.** The private web UI brings usage, threads, queues, and devices to your phone. Switch between Threads and Workers / Subagents, manage threads with long-press actions, and attach files from the composer. Voice input is available on supported clients.
 - **Task routing and schedules.** Choose a provider or configure task-aligned Auto-mode routing. Scheduled tasks support quota-aware cloud fallback. The Colab probe checks runtime availability.
 - **Search indexed sources.** Use the Live Query Playground to try queries against your RAG index and the Editable Source Manager to choose what to index. Select **Sync Files** for a manual refresh, or opt in to background indexing with the **Auto-sync cadence** control.
 - **Mobile apps.** Android supports bubbles on compatible devices. The [iOS WebView shell](ios/README.md) opens your private dashboard in WKWebView.
@@ -124,24 +124,24 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **76 API families / 324 paths / 412 operations** across the /v1 namespace, excluding HEAD.
 
-The repository contains **11 Rust crates**, **77 canonical MCP tools**, **19 CLI commands**, **16 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **11 Rust crates**, **77 canonical MCP tools**, **21 CLI commands**, **16 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |
 | **Control plane** | Single-source `fw-daemon` store, authenticated loopback HTTP API, SSE event stream (`/v1/events/stream`), device auth & lockouts, Tailscale Serve status, secrets prompt flow, HTML preview, and offline-verified signed updater with rollback. |
 | **Zero-key trial** | Deterministic `DEMO MODE` (`fleet-watch demo` / `?demo=1`) and non-destructive `fleet-watch doctor --dry-run`. |
-| **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; custom providers and core verification (HTTP endpoint, Unix socket, or binary path). Auto routing uses task tiers, with quota-aware fallback, prompt steering, and isolated Git worktrees. Pro rules can be saved and reloaded but do not drive dispatch. |
+| **Orchestration & routing** | Adapters for `ClaudeCode`, `CodexCli`, `GeminiCli`, `Antigravity`, `Freehand`, `OpenCode`, and `Pi`; custom providers and core verification (HTTP endpoint, Unix socket, or binary path). Auto routing uses task tiers, with quota-aware fallback, prompt steering, and isolated Git worktrees. Enabled Pro routing rules steer Auto dispatch in priority order (primary, fallback chain, and text offload targets) before tier defaults. |
 | **Integrations** | Orbis reads T3 Code history from SQLite in read-only mode. T3 mid-turn replies use the local MCP server. New threads and compatible queued sends use the installed T3 CLI. PR watch and CI logs are **Live & Wired**. PR polling requires daemon configuration. |
 | **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
 | **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and nine provider pacing modes in Desktop and the daemon write route (`auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`). Missing readings stay `unknown`. |
 | **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. Project Memory stores editable entries with optional evidence and a commit SHA. Workers receive up to five matching entries from their parent thread's project. |
 | **Safety & hooks** | 16 `fw-hook-shim` modes (`auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `polymath_research`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
-| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 76 settings groups; Theme Studio); **Tauri Desktop** (8 views, 35 panels, 79 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
+| **Clients** | **Web & Mobile Webview** (4 tabs: `Now`, `Chat`, `Work`, `System`, plus 3D Orbit visualizer; 76 settings groups; Theme Studio); **Tauri Desktop** (8 views, 35 panels, 79 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
 <summary>Complete itemized inventory (CLI commands, 77 canonical MCP tools, 16 curated loops, 35 desktop panels)</summary>
 
-- **CLI commands (19):** `auth`, `backlog`, `colab`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `onboard`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
+- **CLI commands (21):** `auth`, `backlog`, `colab`, `compact-output`, `completions`, `config`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `onboard`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
 - **Canonical MCP tools (77):** `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `blackboard_ack`, `blackboard_post`, `blackboard_read`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove`
 - **Legacy MCP aliases:** `pr_watch` and `pr_unwatch` remain callable as aliases for `watch_pull_request` and `unwatch_pull_request`, respectively. They are excluded from `tools/list` and the canonical count.
 - **Curated 24/7 loops (16):** `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup`
@@ -158,15 +158,16 @@ The repository contains **11 Rust crates**, **77 canonical MCP tools**, **19 CLI
 | Component | Role |
 | --- | --- |
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
-| `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (18 commands) |
+| `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (21 commands) |
 | `fw-hook-shim` | Handles 16 configured guard, pacing, RAG, handoff and build cleanup modes |
-| `fw-mcp` | Registers 74 tools over stdio MCP. Availability depends on daemon configuration |
+| `fw-mcp` | Registers 77 canonical tools over stdio MCP. Availability depends on daemon configuration |
+| `fw-golden` / `fw-golden-worker` | Verifies embedded build frames and signed `golden-artifacts.json` release sidecars |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
 
 ## Package footprints and RAM
 
-Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Core archive binaries (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) are what `tools/release.py` packages in the release zip; UI/mobile/desktop packages and runtime data are installed or generated separately.
+Pre-golden pure-Rust v0.1.0 reference footprints on Windows x64 across the four release profiles (`headless`, `barebones`, `essential`, `full`). Workspace builds compile six native executables (`fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-hook-shim`, `fw-golden`, `fw-golden-worker`). `tools/release.py` packages `fw-daemon`, `fleet-watch`, `fw-mcp`, `fw-golden`, and `fw-golden-worker` in `headless` (plus `golden-artifacts.json`), and adds `fw-hook-shim` in `barebones`, `essential`, and `full`, recording exact per-release byte sizes in the signed manifest while keeping the pre-golden core binary sizes (`fw-daemon` 8.27 MB, `fleet-watch` CLI 2.49 MB, `fw-mcp` 3.45 MB, `fw-hook-shim` 2.37 MB) below for reference; UI/mobile/desktop packages and runtime data are installed or generated separately.
 
 | Profile | Core archive binaries (in zip) | Separately installed / optional add-ons | Core archive size | Total with add-ons | Live RAM | Recommended min RAM |
 | --- | --- | --- | --- | --- | --- | --- |
