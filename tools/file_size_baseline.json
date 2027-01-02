@@ -378,12 +378,6 @@
       "lineage_id": "rust/crates/fw-core/src/jira_adf.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-core/src/maximize_usage.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2906,
-      "lineage_id": "rust/crates/fw-core/src/maximize_usage.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-core/src/output_compactor.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1319,
@@ -569,6 +563,7 @@
     "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
     "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
     "rust/crates/fw-core/src/direct_cli_runner.rs": "rust/crates/fw-core/src/direct_cli_runner.rs",
+    "rust/crates/fw-core/src/maximize_usage.rs": "rust/crates/fw-core/src/maximize_usage.rs",
     "rust/crates/fw-core/src/skills_guard.rs": "rust/crates/fw-core/src/skills_guard.rs",
     "rust/crates/fw-daemon/src/ad_hoc.rs": "rust/crates/fw-daemon/src/ad_hoc.rs",
     "rust/crates/fw-daemon/src/auto_policy.rs": "rust/crates/fw-daemon/src/auto_policy.rs",

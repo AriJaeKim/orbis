@@ -9,7 +9,10 @@ use crate::{
     runner::{SessionService, StubAgentRunner},
     threads::ThreadStore,
 };
-use super::pacing::{burn_balance_weight, burn_until_on_pace_eligible, select_balanced_provider};
+use super::pacing::{
+    burn_balance_weight, burn_until_on_pace_eligible, provider_burn_until_on_pace_eligible,
+    select_balanced_provider,
+};
 use fw_contract::slot_refill::ProjectPoolsResponse;
 use fw_core::maximize_usage::GlidePathPosture;
 use std::sync::Arc;
@@ -471,4 +474,98 @@ fn dropped_candidates_do_not_skew_burn_assigned_balancing() {
         "codex",
         "dropped P0 candidate must not advance burn_assigned past codex"
     );
+}
+
+/// Codex four days into its week with 20% of the 5h window used, plus reservations.
+fn codex_status(now: chrono::DateTime<chrono::Utc>, weekly_pct: f64, mode: &str, reserved: &[(&str, f64)]) -> Value {
+    let mut meter = meter_at_weekly_pct(now, weekly_pct, 4, "weekly");
+    for &(key, pct) in reserved {
+        meter[key] = json!(pct);
+    }
+    json!({"provider_pacing_modes": {"codex": mode}, "meters": {"codex": meter}})
+}
+
+fn streams(status: &Value) -> ProviderStreams {
+    ProviderStreams::read(&ToggleState::default(), None, &Value::Null, status, &Value::Null, None, None)
+}
+
+fn admits(status: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let t = ToggleState::default();
+    provider_burn_until_on_pace_eligible(status, status, &Value::Null, Some(&t), "codex", now)
+}
+
+#[test]
+fn burn_headroom_is_finite_and_counts_reserved_work_in_both_windows() {
+    let now = chrono::Utc::now();
+    // Caps are 85: weekly has 85 - 20 = 65 points of room, as does the 5h window.
+    let open = streams(&codex_status(now, 20.0, "normal", &[]));
+    assert_eq!(open.burn_eligible_headroom(Some(0)), 65);
+    let short = streams(&codex_status(now, 20.0, "normal", &[("outstanding_5h_reservations", 55.0)]));
+    assert_eq!(short.burn_eligible_headroom(Some(0)), 10);
+}
+
+#[test]
+fn burn_headroom_sums_accounts_once_across_aliases() {
+    let now = chrono::Utc::now();
+    let status = json!({
+        "provider_pacing_modes": {"gemini": "normal", "antigravity": "normal"},
+        "meters": {
+            "antigravity": meter_at_weekly_pct(now, 20.0, 4, "weekly"),
+            "codex": meter_at_weekly_pct(now, 35.0, 4, "weekly"),
+        }
+    });
+    let seen = streams(&status);
+    assert!(seen.burn_eligible.contains("gemini") && seen.burn_eligible.contains("antigravity"));
+    assert_eq!(seen.burn_eligible_headroom(Some(0)), 65 + 50);
+}
+
+#[test]
+fn smith_prediction_counts_reservations_against_pace_and_caps() {
+    let now = chrono::Utc::now();
+    // Each call is a separate provider history, so clear the latch with a new thread.
+    let admitted = |mode: &'static str, reserved: &'static [(&'static str, f64)]| {
+        std::thread::spawn(move || {
+            let status = codex_status(now, 20.0, mode, reserved);
+            (admits(&status, now), streams(&status).burn_eligible.contains("codex"))
+        })
+        .join()
+        .unwrap()
+    };
+    assert_eq!(admitted("normal", &[]), (true, true));
+    // 20 + 40 reserved is past even pace (57), so catch-up does not start.
+    assert_eq!(admitted("normal", &[("reserved_weekly_pct", 40.0)]), (false, false));
+    assert_eq!(admitted("burn", &[("reserved_weekly_pct", 40.0)]), (true, true));
+    // A window filled by reservations refuses explicit burn as well.
+    assert_eq!(admitted("burn", &[("reserved_weekly_pct", 65.0)]), (false, false));
+    assert_eq!(admitted("burn", &[("outstanding_5h_reservations", 65.0)]), (false, false));
+}
+
+#[test]
+fn schmitt_latch_holds_inside_the_band_releases_on_pace_and_cools_down() {
+    let now = chrono::Utc::now();
+    let later = |seconds: i64| now + chrono::Duration::seconds(seconds);
+    let at = |weekly_pct: f64, seconds: i64| admits(&codex_status(now, weekly_pct, "normal", &[]), later(seconds));
+    assert!(at(20.0, 0));
+    assert!(at(55.0, 1), "gap -2 is held during the dwell");
+    assert!(!at(60.0, 2), "past even pace releases at once");
+    assert!(!at(20.0, 3), "cooling down");
+    assert!(at(20.0, 400));
+    assert!(!at(55.0, 701), "gap -2 releases after the dwell");
+}
+
+#[test]
+fn schmitt_latch_trips_as_soon_as_the_gate_closes() {
+    let now = chrono::Utc::now();
+    assert!(admits(&codex_status(now, 20.0, "normal", &[]), now));
+    assert!(!admits(&codex_status(now, 90.0, "normal", &[]), now));
+    assert!(!admits(&codex_status(now, 20.0, "normal", &[]), now), "cooling down after the trip");
+}
+
+#[test]
+fn select_balanced_provider_weighs_live_workers_without_overflow() {
+    let eligible = [("codex", 60), ("claude", 20)];
+    let held = |codex: u64, claude: u64| BTreeMap::from([("codex".into(), codex), ("claude".into(), claude)]);
+    assert_eq!(select_balanced_provider(&eligible, &held(0, 0)), Some(0));
+    assert_eq!(select_balanced_provider(&eligible, &held(3, 0)), Some(1));
+    assert_eq!(select_balanced_provider(&eligible, &held(u64::MAX, u64::MAX)), Some(0));
 }

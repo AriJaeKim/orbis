@@ -1,8 +1,11 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
-use crate::dispatch_eval::{HARD_CAP_PCT, usage::catch_up_burn_active};
+use crate::dispatch_eval::usage::{ProviderPace, catch_up_burn_active, pacing_caps, provider_pace};
+use crate::dispatch_eval::{HARD_CAP_PCT, MeterReading, ProviderKind, cloud_meter, meter_observation_s, read_cloud_meter};
 use crate::slot_refill_concurrency::{burn_deadline, burn_requests_parallel};
-use fw_core::maximize_usage::GlidePathPosture;
+use fw_core::maximize_usage::{
+    BurnWindow, GlidePathPosture, SchmittLatch, SchmittSample, dhondt_outranks, pipeline_headroom,
+};
 use std::collections::BTreeSet;
 
 #[path = "slot_refill_pacing/step_down.rs"]
@@ -46,19 +49,120 @@ pub(crate) fn select_balanced_provider(
     for (idx, &(provider, weight)) in eligible.iter().enumerate() {
         let weight = weight.max(1);
         let count = assigned.get(provider).copied().unwrap_or(0);
-        let better = match best {
-            None => true,
-            Some((_, best_weight, best_count)) => {
-                let lhs = u128::from(weight) * u128::from(best_count + 1);
-                let rhs = u128::from(best_weight) * u128::from(count + 1);
-                lhs > rhs || (lhs == rhs && weight > best_weight)
-            }
-        };
-        if better {
+        if best.is_none_or(|(_, best_weight, best_count)| {
+            dhondt_outranks(weight, count, best_weight, best_count)
+        }) {
             best = Some((idx, weight, count));
         }
     }
     best.map(|(idx, _, _)| idx)
+}
+
+/// Catch-up latches are process-wide, so planning and locked admission share one decision.
+#[cfg(not(test))]
+static LATCHES: std::sync::Mutex<BTreeMap<String, SchmittLatch>> = std::sync::Mutex::new(BTreeMap::new());
+#[cfg(test)]
+thread_local! {
+    static LATCHES: std::cell::RefCell<BTreeMap<String, SchmittLatch>> = Default::default();
+}
+
+fn update_latch(provider: &str, sample: SchmittSample) -> bool {
+    let update = |latches: &mut BTreeMap<String, SchmittLatch>| {
+        latches.entry(provider.to_owned()).or_default().update(sample)
+    };
+    #[cfg(not(test))]
+    return update(&mut LATCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    #[cfg(test)]
+    return LATCHES.with_borrow_mut(update);
+}
+
+/// Headroom of a provider that has no subscription quota to run out of.
+const UNMETERED_HEADROOM: usize = 100;
+/// Headroom of a metered provider that is burning without any usage reading: one worker.
+const UNREAD_HEADROOM: usize = 1;
+
+/// Burn state of one provider, predicted with work the meter has not counted yet.
+struct BurnSignal {
+    /// Catch-up is engaged by the Schmitt latch.
+    latched: bool,
+    /// Workers that still fit in both windows. `None` when neither has a reading.
+    headroom: Option<usize>,
+    gap_pct: Option<f64>,
+    used_pct: Option<f64>,
+    /// One key for all aliases of a provider, so headroom is not counted twice.
+    account: String,
+    metered: bool,
+}
+
+impl BurnSignal {
+    fn is_full(&self) -> bool {
+        self.headroom == Some(0)
+    }
+
+    fn posture(&self) -> Option<GlidePathPosture> {
+        self.latched.then_some(GlidePathPosture::CatchUp)
+    }
+
+    fn pipeline(&self) -> usize {
+        self.headroom.unwrap_or(if self.metered { UNREAD_HEADROOM } else { UNMETERED_HEADROOM })
+    }
+}
+
+/// Reserved quota share that usage does not include yet. Absent is none. Unreadable is invalid.
+fn reservation(meter: Option<&Value>, key: &str) -> f64 {
+    match meter.and_then(|meter| meter.get(key)) {
+        None | Some(Value::Null) => 0.0,
+        Some(value) => value.as_f64().unwrap_or(f64::NAN),
+    }
+}
+
+fn burn_signal(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    gate: ProviderGateDecision,
+    pace: &ProviderPace,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BurnSignal {
+    let aliases = crate::web_host_routes::provider_name_aliases(provider);
+    let kind = ProviderKind::ALL.into_iter().find(|kind| aliases.contains(&kind.as_str()));
+    let now_s = now.timestamp_millis() as f64 / 1000.0;
+    let meter = kind.and_then(|kind| cloud_meter(status, kind));
+    let (session, weekly) = match kind.map(|kind| read_cloud_meter(status, kind, now)) {
+        Some(MeterReading::Known { session, weekly, .. }) => (session, weekly),
+        _ => (None, None),
+    };
+    // Invalid saved caps already hold the gate. A zero cap keeps every window full here too.
+    let (five_h_cap, weekly_cap) = pacing_caps(toggles, provider).unwrap_or_default();
+    let weekly_window = BurnWindow {
+        observed_pct: weekly.as_ref().map(|window| window.pct),
+        inflight_pct: reservation(meter, "reserved_weekly_pct"),
+        cap_pct: weekly_cap.min(HARD_CAP_PCT),
+    };
+    let five_hour_window = BurnWindow {
+        observed_pct: session.as_ref().map(|window| window.pct),
+        inflight_pct: reservation(meter, "outstanding_5h_reservations"),
+        cap_pct: five_h_cap.min(HARD_CAP_PCT),
+    };
+    let headroom = pipeline_headroom(&[weekly_window, five_hour_window]);
+    // Share of the week that reservations add on top of the metered reading.
+    let unmetered = weekly_window.effective_pct().zip(weekly_window.observed_pct).map(|(next, seen)| next - seen);
+    let gap_pct = pace.weekly_gap_pct.zip(unmetered).map(|(gap, ahead)| gap + ahead);
+    let latched = update_latch(provider, SchmittSample {
+        now_s,
+        observed_at_s: kind.and_then(|kind| meter_observation_s(status, kind, now_s)),
+        reset_at_s: weekly.and_then(|window| window.reset_in_s).map(|left| now_s + left),
+        gap_pct,
+        tripped: gate != ProviderGateDecision::Allow || headroom == Some(0),
+    });
+    BurnSignal {
+        latched,
+        headroom,
+        gap_pct,
+        used_pct: pace.weekly_used_pct.zip(unmetered).map(|(used, ahead)| (used + ahead).min(100.0)),
+        account: kind.map_or(provider, |kind| kind.as_str()).to_owned(),
+        metered: kind.is_some_and(|kind| kind.has_weekly_quota()),
+    }
 }
 
 /// Live check for `RefillMode::BurnUntilOnPace` eligibility under a specific toggle state.
@@ -72,17 +176,19 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
 ) -> bool {
     let gate = pacing_gate_with_toggles(status, modes, toggles, provider);
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
-    let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
+    let pace = provider_pace(status, providers, toggles, provider, now);
+    let signal = burn_signal(status, toggles, provider, gate, &pace, now);
     let deadline = burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now);
     let catch_up_burn = catch_up_burn_active(status, modes, providers, toggles, provider, now);
     let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal_opt(
         toggles, status, providers, provider, None, now,
     );
-    burn_until_on_pace_eligible(
-        gate,
-        explicit_burn || deadline || catch_up_burn || goal_active,
-        pace.weekly_posture,
-    )
+    !signal.is_full()
+        && burn_until_on_pace_eligible(
+            gate,
+            explicit_burn || deadline || catch_up_burn || goal_active,
+            signal.posture(),
+        )
 }
 
 pub(super) struct ProviderStreams {
@@ -91,6 +197,8 @@ pub(super) struct ProviderStreams {
     pub serial: BTreeSet<String>,
     pub burn_eligible: BTreeSet<String>,
     pub burn_weights: BTreeMap<String, u64>,
+    /// Pipeline headroom per account of the burn-eligible providers that are not serial.
+    burn_room: BTreeMap<String, usize>,
 }
 
 impl ProviderStreams {
@@ -116,6 +224,7 @@ impl ProviderStreams {
         }
         let (mut parallel, mut serial) = (BTreeSet::new(), BTreeSet::new());
         let (mut burn_eligible, mut burn_weights) = (BTreeSet::new(), BTreeMap::new());
+        let mut burn_room = BTreeMap::new();
         let constrained = policy.is_some_and(|p| host_constrained(p, ram, cpu));
         let now = chrono::Utc::now();
         for provider in gates.keys().chain(t.providers.keys()) {
@@ -128,7 +237,8 @@ impl ProviderStreams {
         }
         for (provider, &gate) in &gates {
             let mut explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
-            let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
+            let pace = provider_pace(status, providers, Some(t), provider, now);
+            let signal = burn_signal(status, Some(t), provider, gate, &pace, now);
             let deadline = burn_deadline(status, providers, Some(t), provider, now)
                 .is_some_and(|at| at > now);
             let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
@@ -145,22 +255,23 @@ impl ProviderStreams {
             }
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
                 && !serial.contains(provider) && burn::auto(status, &modes, providers, t, provider, now)
-                && (deadline || goal_active || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
-                    || catch_up_burn);
+                && !signal.is_full()
+                && (deadline || goal_active || signal.latched || catch_up_burn);
             if adaptive {
                 parallel.insert(provider.clone());
             }
-            if burn_until_on_pace_eligible(
-                gate, explicit_burn || deadline || catch_up_burn || goal_active, pace.weekly_posture,
+            if !signal.is_full() && burn_until_on_pace_eligible(
+                gate, explicit_burn || deadline || catch_up_burn || goal_active, signal.posture(),
             ) {
                 burn_eligible.insert(provider.clone());
-                burn_weights.insert(
-                    provider.clone(),
-                    burn_balance_weight(pace.weekly_gap_pct, pace.weekly_used_pct),
-                );
+                burn_weights.insert(provider.clone(), burn_balance_weight(signal.gap_pct, signal.used_pct));
+                if !serial.contains(provider) {
+                    let room = signal.pipeline();
+                    burn_room.insert(signal.account, room);
+                }
             }
         }
-        Self { gates, parallel, serial, burn_eligible, burn_weights }
+        Self { gates, parallel, serial, burn_eligible, burn_weights, burn_room }
     }
 
     fn allowed(&self) -> impl Iterator<Item = &String> {
@@ -182,10 +293,11 @@ impl ProviderStreams {
         }
     }
 
-    /// Headroom across providers eligible for `RefillMode::BurnUntilOnPace`.
+    /// New workers that providers eligible for `RefillMode::BurnUntilOnPace` can still take.
+    /// Finite: it is what their quota windows have room for.
     pub fn burn_eligible_headroom(&self, active: Option<usize>) -> usize {
-        if self.burn_eligible.iter().any(|name| !self.serial.contains(name)) {
-            usize::MAX
+        if !self.burn_room.is_empty() {
+            self.burn_room.values().fold(0, |sum, &room| sum.saturating_add(room))
         } else if !self.burn_eligible.is_empty() {
             1usize.saturating_sub(active.unwrap_or(1))
         } else {
