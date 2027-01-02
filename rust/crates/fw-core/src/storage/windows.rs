@@ -1,9 +1,11 @@
 #![allow(unsafe_code, reason = "audited FFI module: NT and Win32 file, lock and process calls")]
 use super::*;
+#[path = "windows_ntfs.rs"]
+mod ntfs;
 use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
-    mem::{offset_of, size_of},
+    mem::size_of,
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
@@ -121,58 +123,34 @@ pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
     if index == 0
         || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
-        || !dir
-            && (i.nNumberOfLinks != 1
-                // SAFETY: file keeps the borrowed handle open for the call.
-                || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK)
+        // SAFETY: file keeps the borrowed handle open for the call.
+        || !dir && unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
     {
+        return Err(unsafe_path());
+    }
+    // A POSIX replace or delete can unlink the file between open and this query.
+    if !dir && i.nNumberOfLinks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "file unlinked after open",
+        ));
+    }
+    if !dir && i.nNumberOfLinks != 1 {
         return Err(unsafe_path());
     }
     Ok((i.dwVolumeSerialNumber.into(), index))
 }
 pub(super) fn rename(parent: &File, _: &str, file: &File, dst: &str) -> io::Result<()> {
-    let name: Vec<_> = dst.encode_utf16().collect();
-    let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
-    let bytes = (offset + name.len() * 2).max(size_of::<nt::FILE_RENAME_INFORMATION>());
-    // usize storage provides the alignment of HANDLE in the variable-length NT record.
-    let mut record = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let raw = record.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
-    // SAFETY: record is zeroed, usize-aligned and at least `bytes` long, covering the
-    // header and all of name, so the field writes and non-overlapping copy stay in bounds.
-    // parent and file keep their handles open. Callers pass file handles from open(), which
-    // are synchronous, so the kernel is done with record and the status block on return.
-    unsafe {
-        (*raw).Anonymous.ReplaceIfExists = true;
-        (*raw).RootDirectory = parent.as_raw_handle();
-        (*raw).FileNameLength = (name.len() * 2) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            record.as_mut_ptr().cast::<u8>().add(offset).cast(),
-            name.len(),
-        );
-        check(nt::NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut IO_STATUS_BLOCK::default(),
-            raw.cast(),
-            bytes as _,
-            nt::FileRenameInformation,
-        ))
-    }
+    ntfs::rename(parent, file, dst)
+}
+pub(super) fn rename_once(parent: &File, _: &str, file: &File, dst: &str) -> io::Result<()> {
+    ntfs::rename_once(parent, file, dst)
+}
+pub(super) fn retry_delay(attempt: u32) -> Duration {
+    ntfs::retry_delay(attempt)
 }
 pub(super) fn remove(_: &File, _: &str, file: &File) -> io::Result<()> {
-    let disposition = nt::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
-    // SAFETY: file keeps the handle open and disposition is readable for the size passed.
-    // Callers pass handles from open(), which are synchronous, so the kernel is done with
-    // both temporaries when the call returns.
-    check(unsafe {
-        nt::NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut IO_STATUS_BLOCK::default(),
-            (&disposition as *const nt::FILE_DISPOSITION_INFORMATION).cast(),
-            size_of_val(&disposition) as _,
-            nt::FileDispositionInformation,
-        )
-    })
+    ntfs::remove(file)
 }
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
     // SAFETY: file keeps the handle open. The zeroed OVERLAPPED selects offset 0. The
