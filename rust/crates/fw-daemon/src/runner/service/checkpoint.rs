@@ -14,8 +14,9 @@ use crate::subprocess_runner::carry_survivor_note;
 use crate::threads::{MAX_SUMMARY_BYTES, StoreError};
 use fw_contract::work::DelegateCheckpoint;
 use fw_core::child_checkpoint::{
-    CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV, CONTINUE_OUTCOME,
-    CheckpointError, ChildCheckpoint, MAX_CHILD_CHECKPOINT_RELAUNCHES, reports_continue,
+    CHECKPOINT_CADENCE_TOKENS_ENV, CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV,
+    CHECKPOINT_TOKENS_ENV, CONTINUE_OUTCOME, CheckpointError, CheckpointReason, ChildCheckpoint,
+    MAX_CHILD_CHECKPOINT_RELAUNCHES, reports_continue, young_daly_cadence_for_threshold,
 };
 use std::collections::hash_map::Entry;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -24,6 +25,7 @@ use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 mod files;
+mod preempt;
 mod relaunch;
 
 use files::{checkpoint_dir, without_path};
@@ -52,6 +54,18 @@ struct Launch {
     permission_mode: PermissionMode,
     /// Rendered checkpoints of every earlier run in this chain, oldest first.
     trail: Vec<String>,
+    /// Context threshold exported to this child, in tokens.
+    threshold_tokens: u64,
+    /// Young-Daly proactive checkpoint cadence exported to this child, in tokens.
+    cadence_tokens: u64,
+    /// Most recent checkpoint token count observed in this chain.
+    last_checkpoint_tokens: Option<u64>,
+    /// Reason attached to the most recent checkpoint in this chain.
+    last_reason: CheckpointReason,
+    /// Scheduling priority of this active run (higher = more urgent).
+    priority: i32,
+    /// Estimated remaining wall-clock seconds, used by the 90s Gittins preemption shield.
+    estimated_remaining_secs: Option<u64>,
     /// The run ended and its replacement is being started.
     handing_over: bool,
 }
@@ -170,9 +184,11 @@ impl SessionService {
             return;
         };
         let sequence = checkpoint.and_then(|c| c.checkpoint_sequence).unwrap_or(0);
+        let cadence = young_daly_cadence_for_threshold(tokens);
         for (key, value) in [
             (CHECKPOINT_DIR_ENV, dir.to_string_lossy().into_owned()),
             (CHECKPOINT_TOKENS_ENV, tokens.to_string()),
+            (CHECKPOINT_CADENCE_TOKENS_ENV, cadence.to_string()),
             (CHECKPOINT_SEQUENCE_ENV, sequence.to_string()),
         ] {
             plan.env.insert(key.into(), value);
@@ -182,6 +198,8 @@ impl SessionService {
             Entry::Occupied(mut entry) => {
                 let existing = entry.get_mut();
                 existing.permission_mode = existing.permission_mode.min(request.permission_mode);
+                existing.threshold_tokens = tokens;
+                existing.cadence_tokens = cadence;
             }
             Entry::Vacant(entry) => {
                 entry.insert(Launch {
@@ -189,6 +207,12 @@ impl SessionService {
                     effort,
                     permission_mode: request.permission_mode,
                     trail: Vec::new(),
+                    threshold_tokens: tokens,
+                    cadence_tokens: cadence,
+                    last_checkpoint_tokens: checkpoint.and_then(|c| c.checkpoint_tokens),
+                    last_reason: CheckpointReason::ContextThreshold,
+                    priority: 0,
+                    estimated_remaining_secs: None,
                     handing_over: false,
                 });
             }
@@ -321,8 +345,13 @@ impl CoordinatedSink {
         // The summary and the prompt outlive the file, so only `latest_checkpoint_path` names it.
         let raw = event.summary.clone().unwrap_or_default();
         let report = without_path(strip_survivor_note(&raw), &run.id, &outcome.checkpoint_path);
+        let reason_tag = if checkpoint.reason.is_default() {
+            String::new()
+        } else {
+            format!(" ({})", checkpoint.reason)
+        };
         let summary = format!(
-            "{CONTINUE_OUTCOME}: checkpoint {} written at {} tokens. Fresh child {next} carries the task on.\n\n{report}",
+            "{CONTINUE_OUTCOME}: checkpoint {} written at {} tokens{reason_tag}. Fresh child {next} carries the task on.\n\n{report}",
             outcome.sequence, outcome.tokens,
         );
         let summary = bounded_summary(carry_survivor_note(&summary, Some(&raw)));
@@ -342,6 +371,9 @@ impl CoordinatedSink {
             outcome.sequence,
             without_path(&checkpoint.render(), &run.id, &outcome.checkpoint_path)
         ));
+        launch.last_reason = checkpoint.reason;
+        launch.last_checkpoint_tokens = Some(outcome.tokens);
+        launch.estimated_remaining_secs = None;
         launch.handing_over = false;
         self.checkpoints
             .launches()

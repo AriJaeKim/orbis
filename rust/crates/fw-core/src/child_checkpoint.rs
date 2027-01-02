@@ -24,6 +24,15 @@ pub const DEFAULT_CHILD_CHECKPOINT_TOKENS: u64 = 100_000;
 pub const MIN_CHILD_CHECKPOINT_TOKENS: u64 = 10_000;
 /// Largest configurable threshold: the widest context window in use.
 pub const MAX_CHILD_CHECKPOINT_TOKENS: u64 = 1_000_000;
+/// Assumed per-checkpoint handover overhead, in tokens, used in the Young-Daly optimum
+/// (`MAX_CHECKPOINT_ARTIFACT_TOKENS` plus resume framing overhead).
+pub const YOUNG_DALY_CHECKPOINT_COST_TOKENS: u64 = 3_538;
+/// Default Young-Daly proactive checkpoint cadence, in tokens:
+/// `floor(sqrt(2 * YOUNG_DALY_CHECKPOINT_COST_TOKENS * DEFAULT_CHILD_CHECKPOINT_TOKENS)) == 26_600`.
+pub const YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS: u64 = 26_600;
+/// Remaining-work threshold, in seconds, at or below which a running child is shielded
+/// from preemption (Gittins near-completion shield) to avoid wasteful handover overhead.
+pub const GITTINS_SHIELD_SECS: u64 = 90;
 /// Fresh children one delegated task may start from checkpoints before the chain stops.
 pub const MAX_CHILD_CHECKPOINT_RELAUNCHES: u32 = 3;
 /// Token budget of one checkpoint artifact.
@@ -40,6 +49,8 @@ pub const CONTINUE_OUTCOME: &str = "CONTINUE";
 pub const CHECKPOINT_DIR_ENV: &str = "FW_CHILD_CHECKPOINT_DIR";
 /// The daemon's configured threshold, in tokens.
 pub const CHECKPOINT_TOKENS_ENV: &str = "FW_CHILD_CHECKPOINT_TOKENS";
+/// Proactive Young-Daly checkpoint cadence, in tokens, exported to managed children.
+pub const CHECKPOINT_CADENCE_TOKENS_ENV: &str = "FW_CHILD_CHECKPOINT_CADENCE_TOKENS";
 /// Sequence of the checkpoint this child was started from (`0` for the first child).
 pub const CHECKPOINT_SEQUENCE_ENV: &str = "FW_CHILD_CHECKPOINT_SEQUENCE";
 /// Run id the daemon gives every managed child.
@@ -94,6 +105,197 @@ pub fn reports_continue(reply: &str) -> bool {
         .is_some_and(|word| word.trim_end() == CONTINUE_OUTCOME)
 }
 
+/// First-order Young-Daly optimal checkpoint cadence in tokens:
+/// `floor(sqrt(2 * checkpoint_cost_tokens * mean_interval_tokens))`, clamped to
+/// `[MIN_CHILD_CHECKPOINT_TOKENS, MAX_CHILD_CHECKPOINT_TOKENS]`.
+///
+/// Falls back to [`YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS`] when either input is zero.
+#[must_use]
+pub fn young_daly_cadence_tokens(checkpoint_cost_tokens: u64, mean_interval_tokens: u64) -> u64 {
+    if checkpoint_cost_tokens == 0 || mean_interval_tokens == 0 {
+        return YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS;
+    }
+    let product = 2u128
+        .saturating_mul(u128::from(checkpoint_cost_tokens))
+        .saturating_mul(u128::from(mean_interval_tokens));
+    let raw = u64::try_from(product.isqrt()).unwrap_or(u64::MAX);
+    raw.clamp(MIN_CHILD_CHECKPOINT_TOKENS, MAX_CHILD_CHECKPOINT_TOKENS)
+}
+
+/// Young-Daly proactive checkpoint cadence for a configured child context threshold.
+/// Never exceeds `threshold_tokens`; falls back to [`YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS`]
+/// if `threshold_tokens` is outside `[MIN_CHILD_CHECKPOINT_TOKENS, MAX_CHILD_CHECKPOINT_TOKENS]`.
+#[must_use]
+pub fn young_daly_cadence_for_threshold(threshold_tokens: u64) -> u64 {
+    if !valid_threshold(threshold_tokens) {
+        return YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS;
+    }
+    young_daly_cadence_tokens(YOUNG_DALY_CHECKPOINT_COST_TOKENS, threshold_tokens)
+        .min(threshold_tokens)
+}
+
+/// True when `current_tokens` has advanced by at least `cadence_tokens` since
+/// `last_checkpoint_tokens` (or since `0` on the first checkpoint or after compaction).
+/// A zero cadence fails closed (`false`).
+#[must_use]
+pub fn checkpoint_cadence_due(
+    current_tokens: u64,
+    last_checkpoint_tokens: Option<u64>,
+    cadence_tokens: u64,
+) -> bool {
+    if cadence_tokens == 0 {
+        return false;
+    }
+    match last_checkpoint_tokens {
+        None => current_tokens >= cadence_tokens,
+        Some(last) if current_tokens < last => current_tokens >= cadence_tokens,
+        Some(last) => current_tokens.saturating_sub(last) >= cadence_tokens,
+    }
+}
+
+/// True when estimated remaining work is known and at or below [`GITTINS_SHIELD_SECS`].
+/// Unknown remaining work (`None`) is never fabricated as zero and does not activate the shield.
+#[must_use]
+pub const fn is_gittins_shielded(estimated_remaining_secs: Option<u64>) -> bool {
+    matches!(estimated_remaining_secs, Some(secs) if secs <= GITTINS_SHIELD_SECS)
+}
+
+/// Duration-aware variant of [`is_gittins_shielded`]. Sub-second remainders above
+/// [`GITTINS_SHIELD_SECS`] (e.g. `90.001s`) are NOT truncated down into the shield.
+#[must_use]
+pub fn is_gittins_shielded_duration(estimated_remaining: Option<std::time::Duration>) -> bool {
+    estimated_remaining
+        .is_some_and(|remaining| remaining <= std::time::Duration::from_secs(GITTINS_SHIELD_SECS))
+}
+
+/// Estimate remaining wall-clock seconds from observed token burn rate.
+///
+/// Returns `None` when any rate input is zero (unknown), `Some(0)` once `tokens_consumed`
+/// reaches `expected_total_tokens`, and rounds fractional seconds upward so work above
+/// [`GITTINS_SHIELD_SECS`] is not prematurely shielded.
+#[must_use]
+pub fn estimated_remaining_secs_from_tokens(
+    tokens_consumed: u64,
+    expected_total_tokens: u64,
+    elapsed_secs: u64,
+) -> Option<u64> {
+    if tokens_consumed == 0 || expected_total_tokens == 0 || elapsed_secs == 0 {
+        return None;
+    }
+    if tokens_consumed >= expected_total_tokens {
+        return Some(0);
+    }
+    let remaining_tokens = u128::from(expected_total_tokens - tokens_consumed);
+    let numerator = remaining_tokens.saturating_mul(u128::from(elapsed_secs));
+    let secs = numerator.div_ceil(u128::from(tokens_consumed));
+    Some(u64::try_from(secs).unwrap_or(u64::MAX))
+}
+
+/// Why a delegated child wrote a checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointReason {
+    /// Yielded voluntarily so a higher-priority task can claim the runner slot.
+    PreemptYield,
+    /// Context occupancy reached the configured token threshold.
+    #[default]
+    #[serde(other)]
+    ContextThreshold,
+}
+
+impl CheckpointReason {
+    /// Stable snake_case identifier for wire formats, logs, and summaries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextThreshold => "context_threshold",
+            Self::PreemptYield => "preempt_yield",
+        }
+    }
+
+    /// True for the default reason, omitted from legacy-compatible JSON records.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ContextThreshold)
+    }
+
+    /// True when a checkpoint is valid with `tokens < threshold_tokens`.
+    #[must_use]
+    pub const fn allows_sub_threshold(self) -> bool {
+        matches!(self, Self::PreemptYield)
+    }
+}
+
+impl fmt::Display for CheckpointReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of evaluating whether incoming work may preempt an active delegated child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreemptDecision {
+    /// Incoming priority strictly exceeds running priority and work exceeds the Gittins shield.
+    AllowPreempt,
+    /// Remaining work is at or below [`GITTINS_SHIELD_SECS`]; let the child finish instead.
+    ShieldedNearCompletion { remaining_work_secs: u64 },
+    /// Incoming priority does not strictly outrank the running child.
+    InsufficientPriority,
+}
+
+impl PreemptDecision {
+    /// True when preemption should proceed via a [`CheckpointReason::PreemptYield`] checkpoint.
+    #[must_use]
+    pub const fn should_preempt(self) -> bool {
+        matches!(self, Self::AllowPreempt)
+    }
+
+    /// True when the 90-second Gittins near-completion shield blocked preemption.
+    #[must_use]
+    pub const fn is_shielded(self) -> bool {
+        matches!(self, Self::ShieldedNearCompletion { .. })
+    }
+}
+
+/// Evaluate whether an incoming task (`incoming_priority`, higher = more urgent) may preempt
+/// a running child (`running_priority`) with `estimated_remaining_secs` of work left.
+#[must_use]
+pub const fn evaluate_preemption(
+    running_priority: i32,
+    incoming_priority: i32,
+    estimated_remaining_secs: Option<u64>,
+) -> PreemptDecision {
+    if incoming_priority <= running_priority {
+        return PreemptDecision::InsufficientPriority;
+    }
+    if let Some(remaining_work_secs) = estimated_remaining_secs
+        && remaining_work_secs <= GITTINS_SHIELD_SECS
+    {
+        return PreemptDecision::ShieldedNearCompletion {
+            remaining_work_secs,
+        };
+    }
+    PreemptDecision::AllowPreempt
+}
+
+/// Outcome of requesting a preemption-yield checkpoint on a tracked daemon run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreemptYieldOutcome {
+    /// A `PreemptYield` checkpoint was written and the run is ready to yield its slot.
+    Yielded {
+        checkpoint_path: PathBuf,
+        sequence: u32,
+        tokens: u64,
+    },
+    /// Blocked by the 90-second remaining-work Gittins shield.
+    ShieldedNearCompletion { remaining_work_secs: u64 },
+    /// Incoming priority does not strictly outrank the running child.
+    InsufficientPriority,
+    /// Run is not eligible for preemption checkpointing (untracked, terminal, or handing over).
+    NotPreemptible,
+}
+
 /// Unsanitized input for a checkpoint. [`ChildCheckpoint::from_draft`] redacts and bounds it.
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointDraft {
@@ -116,6 +318,10 @@ pub struct ChildCheckpoint {
     /// Context tokens observed when the checkpoint was written.
     pub tokens: u64,
     pub threshold_tokens: u64,
+    /// Why this checkpoint was written. Omitted for [`CheckpointReason::ContextThreshold`]
+    /// so legacy checkpoint artifacts and their digests remain valid.
+    #[serde(default, skip_serializing_if = "CheckpointReason::is_default")]
+    pub reason: CheckpointReason,
     pub created_at: String,
     pub goal: String,
     pub progress: String,
@@ -138,6 +344,8 @@ pub struct CheckpointContinue {
     pub checkpoint_path: String,
     pub tokens: u64,
     pub sequence: u32,
+    #[serde(default, skip_serializing_if = "CheckpointReason::is_default")]
+    pub reason: CheckpointReason,
 }
 
 /// Why a checkpoint cannot seed a fresh child.
@@ -185,6 +393,34 @@ impl ChildCheckpoint {
         draft: &CheckpointDraft,
         home: Option<&str>,
     ) -> Self {
+        Self::from_draft_with_reason(
+            key,
+            sequence,
+            tokens,
+            threshold_tokens,
+            CheckpointReason::ContextThreshold,
+            created_at,
+            draft,
+            home,
+        )
+    }
+
+    /// Like [`Self::from_draft`], attaching an explicit [`CheckpointReason`].
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors from_draft with an explicit CheckpointReason"
+    )]
+    pub fn from_draft_with_reason(
+        key: &str,
+        sequence: u32,
+        tokens: u64,
+        threshold_tokens: u64,
+        reason: CheckpointReason,
+        created_at: String,
+        draft: &CheckpointDraft,
+        home: Option<&str>,
+    ) -> Self {
         let mut truncated = false;
         let mut text = |raw: &str, max: usize| {
             let clean = clean_text(&scrub_for_export(raw, home));
@@ -227,6 +463,7 @@ impl ChildCheckpoint {
             sequence,
             tokens,
             threshold_tokens,
+            reason,
             created_at,
             goal,
             progress,
@@ -236,10 +473,20 @@ impl ChildCheckpoint {
             truncated,
             digest: String::new(),
         };
-        while checkpoint.sealed_bytes().len() > MAX_CHECKPOINT_ARTIFACT_BYTES && checkpoint.shrink()
-        {
-        }
+        checkpoint.fit_within_cap();
         checkpoint
+    }
+
+    /// Update the checkpoint reason while maintaining [`MAX_CHECKPOINT_ARTIFACT_BYTES`].
+    #[must_use]
+    pub fn with_reason(mut self, reason: CheckpointReason) -> Self {
+        self.reason = reason;
+        self.fit_within_cap();
+        self
+    }
+
+    fn fit_within_cap(&mut self) {
+        while self.sealed_bytes().len() > MAX_CHECKPOINT_ARTIFACT_BYTES && self.shrink() {}
     }
 
     /// Drop the least useful content first. False once nothing is left to drop.
@@ -280,7 +527,10 @@ impl ChildCheckpoint {
         check(self.key == key, "run identity")?;
         check(self.sequence > 0, "sequence")?;
         check(valid_threshold(self.threshold_tokens), "threshold")?;
-        check(self.tokens >= self.threshold_tokens, "token count")?;
+        check(
+            self.reason.allows_sub_threshold() || self.tokens >= self.threshold_tokens,
+            "token count",
+        )?;
         check(
             self.files.iter().all(|f| safe_relative_path(f)),
             "file path",
@@ -328,6 +578,7 @@ impl ChildCheckpoint {
             checkpoint_path: path.to_string_lossy().into_owned(),
             tokens: self.tokens,
             sequence: self.sequence,
+            reason: self.reason,
         }
     }
 

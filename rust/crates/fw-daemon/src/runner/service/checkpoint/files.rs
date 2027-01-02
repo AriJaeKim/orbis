@@ -175,4 +175,19 @@ mod tests {
              Also [checkpoint] and src/del_1.json"
         );
     }
+
+    #[test]
+    fn without_path_strips_preempt_yield_outcome_lines() {
+        let path = r"C:\Users\example\.fleet-watch\daemon\child-checkpoints\del_9.json";
+        let outcome = serde_json::json!({
+            "outcome": "CONTINUE",
+            "checkpoint_path": path,
+            "tokens": 26_600,
+            "sequence": 1,
+            "reason": "preempt_yield"
+        });
+        let report = format!("CONTINUE\nYielded cleanly\n{outcome}\n`{outcome}`");
+        let clean = without_path(&report, "del_9", path);
+        assert_eq!(clean, "CONTINUE\nYielded cleanly");
+    }
 }
