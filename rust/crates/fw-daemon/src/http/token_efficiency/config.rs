@@ -82,14 +82,20 @@ impl Plan {
                     "auto" => json!("auto"),
                     _ if s
                         .strip_prefix("auto:")
+                        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|n| n.parse::<u8>().ok())
-                        .is_some() =>
+                        .is_some_and(|pct| pct <= 100) =>
                     {
                         json!(s)
                     }
                     _ => json!("invalid"),
                 },
-                Some(Value::String(s)) => s.parse::<u32>().map_or(json!("invalid"), |n| json!(n)),
+                Some(Value::String(s)) => s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse::<u32>().ok())
+                    .flatten()
+                    .map_or(json!("invalid"), |n| json!(n)),
                 Some(Value::Object(_) | Value::Array(_)) => return Err(invalid()),
                 Some(_) => json!("invalid"),
             };

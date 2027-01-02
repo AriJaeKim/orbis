@@ -310,3 +310,52 @@ fn corrupt_and_redirected_store_fails_closed_without_overwriting() {
     assert!(fs::read_dir(&fixture.target).unwrap().next().is_none());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn legacy_colab_only_store_migrates_and_partial_unversioned_store_fails_closed() {
+    let root = temp_root("fw-toggles-legacy-colab");
+    let store = ToggleStore::new(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let without_layout = r#"{"provider_pacing":{"colab":{"always_active":true,"daily_cu_cap":5.0}}}"#;
+    fs::write(store.path(), without_layout).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.schema_version, TOGGLES_SCHEMA_VERSION);
+    assert!(loaded.provider_pacing["colab"].always_active);
+    assert_eq!(loaded.provider_pacing["colab"].daily_cu_cap, Some(5.0));
+    assert_eq!(loaded.grid_layout, None);
+
+    let with_layout = r#"{"provider_pacing":{"colab":{"always_active":false,"daily_cu_cap":2.5}},"grid_layout":["colab","claude"]}"#;
+    fs::write(store.path(), with_layout).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.grid_layout.as_deref(), Some(&["colab".to_owned(), "claude".to_owned()][..]));
+
+    let partial_extra = br#"{"provider_pacing":{"colab":{"always_active":true}},"unexpected":true}"#;
+    fs::write(store.path(), partial_extra).unwrap();
+    assert_eq!(store.load().unwrap_err(), ToggleError::StoreUnavailable);
+    assert_eq!(fs::read(store.path()).unwrap(), partial_extra);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_colab_daily_cu_cap_boundary_syncs_or_rejects_consistently() {
+    let root = temp_root("fw-toggles-legacy-cap");
+    let store = ToggleStore::new(&root);
+    for bad in [-0.0, 0.0, 0.5, 3000.1] {
+        let patch: TogglePatch =
+            serde_json::from_value(json!({"providers":{"colab":{"daily_cu_cap":bad}}})).unwrap();
+        assert_eq!(
+            store.apply_patch(&patch, 100).unwrap_err(),
+            ToggleError::InvalidInput("invalid_daily_cu_cap"),
+            "{bad}"
+        );
+    }
+    assert!(!store.path().exists());
+
+    let valid: TogglePatch =
+        serde_json::from_value(json!({"providers":{"colab":{"daily_cu_cap":10.0}}})).unwrap();
+    let saved = store.apply_patch(&valid, 101).unwrap();
+    assert_eq!(saved.providers["colab"].daily_cu_cap, Some(10.0));
+    assert_eq!(saved.provider_pacing["colab"].daily_cu_cap, Some(10.0));
+    let _ = fs::remove_dir_all(root);
+}

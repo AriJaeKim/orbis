@@ -182,3 +182,80 @@ impl OpenRequestFeed {
         Some(Arc::clone(&state.frame))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_payload(frame: &str) -> serde_json::Value {
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE data line");
+        serde_json::from_str(data).unwrap()
+    }
+
+    #[test]
+    fn encode_marks_missing_approvals_unavailable_and_trims_approvals_before_secrets() {
+        let frame = encode(None, Some(Vec::new()));
+        assert!(frame.len() <= OPEN_REQUESTS_MAX_BYTES);
+        assert!(!frame.contains("\nid: ") && !frame.starts_with("id: "));
+        let payload = decode_payload(&frame);
+        assert_eq!(payload["approvals"]["status"], "unavailable");
+        assert_eq!(payload["secrets"]["status"], "ok");
+
+        let approvals: Vec<ApprovalRef> = (0..180)
+            .map(|i| ApprovalRef {
+                id: format!("apr-{i:04}-{}", "x".repeat(400)),
+                revision: "1".into(),
+                requested_at_ms: i,
+            })
+            .collect();
+        let secrets = vec![SecretRef {
+            request_id: "sec-1".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            expires_at: "2026-12-01T00:05:00Z".into(),
+        }];
+        let trimmed = encode(Some(approvals), Some(secrets));
+        assert!(trimmed.len() <= OPEN_REQUESTS_MAX_BYTES);
+        let payload = decode_payload(&trimmed);
+        assert_eq!(payload["approvals"]["truncated"], true);
+        assert_eq!(payload["secrets"]["truncated"], false);
+        assert_eq!(payload["secrets"]["items"].as_array().unwrap().len(), 1);
+
+        let huge_secrets: Vec<SecretRef> = (0..120)
+            .map(|i| SecretRef {
+                request_id: format!("sec-{i:04}-{}", "y".repeat(600)),
+                created_at: "2026-12-01T00:00:00Z".into(),
+                expires_at: "2026-12-01T00:05:00Z".into(),
+            })
+            .collect();
+        let trimmed_secrets = encode(Some(Vec::new()), Some(huge_secrets));
+        assert!(trimmed_secrets.len() <= OPEN_REQUESTS_MAX_BYTES);
+        let payload = decode_payload(&trimmed_secrets);
+        assert_eq!(payload["secrets"]["truncated"], true);
+    }
+
+    #[test]
+    fn open_request_feed_sends_initial_frame_and_suppresses_unchanged_refreshes() {
+        let dir = crate::storage::tests::TempDir::new("open-req-feed");
+        let file_as_dir = dir.path().join("not-a-dir");
+        std::fs::write(&file_as_dir, b"x").unwrap();
+        let secrets = Arc::new(SecretPromptStore::with_temp_dir(dir.path().to_path_buf()));
+        let hub = Arc::new(OpenRequestHub::new(Some(file_as_dir), secrets));
+        let mut feed = OpenRequestFeed::new(Arc::clone(&hub));
+
+        let initial = feed.connect_frame();
+        let payload = decode_payload(&initial);
+        assert_eq!(payload["type"], OPEN_REQUESTS_EVENT);
+        assert_eq!(payload["approvals"]["status"], "unavailable");
+
+        let now = Instant::now();
+        assert!(feed.changed_frame(now).is_none());
+        assert!(feed.changed_frame(now + OPEN_REQUESTS_REFRESH).is_none());
+
+        let mut second = OpenRequestFeed::new(hub);
+        assert!(second.changed_frame(now).is_some());
+        assert!(second.changed_frame(now + OPEN_REQUESTS_REFRESH).is_none());
+    }
+}

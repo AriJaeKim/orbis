@@ -24,3 +24,38 @@ pub(crate) fn stream_cursor(
     }
     Ok(request_cursor(header.or(since)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_cursor_precedence_duplicates_and_malformed_cursor_recovery() {
+        assert_eq!(stream_cursor(None, None), Ok(None));
+        assert_eq!(stream_cursor(None, Some("")), Ok(None));
+        assert_eq!(
+            stream_cursor(Some("ep2-9"), Some("since=ep1-3")),
+            Ok(Some(LastEventId::with_epoch("ep2", 9)))
+        );
+        assert_eq!(
+            stream_cursor(None, Some("since=ep1-3")),
+            Ok(Some(LastEventId::with_epoch("ep1", 3)))
+        );
+        assert_eq!(
+            stream_cursor(None, Some("since=unreadable")),
+            Ok(Some(LastEventId::legacy(0)))
+        );
+        assert_eq!(
+            stream_cursor(Some("ep2-9"), Some("other=1")),
+            Err("invalid_query")
+        );
+        assert_eq!(
+            stream_cursor(None, Some("bare")),
+            Err("invalid_query")
+        );
+        assert_eq!(
+            stream_cursor(None, Some("since=ep1-1&since=ep1-2")),
+            Err("duplicate_query_parameter")
+        );
+    }
+}

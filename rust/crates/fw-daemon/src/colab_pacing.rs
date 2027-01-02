@@ -142,7 +142,13 @@ fn read_budget_files_with_commitments(paths: &[&Path]) -> (f64, usize, f64, bool
                 && spent.is_finite()
                 && spent >= 0.0
             {
-                total_spent += spent;
+                let total = total_spent + spent;
+                if total.is_finite() {
+                    total_spent = total;
+                } else {
+                    total_spent = f64::MAX;
+                    commitment_coverage_complete = false;
+                }
             }
             if let Some(active) = parsed.active.as_ref() {
                 active_count += 1;
@@ -304,7 +310,14 @@ fn budget_snapshot(paths: &[&Path], period_id: &str, show_undated: bool) -> Cola
             Some(_) => {}
         }
 
-        used_cu += spent;
+        let total = used_cu + spent;
+        if !total.is_finite() {
+            if !(show_undated && file_period.is_none()) {
+                sources_missing_or_unreadable.push(label);
+            }
+            continue;
+        }
+        used_cu = total;
         if let Some(active) = parsed.active.as_ref() {
             active_runtimes += 1;
             if let Some(commitment) = active_commitment_cu(active) {
@@ -559,6 +572,10 @@ pub(crate) fn insert_daily_and_total_cu_fields(
     obj.insert("daily_used_cu".into(), serde_json::json!(daily_used_cu));
     obj.insert("daily_used_pct".into(), serde_json::json!(daily_used_pct));
 }
+
+#[cfg(test)]
+#[path = "colab_pacing_edge_tests.rs"]
+mod edge_tests;
 
 #[cfg(test)]
 mod tests {
