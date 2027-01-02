@@ -7,8 +7,8 @@ use super::validation::path_for_git;
 use super::{DEFAULT_GIT_TIMEOUT, LIST_BYTES_OVERRIDE, WORKTREE_LIST_LAUNCHES};
 use super::{
     FILTER_DRIVER_KEY_PATTERN, FILTER_DRIVER_NEUTRALIZERS, GIT_CONFIG_NO_MATCH_EXIT,
-    GIT_WAIT_POLL_INTERVAL, MAX_FILTER_CONFIG_BYTES, MAX_FILTER_DRIVERS, MAX_LIST_BYTES,
-    MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, PIPE_CHUNK_BYTES, WorktreeError,
+    GIT_WAIT_POLL_INTERVAL, MAX_COMMAND_STDOUT_BYTES, MAX_FILTER_CONFIG_BYTES, MAX_FILTER_DRIVERS,
+    MAX_LIST_BYTES, MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, PIPE_CHUNK_BYTES, WorktreeError,
 };
 use crate::storage::{is_reparse_or_symlink, verify_dir_no_reparse, verify_file_no_reparse};
 use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
@@ -110,6 +110,16 @@ pub(super) fn check_removal_index(
     drivers: &BTreeSet<String>,
     timeout: Duration,
 ) -> Result<(), WorktreeError> {
+    if drivers.is_empty()
+        && let Some(safe) = Repository::from_git_dir_with_worktree(dir, target)
+            .and_then(|repo| repo.is_safe_removal_index())
+    {
+        return if safe {
+            Ok(())
+        } else {
+            Err(WorktreeError::Conflict("unsafe worktree index".into()))
+        };
+    }
     let index = removal_probe(
         dir,
         target,
@@ -126,6 +136,38 @@ pub(super) fn check_removal_index(
         return Err(WorktreeError::Conflict("unsafe worktree index".into()));
     }
     Ok(())
+}
+
+/// Checks whether `target` is clean (no staged, unstaged, or untracked changes) using pure-Rust
+/// `gix` when safe, falling back to the isolated filter-neutralized `git status` probe.
+pub(super) fn is_worktree_clean_or_git(
+    dir: &Path,
+    target: &Path,
+    drivers: &BTreeSet<String>,
+    timeout: Duration,
+    on_incomplete: impl FnOnce() -> WorktreeError,
+) -> Result<bool, WorktreeError> {
+    let deadline = Instant::now() + timeout;
+    if drivers.is_empty()
+        && let Some(clean) = Repository::from_git_dir_with_worktree_all_untracked(dir, target)
+            .and_then(|repo| repo.is_worktree_clean(deadline))
+    {
+        return Ok(clean);
+    }
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| git_timed_out(timeout))?;
+    let mut status = removal_command(dir, target);
+    neutralize_filter_drivers(&mut status, drivers);
+    status.args([
+        "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+    ]);
+    let out = run_git_bounded_with_timeout(status, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, left)?;
+    if !out.status.success() || out.stdout_truncated {
+        return Err(on_incomplete());
+    }
+    Ok(out.stdout.is_empty())
 }
 
 #[cfg(test)]
@@ -420,8 +462,7 @@ pub(crate) fn validate_workspace_git_dir(
     let Some((git_dir, _)) = validate_dot_git_no_reparse(root_dir)? else {
         return Ok(None);
     };
-    let resolved_git_dir = resolve_repo_git_dir(root_dir, "--absolute-git-dir", timeout)?;
-    let common_dir = resolve_repo_git_dir(root_dir, "--git-common-dir", timeout)?;
+    let (resolved_git_dir, common_dir) = resolve_repo_git_dirs(root_dir, timeout)?;
     if resolved_git_dir != git_dir {
         return Err(WorktreeError::ForbiddenPath(
             "resolved git dir does not match .git marker".into(),
@@ -582,6 +623,28 @@ pub(super) fn registered_worktree_head(
     Ok(found)
 }
 
+/// Skips spawning `git config` when `gix` confirms no includes, `[filter]` sections,
+/// `config.worktree`, or unsupported extensions exist; otherwise runs [`collect_filter_drivers`].
+pub(super) fn collect_filter_drivers_in_context(
+    work_tree: &Path,
+    git_dir: Option<&Path>,
+    drivers: &mut BTreeSet<String>,
+    timeout: Duration,
+) -> Result<(), WorktreeError> {
+    let repo = match git_dir {
+        Some(dir) => Repository::from_git_dir_with_worktree(dir, work_tree),
+        None => Repository::open(work_tree),
+    };
+    if repo.is_some_and(|r| r.has_clean_filter_config()) {
+        return Ok(());
+    }
+    let cmd = match git_dir {
+        Some(dir) => removal_command(dir, work_tree),
+        None => git_command(work_tree),
+    };
+    collect_filter_drivers(cmd, drivers, timeout)
+}
+
 /// Lists the names of every content-filter driver (`filter.<driver>.*`) visible to `cmd`'s
 /// repository context into `drivers`. Global and system config are already excluded by
 /// [`git_command_base`], so this sees repository, worktree and included config.
@@ -664,6 +727,41 @@ pub(super) fn resolve_repo_common_git_dir(
     resolve_repo_git_dir(canonical_repo, "--git-common-dir", timeout)
 }
 
+fn validate_resolved_git_dir(joined: &Path) -> Result<PathBuf, WorktreeError> {
+    if joined.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
+        return Err(WorktreeError::LimitExceeded("oversized Git directory path".into()));
+    }
+    verify_dir_no_reparse(joined).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidData {
+            WorktreeError::ForbiddenPath(format!("repo git common dir is redirected: {err}"))
+        } else {
+            WorktreeError::Io(err)
+        }
+    })?;
+    Ok(fs::canonicalize(joined)?)
+}
+
+fn resolve_repo_git_dirs(
+    canonical_repo: &Path,
+    timeout: Duration,
+) -> Result<(PathBuf, PathBuf), WorktreeError> {
+    let start = Instant::now();
+    let (git_dir, common_dir) = match Repository::open(canonical_repo) {
+        Some(repo) => (repo.git_dir().to_owned(), repo.common_dir().to_owned()),
+        None => (
+            git_path(canonical_repo, "--absolute-git-dir", start, timeout)?,
+            git_path(canonical_repo, "--git-common-dir", start, timeout)?,
+        ),
+    };
+    if start.elapsed() >= timeout {
+        return Err(git_timed_out(timeout));
+    }
+    Ok((
+        validate_resolved_git_dir(&git_dir)?,
+        validate_resolved_git_dir(&common_dir)?,
+    ))
+}
+
 pub(super) fn resolve_repo_git_dir(
     canonical_repo: &Path,
     option: &str,
@@ -681,17 +779,7 @@ pub(super) fn resolve_repo_git_dir(
     if start.elapsed() >= timeout {
         return Err(git_timed_out(timeout));
     }
-    if joined.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
-        return Err(WorktreeError::LimitExceeded("oversized Git directory path".into()));
-    }
-    verify_dir_no_reparse(&joined).map_err(|err| {
-        if err.kind() == io::ErrorKind::InvalidData {
-            WorktreeError::ForbiddenPath(format!("repo git common dir is redirected: {err}"))
-        } else {
-            WorktreeError::Io(err)
-        }
-    })?;
-    Ok(fs::canonicalize(joined)?)
+    validate_resolved_git_dir(&joined)
 }
 
 #[test]

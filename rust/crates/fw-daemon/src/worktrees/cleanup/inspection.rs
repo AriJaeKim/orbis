@@ -186,7 +186,7 @@ impl WorktreeService {
                 if !idle(&dir, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
                     return Err(conflict());
                 }
-                collect_filter_drivers(removal_command(&dir, &target), &mut drivers, timeout)?;
+                collect_filter_drivers_in_context(&target, Some(&dir), &mut drivers, timeout)?;
                 let git = |args: &[&str]| removal_probe(&dir, &target, &drivers, timeout, args);
                 let read_head = || fw_core::git_read::Repository::from_git_dir(&dir)
                     .and_then(|repo| repo.head()).ok_or_else(conflict);
@@ -196,32 +196,40 @@ impl WorktreeService {
                 if entry_present(&target.join(".gitmodules"))? {
                     return Err(conflict());
                 }
-                if !git(&[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignore-submodules=none",
-                ])?
-                .is_empty()
+                if !is_worktree_clean_or_git(&dir, &target, &drivers, timeout, || {
+                    WorktreeError::LimitExceeded("removal probe incomplete".into())
+                })?
                     || check_ignored_untracked(&dir, &target, timeout).is_err()
                 {
                     s.skipped_dirty += 1;
                     return Ok(());
                 }
-                let upstream = git(&[
-                    "for-each-ref",
-                    "--format=%(if)%(HEAD)%(then)%(upstream)%(end)",
-                    "refs/heads",
-                ])?;
-                let pushed = if upstream.trim().starts_with("refs/remotes/") {
-                    git(&["rev-parse", "--symbolic-full-name", "@{u}"])?
-                        .trim()
-                        .starts_with("refs/remotes/")
-                        && git(&["rev-list", "--count", "@{u}..HEAD"])?.trim() == "0"
-                } else {
-                    git(&["branch", "-r", "--contains", "HEAD", "--format=%(refname)"])?
-                        .lines()
-                        .any(|r| r.starts_with("refs/remotes/"))
+                let gix_pushed = drivers
+                    .is_empty()
+                    .then(|| {
+                        fw_core::git_read::Repository::from_git_dir_with_worktree(&dir, &target)
+                            .and_then(|repo| repo.is_head_pushed(Instant::now() + timeout))
+                    })
+                    .flatten();
+                let pushed = match gix_pushed {
+                    Some(pushed) => pushed,
+                    None => {
+                        let upstream = git(&[
+                            "for-each-ref",
+                            "--format=%(if)%(HEAD)%(then)%(upstream)%(end)",
+                            "refs/heads",
+                        ])?;
+                        if upstream.trim().starts_with("refs/remotes/") {
+                            git(&["rev-parse", "--symbolic-full-name", "@{u}"])?
+                                .trim()
+                                .starts_with("refs/remotes/")
+                                && git(&["rev-list", "--count", "@{u}..HEAD"])?.trim() == "0"
+                        } else {
+                            git(&["branch", "-r", "--contains", "HEAD", "--format=%(refname)"])?
+                                .lines()
+                                .any(|r| r.starts_with("refs/remotes/"))
+                        }
+                    }
                 };
                 if !pushed {
                     s.skipped_unpushed += 1;

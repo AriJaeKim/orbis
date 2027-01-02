@@ -11,13 +11,13 @@ pub(super) fn remove_worktree_locked_with_admin(
 ) -> Result<WorktreeRemoval, WorktreeError> {
     use crate::worktrees::cleanup::verify_registration;
     use crate::worktrees::git::{
-        collect_filter_drivers, git_command, neutralize_filter_drivers, removal_command,
+        collect_filter_drivers_in_context, is_worktree_clean_or_git,
     };
     use crate::worktrees::lifecycle::{
         Directory, check_admin_markers, check_ignored_untracked, entry_present,
         execute_quarantine_removal, inventory, repo_has_regular_dot_git_dir,
     };
-    use crate::worktrees::{MAX_COMMAND_STDOUT_BYTES, MAX_REMOVE_WALK_DEPTH, MAX_REMOVE_WALK_ENTRIES};
+    use crate::worktrees::{MAX_REMOVE_WALK_DEPTH, MAX_REMOVE_WALK_ENTRIES};
 
     let fast_repo = known_admin.is_some() || repo_has_regular_dot_git_dir(canonical_repo);
     if !fast_repo {
@@ -92,9 +92,9 @@ pub(super) fn remove_worktree_locked_with_admin(
     let contents = if !force {
         check_admin_markers(&wt_git_dir)?;
         let mut drivers = std::collections::BTreeSet::new();
-        collect_filter_drivers(git_command(canonical_repo), &mut drivers, timeout)?;
-        collect_filter_drivers(
-            removal_command(&wt_git_dir, &canonical_target), &mut drivers, timeout,
+        collect_filter_drivers_in_context(canonical_repo, None, &mut drivers, timeout)?;
+        collect_filter_drivers_in_context(
+            &canonical_target, Some(&wt_git_dir), &mut drivers, timeout,
         )?;
         check_ignored_untracked(&wt_git_dir, &canonical_target, timeout)?;
         let inv = inventory(&canonical_target)?;
@@ -102,16 +102,9 @@ pub(super) fn remove_worktree_locked_with_admin(
         crate::worktrees::git::check_removal_index(
             &wt_git_dir, &canonical_target, &drivers, timeout,
         )?;
-        let mut status = removal_command(&wt_git_dir, &canonical_target);
-        neutralize_filter_drivers(&mut status, &drivers);
-        status.args([
-            "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
-        ]);
-        let out = run_git_bounded_with_timeout(
-            status, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, timeout,
-        )?;
-        if !out.status.success() || out.stdout_truncated || !out.stdout.is_empty() {
-            return Err(WorktreeError::Conflict("dirty or unreadable worktree".into()));
+        let dirty_err = || WorktreeError::Conflict("dirty or unreadable worktree".into());
+        if !is_worktree_clean_or_git(&wt_git_dir, &canonical_target, &drivers, timeout, dirty_err)? {
+            return Err(dirty_err());
         }
         verify_registration(&canonical_target, &wt_git_dir)?;
         Some(inv)

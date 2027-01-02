@@ -5,8 +5,10 @@
 mod diff;
 mod diff_format;
 mod hot;
+mod workspace;
 
 pub use diff::RawWorktreeDiff;
+pub use workspace::WorkspaceGitSnapshot;
 
 use gix::bstr::ByteSlice;
 use std::{collections::BTreeSet, ops::ControlFlow, path::Path, time::Instant};
@@ -68,8 +70,22 @@ impl Repository {
     /// Open an already validated linked-worktree admin directory paired with its worktree root.
     /// Does not read `<worktree>/.git`, so tampered worktree gitfiles are ignored.
     pub fn from_git_dir_with_worktree(admin: &Path, worktree: &Path) -> Option<Self> {
+        Self::from_git_dir_with_worktree_opts(admin, worktree, porcelain_options())
+    }
+
+    /// Open an already validated admin directory paired with its worktree root,
+    /// forcing `status.showUntrackedFiles=all` for callers requiring `--untracked-files=all`.
+    pub fn from_git_dir_with_worktree_all_untracked(admin: &Path, worktree: &Path) -> Option<Self> {
+        Self::from_git_dir_with_worktree_opts(admin, worktree, options())
+    }
+
+    fn from_git_dir_with_worktree_opts(
+        admin: &Path,
+        worktree: &Path,
+        opts: gix::open::Options,
+    ) -> Option<Self> {
         hot::check_worktree_admin(admin, worktree)?;
-        let mut repo = gix::open_opts(admin, porcelain_options().open_path_as_is(true)).ok()?;
+        let mut repo = gix::open_opts(admin, opts.open_path_as_is(true)).ok()?;
         if repo.git_dir().canonicalize().ok()? != admin.canonicalize().ok()? {
             return None;
         }

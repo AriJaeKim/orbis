@@ -68,6 +68,14 @@ fn visible_subject(roots: &WorkspaceRoots, subject: &str) -> bool {
 /// --format=%x00%h %s starts each commit with an extra NUL. --name-only
 /// lists raw paths, including both sides of moves with --no-renames.
 pub(super) fn log(roots: &WorkspaceRoots, out: &str) -> Vec<String> {
+    log_with_truncation(roots, out, out.len() >= MAX_GIT_OUTPUT_BYTES)
+}
+
+pub(super) fn log_with_truncation(
+    roots: &WorkspaceRoots,
+    out: &str,
+    truncated: bool,
+) -> Vec<String> {
     let Some(records) = out.strip_prefix('\0') else {
         return Vec::new();
     };
@@ -75,7 +83,7 @@ pub(super) fn log(roots: &WorkspaceRoots, out: &str) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(commit) = commits.next() {
         // The bounded reader may have stopped in the middle of a path list.
-        if commits.peek().is_none() && out.len() >= MAX_GIT_OUTPUT_BYTES {
+        if commits.peek().is_none() && truncated {
             break;
         }
         let mut fields = commit.trim_end_matches('\0').split('\0');

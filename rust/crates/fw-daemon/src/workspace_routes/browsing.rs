@@ -337,6 +337,121 @@ pub(super) fn capture_git(mut cmd: Command) -> Option<(String, bool)> {
     Some((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
+fn try_workspace_git_gix(
+    git_dir: &Path,
+    canonical_root: &Path,
+    roots: &WorkspaceRoots,
+    rname: &str,
+) -> Option<Value> {
+    let repo = fw_core::git_read::Repository::from_git_dir_with_worktree_all_untracked(
+        git_dir,
+        canonical_root,
+    )?;
+    let snap = repo.workspace_snapshot(
+        MAX_GIT_OUTPUT_BYTES,
+        MAX_GIT_LOG_ENTRIES,
+        MAX_GIT_OUTPUT_BYTES,
+        Instant::now() + GIT_COMMAND_TIMEOUT,
+    )?;
+    let branch = git_metadata::visible_path(roots, &snap.branch)
+        .then(|| snap.branch.chars().take(MAX_BRANCH_LEN).collect::<String>());
+    let status_body = std::str::from_utf8(&snap.status_z).ok()?;
+    let (dirty, status_lines) = git_metadata::status(roots, status_body);
+    let log_raw = std::str::from_utf8(&snap.log_z).ok()?;
+    let log_lines = git_metadata::log_with_truncation(roots, log_raw, snap.log_truncated);
+    Some(json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "root": rname,
+        "branch": branch,
+        "dirty": (!snap.status_truncated).then_some(dirty),
+        "ahead": snap.ahead,
+        "behind": snap.behind,
+        "status": status_lines,
+        "log": log_lines,
+    }))
+}
+
+fn workspace_git_fallback(
+    git_dir: &Path,
+    canonical_root: &Path,
+    roots: &WorkspaceRoots,
+    rname: &str,
+    unavailable: &impl Fn() -> Response,
+) -> Response {
+    let mut drivers = std::collections::BTreeSet::new();
+    match crate::worktrees::collect_filter_drivers(
+        crate::worktrees::readonly_git_command(git_dir, canonical_root),
+        &mut drivers,
+        GIT_COMMAND_TIMEOUT,
+    ) {
+        Ok(()) => {}
+        // Filters that cannot all be listed and disabled block the read.
+        Err(
+            crate::worktrees::WorktreeError::ForbiddenPath(_)
+            | crate::worktrees::WorktreeError::LimitExceeded(_),
+        ) => return error(403, "git_filter_blocked"),
+        Err(_) => return unavailable(),
+    }
+
+    let Some((status_stdout, truncated)) = run_repo_git_bounded(
+        git_dir,
+        canonical_root,
+        &drivers,
+        // The flag overrides `.gitmodules` `ignore = none`: a submodule's own filters must not run.
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all",
+            "--ignore-submodules=all"],
+    ) else {
+        return unavailable();
+    };
+
+    let header = status_stdout.split_once('\0');
+    let mut branch: Option<String> = None;
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut dirty: u32 = 0;
+    let mut status_lines: Vec<String> = Vec::new();
+
+    if let Some((first, body)) = header
+        && let Some(hdr) = first.strip_prefix("## ")
+    {
+        let raw_branch = hdr.split("...").next().unwrap_or(hdr).trim();
+        let cleaned = raw_branch
+            .strip_prefix("No commits yet on ")
+            .unwrap_or(raw_branch);
+        if git_metadata::visible_path(roots, cleaned) {
+            branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
+        }
+        ahead = parse_bracket_count(hdr, "ahead ");
+        behind = parse_bracket_count(hdr, "behind ");
+        (dirty, status_lines) = git_metadata::status(roots, body);
+    }
+
+    let log_limit = MAX_GIT_LOG_ENTRIES.to_string();
+    let log_lines = run_repo_git_bounded(git_dir, canonical_root, &drivers, &[
+        "log", "--root", "-n", &log_limit, "-z", "--format=%x00%h %s", "--name-only",
+        "--no-renames", "--no-notes", "--no-show-signature", "--no-ext-diff", "--no-textconv",
+        "--diff-merges=first-parent",
+    ])
+    .map(|(out, _)| git_metadata::log(roots, &out))
+    .unwrap_or_default();
+
+    json_response(
+        200,
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "root": rname,
+            "branch": branch,
+            "dirty": (!truncated).then_some(dirty),
+            "ahead": ahead,
+            "behind": behind,
+            "status": status_lines,
+            "log": log_lines,
+        }),
+    )
+}
+
 pub(crate) fn respond_git(
     head: &Head<'_>,
     roots: Option<&WorkspaceRoots>,
@@ -408,77 +523,10 @@ pub(crate) fn respond_git(
         }
         Err(_) => return unavailable(),
     };
-    let mut drivers = std::collections::BTreeSet::new();
-    match crate::worktrees::collect_filter_drivers(
-        crate::worktrees::readonly_git_command(&git_dir, &canonical_root),
-        &mut drivers,
-        GIT_COMMAND_TIMEOUT,
-    ) {
-        Ok(()) => {}
-        // Filters that cannot all be listed and disabled block the read.
-        Err(
-            crate::worktrees::WorktreeError::ForbiddenPath(_)
-            | crate::worktrees::WorktreeError::LimitExceeded(_),
-        ) => return error(403, "git_filter_blocked"),
-        Err(_) => return unavailable(),
+    if let Some(payload) = try_workspace_git_gix(&git_dir, &canonical_root, roots, rname) {
+        return json_response(200, &payload);
     }
-
-    let Some((status_stdout, truncated)) = run_repo_git_bounded(
-        &git_dir,
-        &canonical_root,
-        &drivers,
-        // The flag overrides `.gitmodules` `ignore = none`: a submodule's own filters must not run.
-        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all",
-            "--ignore-submodules=all"],
-    ) else {
-        return unavailable();
-    };
-
-    let header = status_stdout.split_once('\0');
-    let mut branch: Option<String> = None;
-    let mut ahead: u32 = 0;
-    let mut behind: u32 = 0;
-    let mut dirty: u32 = 0;
-    let mut status_lines: Vec<String> = Vec::new();
-
-    if let Some((first, body)) = header
-        && let Some(hdr) = first.strip_prefix("## ")
-    {
-        let raw_branch = hdr.split("...").next().unwrap_or(hdr).trim();
-        let cleaned = raw_branch
-            .strip_prefix("No commits yet on ")
-            .unwrap_or(raw_branch);
-        if git_metadata::visible_path(roots, cleaned) {
-            branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
-        }
-        ahead = parse_bracket_count(hdr, "ahead ");
-        behind = parse_bracket_count(hdr, "behind ");
-        (dirty, status_lines) = git_metadata::status(roots, body);
-    }
-
-    let log_limit = MAX_GIT_LOG_ENTRIES.to_string();
-    let log_lines = run_repo_git_bounded(&git_dir, &canonical_root, &drivers, &[
-        "log", "--root", "-n", &log_limit, "-z", "--format=%x00%h %s", "--name-only",
-        "--no-renames", "--no-notes", "--no-show-signature", "--no-ext-diff", "--no-textconv",
-        "--diff-merges=first-parent",
-    ])
-    .map(|(out, _)| git_metadata::log(roots, &out))
-    .unwrap_or_default();
-
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "root": rname,
-            "branch": branch,
-            "dirty": (!truncated).then_some(dirty),
-            "ahead": ahead,
-            "behind": behind,
-            "status": status_lines,
-            "log": log_lines,
-        }),
-    )
+    workspace_git_fallback(&git_dir, &canonical_root, roots, rname, &unavailable)
 }
 
 fn parse_bracket_count(hdr: &str, needle: &str) -> u32 {

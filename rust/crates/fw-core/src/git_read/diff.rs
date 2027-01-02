@@ -32,7 +32,7 @@ use std::{
 };
 
 pub(super) type TrackedStatusMap = BTreeMap<BString, (u8, u8, Option<BString>)>;
-type UnstagedDiffMap = BTreeMap<BString, (usize, Summary)>;
+pub(super) type UnstagedDiffMap = BTreeMap<BString, (usize, Summary)>;
 
 /// Upper bound on a single blob loaded into daemon memory for in-process diffing (16 MiB).
 const MAX_IN_PROCESS_DIFF_BLOB_BYTES: u64 = 16 * 1024 * 1024;
@@ -210,7 +210,7 @@ impl Repository {
         })
     }
 
-    fn collect_head_to_index(
+    pub(super) fn collect_head_to_index(
         &self,
         index: &gix::worktree::Index,
         deadline: Instant,
@@ -273,7 +273,7 @@ impl Repository {
         (!timed_out && Instant::now() < deadline).then_some(tracked)
     }
 
-    fn collect_index_to_worktree(
+    pub(super) fn collect_index_to_worktree(
         &self,
         index: &gix::worktree::Index,
         tracked: &mut TrackedStatusMap,
@@ -346,7 +346,7 @@ impl Repository {
         (Instant::now() < deadline).then_some((untracked, unstaged_diffs))
     }
 
-    fn check_modified_attributes<'a>(
+    pub(super) fn check_modified_attributes<'a>(
         &self,
         index: &gix::worktree::Index,
         paths: impl Iterator<Item = &'a BString>,
@@ -390,7 +390,7 @@ impl Repository {
         Some(())
     }
 
-    fn read_index_blob(&self, oid: gix::ObjectId) -> Option<Vec<u8>> {
+    pub(super) fn read_index_blob(&self, oid: gix::ObjectId) -> Option<Vec<u8>> {
         let header = self.0.find_header(oid).ok()?;
         if header.kind() != Kind::Blob || header.size() > MAX_IN_PROCESS_DIFF_BLOB_BYTES {
             return None;
@@ -417,7 +417,7 @@ fn item_summary(
     }
 }
 
-fn can_diff_in_process(repo: &gix::Repository, has_includes: bool) -> bool {
+pub(super) fn can_diff_in_process(repo: &gix::Repository, has_includes: bool) -> bool {
     if has_includes {
         return false;
     }
@@ -491,7 +491,7 @@ fn can_diff_in_process(repo: &gix::Repository, has_includes: bool) -> bool {
         && config.string("core.worktree").is_none()
 }
 
-fn resolve_abbrev_len(repo: &gix::Repository) -> Option<usize> {
+pub(super) fn resolve_abbrev_len(repo: &gix::Repository) -> Option<usize> {
     let config = repo.config_snapshot();
     if let Some(raw) = config.string("core.abbrev") {
         if raw.eq_ignore_ascii_case(b"no") {
@@ -509,7 +509,7 @@ fn resolve_abbrev_len(repo: &gix::Repository) -> Option<usize> {
     Some(auto)
 }
 
-fn shorten_oid_against_odb(
+pub(super) fn shorten_oid_against_odb(
     repo: &gix::Repository,
     oid: gix::ObjectId,
     min_len: usize,
@@ -529,7 +529,7 @@ fn shorten_oid_against_odb(
     Some(oid.to_string())
 }
 
-fn safe_unquoted_utf8_path(path: &BStr) -> Option<&str> {
+pub(super) fn safe_unquoted_utf8_path(path: &BStr) -> Option<&str> {
     let s = path.to_str().ok()?;
     if s.is_empty()
         || s.bytes()
@@ -542,7 +542,7 @@ fn safe_unquoted_utf8_path(path: &BStr) -> Option<&str> {
 
 /// Read a regular worktree file relative to a strictly verified worktree root handle.
 /// Rejects symlinks, reparse points, `..`, and files exceeding `MAX_IN_PROCESS_DIFF_BLOB_BYTES`.
-fn read_worktree_blob(root_vdir: &VerifiedDir, rela_path: &str) -> Option<Vec<u8>> {
+pub(super) fn read_worktree_blob(root_vdir: &VerifiedDir, rela_path: &str) -> Option<Vec<u8>> {
     let mut parts = rela_path.split('/');
     let leaf = parts.next_back()?;
     let mut current = None;
