@@ -573,6 +573,11 @@ use pages::{View, digits, since};
 mod saved;
 #[path = "subthreads.rs"]
 mod subthreads;
+pub(super) use subthreads::{REMOTE_HOST_CHARS, stamp_host as stamp_subagent_host};
+#[cfg(test)]
+pub(super) fn attach_subthreads_for_test(db: &Connection, id: &str, data: &mut Value) -> rusqlite::Result<()> {
+    subthreads::attach(db, id, &subthreads::Query::default(), data)
+}
 pub(crate) use saved::{
     RecentPage, check_saved_prefix, saved_detail, saved_response, saved_tail_matches,
 };

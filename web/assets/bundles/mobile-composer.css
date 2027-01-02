@@ -6,10 +6,31 @@
   background: rgba(14, 14, 22, 0.94);
   isolation: isolate;
 }
-/* (d) Keep + / Tools on the left and push Model | Mic | Send flush right,
+/* (d) Keep the composer card in its 2-row flex layout (textarea on top,
+   + / Tools on the left and Model | Mic | Send flush right on one action row),
    even when the model picker is absent (it used to carry the only auto margin). */
+#orchPage .orch-compose-card,
+.orch-compose-card {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+}
+#orchPage .orch-compose-card #orchDraft,
+.orch-compose-card #orchDraft {
+  order: -1;
+  flex: 1 0 100%;
+  width: 100%;
+  min-width: 0;
+}
+#orchPage .orch-compose-card #orchToolsPillBtn,
 .orch-compose-card #orchToolsPillBtn { margin-right: auto; }
+#orchPage .orch-compose-card #orchTargetBtn,
 .orch-compose-card #orchTargetBtn { margin-left: 0; }
+.orch-compose-card #orchAttachBtn,
+.orch-compose-card #orchToolsPillBtn,
 .orch-compose-card #orchVoiceBtn,
 .orch-compose-card #orchStopInlineBtn,
 .orch-compose-card #orchSend { flex: 0 0 auto; }
@@ -29,5 +50,140 @@
     pointer-events: auto !important;
     min-width: 0;
     flex: 0 1 auto;
+  }
+  /* Reserve bottom clearance in the stream and right clearance on live-feed delegate rows
+     so the floating scroll-to-bottom button never covers right-hand Delegate labels. */
+  html body #orchPage.is-docked-main .orch-stream {
+    padding-bottom: 60px;
+  }
+  html body #orchPage.is-docked-main #fwMainConsoleLiveFeed .orch-feed-run {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    padding-right: 44px !important;
+    box-sizing: border-box;
+  }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn {
+    left: auto;
+    right: 10px;
+    bottom: 8px;
+    transform: none;
+    z-index: 20;
+  }
+  html body #orchPage #orchNew.orch-new {
+    right: 10px;
+    bottom: 58px;
+  }
+}
+@media (max-width: 640px) {
+  /* Narrow mobile composer (360px-430px): keep +, Tools, Model, Mic, and Send on one
+     accessible action row with >= 40px touch targets and zero clipping. */
+  html body #orchPage.is-docked-main .orch-compose {
+    padding: 4px 10px max(10px, env(safe-area-inset-bottom, 10px));
+  }
+  html body #orchPage.is-docked-main .orch-compose-card {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 10px 10px 8px 12px;
+    gap: 6px;
+  }
+  html body #orchPage.is-docked-main .orch-compose-card #orchAttachBtn,
+  html body #orchPage.is-docked-main .orch-compose-card #orchToolsPillBtn,
+  html body #orchPage.is-docked-main .orch-compose-card #orchVoiceBtn {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    flex: 0 0 40px;
+  }
+  html body #orchPage.is-docked-main .orch-compose-card #orchSend {
+    width: 42px !important;
+    height: 42px !important;
+    min-width: 42px !important;
+    min-height: 42px !important;
+    flex: 0 0 42px;
+  }
+  html:root body #orchPage.is-docked-main .orch-compose-card #orchTargetBtn.orch-pill-target {
+    min-width: 0;
+    max-width: clamp(64px, 28vw, 108px);
+    min-height: 40px;
+    height: 40px;
+    padding: 0 8px;
+    flex: 0 1 auto;
+    overflow: hidden;
+  }
+  html body #orchPage.is-docked-main .orch-compose-card #orchStopInlineBtn {
+    min-height: 40px;
+    padding: 0 10px;
+    flex: 0 0 auto;
+  }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn {
+    --stream-tap-size: 40px;
+  }
+
+  /* Mobile 2-row chat header: keep title, host pill, and connection status unclipped on Row 1,
+     and wrap thread model/permission/effort controls cleanly on Row 2. */
+  html body #orchPage.is-docked-main .orch-top {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 6px;
+    padding: calc(env(safe-area-inset-top, 0px) + 8px) 10px 8px;
+  }
+  html body #orchPage.is-docked-main .orch-top-left {
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 6px;
+    width: 100%;
+  }
+  html body #orchPage.is-docked-main .orch-title-stack {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 2px;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  html body #orchPage.is-docked-main #orchPageTitle {
+    flex: 1 0 100%;
+    font-size: 16px;
+    line-height: 1.2;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  html body #orchPage.is-docked-main #orchHost {
+    flex: 0 1 auto;
+    max-width: 100%;
+    font-size: 11px;
+    padding: 1px 7px;
+    line-height: 1.3;
+  }
+  html body #orchPage.is-docked-main .orch-subtitle {
+    flex: 0 1 auto;
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 1.3;
+  }
+  html body #orchPage.is-docked-main .orch-thread-controls {
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  html body #orchPage.is-docked-main .orch-thread-controls > .tool-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    text-overflow: ellipsis;
   }
 }

@@ -32,6 +32,39 @@ test("rows name the local or remote computer that runs them", () => {
   assert.equal(host.name({ target_node: "office.example.ts.net" }), "office");
   assert.equal(host.name({ target_node: "100.64.0.2" }), "100.64.0.2");
   assert.equal(host.name({ _t3Thread: { host_name: "laptop" } }), "laptop");
+  assert.equal(
+    host.name({
+      host_name: "Ariels-PC",
+      remoteChild: { label: "DESKTOP-5PR6M9A", environmentId: "env-5pr" },
+    }),
+    "DESKTOP-5PR6M9A",
+    "remoteChild.label overrides parent host_name",
+  );
+  assert.equal(
+    host.name({ host_name: "Ariels-PC", remote_host: "DESKTOP-5PR6M9A.tail.ts.net" }),
+    "DESKTOP-5PR6M9A",
+    "remote_host overrides parent host_name",
+  );
+  assert.equal(
+    host.name({ host_name: "Ariels-PC", target_node: "DESKTOP-5PR6M9A.tail.ts.net" }),
+    "DESKTOP-5PR6M9A",
+    "remote target_node overrides parent host_name",
+  );
+  assert.equal(
+    host.name({ host_name: "Ariels-PC", remote_environment_id: "env-remote-5pr" }),
+    "env-remote-5pr",
+    "remote_environment_id is used when no remote host label is set",
+  );
+  assert.equal(
+    host.name({ host_name: "Ariels-PC", target_node: "local" }),
+    "Ariels-PC",
+    "local target_node falls back to parent/local host_name",
+  );
+  assert.equal(
+    host.name({ target_node: "auto" }),
+    "desk",
+    "auto target_node falls back to learned local host",
+  );
   const badge = host.node({ host_name: "office" });
   assert.deepEqual([badge.tag, badge.textContent, badge.title], ["span", "office", "Runs on office"]);
 });

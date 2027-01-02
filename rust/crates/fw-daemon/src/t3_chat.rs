@@ -139,13 +139,16 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
     // Keep open work ahead of history, restricted to the same visible parents as the thread list.
     let agents = rows(&db, &format!(
         "SELECT json_object('subagent_id',a.subagent_id,'child_thread_id',a.child_thread_id,
-         'status',a.status,'updated_at',a.updated_at,'title',substr(json_extract(a.payload_json,'$.title'),1,?1))
+         'status',a.status,'updated_at',a.updated_at,'title',substr(json_extract(a.payload_json,'$.title'),1,?1),
+         'remote_host',substr(json_extract(a.payload_json,'$.remoteChild.label'),1,?3),
+         'remote_environment_id',substr(json_extract(a.payload_json,'$.remoteChild.environmentId'),1,?3))
          FROM orchestration_v2_projection_subagents a
          WHERE a.thread_id IN (SELECT t.thread_id{ACTIVE})
          ORDER BY a.completed_at IS NULL DESC,a.updated_at DESC LIMIT ?2"
-    ), [MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, PAGE as i64]).ok().map(|mut rows| {
+    ), [MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, PAGE as i64, history::REMOTE_HOST_CHARS]).ok().map(|mut rows| {
         for row in &mut rows {
             redact_field(&mut row["title"], MAX_TITLE_CHARS);
+            history::stamp_subagent_host(row);
         }
         rows
     });

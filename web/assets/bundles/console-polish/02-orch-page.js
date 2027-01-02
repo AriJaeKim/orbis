@@ -210,6 +210,9 @@
       _isDelegateEntry: true,
       host_name: d.host_name,
       target_node: d.target_node,
+      remote_host: d.remote_host,
+      remote_environment_id: d.remote_environment_id,
+      remoteChild: d.remoteChild || d.remote_child,
       parent_thread_id: d.parent_thread_id,
       _delegateId: delId,
       _delegateThreadId: delTid

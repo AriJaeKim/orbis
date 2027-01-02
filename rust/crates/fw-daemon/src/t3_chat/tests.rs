@@ -258,3 +258,66 @@ INSERT INTO orchestration_v2_projection_subagents VALUES('agent','mcp:launch:1',
        assert_eq!(read(Target::Threads).status, 503);
        assert_eq!(read(id).status, 503);
    }
+
+   #[test]
+   fn remote_subagents_report_remote_host_and_local_fallback() {
+       let dir = std::env::temp_dir().join(format!("fw-t3-remote-host-{}", std::process::id()));
+       let _ = std::fs::remove_dir_all(&dir);
+       std::fs::create_dir_all(&dir).unwrap();
+       let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
+       db.execute_batch(r#"
+CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
+INSERT INTO projection_projects VALUES('p','Orbis','root',NULL,NULL);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,updated_at,payload_json,archived_at,deleted_at);
+INSERT INTO orchestration_v2_projection_threads VALUES('mcp:launch:1','Main','p',1,'{}',NULL,NULL);
+CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,status,ordinal,completed_at);
+CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
+INSERT INTO orchestration_v2_projection_subagents VALUES
+  ('sub-remote','mcp:launch:1','running',3,'{"title":"AGY Burn (5PR)","remoteChild":{"label":"DESKTOP-5PR6M9A.tail.ts.net","environmentId":"env-5pr"}}','child-remote',NULL),
+  ('sub-env-only','mcp:launch:1','running',2,'{"title":"Remote Env Only","remoteChild":{"environmentId":"env-only-99"}}','child-env',NULL),
+  ('sub-local','mcp:launch:1','running',1,'{"title":"Local Worker"}','child-local',NULL);
+"#).unwrap();
+       let mut live = LiveServices::default();
+       live.bridge_userdata = Some(dir.clone());
+
+       let inv = inventory(Some(&live)).unwrap();
+       let inv_agents = inv["subagents"].as_array().unwrap();
+       let find = |rows: &[Value], key: &str, id: &str| {
+           rows.iter().find(|r| r[key] == id).cloned().unwrap()
+       };
+
+       let remote = find(inv_agents, "subagent_id", "sub-remote");
+       assert_eq!(remote["host_name"], "DESKTOP-5PR6M9A");
+       assert_eq!(remote["target_node"], "DESKTOP-5PR6M9A");
+       assert_eq!(remote["remote_host"], "DESKTOP-5PR6M9A");
+       assert_eq!(remote["remote_environment_id"], "env-5pr");
+
+       let env_only = find(inv_agents, "subagent_id", "sub-env-only");
+       assert_eq!(env_only["remote_environment_id"], "env-only-99");
+       assert!(env_only.get("host_name").is_none(), "remote env-only delegate must not stamp local parent host");
+
+       let local_row = find(inv_agents, "subagent_id", "sub-local");
+       assert_eq!(local_row.get("host_name").and_then(Value::as_str), crate::host_label::local());
+       assert!(local_row.get("remote_host").is_none());
+
+       let mut detail = json!({});
+       let conn = open(&dir).unwrap();
+       history::attach_subthreads_for_test(&conn, "mcp:launch:1", &mut detail).unwrap();
+       let detail_agents = detail["subagents"].as_array().unwrap();
+       let detail_remote = find(detail_agents, "id", "sub-remote");
+       assert_eq!(detail_remote["host_name"], "DESKTOP-5PR6M9A");
+       assert_eq!(detail_remote["target_node"], "DESKTOP-5PR6M9A");
+       assert_eq!(detail_remote["remote_environment_id"], "env-5pr");
+
+       let detail_env_only = find(detail_agents, "id", "sub-env-only");
+       assert_eq!(detail_env_only["remote_environment_id"], "env-only-99");
+       assert!(detail_env_only.get("host_name").is_none());
+
+       let detail_local = find(detail_agents, "id", "sub-local");
+       assert_eq!(detail_local.get("host_name").and_then(Value::as_str), crate::host_label::local());
+
+       drop(conn);
+       drop(db);
+       let _ = std::fs::remove_dir_all(&dir);
+   }

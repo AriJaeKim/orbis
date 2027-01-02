@@ -3,6 +3,28 @@
 (() => {
   const text = value => typeof value === "string" ? value.trim() : "";
   const short = value => /^[\d.:[\]]+$/.test(text(value)) ? text(value) : text(value).split(".")[0];
+  const remoteHost = value => {
+    const label = short(value);
+    return label && !/^(local|auto)$/i.test(label) ? label : "";
+  };
+  const remoteName = row => {
+    if (!row || typeof row !== "object") return "";
+    const rc = row.remoteChild || row.remote_child || row._t3Thread?.remoteChild || row._t3Thread?.remote_child;
+    return remoteHost(rc?.label)
+      || remoteHost(rc?.host_name)
+      || remoteHost(rc?.host)
+      || remoteHost(row.remote_host)
+      || remoteHost(row.remoteHost)
+      || remoteHost(row.target_host)
+      || remoteHost(row.target_node)
+      || remoteHost(row._t3Thread?.remote_host)
+      || remoteHost(row._t3Thread?.target_node)
+      || text(rc?.environmentId)
+      || text(rc?.environment_id)
+      || text(row.remote_environment_id)
+      || text(row.remoteEnvironmentId)
+      || "";
+  };
   const esc = value => value.replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
   const idOf = row => String(row.thread_id || row.id || "");
   let local = "";
@@ -10,13 +32,13 @@
   /** The daemon stamps its own name on native threads, so the first one names this computer. */
   function learn(rows) {
     const own = (rows || []).find(row => row && text(row.host_name) && !row.target_node && !row.remote_id
-      && !idOf(row).startsWith("delegate:"));
+      && !remoteName(row) && !idOf(row).startsWith("delegate:"));
     if (own) local = text(own.host_name);
   }
 
   function name(row) {
     if (!row) return "";
-    return text(row.host_name) || text(row._t3Thread?.host_name) || short(row.target_node) || local;
+    return remoteName(row) || text(row.host_name) || text(row._t3Thread?.host_name) || local;
   }
 
   function html(row) {
