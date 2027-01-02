@@ -62,8 +62,12 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(SSE_HEARTBE
 const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 2;
 /// Default socket write timeout applied to SSE streams so wedged TCP peers disconnect.
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WRITE_TIMEOUT_SECS);
-/// Shutdown poll slice in milliseconds used when automatic idle heartbeats are disabled.
-const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
+/// Idle disconnect-probe interval in milliseconds for open SSE streams.
+///
+/// Shutdown and live events wake subscribers immediately via [`EventBus::notify_all`],
+/// [`EventBus::close`], and [`EventBus::publish`]; this bounds idle
+/// `set_nonblocking`/`peek` disconnect probes to 0.5 Hz instead of polling at 4 Hz.
+const IDLE_DISCONNECT_PROBE_INTERVAL_MS: u64 = 2_000;
 /// Hard per-event serialized JSON byte cap enforced before retaining or broadcasting.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Independent of the replay window and the configured live queue depth.

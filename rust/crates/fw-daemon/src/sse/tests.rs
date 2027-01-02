@@ -603,4 +603,185 @@ fn stream_to_writer_writes_sse_headers_replays_and_exits_on_bus_close() {
 }
 
 
+struct ChannelWriter(std::sync::mpsc::Sender<String>);
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.send(String::from_utf8_lossy(buf).into_owned());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn idle_sse_stream_wakes_immediately_on_shutdown_notify_well_before_probe_interval() {
+    for heartbeat_interval in [Some(DEFAULT_HEARTBEAT_INTERVAL), None] {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe(None).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes_worker = Arc::clone(&probes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut out = ChannelWriter(tx);
+            stream_with_probe(
+                &mut out,
+                &mut sub,
+                StreamConfig {
+                    heartbeat_interval,
+                    write_timeout: Duration::from_secs(1),
+                },
+                Some(&flag),
+                |_| {
+                    probes_worker.fetch_add(1, Ordering::Relaxed);
+                    false
+                },
+            )
+        });
+        let hello = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(hello.contains("retry: 3000\n\n"));
+        thread::sleep(Duration::from_millis(30));
+        let signaled_at = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        bus.notify_all();
+        assert_eq!(handle.join().unwrap(), StreamExit::Shutdown);
+        let elapsed = signaled_at.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "shutdown wakeup with heartbeat={heartbeat_interval:?} took {elapsed:?}"
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+        assert_eq!(bus.subscriber_count(), 0);
+    }
+}
+
+#[test]
+fn idle_disconnect_probe_cadence_is_bounded_and_disconnect_cleans_up() {
+    const {
+        assert!(IDLE_DISCONNECT_PROBE_INTERVAL_MS >= 2_000);
+    }
+    let t0 = Instant::now();
+    let interval = Duration::from_millis(IDLE_DISCONNECT_PROBE_INTERVAL_MS);
+    assert_eq!(next_idle_probe_wait(t0, t0), interval);
+    assert_eq!(
+        next_idle_probe_wait(t0, t0 + Duration::from_millis(250)),
+        interval - Duration::from_millis(250)
+    );
+    assert_eq!(next_idle_probe_wait(t0, t0 + interval), Duration::ZERO);
+
+    // Frequent heartbeats (shorter than probe cadence) must not trigger extra probes.
+    let hb_bus = EventBus::new();
+    let mut hb_sub = hb_bus.subscribe(None).unwrap();
+    let hb_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hb_probes_worker = Arc::clone(&hb_probes);
+    let closer = hb_bus;
+    let close_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        closer.close();
+    });
+    let mut hb_out = Vec::new();
+    let exit = stream_with_probe(
+        &mut hb_out,
+        &mut hb_sub,
+        StreamConfig {
+            heartbeat_interval: Some(Duration::from_millis(40)),
+            write_timeout: Duration::from_secs(1),
+        },
+        None,
+        |_| {
+            hb_probes_worker.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+    );
+    close_thread.join().unwrap();
+    assert_eq!(exit, StreamExit::BusClosed);
+    assert_eq!(hb_probes.load(Ordering::Relaxed), 0);
+    assert!(String::from_utf8(hb_out).unwrap().contains("event: heartbeat\n"));
+
+    // Real idle stream probes once after the full >=2000ms window and cleans up on disconnect.
+    let bus = EventBus::new();
+    let mut sub = bus.subscribe(None).unwrap();
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probes_worker = Arc::clone(&probes);
+    let started = Instant::now();
+    let mut out = Vec::new();
+    let exit = stream_with_probe(
+        &mut out,
+        &mut sub,
+        StreamConfig {
+            heartbeat_interval: None,
+            write_timeout: Duration::from_secs(1),
+        },
+        None,
+        |_| {
+            probes_worker.fetch_add(1, Ordering::Relaxed);
+            true
+        },
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(exit, StreamExit::IoError);
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    assert!(
+        elapsed >= interval,
+        "idle disconnect probe fired early at {elapsed:?} (expected >= {interval:?})"
+    );
+    drop(sub);
+    assert_eq!(bus.subscriber_count(), 0);
+}
+
+#[test]
+fn live_event_delivers_immediately_without_waiting_for_probe_interval() {
+    let bus = EventBus::new();
+    let mut sub = bus.subscribe(None).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probes_worker = Arc::clone(&probes);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut out = ChannelWriter(tx);
+        stream_with_probe(
+            &mut out,
+            &mut sub,
+            StreamConfig {
+                heartbeat_interval: Some(DEFAULT_HEARTBEAT_INTERVAL),
+                write_timeout: Duration::from_secs(1),
+            },
+            Some(&flag),
+            |_| {
+                probes_worker.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        )
+    });
+    let hello = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(hello.contains("retry: 3000\n\n"));
+
+    thread::sleep(Duration::from_millis(40));
+    let published_at = Instant::now();
+    bus.publish(LiveEvent::DelegateStateChanged {
+        task_id: "perf01-live".into(),
+        state: "working".into(),
+        summary: None,
+    });
+    let frame = rx.recv_timeout(Duration::from_millis(150)).unwrap();
+    let delivery_elapsed = published_at.elapsed();
+    assert!(frame.contains("event: delegate_state_changed\n"), "{frame:?}");
+    assert!(frame.contains("\"perf01-live\""), "{frame:?}");
+    assert!(
+        delivery_elapsed < Duration::from_millis(150),
+        "live event delivery took {delivery_elapsed:?}"
+    );
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+
+    shutdown.store(true, Ordering::Release);
+    bus.notify_all();
+    assert_eq!(handle.join().unwrap(), StreamExit::Shutdown);
+    assert_eq!(bus.subscriber_count(), 0);
+}
+
 mod payload;

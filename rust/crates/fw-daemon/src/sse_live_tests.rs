@@ -304,7 +304,7 @@ fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle(
     );
     assert_eq!(
         next_stream_wait(t0, t0, None),
-        Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)
+        Duration::from_millis(IDLE_DISCONNECT_PROBE_INTERVAL_MS)
     );
 
     const ACTIVE_EVENT_INTERVAL: Duration = Duration::from_millis(15);

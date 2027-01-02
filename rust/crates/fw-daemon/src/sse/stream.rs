@@ -117,8 +117,13 @@ pub(super) fn next_stream_wait(
 ) -> Duration {
     match idle_window {
         Some(window) => window.saturating_sub(now.saturating_duration_since(last_activity)),
-        None => Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS),
+        None => Duration::from_millis(IDLE_DISCONNECT_PROBE_INTERVAL_MS),
     }
+}
+
+pub(super) fn next_idle_probe_wait(last_probe: Instant, now: Instant) -> Duration {
+    Duration::from_millis(IDLE_DISCONNECT_PROBE_INTERVAL_MS)
+        .saturating_sub(now.saturating_duration_since(last_probe))
 }
 
 /// Write the `200 OK` SSE handshake followed by replayed, live, and idle heartbeat frames
@@ -132,7 +137,7 @@ pub fn stream_to_writer<W: Write>(
     stream_with_probe(writer, subscription, config, shutdown, |_| false)
 }
 
-fn stream_with_probe<W: Write>(
+pub(super) fn stream_with_probe<W: Write>(
     writer: &mut W,
     subscription: &mut EventSubscription,
     config: StreamConfig,
@@ -147,6 +152,7 @@ fn stream_with_probe<W: Write>(
     }
 
     let mut last_activity = Instant::now();
+    let mut last_probe = last_activity;
 
     if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
         return StreamExit::SessionEnded;
@@ -157,6 +163,7 @@ fn stream_with_probe<W: Write>(
             return StreamExit::IoError;
         }
         last_activity = Instant::now();
+        last_probe = last_activity;
     }
     let mut open_frame = subscription.open_requests.as_mut().map(OpenRequestFeed::connect_frame);
 
@@ -175,14 +182,17 @@ fn stream_with_probe<W: Write>(
                 return StreamExit::IoError;
             }
             last_activity = Instant::now();
+            last_probe = last_activity;
         }
-        let mut wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
+        let now = Instant::now();
+        let mut wait = next_stream_wait(last_activity, now, config.heartbeat_interval);
         if let Some(session) = &subscription.session {
             wait = wait.min(session.remaining());
         }
-        // Detect a departed reader without sending extra heartbeats or changing
-        // the activity clock. Publications still wake the condvar immediately.
-        wait = wait.min(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS));
+        // Detect a departed reader on the bounded idle cadence without changing
+        // the heartbeat activity clock. Publications and shutdown wake the condvar
+        // immediately via EventBus::publish / notify_all / close.
+        wait = wait.min(next_idle_probe_wait(last_probe, now));
         let delivery = subscription.next_delivery(wait, shutdown);
         // Check after waking, before writing even a queued replay or lag frame.
         if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
@@ -197,15 +207,19 @@ fn stream_with_probe<W: Write>(
                     return StreamExit::Shutdown;
                 }
                 last_activity = Instant::now();
+                last_probe = last_activity;
             }
             Delivery::Timeout => {
                 if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return StreamExit::Shutdown;
                 }
-                if disconnected(writer) {
-                    return StreamExit::IoError;
-                }
                 let now = Instant::now();
+                if next_idle_probe_wait(last_probe, now).is_zero() {
+                    last_probe = now;
+                    if disconnected(writer) {
+                        return StreamExit::IoError;
+                    }
+                }
                 if crate::http_guards::reserve_heartbeat(&mut last_activity, now, config.heartbeat_interval) {
                     // Emit an unsequenced heartbeat frame only after a full idle window so
                     // flowing real events suppress redundant keep-alives and never overwrite
