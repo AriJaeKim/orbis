@@ -8,7 +8,7 @@ import { formatDaemonError } from "../prompterShell";
 import { applyHistoryPage, coalesceSnapshots } from "../workspaceSnapshots";
 import type { WorkspaceModel } from "./useWorkspaceHistory";
 
-export function useThreadPages(model: WorkspaceModel, live: boolean, open = true) {
+export function useThreadPages(model: WorkspaceModel, live: boolean, active = true) {
   const {
     workspace, setHistory, setThreadPageById, deltas, workspaceRef,
     threadPageGenerationRef, nextThreadPageGeneration, clearPageLoading,
@@ -39,27 +39,27 @@ export function useThreadPages(model: WorkspaceModel, live: boolean, open = true
     }
   }, [nextThreadPageGeneration, setThreadPageById]);
 
-  // Scope queued completions to this selection while the chat drawer is open.
-  // A closed drawer defers the 768 KiB page read until opened.
+  // Scope queued completions to this selection while a chat surface is visible.
+  // Hidden chat surfaces defer the 768 KiB page read until shown.
   useLayoutEffect(() => {
     const id = workspace.selectedThreadId;
     setPageError(null);
-    if (!open || !id || !live || (!isLiveTauri() && !isBrowserDaemonActive())) return;
-    let active = true;
-    requestLatest.current = coalesceSnapshots(() => refreshSelectedPage(id), () => active);
+    if (!active || !id || !live || (!isLiveTauri() && !isBrowserDaemonActive())) return;
+    let current = true;
+    requestLatest.current = coalesceSnapshots(() => refreshSelectedPage(id), () => current);
     return () => {
-      active = false;
+      current = false;
       requestLatest.current = null;
       clearPageLoading(id, nextThreadPageGeneration(id));
     };
-  }, [open, workspace.selectedThreadId, live, refreshSelectedPage, nextThreadPageGeneration, clearPageLoading]);
+  }, [active, workspace.selectedThreadId, live, refreshSelectedPage, nextThreadPageGeneration, clearPageLoading]);
 
-  // Cold start (once opened), explicit selection, archive/delete fallback and replay recovery.
-  // eslint-disable-next-line no-restricted-syntax -- requests the selected page from the daemon while chat is open.
+  // Cold start (once shown), explicit selection, archive/delete fallback and replay recovery.
+  // eslint-disable-next-line no-restricted-syntax -- requests the selected page from the daemon while chat is visible.
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     void requestLatest.current?.();
-  }, [open, live, workspace.selectedThreadId, snapshotRevision]);
+  }, [active, live, workspace.selectedThreadId, snapshotRevision]);
 
   return { editsDuringScan, requestLatest, setSnapshotRevision, pageError, refreshSelectedPage };
 }

@@ -276,6 +276,131 @@ describe("D-02: Tauri Home Cockpit and ScopedProject memory IPC wiring", () => {
       route: `${projectRoute}/mem_existing`,
     });
   });
+
+  it("guards delayed initial memory GET against an intervening POST, keeps failed list loads Unknown, and resets savingMemory on project switch", async () => {
+    const proj1Route = V1_ROUTES.getProjectsProjectIdMemory.replace("{project_id}", "proj-1");
+    const proj2Route = V1_ROUTES.getProjectsProjectIdMemory.replace("{project_id}", "proj-2");
+    let storedProj1 = [
+      {
+        id: "mem_old",
+        project_id: "proj-1",
+        key: "existing-key",
+        category: "build",
+        content: "Existing entry",
+        pinned: false,
+      },
+    ];
+    let resolveInitialGet!: (val: unknown) => void;
+    let resolveSlowPost!: (val: unknown) => void;
+    let proj1GetCalls = 0;
+    let proj1PostCalls = 0;
+    let failProj2Gets = false;
+
+    tauriMocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "daemon_list_projects") {
+        return {
+          projects: [
+            { id: "proj-1", name: "Alpha", priority: "p1", goal: "One", orchestrator: "auto" },
+            { id: "proj-2", name: "Beta", priority: "p2", goal: "Two", orchestrator: "auto" },
+          ],
+        };
+      }
+      if (cmd === "daemon_panel_request") {
+        const req = args?.request as { method: string; route: string; body?: Record<string, unknown> };
+        if (req.method === "GET" && req.route === proj1Route) {
+          proj1GetCalls += 1;
+          if (proj1GetCalls === 1) {
+            return new Promise((resolve) => { resolveInitialGet = resolve; });
+          }
+          return { memories: storedProj1 };
+        }
+        if (req.method === "POST" && req.route === proj1Route) {
+          proj1PostCalls += 1;
+          if (proj1PostCalls === 2) {
+            return new Promise((resolve) => { resolveSlowPost = resolve; });
+          }
+          const created = {
+            id: `mem_new_${proj1PostCalls}`,
+            project_id: "proj-1",
+            key: String(req.body?.key),
+            category: String(req.body?.category),
+            content: String(req.body?.content),
+            pinned: Boolean(req.body?.pinned),
+          };
+          storedProj1 = [created, ...storedProj1];
+          return { memory: created };
+        }
+        if (req.method === "GET" && req.route === proj2Route) {
+          if (failProj2Gets) throw new Error("read failed");
+          return { memories: [] };
+        }
+        if (req.method === "POST" && req.route === proj2Route) {
+          return {
+            memory: {
+              id: "mem_proj2",
+              project_id: "proj-2",
+              key: String(req.body?.key),
+              category: String(req.body?.category),
+              content: String(req.body?.content),
+              pinned: false,
+            },
+          };
+        }
+      }
+      return null;
+    });
+
+    const view = render(<ScopedProject id="proj-1" live onOpen={vi.fn()} threads={[]} />);
+    expect(screen.getByTestId("scoped-project-memory").textContent).toContain("Unknown");
+
+    // Save a new memory BEFORE the delayed initial GET finishes
+    fireEvent.change(screen.getByLabelText("Memory key"), { target: { value: "race-key" } });
+    fireEvent.change(screen.getByLabelText("Memory content"), { target: { value: "Saved before initial GET" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save memory" }));
+
+    expect(await screen.findByText("Saved before initial GET")).toBeTruthy();
+    expect(screen.getByText("Existing entry")).toBeTruthy();
+
+    // Now resolve the delayed initial GET with a stale snapshot missing the newly saved entry
+    await act(async () => {
+      resolveInitialGet({ memories: [storedProj1[1]] });
+    });
+    expect(screen.getByText("Saved before initial GET")).toBeTruthy();
+
+    // Start a slow POST on proj-1, then switch to proj-2 while savingMemory is true
+    fireEvent.change(screen.getByLabelText("Memory key"), { target: { value: "slow-key" } });
+    fireEvent.change(screen.getByLabelText("Memory content"), { target: { value: "In-flight save" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save memory" }));
+    expect((screen.getByRole("button", { name: "Saving…" }) as HTMLButtonElement).disabled).toBe(true);
+
+    failProj2Gets = true;
+    view.rerender(<ScopedProject id="proj-2" live onOpen={vi.fn()} threads={[]} />);
+    const saveBtn = screen.getByRole("button", { name: "Save memory" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+
+    // Saving on proj-2 while GET fails keeps list state Unknown instead of showing a partial 1-row list
+    fireEvent.change(screen.getByLabelText("Memory key"), { target: { value: "blind-save" } });
+    fireEvent.change(screen.getByLabelText("Memory content"), { target: { value: "Do not render partial list" } });
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect((screen.getByLabelText("Memory key") as HTMLInputElement).value).toBe(""));
+    expect(screen.queryByText("Do not render partial list")).toBeNull();
+    expect(screen.getByTestId("scoped-project-memory").textContent).toContain("Unknown");
+
+    // Cleanly settle the orphaned proj-1 POST without affecting proj-2
+    await act(async () => {
+      resolveSlowPost({
+        memory: {
+          id: "mem_late",
+          project_id: "proj-1",
+          key: "slow-key",
+          category: "convention",
+          content: "In-flight save",
+          pinned: false,
+        },
+      });
+    });
+    expect(screen.queryByText("In-flight save")).toBeNull();
+  });
 });
 
 describe("D-04: InteractionStore logout, tray-hide, and offline transition sync", () => {
@@ -377,7 +502,7 @@ describe("D-04: InteractionStore logout, tray-hide, and offline transition sync"
     expect(vi.mocked(api.t3Requests).mock.calls.length).toBe(readsBefore + 1);
     expect(store.getSnapshot().cards).toHaveLength(1);
 
-    // Hide window to tray in live Tauri -> immediately clears session and stops timer polls
+    // Hide window to tray in live Tauri -> clears cards/secrets and stops timer polls while retaining unconfirmed attempt metadata
     setHidden(true);
     expect(store.getSnapshot()).toMatchObject({
       cards: null,
@@ -385,12 +510,222 @@ describe("D-04: InteractionStore logout, tray-hide, and offline transition sync"
       signInNeeded: true,
       t3Problem: "owner_session_required",
     });
-    expect(store.getSnapshot().states.size).toBe(0);
+    expect(store.getSnapshot().states.size).toBe(1);
+    expect(store.getSnapshot().states.get(T3_ID)).toEqual({
+      phase: "unconfirmed",
+      attempt: expect.objectContaining({
+        revision: "1".repeat(64),
+        action_sha256: "2".repeat(64),
+      }),
+      notice: "unconfirmed",
+    });
     const readsAtHide = vi.mocked(api.t3Requests).mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(BACKOFF_MS * 2);
     });
     expect(vi.mocked(api.t3Requests).mock.calls.length).toBe(readsAtHide);
+  });
+
+  it("converts in-flight sending/checking attempts to unconfirmed across offline, tray hide, and logout without retaining cards or secrets", async () => {
+    const api = makeFakeOwnerApi();
+    let resolveRespond!: (value: Awaited<ReturnType<OwnerApi["respond"]>>) => void;
+    let capturedAttemptId = "";
+    vi.mocked(api.respond).mockImplementationOnce((id, input) => {
+      capturedAttemptId = input.attemptId;
+      return new Promise((resolve) => {
+        resolveRespond = () =>
+          resolve({
+            schema_version: 1,
+            ok: true,
+            id,
+            revision: input.revision,
+            action_sha256: input.action_sha256,
+            attemptId: input.attemptId,
+            status: "recorded",
+          });
+      });
+    });
+    let resolveSecret!: () => void;
+    vi.mocked(api.submitSecret).mockImplementationOnce(
+      (id) =>
+        new Promise((resolve) => {
+          resolveSecret = () => resolve({ schema_version: 1, ok: true, request_id: id, status: "submitted" });
+        }),
+    );
+
+    const store = new InteractionStore(api);
+    await act(async () => {
+      render(<OwnerRequests store={store} />);
+    });
+
+    // Start both a T3 reply (`sending`) and a secret submission (`sending`)
+    fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm: Approve once" }));
+    });
+    act(() => {
+      void store.submitSecret(SECRET_ID, "super-secret-value");
+    });
+    expect(store.stateOf(T3_ID).phase).toBe("sending");
+    expect(store.stateOf(SECRET_ID).phase).toBe("sending");
+
+    // Transition offline while both are in flight
+    act(() => {
+      store.syncOnline(false);
+    });
+    const offlineSnap = store.getSnapshot();
+    expect(offlineSnap.cards).toBeNull();
+    expect(offlineSnap.secrets).toBeNull();
+    expect(offlineSnap.states.has(SECRET_ID)).toBe(false);
+    expect(offlineSnap.states.size).toBe(1);
+    const savedState = offlineSnap.states.get(T3_ID);
+    expect(savedState).toEqual({
+      phase: "unconfirmed",
+      attempt: {
+        revision: "1".repeat(64),
+        action_sha256: "2".repeat(64),
+        attemptId: capturedAttemptId,
+      },
+      notice: "unconfirmed",
+    });
+    expect(JSON.stringify(savedState)).not.toContain("super-secret-value");
+    expect(JSON.stringify(savedState)).not.toContain("npm test");
+
+    // Late receipts settle after session change; card stays locked in unconfirmed on reconnect
+    await act(async () => {
+      resolveRespond({} as never);
+      resolveSecret();
+    });
+    await act(async () => {
+      store.syncOnline(true);
+    });
+    expect((screen.getByRole("button", { name: "Approve once" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Check status" })).toBeTruthy();
+
+    // Start an in-flight check, then hide to tray and sign out -> remains unconfirmed with Check status after sign-in
+    let resolveBlockedCheck!: () => void;
+    vi.mocked(api.check).mockImplementationOnce(
+      (id, input) =>
+        new Promise((resolve) => {
+          resolveBlockedCheck = () =>
+            resolve({
+              schema_version: 1,
+              ok: true,
+              id,
+              revision: input.revision,
+              action_sha256: input.action_sha256,
+              attemptId: input.attemptId,
+              status: "unconfirmed",
+            });
+        }),
+    );
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Check status" }));
+    });
+    expect(store.stateOf(T3_ID).phase).toBe("checking");
+
+    setHidden(true);
+    expect(store.getSnapshot().cards).toBeNull();
+    expect(store.getSnapshot().secrets).toBeNull();
+    expect(store.getSnapshot().states.get(T3_ID)?.phase).toBe("unconfirmed");
+
+    await act(async () => {
+      await store.signOut();
+      resolveBlockedCheck();
+    });
+    expect(store.getSnapshot().states.get(T3_ID)?.phase).toBe("unconfirmed");
+
+    setHidden(false);
+    await act(async () => {
+      await store.signIn("owner", "pass");
+    });
+    expect((screen.getByRole("button", { name: "Approve once" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check status" }));
+    });
+    expect(api.respond).toHaveBeenCalledTimes(1);
+    expect(api.check).toHaveBeenLastCalledWith(T3_ID, {
+      revision: "1".repeat(64),
+      action_sha256: "2".repeat(64),
+      attemptId: capturedAttemptId,
+    });
+    expect(screen.getByRole("status").textContent).toBe("Recorded.");
+  });
+
+  it("queues an immediate fresh read when reconnecting during an obsolete read and clears loading on failed signIn", async () => {
+    vi.useFakeTimers();
+    const staleCard = makeCard({
+      body: {
+        kind: "approval",
+        title: "Stale card",
+        action: "echo old",
+        target: "desktop",
+        scope: "Once",
+        effect: "Reads",
+        allowed: ["accept"],
+      },
+    });
+    const freshCard = makeCard({
+      revision: "9".repeat(64),
+      body: {
+        kind: "approval",
+        title: "Fresh card",
+        action: "echo fresh",
+        target: "desktop",
+        scope: "Once",
+        effect: "Reads",
+        allowed: ["accept"],
+      },
+    });
+    const api = makeFakeOwnerApi([freshCard]);
+
+    let finishObsoleteRead!: (val: ApprovalSection) => void;
+    vi.mocked(api.t3Requests)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishObsoleteRead = resolve; }))
+      .mockResolvedValueOnce({ status: "ok", truncated: false, items: [freshCard] });
+
+    const store = new InteractionStore(api);
+    render(<OwnerRequests store={store} />);
+    expect(api.t3Requests).toHaveBeenCalledTimes(1);
+
+    // Go offline and immediately reconnect while the pre-disconnect read is still in flight
+    act(() => {
+      store.syncOnline(false);
+      store.syncOnline(true);
+    });
+    expect(api.t3Requests).toHaveBeenCalledTimes(1);
+
+    // As soon as the obsolete pre-disconnect read settles, a fresh read runs immediately without waiting for timers
+    await act(async () => {
+      finishObsoleteRead({ status: "ok", truncated: false, items: [staleCard] });
+    });
+    expect(api.t3Requests).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Stale card")).toBeNull();
+    expect(screen.getByText("Fresh card")).toBeTruthy();
+    expect(store.getSnapshot().loading).toBe(false);
+
+    // Failed signIn during an in-flight read must not leave loading stuck true once the invalidated read settles
+    let finishInFlightRead!: (val: ApprovalSection) => void;
+    vi.mocked(api.t3Requests).mockImplementationOnce(
+      () => new Promise((resolve) => { finishInFlightRead = resolve; }),
+    );
+    vi.mocked(api.signIn).mockRejectedValueOnce(new OwnerApiError("unauthorized", 401, true));
+
+    act(() => {
+      void store.read();
+    });
+    expect(store.getSnapshot().loading).toBe(true);
+
+    let loginNotice: string | null = null;
+    await act(async () => {
+      loginNotice = await store.signIn("owner", "wrong-password");
+    });
+    expect(loginNotice).toBe("invalid_login");
+
+    await act(async () => {
+      finishInFlightRead({ status: "ok", truncated: false, items: [freshCard] });
+    });
+    expect(store.getSnapshot().loading).toBe(false);
   });
 });
 
@@ -476,6 +811,97 @@ describe("D-05 & D-06: closed-drawer 768 KiB thread fetch deferral and LiveFeed 
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(await screen.findByText("Loaded on open", {}, { timeout: 4000 })).toBeTruthy();
     expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_get_thread_page")).toHaveLength(1);
+  });
+
+  it("loads thread history and refreshes completed replies when Workbench Chat is visible even if the Chat drawer stays closed", async () => {
+    let streamChannel: { onmessage: ((msg: DaemonStreamMessage) => void) | null } | null = null;
+    const nowIso = new Date().toISOString();
+    let messages = [{ id: "m-wb-1", role: "assistant", content: "Workbench cold-start history", created_at: nowIso }];
+    const baseThread = {
+      id: "thr-wb",
+      title: "Workbench Thread",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    tauriMocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_daemon_live_view":
+          return {
+            source: "live",
+            fallback_reason: null,
+            status: { pid: 99, interval_s: 60, updated_at: nowIso, snapshot_at: nowIso, level: "OK", meters: {} },
+            pacing: null,
+            providers: null,
+            snapshot: null,
+          };
+        case "get_providers_pacing":
+          return DEMO_PROVIDERS_PACING;
+        case "daemon_list_thread_summaries":
+          return {
+            schema_version: 1,
+            has_more: false,
+            next_cursor: null,
+            threads: [{ ...baseThread, message_count: messages.length }],
+          };
+        case "daemon_list_delegates":
+          return [];
+        case "daemon_stream_events":
+          streamChannel = args?.onEvent as { onmessage: ((msg: DaemonStreamMessage) => void) | null };
+          return undefined;
+        case "daemon_get_thread_page":
+          return { thread: { ...baseThread, messages }, older_cursor: null, has_more: false };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_list_thread_summaries", expect.anything()),
+    );
+    await waitFor(() => expect(streamChannel).not.toBeNull());
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_get_thread_page")).toHaveLength(0);
+
+    // Open System -> Settings (PanelWorkbench); default non-chat panel still defers thread page reads
+    fireEvent.click(screen.getByRole("tab", { name: "System" }));
+    const chatComposerBtn = await screen.findByRole("button", { name: "Chat composer" });
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_get_thread_page")).toHaveLength(0);
+
+    // Selecting Workbench Chat loads the selected thread page without opening the main Chat drawer
+    fireEvent.click(chatComposerBtn);
+    expect(await screen.findByText("Workbench cold-start history", {}, { timeout: 4000 })).toBeTruthy();
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_get_thread_page")).toHaveLength(1);
+
+    // A completed reply event while Workbench Chat is visible triggers an authoritative page refresh
+    messages = [
+      ...messages,
+      { id: "m-wb-2", role: "assistant", content: "Workbench refreshed reply", created_at: nowIso },
+    ];
+    await act(async () => {
+      streamChannel?.onmessage?.({
+        type: "batch",
+        last_event_id: "ep1-2",
+        eof: false,
+        frames: [
+          {
+            id: "ep1-2",
+            event: "message",
+            data: JSON.stringify({
+              type: "thread_message_delta",
+              thread_id: baseThread.id,
+              message_id: "m-wb-2",
+              delta: "",
+              done: true,
+            }),
+          },
+        ],
+      });
+    });
+    expect(await screen.findByText("Workbench refreshed reply", {}, { timeout: 4000 })).toBeTruthy();
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_get_thread_page")).toHaveLength(2);
   });
 
   it("queues a fresh LiveFeed read when hidden and restored while a prior poll is still in flight", async () => {

@@ -12,6 +12,7 @@ import {
   formatProjectMemoryError,
   listProjectMemory,
   PROJECT_MEMORY_CATEGORIES,
+  validateProjectMemoryDraft,
   type ProjectMemoryCategory,
   type ProjectMemoryEntry,
 } from "./projectMemoryClient";
@@ -177,38 +178,66 @@ export function ScopedProject({ id, live, threads, onOpen }: {
   const [savingMemory, setSavingMemory] = useState(false);
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [memoryError, setMemoryError] = useState<string | null>(null);
-  const activeScopeRef = useRef({ id, live, mounted: true });
-  activeScopeRef.current = { id, live, mounted: true };
+  const scopeEpochRef = useRef(0);
+  const memoryRevisionRef = useRef(0);
+  const memoriesRef = useRef<ProjectMemoryEntry[] | null>(null);
+  memoriesRef.current = memories;
+
+  const reloadMemories = (projectId: string, epoch: number) => {
+    const readRevision = ++memoryRevisionRef.current;
+    void listProjectMemory(projectId).then(entries => {
+      if (scopeEpochRef.current === epoch && memoryRevisionRef.current === readRevision) {
+        memoriesRef.current = entries;
+        setMemories(entries);
+      }
+    }, () => {
+      if (scopeEpochRef.current === epoch && memoryRevisionRef.current === readRevision) {
+        memoriesRef.current = null;
+        setMemories(null);
+      }
+    });
+  };
 
   // eslint-disable-next-line no-restricted-syntax -- scoped reads stop publishing when the selected project unmounts.
   useEffect(() => {
-    activeScopeRef.current = { id, live, mounted: true };
-    if (!live) {
-      setDetail(undefined);
-      setMemories(null);
-      setMemoryError(null);
-      return () => { activeScopeRef.current.mounted = false; };
-    }
-    let current = true;
+    const epoch = ++scopeEpochRef.current;
+    memoriesRef.current = null;
     setMemories(null);
     setMemoryError(null);
+    setSavingMemory(false);
+    setDeletingIds(new Set());
+    if (!live) {
+      setDetail(undefined);
+      return () => { scopeEpochRef.current += 1; };
+    }
+    setDetail(undefined);
     void readProjects().then(projects => {
       const selected = projects.find(row => row.project.id === id);
-      if (current) setDetail(selected && projectDetails(selected.record));
-    }, () => { if (current) setDetail(undefined); });
-    void listProjectMemory(id).then(entries => {
-      if (current) setMemories(entries);
-    }, () => { if (current) setMemories(null); });
+      if (scopeEpochRef.current === epoch) setDetail(selected && projectDetails(selected.record));
+    }, () => { if (scopeEpochRef.current === epoch) setDetail(undefined); });
+    reloadMemories(id, epoch);
     return () => {
-      current = false;
-      activeScopeRef.current.mounted = false;
+      scopeEpochRef.current += 1;
     };
   }, [id, live]);
 
   const handleSaveMemory = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!live || savingMemory) return;
+    const checked = validateProjectMemoryDraft({
+      key: memoryKey,
+      category: memoryCategory,
+      content: memoryContent,
+      pinned: memoryPinned,
+    });
+    if (!checked.ok) {
+      setMemoryError(checked.error);
+      return;
+    }
     const scopeId = id;
+    const epoch = scopeEpochRef.current;
+    const invalidatedPendingRead = memoriesRef.current === null;
+    memoryRevisionRef.current += 1;
     setSavingMemory(true);
     setMemoryError(null);
     try {
@@ -218,20 +247,31 @@ export function ScopedProject({ id, live, threads, onOpen }: {
         content: memoryContent,
         pinned: memoryPinned,
       });
-      if (!activeScopeRef.current.mounted || activeScopeRef.current.id !== scopeId) return;
-      setMemories(prev => {
-        const rest = (prev ?? []).filter(item => item.id !== created.id);
-        return created.pinned ? [created, ...rest] : [...rest, created];
-      });
+      if (scopeEpochRef.current !== epoch) return;
+      memoryRevisionRef.current += 1;
       setMemoryKey("");
       setMemoryContent("");
       setMemoryPinned(false);
+      if (memoriesRef.current === null) {
+        reloadMemories(scopeId, epoch);
+      } else {
+        setMemories(prev => {
+          if (prev === null) return null;
+          const rest = prev.filter(item => item.id !== created.id);
+          const next = created.pinned ? [created, ...rest] : [...rest, created];
+          memoriesRef.current = next;
+          return next;
+        });
+      }
     } catch (err) {
-      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+      if (scopeEpochRef.current === epoch) {
         setMemoryError(formatProjectMemoryError(err, "Unable to save project memory."));
+        if (invalidatedPendingRead && memoriesRef.current === null) {
+          reloadMemories(scopeId, epoch);
+        }
       }
     } finally {
-      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+      if (scopeEpochRef.current === epoch) {
         setSavingMemory(false);
       }
     }
@@ -240,18 +280,25 @@ export function ScopedProject({ id, live, threads, onOpen }: {
   const handleDeleteMemory = async (memoryId: string) => {
     if (!live || deletingIds.has(memoryId)) return;
     const scopeId = id;
+    const epoch = scopeEpochRef.current;
+    memoryRevisionRef.current += 1;
     setDeletingIds(prev => new Set(prev).add(memoryId));
     setMemoryError(null);
     try {
       await deleteProjectMemory(scopeId, memoryId);
-      if (!activeScopeRef.current.mounted || activeScopeRef.current.id !== scopeId) return;
-      setMemories(prev => (prev ? prev.filter(item => item.id !== memoryId) : prev));
+      if (scopeEpochRef.current !== epoch) return;
+      memoryRevisionRef.current += 1;
+      setMemories(prev => {
+        const next = prev ? prev.filter(item => item.id !== memoryId) : null;
+        memoriesRef.current = next;
+        return next;
+      });
     } catch (err) {
-      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+      if (scopeEpochRef.current === epoch) {
         setMemoryError(formatProjectMemoryError(err, "Unable to delete project memory."));
       }
     } finally {
-      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+      if (scopeEpochRef.current === epoch) {
         setDeletingIds(prev => {
           const next = new Set(prev);
           next.delete(memoryId);

@@ -112,6 +112,7 @@ export function App(
   const homeRequest = useRef<Promise<HomeCockpitSignals> | null>(null);
   const [homeSignals, setHomeSignals] = useState<HomeCockpitSignals | null>(null);
   const [panelNav, setPanelNav] = useState<{ panelId?: string; seq: number }>({ seq: 0 });
+  const [workbenchChatVisible, setWorkbenchChatVisible] = useState(false);
   const [fleetSectionNav, setFleetSectionNav] = useState<{ section: FleetSettingsSectionId; seq: number }>({ section: "all", seq: 0 });
   const [prompter, setPrompter] = useState(() => start === "chats" ? openPrompter() : PROMPTER_CLOSED);
   const destination = prompter.open ? "chats" : destinationOf(view);
@@ -197,7 +198,7 @@ export function App(
     }).finally(() => {
       if (homeRequest.current === request) homeRequest.current = null;
     });
-  }, [live, view, prompter.open, now, homeSignals]);
+  }, [live, view, prompter.open, pageHidden, now, homeSignals]);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
   const visited = useRef({ prompter: false, workbench: false, subagents: false });
@@ -214,7 +215,8 @@ export function App(
   // eslint-disable-next-line no-restricted-syntax -- reloads the daemon-saved lists when the connection comes up.
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
 
-  const pages = useThreadPages(model, live, prompter.open);
+  const chatSurfaceVisible = prompter.open || (view === "panels" && workbenchChatVisible);
+  const pages = useThreadPages(model, live, chatSurfaceVisible);
   const stream = useDaemonEventStream(
     model,
     pages,
@@ -385,7 +387,8 @@ export function App(
                 <WorkbenchChatContext.Provider value={{ thread: threadView.activeThread, live }}>
                   <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
                     visible={view === "panels" && !prompter.open}
-                    requestedPanel={{ id: panelNav.panelId, seq: panelNav.seq }} />
+                    requestedPanel={{ id: panelNav.panelId, seq: panelNav.seq }}
+                    onChatVisibleChange={setWorkbenchChatVisible} />
                 </WorkbenchChatContext.Provider>
               </Suspense>
             </PanelErrorBoundary>
