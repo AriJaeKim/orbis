@@ -1,8 +1,11 @@
 use super::config::SubprocessRunnerConfig;
 use crate::runner::{AgentProvider, CommandPlan, RunnerError};
-use fw_core::direct_cli_runner::{
-    CLAUDE_ENABLE_TOOL_SEARCH_ENV, ensure_claude_resume_prompt, is_claude_resume_args,
-    CLAUDE_DEFAULTS, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, claude_env_value,
+use fw_core::{
+    direct_cli_runner::{
+        CLAUDE_DEFAULTS, CLAUDE_ENABLE_TOOL_SEARCH_ENV, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
+        claude_env_value, ensure_claude_resume_prompt, is_claude_resume_args,
+    },
+    path_safety::{has_invalid_win32_path_component, normalized_win32_file_name},
 };
 use std::{
     collections::BTreeMap,
@@ -131,37 +134,6 @@ pub(super) fn normalized_plan_env(
     }
     #[cfg(not(windows))]
     Ok(std::borrow::Cow::Borrowed(env))
-}
-
-/// Returns `true` when `path` contains a Windows path component that ends with `.` or ` `,
-/// or contains an NTFS alternate data stream colon (`:`) outside a drive/verbatim prefix.
-#[cfg(windows)]
-pub(crate) fn has_invalid_win32_path_component(path: &Path) -> bool {
-    path.components().any(|component| match component {
-        std::path::Component::Normal(part) => {
-            let bytes = part.as_encoded_bytes();
-            bytes.contains(&b':') || bytes.ends_with(b".") || bytes.ends_with(b" ")
-        }
-        _ => false,
-    })
-}
-
-/// Non-Windows stub: NTFS ADS colons and Win32 trailing dot/space stripping do not apply.
-#[cfg(not(windows))]
-pub(crate) fn has_invalid_win32_path_component(_path: &Path) -> bool {
-    false
-}
-
-/// Returns the final file name after stripping any NTFS `:stream` suffix (on Windows)
-/// and trailing dots/spaces that Win32 strips during path resolution.
-pub(crate) fn normalized_win32_file_name(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?;
-    #[cfg(windows)]
-    let base = name.split(':').next().unwrap_or(name);
-    #[cfg(not(windows))]
-    let base = name;
-    let stripped = base.trim_end_matches(['.', ' ']);
-    (!stripped.is_empty()).then_some(stripped)
 }
 
 pub(crate) fn is_forbidden_shell_script(path: &Path) -> bool {

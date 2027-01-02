@@ -40,6 +40,7 @@ pub mod output_compactor;
 pub mod output_schema;
 pub mod pacing;
 pub mod pacing_concurrency;
+pub mod path_safety;
 #[cfg(feature = "signing")]
 pub mod peer_envelope;
 pub mod policy_eval;

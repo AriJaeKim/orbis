@@ -118,10 +118,7 @@ pub use config::{
     RunOutput, SubprocessRunnerConfig, can_resume_after_restart, idle_reap_timeout_secs,
     is_idle_reap_due,
 };
-pub(crate) use env::{
-    canonicalize_allowed_executable, has_invalid_win32_path_component, is_forbidden_shell_script,
-    normalized_win32_file_name,
-};
+pub(crate) use env::{canonicalize_allowed_executable, is_forbidden_shell_script};
 pub use lifecycle::SubprocessAgentRunner;
 pub(crate) use redaction::redact_stream_line;
 

@@ -14,12 +14,14 @@ use crate::{
         verify_dir_no_reparse, verify_file_no_reparse,
     },
     subprocess_runner::{
-        has_invalid_win32_path_component, is_forbidden_shell_script, normalized_win32_file_name,
-        redact_stream_line, truncate_utf8_bytes, truncate_utf8_str,
+        is_forbidden_shell_script, redact_stream_line, truncate_utf8_bytes, truncate_utf8_str,
     },
 };
 use chrono::Utc;
-use fw_core::child_env::{BASELINE_ENV_VARS, FORBIDDEN_ENV_KEYS};
+use fw_core::{
+    child_env::{BASELINE_ENV_VARS, FORBIDDEN_ENV_KEYS},
+    path_safety::{has_invalid_win32_path_component, normalized_win32_file_name},
+};
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use std::{

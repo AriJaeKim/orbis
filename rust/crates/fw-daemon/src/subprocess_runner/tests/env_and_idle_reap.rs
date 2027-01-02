@@ -795,7 +795,7 @@ fn win32_path_filter_rejects_trailing_dot_space_and_ads_and_preserves_drive_pref
         ] {
             let path = Path::new(bad_path);
             assert!(
-                has_invalid_win32_path_component(path),
+                fw_core::path_safety::has_invalid_win32_path_component(path),
                 "expected invalid win32 component: {bad_path}"
             );
             assert!(
@@ -817,7 +817,7 @@ fn win32_path_filter_rejects_trailing_dot_space_and_ads_and_preserves_drive_pref
             r"\\?\C:\temp\tool.exe",
         ] {
             assert!(
-                !has_invalid_win32_path_component(Path::new(ok_path)),
+                !fw_core::path_safety::has_invalid_win32_path_component(Path::new(ok_path)),
                 "valid drive/path rejected: {ok_path}"
             );
         }

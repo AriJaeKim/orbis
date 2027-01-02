@@ -63,7 +63,7 @@ fn is_contained_in_allowed_dirs(
 }
 
 fn validate_direct_executable_safety(path: &Path) -> Result<(), CustomScriptsError> {
-    if let Some(name) = crate::subprocess_runner::normalized_win32_file_name(path) {
+    if let Some(name) = fw_core::path_safety::normalized_win32_file_name(path) {
         let normalized = Path::new(name);
         if let Some(ext) = normalized.extension().and_then(|e| e.to_str()) {
             let lower_ext = ext.to_ascii_lowercase();
@@ -80,7 +80,7 @@ fn validate_direct_executable_safety(path: &Path) -> Result<(), CustomScriptsErr
             }
         }
     }
-    if crate::subprocess_runner::has_invalid_win32_path_component(path) {
+    if fw_core::path_safety::has_invalid_win32_path_component(path) {
         return Err(CustomScriptsError::PathForbidden(
             "invalid_win32_path_component",
         ));
