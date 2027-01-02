@@ -161,7 +161,6 @@ export function bindHost(
           await streamOnce(connection, send, lastEventId, signal, async () => {
             await synchronize(() => reconcile(signal));
             if (signal.aborted) return;
-            retry = RETRY_MS;
             onChange();
             void keepPaired(signal);
             if (!autoFlush) return;
@@ -182,13 +181,11 @@ export function bindHost(
                 await synchronize(() => cache.checkpoint(cursor));
                 if (!signal.aborted) onChange();
               }
-              retry = RETRY_MS;
               return;
             }
             await synchronize(() => apply(frame, signal));
-            retry = RETRY_MS;
             if (!signal.aborted) onChange();
-          });
+          }, () => { retry = RETRY_MS; });
           if (!signal.aborted) onChange(new DaemonError('Event stream disconnected.'));
         } catch (error) {
           if (!signal.aborted) onChange(error);

@@ -31,6 +31,7 @@ function parse(frame: string): Frame | null {
 export async function streamOnce(
   connection: Connection, transport: DaemonFetch, cursor: string | null, signal: AbortSignal,
   connected: () => Promise<void>, consume: (frame: Frame) => Promise<void>,
+  onActivity: () => void = () => {},
 ) {
   const headers: Record<string, string> = {
     Authorization: 'Bearer ' + connection.token, Accept: 'text/event-stream',
@@ -72,10 +73,13 @@ export async function streamOnce(
         let boundary;
         while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
           if (boundary.index > MAX_FRAME_CHARS) throw new InvalidDaemonResponse();
-          const frame = parse(buffer.slice(0, boundary.index));
+          const block = buffer.slice(0, boundary.index);
+          const frame = parse(block);
           buffer = buffer.slice(boundary.index + boundary[0].length);
           if (controller.signal.aborted) return;
           if (frame) await consume(frame);
+          // A keepalive comment or a consumed frame is progress. Opening the stream is not.
+          if (frame || /^:/m.test(block)) onActivity();
         }
         if (buffer.length > MAX_FRAME_CHARS) throw new InvalidDaemonResponse();
       }

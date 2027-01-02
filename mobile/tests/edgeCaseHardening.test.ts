@@ -210,7 +210,7 @@ test('hostSession resets reconnect backoff after an idle keepalive-only live ses
   liveStreamIo.close();
   await drainMicrotasks();
 
-  // Backoff was reset on connected(), so attempt 4 fires after 1,000 ms (NOT 4,000 ms).
+  // The keepalive reset the backoff, so attempt 4 fires after 1,000 ms (NOT 4,000 ms).
   t.mock.timers.tick(1_000);
   await drainMicrotasks();
   assert.equal(attempts(), 4);
@@ -218,6 +218,39 @@ test('hostSession resets reconnect backoff after an idle keepalive-only live ses
   stop.abort();
   await watching;
 });
+
+for (const [name, wire] of [
+  ['immediate EOF', ''],
+  ['a malformed first frame', 'id: ../bad-1\ndata: {}\n\n'],
+  ['a first frame the session rejects', 'id: ep1-1\nevent: thread_message_delta\ndata: {\n\n'],
+]) {
+  test(`hostSession keeps exponential backoff when an opened stream ends in ${name}`, async t => {
+    const { f, attempts } = hostHarness(t, () => ({ kind: 'ok', afterOpen: io => {
+      if (wire) io.push(wire);
+      io.close();
+    } }));
+    const store = await f.open();
+    await store.add(input());
+    const session = (await store.active())!;
+    const stop = new AbortController();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const watching = session.watch(stop.signal, () => {}, { autoFlush: false });
+
+    await drainMicrotasks(30);
+    assert.equal(attempts(), 1);
+    for (const [index, delay] of [1_000, 2_000, 4_000].entries()) {
+      t.mock.timers.tick(delay - 1);
+      await drainMicrotasks(30);
+      assert.equal(attempts(), index + 1);
+      t.mock.timers.tick(1);
+      await drainMicrotasks(30);
+      assert.equal(attempts(), index + 2);
+    }
+
+    stop.abort();
+    await watching;
+  });
+}
 
 test('hostSession recovers current_cursor from stream_reset + resnapshot_required for the next reconnect', async t => {
   const seenCursors: Array<string | undefined> = [];

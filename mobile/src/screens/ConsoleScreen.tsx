@@ -46,7 +46,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
         if (!signal.aborted) setPartialThreads({ client, rows });
       });
     } catch (error) {
-      setPartialThreads(undefined);
+      if (!signal.aborted) setPartialThreads(undefined);
       throw error;
     }
   }, [client]);
