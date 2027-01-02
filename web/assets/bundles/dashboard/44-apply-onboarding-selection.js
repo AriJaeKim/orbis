@@ -163,11 +163,15 @@
       });
     }
     const syncObGateToSettings = (key, val) => {
+      const prevVal = state.proEnv && state.proEnv.gates ? state.proEnv.gates[key] : undefined;
       onboardingDraft.proEnv.gates[key] = val;
       if (state.proEnv && state.proEnv.gates) {
         state.proEnv.gates[key] = val;
         saveProEnv();
         renderProEnvSettings();
+        if (key === "openPrCap" && typeof persistOpenPrCapToDaemon === "function") {
+          void persistOpenPrCapToDaemon(val, prevVal);
+        }
       }
       renderOnboardingModal();
     };

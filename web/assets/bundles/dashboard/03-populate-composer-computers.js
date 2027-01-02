@@ -316,8 +316,18 @@
     // Auto = first connected provider (subscription / API key / local LLM), or the user's saved per-task choice.
     const routedAny = routing ? routing.pick("chat") : null;
     const routed = routedAny && (prov === "Auto" || routedAny.family === prov) ? routedAny : null;
-    const resolvedModel = mod === "Auto" ? ((routed && routed.model) || apiProfiles.get(prov)?.defaultModel || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Auto") : mod;
-    const resolvedFamily = prov === "Auto" ? (routed ? routed.family : resolvedModel === "Auto" ? "Auto" : findFamilyForModel(resolvedModel)) : prov;
+    const savedPref = (typeof state !== "undefined" && state && typeof state.defaultModel === "string"
+      && state.defaultModel.trim() && state.defaultModel.trim().toLowerCase() !== "auto")
+      ? state.defaultModel.trim() : "";
+    const useSavedPref = mod === "Auto" && Boolean(savedPref) && (!routed || routed.source !== "custom")
+      && (prov === "Auto" || getModelsForProvider(prov).includes(savedPref) || findFamilyForModel(savedPref) === prov);
+    const fallbackMod = (routed && routed.model) || apiProfiles.get(prov)?.defaultModel
+      || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Auto";
+    const resolvedModel = mod === "Auto" ? ((useSavedPref ? savedPref : "") || fallbackMod) : mod;
+    const autoFamily = useSavedPref
+      ? (findFamilyForModel(savedPref) || (routed ? routed.family : "Auto"))
+      : (routed ? routed.family : resolvedModel === "Auto" ? "Auto" : findFamilyForModel(resolvedModel));
+    const resolvedFamily = prov === "Auto" ? autoFamily : prov;
     const resolvedEffort = eff === "Auto" ? (routedAny ? routedAny.effort : "Medium") : eff;
     const isAllAuto = prov === "Auto" && mod === "Auto" && eff === "Auto";
     const label = isAllAuto
@@ -337,6 +347,7 @@
       resolvedModel,
       resolvedEffort,
       routed,
+      ...(useSavedPref ? { savedDefaultModel: savedPref } : {}),
       isAllAuto,
       label
     };

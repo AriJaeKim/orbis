@@ -500,7 +500,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertEqual(incomplete["Peer Nodes"], reality.BUILT)
         gaps = [gap for gap in manifest["gaps"] if gap["surface"] == "Settings groups"]
         reality.apply_gaps({"Settings groups": statuses}, gaps, routes, manifest["bindings"])
-        self.assertEqual(statuses["Quick Connect"], reality.PARTIAL)
+        self.assertEqual(statuses["Quick Connect"], reality.LIVE)
         self.assertEqual([name for name, status in statuses.items() if status == reality.BUILT], [])
 
     def test_settings_do_not_borrow_bindings_from_other_scripts_or_dialogs(self):

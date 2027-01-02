@@ -239,18 +239,31 @@
     }
 
     // Pass #6: Settings / Under the Hood Pro Operator Envelope wiring
+    if (typeof ensureSafetyTogglesHub === "function") {
+      ensureSafetyTogglesHub().subscribe((snap, source) => {
+        if (source === "dashboard_save" || !snap || !snap.safety_guardrails) return;
+        applyCanonicalSafetyGuardrails(snap.safety_guardrails);
+      });
+    }
+    if (typeof window !== "undefined" && window) {
+      window.__fwProEnvOpenPrCap = { hydrate: hydrateOpenPrCapFromDaemon, persist: persistOpenPrCapToDaemon, parse: parseDaemonPrCap };
+      window.__fwSafetyGuardrailsSettings = { hydrate: hydrateSafetyGuardrailsFromDaemon, persist: persistSafetyGuardrailsToDaemon, setMaster: setHooksEnabled };
+    }
     if ($("settingsGranularHooksList")) {
       $("settingsGranularHooksList").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-env-hook]");
         if (!btn) return;
         const key = btn.getAttribute("data-env-hook");
-        state.proEnv.hooks[key] = !(state.proEnv.hooks[key] !== false);
-        if (state.proEnv.hooks[key] && !state.hooksEnabled) {
-          state.hooksEnabled = true;
-          savePass3State();
-        }
+        const prevHooks = Object.assign({}, state.proEnv.hooks);
+        const prevEnabled = !!state.hooksEnabled;
+        const nextVal = !(state.proEnv.hooks[key] !== false);
+        state.proEnv.hooks[key] = nextVal;
+        state.hooksEnabled = countActiveProHooks(state.proEnv.hooks) > 0;
+        if (state.hooksEnabled) _lastActiveHooksSnapshot = Object.assign({}, state.proEnv.hooks);
+        savePass3State();
         saveProEnv();
         renderHooksControl();
+        void persistSafetyGuardrailsToDaemon({ [key]: nextVal }, prevHooks, prevEnabled);
       });
     }
     if ($("settingsComputeFleetGrid")) {
@@ -309,7 +322,10 @@
       }
     }
     hydrateProEnvFromDaemon();
+    void hydrateOpenPrCapFromDaemon();
+    void hydrateSafetyGuardrailsFromDaemon();
     const syncSettingsGateToOb = (key, val) => {
+      const prevVal = state.proEnv.gates[key];
       state.proEnv.gates[key] = val;
       saveProEnv();
       if (typeof onboardingDraft === "object" && onboardingDraft && onboardingDraft.proEnv && onboardingDraft.proEnv.gates) {
@@ -321,6 +337,8 @@
       renderProEnvSettings();
       if (key === "ramGatePct" || key === "cpuGatePct" || key === "maxHeavyJobs") {
         persistProEnvPolicyToDaemon();
+      } else if (key === "openPrCap" && typeof persistOpenPrCapToDaemon === "function") {
+        void persistOpenPrCapToDaemon(val, prevVal);
       }
     };
     if ($("settingsRamGateInput")) {
@@ -355,6 +373,16 @@
     });
     if ($("settingsPrCapInput")) {
       $("settingsPrCapInput").addEventListener("change", (e) => {
+        if (typeof parseDaemonPrCap === "function") {
+          const parsed = parseDaemonPrCap(e.target.value);
+          if (!parsed.ok) {
+            renderProEnvSettings();
+            showToast(parsed.error);
+            return;
+          }
+          syncSettingsGateToOb("openPrCap", parsed.value);
+          return;
+        }
         syncSettingsGateToOb("openPrCap", normalizePrCap(e.target.value));
       });
     }

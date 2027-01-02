@@ -306,8 +306,8 @@ test("custom cards say Unknown or Manual, never Live", () => {
   assert.match(cards, /gapVal == null \? \(p\.custom \? "Manual" : "Live"\)/);
 });
 
-test("the saved model preference does not claim to route anything", () => {
+test("the saved model preference describes daemon sync and Auto routing default behavior", () => {
   const at = html.indexOf('id="settingsDefaultModel"');
   const group = html.slice(html.lastIndexOf('<div class="setting-group"', at), at);
-  assert.match(group, /Saved Model Preference[\s\S]*Saved in this browser only\.\s+It does not change routing/);
+  assert.match(group, /Saved Model Preference[\s\S]*Synced to the daemon \(with local fallback when offline\) and used as the default model/);
 });

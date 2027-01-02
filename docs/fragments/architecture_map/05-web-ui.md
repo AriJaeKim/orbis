@@ -402,12 +402,14 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwFlushOfflinePrompts`
 - `__fwFormatColabErr`
 - `__fwGetPendingSecrets`
+- `__fwGetSavedDefaultModel`
 - `__fwHandleMenuBack`
 - `__fwHandleNlModelRoute`
 - `__fwHasComposerAttachments`
 - `__fwHasOpenOverlay`
 - `__fwHomeCockpitAux`
 - `__fwHooksLoopsController`
+- `__fwHydrateDefaultModel`
 - `__fwIsConnectionOffline`
 - `__fwIsSafeMediaUrl`
 - `__fwIsSlowConnection`
@@ -455,6 +457,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwPendingOfflinePrompts`
 - `__fwPollInteractionGraceMs`
 - `__fwPollPendingSecrets`
+- `__fwProEnvOpenPrCap`
 - `__fwPromptRouting`
 - `__fwProviderCardHold`
 - `__fwPullToRefreshInstalled`
@@ -490,6 +493,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwRestorePollUiState`
 - `__fwRestoringPollUiState`
 - `__fwRunNativeSchedule`
+- `__fwSafetyGuardrailsSettings`
 - `__fwSafetyHooksPanel`
 - `__fwSaveBacklogOn`
 - `__fwSavedMainConsoleHtml`
@@ -498,6 +502,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwSendT3`
 - `__fwSessionAutoRefreshInstalled`
 - `__fwSetComposerTarget`
+- `__fwSetDefaultModel`
 - `__fwSetDesktopSidebarCollapsed`
 - `__fwSetOrchThreadsMinimized`
 - `__fwShowComposerEffort`

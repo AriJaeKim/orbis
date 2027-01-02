@@ -139,6 +139,22 @@ min="1" max="16" value="2" placeholder="Auto" aria-label="Base parallel test and
 </div>
 </div>
 </div>
+<div class="gate-block">
+<div class="gate-head">
+<span class="gate-label">Open PR Cap</span>
+<span class="tag mono" id="settingsPrCapTag">10 PRs</span>
+</div>
+<div class="gate-sub">Maximum open pull requests allowed before automatic slot refill pauses new work.</div>
+<div class="num-preset-row">
+<input class="num-stepper-input mono" id="settingsPrCapInput" type="number" min="1" max="100000" value="10" placeholder="∞" aria-label="Open pull request cap">
+<div class="num-preset-chips" role="group" aria-label="Open pull request cap presets">
+<button class="stream-btn is-active" type="button" data-env-prcap="10">10</button>
+<button class="stream-btn" type="button" data-env-prcap="20">20</button>
+<button class="stream-btn" type="button" data-env-prcap="30">30</button>
+<button class="stream-btn" type="button" data-env-prcap="unlimited">Unlimited</button>
+</div>
+</div>
+</div>
 </div>
 </div>
 </details>

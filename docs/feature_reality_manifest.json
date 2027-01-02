@@ -130,16 +130,6 @@
       "note": "Distinguish enrollment, recording and actual execution."
     },
     {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "Quick Connect"
-      ],
-      "source": "web/assets/bundles/ux5/02-init-providers.js",
-      "source_token": "if (t.dataset.fwxOnoff) {",
-      "note": "Provider installation requires running the displayed script manually, and per-provider ON/OFF switches (data-fwx-onoff) persist only to browser localStorage."
-    },
-    {
       "surface": "Desktop views",
       "status": "Built / Unwired",
       "items": [
@@ -213,16 +203,6 @@
     },
     {
       "surface": "Settings groups",
-      "status": "Built / Unwired",
-      "items": [
-        "Saved Model Preference"
-      ],
-      "source": "web/assets/bundles/dashboard/05-default-providers-catalog.js",
-      "source_token": "state.defaultModel = id;",
-      "note": "Saves state.defaultModel to browser localStorage only; no composer, router or prompt sender reads it."
-    },
-    {
-      "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
         "Customizability Prompt"
@@ -257,21 +237,11 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Safety & Hooks"
-      ],
-      "source": "web/index.html",
-      "source_token": "Local preferences only. Use Safety for the",
-      "note": "Settings Engine hook switches save only to browser localStorage; live daemon guard switches live on the Monitor / Safety tab."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Pro Operator Envelope"
       ],
       "source": "web/assets/bundles/dashboard/46-target-btn.js",
       "source_token": "max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2",
-      "note": "RAM/CPU/heavy-jobs, PQ TLS and Disk/Tailscale persist to the daemon, but compute fleet chips and openPrCap save to localStorage only and auto heavy-jobs coerces to 2."
+      "note": "RAM/CPU/heavy-jobs, openPrCap, PQ TLS and Disk/Tailscale persist to the daemon, while compute fleet chips save to localStorage only and auto heavy-jobs coerces to 2."
     },
     {
       "surface": "MCP tools",
