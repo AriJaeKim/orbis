@@ -201,11 +201,45 @@ pub fn valid_matcher(pattern: &str, path_glob: bool) -> bool {
     printable(pattern, MAX_PATTERN_CHARS) && compile(pattern, path_glob, false).is_ok()
 }
 
+// The only non-ASCII characters that ignore-case matching pairs with ASCII
+// letters: long s (`s`) and the Kelvin sign (`k`).
+const FOLDS_TO_ASCII: [char; 2] = ['\u{17f}', '\u{212a}'];
+
+// Charge the scan budget for each value read, in order, until one matches.
+fn any_value(
+    values: &[&str],
+    budget: &mut usize,
+    mut hit: impl FnMut(&str) -> bool,
+) -> Checked<bool> {
+    for value in values {
+        *budget = budget
+            .checked_sub(value.len().max(1))
+            .ok_or(Failure::ParserBudgetExceeded)?;
+        if hit(value) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn matches_input(raw: &str, path: bool, values: &[&str], budget: &mut usize) -> Checked<bool> {
     if values.is_empty() {
         return Ok(false);
     }
     let raw = raw.trim();
+    // Plain text needs no compiled regex: a substring read gives the same answer.
+    let literal = !path
+        && !raw.is_empty()
+        && raw.is_ascii()
+        && !raw.starts_with("re:")
+        && !raw.starts_with("glob:")
+        && !values.iter().any(|value| value.contains(FOLDS_TO_ASCII));
+    if literal {
+        let needle = raw.to_ascii_lowercase();
+        return any_value(values, budget, |value| {
+            value.to_ascii_lowercase().contains(&needle)
+        });
+    }
     let (pattern, is_glob) = if let Some(re) = raw.strip_prefix("re:") {
         (re.to_owned(), false)
     } else if let Some(glob) = raw.strip_prefix("glob:") {
@@ -216,20 +250,13 @@ fn matches_input(raw: &str, path: bool, values: &[&str], budget: &mut usize) -> 
         (regex::escape(raw), false)
     };
     let regex = compile(&pattern, is_glob, true)?;
-    for value in values {
-        *budget = budget
-            .checked_sub(value.len().max(1))
-            .ok_or(Failure::ParserBudgetExceeded)?;
-        let hit = if is_glob {
+    any_value(values, budget, |value| {
+        if is_glob {
             regex.is_match(&value.replace('\\', "/"))
         } else {
             regex.is_match(value)
-        };
-        if hit {
-            return Ok(true);
         }
-    }
-    Ok(false)
+    })
 }
 
 fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
@@ -366,6 +393,52 @@ mod tests {
             "tool_name":tool,"tool_input":input}))
         .unwrap();
         run_with_reader(cli, bytes.as_slice())
+    }
+
+    #[test]
+    fn literal_reads_match_the_ignore_case_regex() {
+        let values = [
+            "PUBLISH now",
+            "re-Publish",
+            "pub lish",
+            "caf\u{e9} publish",
+            "a.b (x) [y]",
+            "ma\u{df} \u{17f}\u{212a}",
+            "\u{130}",
+            "",
+        ];
+        for pattern in ["publish", "  Publish  ", "a.b (x)", "sk", "ss", "i", "zzz"] {
+            let regex = compile(&regex::escape(pattern.trim()), false, true).unwrap();
+            for value in values {
+                let mut budget = MAX_SCAN_BYTES;
+                assert_eq!(
+                    matches_input(pattern, false, &[value], &mut budget),
+                    Ok(regex.is_match(value)),
+                    "{pattern:?} in {value:?}"
+                );
+                assert_eq!(MAX_SCAN_BYTES - budget, value.len().max(1));
+            }
+        }
+    }
+
+    #[test]
+    fn only_long_s_and_kelvin_fold_into_ascii_letters() {
+        let others: String = ('\u{80}'..=char::MAX).collect();
+        let letters = compile("[a-z]", false, true).unwrap();
+        let folded: Vec<_> = letters
+            .find_iter(&others)
+            .flat_map(|found| found.as_str().chars())
+            .collect();
+        assert_eq!(folded, FOLDS_TO_ASCII);
+    }
+
+    #[test]
+    fn literal_reads_stop_when_the_scan_budget_ends() {
+        let mut budget = 8;
+        assert_eq!(
+            matches_input("zzz", false, &["12345678", "9"], &mut budget),
+            Err(Failure::ParserBudgetExceeded)
+        );
     }
 
     #[test]

@@ -351,7 +351,7 @@ fn guard(name: &str, opts: &mut Value) -> Checked<()> {
 pub struct Config {
     pub enabled: bool,
     pub opts: Value,
-    patterns: Vec<regex::Regex>,
+    patterns: commands::Patterns,
     pub input_limit: usize,
     pub(crate) waivers: write_security_scan::Waivers,
 }
@@ -404,7 +404,7 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
     let patterns = if module == COMMANDS {
         commands::compile(&opts)?
     } else {
-        Vec::new()
+        Default::default()
     };
     Ok(Config {
         enabled: enabled && opts["enabled"] == true,

@@ -317,6 +317,8 @@ mod tests {
             ("1.1", "", Persistence::Default),
             ("1.0", "", Persistence::Close),
             ("1.0", "connection: Keep-Alive\r\n", Persistence::KeepAlive),
+            // Browsers send this themselves; fetch() does not let a page set it.
+            ("1.1", "Connection: keep-alive\r\n", Persistence::KeepAlive),
             ("1.1", "Connection: keep-alive, CLOSE\r\n", Persistence::Close),
             ("1.1", "Connection: close\r\nConnection: keep-alive\r\n", Persistence::Close),
             ("1.1", "Connection: Upgrade\r\n", Persistence::Close),

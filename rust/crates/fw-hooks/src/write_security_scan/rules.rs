@@ -60,7 +60,9 @@ enum When {
     MatchLacks(&'static str),
 }
 
-struct Check(&'static str, When);
+/// Literals, the regex, and its condition. A match always holds one of the literals,
+/// so text without any of them compiles and reads no regex.
+struct Check(&'static [&'static str], &'static str, When);
 
 pub struct Rule {
     pub id: &'static str,
@@ -159,8 +161,15 @@ impl Rule {
             Files::Only(JS) => Comments::Slash,
             _ => Comments::Hash,
         };
-        for Check(pattern, when) in self.checks {
+        for Check(needs, pattern, when) in self.checks {
+            if !needs.iter().any(|literal| text.contains(literal)) {
+                continue;
+            }
             let pattern = regex(pattern)?;
+            let mut hits = pattern.find_iter(text).peekable();
+            if hits.peek().is_none() {
+                continue;
+            }
             let condition = match when {
                 When::Always => None,
                 When::CallHas(p)
@@ -173,7 +182,7 @@ impl Rule {
                 |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i);
             // Bounds of the current line, moved forward so the whole text is read once.
             let (mut line, mut line_start, mut line_end) = (1, 0, end_of_line(0));
-            for hit in pattern.find_iter(text) {
+            for hit in hits {
                 let start = hit.start();
                 while start > line_end {
                     line += 1;
@@ -216,6 +225,7 @@ pub const RULES: [Rule; RULE_COUNT] = [
         advice: "An outsider can control this value. Pass it through env and quote the variable in the script.",
         files: Files::Workflows,
         checks: &[Check(
+            &["${{"],
             concat!(
                 r"\$\{\{[^}\n]*github\.(?:head_ref\b|event\.",
                 r"(?:(?:issue|discussion)\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label|repo\.default_branch))|",
@@ -234,21 +244,22 @@ pub const RULES: [Rule; RULE_COUNT] = [
         advice: "exec() runs a shell, so input can inject commands. Use execFile() or spawn() with an argument array.",
         files: Files::Only(JS),
         checks: &[
-            Check(r"(?m)(?:^|[^A-Za-z0-9_.\n])exec\(|\bexecSync\(|\bchild_process\.exec\b", When::Always),
-            Check(r"\bexecFile(?:Sync)?\(", When::CallHas(r#"\bshell\s*:\s*(?:true|["'`])|["'`/\\](?:(?:ba|z|da|k|fi)?sh|cmd|powershell|pwsh)(?:\.exe)?["'`]"#)),
+            Check(&["exec(", "execSync(", "child_process.exec"], r"(?m)(?:^|[^A-Za-z0-9_.\n])exec\(|\bexecSync\(|\bchild_process\.exec\b", When::Always),
+            Check(&["execFile"], r"\bexecFile(?:Sync)?\(", When::CallHas(r#"\bshell\s*:\s*(?:true|["'`])|["'`/\\](?:(?:ba|z|da|k|fi)?sh|cmd|powershell|pwsh)(?:\.exe)?["'`]"#)),
         ],
     },
     Rule {
         id: "new_function_injection",
         advice: "new Function() runs text as code. Use a property lookup or a safe expression parser.",
         files: Files::Only(JS),
-        checks: &[Check(r"\bnew\s+Function\b", When::Always)],
+        checks: &[Check(&["Function"], r"\bnew\s+Function\b", When::Always)],
     },
     Rule {
         id: "eval_injection",
         advice: "eval() runs text as code. Parse data with JSON.parse() or ast.literal_eval().",
         files: Files::Except(DOCS),
         checks: &[Check(
+            &["eval("],
             r"(?m)(?:^|[^A-Za-z0-9_.\n])eval\(",
             // Playwright and Puppeteer $eval(selector, function) takes a function, not text.
             When::RestLacks(r#"^\$eval\(\s*(?:"[^"\\]*"|'[^'\\]*'|`[^`$\\]*`)\s*,\s*(?:async\b\s*)?(?:function\b|\([^()]*\)\s*=>|[\w$]+\s*=>)"#),
@@ -258,19 +269,20 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "react_dangerously_set_html",
         advice: HTML,
         files: Files::Only(JS),
-        checks: &[Check(r"dangerouslySetInnerHTML", When::Always)],
+        checks: &[Check(&["dangerouslySetInnerHTML"], r"dangerouslySetInnerHTML", When::Always)],
     },
     Rule {
         id: "document_write_xss",
         advice: "document.write() can run injected scripts. Use createElement() and appendChild().",
         files: Files::Only(JS),
-        checks: &[Check(r"\bdocument\.write(?:ln)?\b", When::Always)],
+        checks: &[Check(&["document.write"], r"\bdocument\.write(?:ln)?\b", When::Always)],
     },
     Rule {
         id: "innerHTML_xss",
         advice: HTML,
         files: Files::Only(JS),
         checks: &[Check(
+            &[".innerHTML"],
             r"\.innerHTML\s*\+?=(?:[^=]|$)",
             // A whole string literal, or a plain sanitizer call, puts no outside text in the page.
             When::RestLacks(r#"^\.innerHTML\s*=\s*(?:"[^"\\]*"|'[^'\\]*'|`[^`$\\]*`|DOMPurify\.sanitize\([\w$.\[\]]+\))\s*;?\s*$"#),
@@ -280,19 +292,20 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "pickle_deserialization",
         advice: PICKLE,
         files: Files::Only(PYTHON),
-        checks: &[Check(r"\b_?pickle\.(?:loads?|Unpickler)\b|\bpkl_load\(", When::Always)],
+        checks: &[Check(&["pickle.", "pkl_load("], r"\b_?pickle\.(?:loads?|Unpickler)\b|\bpkl_load\(", When::Always)],
     },
     Rule {
         id: "os_system_injection",
         advice: "os.system() runs a shell, so input can inject commands. Use subprocess.run() with a list.",
         files: Files::Only(PYTHON),
-        checks: &[Check(r"\bos\.system\s*\(|\bfrom\s+os\s+import\s+system\b", When::Always)],
+        checks: &[Check(&["system"], r"\bos\.system\s*\(|\bfrom\s+os\s+import\s+system\b", When::Always)],
     },
     Rule {
         id: "python_subprocess_shell",
         advice: "shell=True lets input inject commands. Pass the arguments as a list without a shell.",
         files: Files::Any,
         checks: &[Check(
+            &["subprocess."],
             r"\bsubprocess\.(?:run|call|Popen|check_output|check_call)\(",
             When::CallHas(r"\bshell\s*=\s*True\b"),
         )],
@@ -301,31 +314,32 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "go_exec_shell_injection",
         advice: "Starting a shell lets input inject commands. Run the program directly with separate arguments.",
         files: Files::Any,
-        checks: &[Check(r#"\bexec\.Command(?:Context)?\((?:\s*\w+\s*,)?\s*"(?:/bin/)?(?:ba)?sh""#, When::Always)],
+        checks: &[Check(&["exec.Command"], r#"\bexec\.Command(?:Context)?\((?:\s*\w+\s*,)?\s*"(?:/bin/)?(?:ba)?sh""#, When::Always)],
     },
     Rule {
         id: "unsafe_yaml_load",
         advice: YAML,
         files: Files::Any,
-        checks: &[Check(r"\byaml\.load\s*\(", When::CallLacks(r"\bC?SafeLoader\b"))],
+        checks: &[Check(&["yaml.load"], r"\byaml\.load\s*\(", When::CallLacks(r"\bC?SafeLoader\b"))],
     },
     Rule {
         id: "node_createcipher_no_iv",
         advice: "createCipher() derives a weak key and has no IV. Use createCipheriv() and createDecipheriv().",
         files: Files::Any,
-        checks: &[Check(r"\bcrypto\.create(?:Cipher|Decipher)\b", When::Always)],
+        checks: &[Check(&["crypto.create"], r"\bcrypto\.create(?:Cipher|Decipher)\b", When::Always)],
     },
     Rule {
         id: "aes_ecb_mode",
         advice: "ECB mode shows patterns in the data. Use AES-256-GCM.",
         files: Files::Any,
-        checks: &[Check(r#"\bAES\.MODE_ECB\b|\bmodes\.ECB\s*\(|["']aes-\d+-ecb["']"#, When::Always)],
+        checks: &[Check(&["AES.MODE_ECB", "modes.ECB", "-ecb"], r#"\bAES\.MODE_ECB\b|\bmodes\.ECB\s*\(|["']aes-\d+-ecb["']"#, When::Always)],
     },
     Rule {
         id: "tls_verification_disabled",
         advice: "This turns off certificate checks. Add the certificate authority to the trust store instead.",
         files: Files::Any,
         checks: &[Check(
+            &["verify", "rejectUnauthorized", "InsecureSkipVerify", "NODE_TLS_REJECT_UNAUTHORIZED", "_create_unverified_context", "check_hostname"],
             concat!(
                 r#"\bverify\s*=\s*False\b|\brejectUnauthorized["']?\s*:\s*false\b|\bInsecureSkipVerify\s*:\s*true\b|"#,
                 r#"\bNODE_TLS_REJECT_UNAUTHORIZED["']?\]?\s*[=:]\s*["']?0|\bssl\._create_unverified_context\b|\bcheck_hostname\s*=\s*False\b"#,
@@ -337,19 +351,20 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "marshal_loads",
         advice: PICKLE,
         files: Files::Any,
-        checks: &[Check(r"\bmarshal\.loads?\s*\(", When::Always)],
+        checks: &[Check(&["marshal.load"], r"\bmarshal\.loads?\s*\(", When::Always)],
     },
     Rule {
         id: "shelve_open",
         advice: PICKLE,
         files: Files::Any,
-        checks: &[Check(r"\bshelve\.open\s*\(", When::Always)],
+        checks: &[Check(&["shelve.open"], r"\bshelve\.open\s*\(", When::Always)],
     },
     Rule {
         id: "xml_unsafe_parse",
         advice: "This XML parser accepts entity attacks. Use defusedxml.",
         files: Files::Any,
         checks: &[Check(
+            &["ElementTree.", "ET.", "minidom.", "xml.sax."],
             r"\b(?:ElementTree|ET)\.(?:parse|fromstring|XML)\s*\(|\bminidom\.(?:parse|parseString)\s*\(|\bxml\.sax\.(?:parse|make_parser)\b",
             When::Always,
         )],
@@ -358,25 +373,26 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "pickle_variants_load",
         advice: PICKLE,
         files: Files::Any,
-        checks: &[Check(r"\b(?:cPickle|cloudpickle|dill)\.loads?\s*\(", When::Always)],
+        checks: &[Check(&["cPickle.load", "cloudpickle.load", "dill.load"], r"\b(?:cPickle|cloudpickle|dill)\.loads?\s*\(", When::Always)],
     },
     Rule {
         id: "outerHTML_xss",
         advice: HTML,
         files: Files::Only(JS),
-        checks: &[Check(r"\.outerHTML\s*\+?=(?:[^=]|$)", When::Always)],
+        checks: &[Check(&[".outerHTML"], r"\.outerHTML\s*\+?=(?:[^=]|$)", When::Always)],
     },
     Rule {
         id: "insertAdjacentHTML_xss",
         advice: HTML,
         files: Files::Only(JS),
-        checks: &[Check(r"\.insertAdjacentHTML\(", When::Always)],
+        checks: &[Check(&[".insertAdjacentHTML("], r"\.insertAdjacentHTML\(", When::Always)],
     },
     Rule {
         id: "script_src_without_sri",
         advice: "An outside script has no integrity check. Add integrity and crossorigin attributes.",
         files: Files::Any,
         checks: &[Check(
+            &["<script"],
             r#"<script\s[^>]{0,400}\bsrc\s*=\s*["'](?:https?:)?//[^"'>]{1,300}["'][^>]{0,400}>"#,
             When::MatchLacks(r"\bintegrity\s*="),
         )],
@@ -385,15 +401,15 @@ pub const RULES: [Rule; RULE_COUNT] = [
         id: "yaml_unsafe_load_variants",
         advice: YAML,
         files: Files::Any,
-        checks: &[Check(r"(?:\byaml\.unsafe_load|\.yaml_unsafe_load)\s*\(", When::Always)],
+        checks: &[Check(&["yaml.unsafe_load", ".yaml_unsafe_load"], r"(?:\byaml\.unsafe_load|\.yaml_unsafe_load)\s*\(", When::Always)],
     },
     Rule {
         id: "pickle_wrapper_load",
         advice: PICKLE,
         files: Files::Any,
         checks: &[
-            Check(r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\(", When::Always),
-            Check(r"\b(?:np|numpy)\.load\s*\(", When::CallHas(r"\ballow_pickle\s*=\s*True\b")),
+            Check(&["joblib.load", ".read_pickle", ".cloudpickle_load"], r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\(", When::Always),
+            Check(&["np.load", "numpy.load"], r"\b(?:np|numpy)\.load\s*\(", When::CallHas(r"\ballow_pickle\s*=\s*True\b")),
         ],
     },
 ];
@@ -561,4 +577,80 @@ pub(super) fn scan_target_privacy_bloom_with_env(
         .map_err(|_| Failure::Invalid)?;
     let rel_path = relativize_target_path(path, cwd, repo_root.as_deref());
     Ok(bloom.matching_lines(&key, text, Some(&rel_path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One sample for each alternative of a check's regex.
+    #[rustfmt::skip]
+    const SAMPLES: &[(&str, usize, &[&str])] = &[
+        ("github_actions_workflow", 0, &["${{ github.head_ref }}", "${{ github.event.issue.title }}"]),
+        ("child_process_exec", 0, &["exec(x)", "cp.execSync(x)", "child_process.exec"]),
+        ("child_process_exec", 1, &["execFile(x)", "execFileSync(x)"]),
+        ("new_function_injection", 0, &["new \n Function(x)"]),
+        ("eval_injection", 0, &["eval(x)"]),
+        ("react_dangerously_set_html", 0, &["dangerouslySetInnerHTML"]),
+        ("document_write_xss", 0, &["document.write(x)", "document.writeln(x)"]),
+        ("innerHTML_xss", 0, &[".innerHTML = x", ".innerHTML+=x"]),
+        ("pickle_deserialization", 0, &["pickle.load(f)", "_pickle.loads(x)", "pickle.Unpickler(f)", "pkl_load(f)"]),
+        ("os_system_injection", 0, &["os.system (x)", "from  os  import  system"]),
+        ("python_subprocess_shell", 0, &["subprocess.run(", "subprocess.call(", "subprocess.Popen(", "subprocess.check_output(", "subprocess.check_call("]),
+        ("go_exec_shell_injection", 0, &[r#"exec.Command("sh""#, r#"exec.CommandContext(ctx, "/bin/bash""#]),
+        ("unsafe_yaml_load", 0, &["yaml.load (f)"]),
+        ("node_createcipher_no_iv", 0, &["crypto.createCipher(", "crypto.createDecipher("]),
+        ("aes_ecb_mode", 0, &["AES.MODE_ECB", "modes.ECB ()", "'aes-256-ecb'"]),
+        ("tls_verification_disabled", 0, &[
+            "verify = False", r#""rejectUnauthorized": false"#, "InsecureSkipVerify: true",
+            "env['NODE_TLS_REJECT_UNAUTHORIZED']='0'", "ssl._create_unverified_context",
+            "check_hostname = False",
+        ]),
+        ("marshal_loads", 0, &["marshal.load(f)", "marshal.loads(x)"]),
+        ("shelve_open", 0, &["shelve.open(p)"]),
+        ("xml_unsafe_parse", 0, &[
+            "ElementTree.parse(p)", "ET.fromstring(x)", "ET.XML(x)", "minidom.parseString(x)",
+            "xml.sax.parse", "xml.sax.make_parser",
+        ]),
+        ("pickle_variants_load", 0, &["cPickle.load(f)", "cloudpickle.loads(x)", "dill.load(f)"]),
+        ("outerHTML_xss", 0, &[".outerHTML = x"]),
+        ("insertAdjacentHTML_xss", 0, &[".insertAdjacentHTML("]),
+        ("script_src_without_sri", 0, &[r#"<script defer src="//cdn.example/x.js">"#]),
+        ("yaml_unsafe_load_variants", 0, &["yaml.unsafe_load(f)", "x.yaml_unsafe_load(f)"]),
+        ("pickle_wrapper_load", 0, &["joblib.load(f)", "pd.read_pickle(p)", "pandas.read_pickle(p)", "x.cloudpickle_load(f)"]),
+        ("pickle_wrapper_load", 1, &["np.load(f)", "numpy.load(f)"]),
+    ];
+
+    #[test]
+    fn every_static_regex_compiles_and_no_literal_hides_a_match() {
+        let mut checks = 0;
+        for rule in &RULES {
+            for (index, Check(needs, pattern, when)) in rule.checks.iter().enumerate() {
+                checks += 1;
+                // The literals are exact, so a case-insensitive pattern would need other ones.
+                assert!(!pattern.contains("(?i"), "{}", rule.id);
+                let compiled = regex(pattern).ok().unwrap();
+                match when {
+                    When::Always => {}
+                    When::CallHas(p)
+                    | When::CallLacks(p)
+                    | When::RestLacks(p)
+                    | When::LineLacks(p)
+                    | When::MatchLacks(p) => assert!(regex(p).is_ok(), "{}", rule.id),
+                }
+                let (_, _, samples) = SAMPLES
+                    .iter()
+                    .find(|(id, at, _)| *id == rule.id && *at == index)
+                    .unwrap();
+                for sample in *samples {
+                    let found = compiled.find(sample).unwrap().as_str();
+                    assert!(needs.iter().any(|n| found.contains(n)), "{sample}");
+                }
+                for needle in *needs {
+                    assert!(samples.iter().any(|s| s.contains(needle)), "{needle}");
+                }
+            }
+        }
+        assert_eq!(checks, SAMPLES.len());
+    }
 }
