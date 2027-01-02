@@ -59,7 +59,7 @@ const GIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const GIT_PIPE_JOIN_GRACE: Duration = Duration::from_millis(200);
 const GIT_READ_CHUNK_BYTES: usize = 4 * 1024;
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(crate) const BLOCKED_DIRS: &[&str] = &[
@@ -412,6 +412,7 @@ fn resolve_safe_path(
 }
 
 
+#[cfg(test)]
 fn build_readonly_git_command(root_dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
@@ -484,6 +485,7 @@ pub(crate) fn run_git_bounded(root: &Path, args: &[&str]) -> Option<(String, boo
     if !matches!(args, ["branch", "--show-current"] | ["rev-parse", "--verify", "HEAD"]) {
         return None;
     }
+    let git_dir = crate::worktrees::validate_workspace_git_dir(checkout, GIT_COMMAND_TIMEOUT).ok()??;
     if let Some(repo) = fw_core::git_read::Repository::open(checkout).filter(|repo| !repo.has_includes()) {
         let value = if args[0] == "branch" {
             repo.branch().unwrap_or_default()
@@ -492,9 +494,16 @@ pub(crate) fn run_git_bounded(root: &Path, args: &[&str]) -> Option<(String, boo
         };
         return (value.len() <= MAX_GIT_OUTPUT_BYTES).then_some((value, false));
     }
-    let mut command = build_readonly_git_command(checkout, &[]);
-    command.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "")
-        .arg("--git-dir=.git").args(args);
+    let mut drivers = std::collections::BTreeSet::new();
+    crate::worktrees::collect_filter_drivers(
+        crate::worktrees::readonly_git_command(&git_dir, checkout),
+        &mut drivers,
+        GIT_COMMAND_TIMEOUT,
+    )
+    .ok()?;
+    let mut command = crate::worktrees::readonly_git_command(&git_dir, checkout);
+    crate::worktrees::neutralize_filter_drivers(&mut command, &drivers);
+    command.stderr(Stdio::null()).args(args);
     let (out, truncated) = browsing::capture_git(command)?;
     (!truncated).then(|| (out.trim_end().to_owned(), false))
 }

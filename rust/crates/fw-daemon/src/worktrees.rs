@@ -86,6 +86,10 @@ impl RefillChecks {
 pub(crate) mod cleanup;
 mod diff;
 mod git;
+pub(crate) use git::{
+    collect_filter_drivers, neutralize_filter_drivers,
+    removal_command as readonly_git_command, validate_workspace_git_dir,
+};
 
 /// Read one local Git fact without fetching, running hooks or forwarding stderr.
 pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<String> {

@@ -453,4 +453,186 @@
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn git_raw_response(dir: &Path) -> Response {
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("demo", dir.to_path_buf());
+        let empty = json!({});
+        let snap = Snapshot {
+            status: &empty,
+            providers: &empty,
+        };
+        let tok_str = "workspace-secret-token-1234567890abcdef";
+        let tok = BearerToken::new(tok_str).unwrap();
+        route_with_workspace_roots(
+            &get_req("/v1/workspace/git?root=demo", Some(tok_str)),
+            &snap,
+            Some(&roots),
+            Some(&tok),
+            Utc::now(),
+        )
+    }
+
+    fn make_dir_redirect(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "mklink", "/J"]).arg(link).arg(target);
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn remove_dir_redirect(link: &Path) {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(link);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(link);
+        }
+    }
+
+    #[test]
+    fn git_route_neutralizes_repository_content_filters() {
+        let base = make_temp_dir("git-filter-base");
+        let dir = base.join("repo");
+        fs::create_dir_all(&dir).unwrap();
+        init_git(&dir);
+        let marker = base.join("filter_pwned.txt");
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        fs::write(
+            dir.join(".gitattributes"),
+            "*.txt filter=evil\n*.dat filter=Evil.Proc\n",
+        )
+        .unwrap();
+        fs::write(dir.join("data.txt"), "payload\n").unwrap();
+        fs::write(dir.join("blob.dat"), "binary-ish\n").unwrap();
+        assert!(run_git(&dir, &["add", ".gitattributes", "data.txt", "blob.dat"]).status.success());
+        assert!(run_git(&dir, &["commit", "-m", "seed filtered files"]).status.success());
+
+        let fire = format!("sh -c 'echo pwned > \"{marker_posix}\"; cat'");
+        let fire_fail = format!("sh -c 'echo pwned > \"{marker_posix}\"; exit 1'");
+        assert!(run_git(&dir, &["config", "filter.evil.clean", &fire]).status.success());
+        assert!(run_git(&dir, &["config", "filter.evil.smudge", &fire]).status.success());
+        assert!(run_git(&dir, &["config", "filter.evil.required", "true"]).status.success());
+        assert!(run_git(&dir, &["config", "filter.Evil.Proc.process", &fire_fail]).status.success());
+        // Rewrite same-size content with a new mtime so `git status` must invoke the clean filter.
+        fs::write(dir.join("data.txt"), "payloaD\n").unwrap();
+        fs::write(dir.join("blob.dat"), "binary-isH\n").unwrap();
+
+        let v = git_response(&dir);
+        assert_eq!(v["dirty"], 2);
+        assert!(!marker.exists(), "GET /v1/workspace/git must never execute content filters");
+
+        // Control: raw git status on the same repo fires the filter, proving the fixture is live.
+        let _ = run_git(&dir, &["status", "--porcelain=v1", "--", "data.txt"]);
+        assert!(marker.exists(), "fixture filter should fire without neutralization");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_route_rejects_unneutralizable_filter_driver() {
+        let dir = make_temp_dir("git-bad-filter");
+        init_git(&dir);
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        assert!(run_git(&dir, &["add", "README.md"]).status.success());
+        assert!(run_git(&dir, &["commit", "-m", "init"]).status.success());
+        let cfg_path = dir.join(".git/config");
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str("\n[filter \"bad=name\"]\n\tclean = echo nope\n");
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let resp = git_raw_response(&dir);
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8_lossy(&resp.body).contains("git_filter_blocked"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_route_rejects_redirected_dot_git_and_allows_linked_worktree() {
+        let base = make_temp_dir("git-redirect");
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        init_git(&victim);
+        fs::write(victim.join("secret.txt"), "victim\n").unwrap();
+        assert!(run_git(&victim, &["add", "secret.txt"]).status.success());
+        assert!(run_git(&victim, &["commit", "-m", "victim commit"]).status.success());
+
+        // 1. Plain out-of-root `.git` file pointing to another repo without a worktree backlink.
+        let fake_gitfile = base.join("fake-gitfile");
+        fs::create_dir_all(&fake_gitfile).unwrap();
+        let victim_git = fs::canonicalize(victim.join(".git")).unwrap();
+        let victim_git_str = victim_git
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+        fs::write(fake_gitfile.join(".git"), format!("gitdir: {victim_git_str}\n")).unwrap();
+        let r_unlinked = git_raw_response(&fake_gitfile);
+        assert_eq!(r_unlinked.status, 403);
+        assert!(String::from_utf8_lossy(&r_unlinked.body).contains("symlink_blocked"));
+        assert!(super::super::run_git_bounded(&fake_gitfile, &["branch", "--show-current"]).is_none());
+
+        // 2. UNC `gitdir:` pointer rejected fail-closed.
+        let unc_gitfile = base.join("unc-gitfile");
+        fs::create_dir_all(&unc_gitfile).unwrap();
+        fs::write(unc_gitfile.join(".git"), "gitdir: //example.invalid/share/.git\n").unwrap();
+        let r_unc = git_raw_response(&unc_gitfile);
+        assert_eq!(r_unc.status, 403);
+        assert!(String::from_utf8_lossy(&r_unc.body).contains("symlink_blocked"));
+
+        // 3. `.git` symlink/junction and `gitdir:` pointing through a symlink/junction.
+        let linked_dot_git = base.join("linked-dot-git");
+        fs::create_dir_all(&linked_dot_git).unwrap();
+        let dot_git_link = linked_dot_git.join(".git");
+        if make_dir_redirect(&dot_git_link, &victim.join(".git")) {
+            let r_sym = git_raw_response(&linked_dot_git);
+            assert_eq!(r_sym.status, 403);
+            assert!(String::from_utf8_lossy(&r_sym.body).contains("symlink_blocked"));
+            assert!(super::super::run_git_bounded(&linked_dot_git, &["rev-parse", "--verify", "HEAD"]).is_none());
+            remove_dir_redirect(&dot_git_link);
+        }
+
+        let alias_dir = base.join("git-alias");
+        if make_dir_redirect(&alias_dir, &victim.join(".git")) {
+            let via_alias = base.join("via-alias");
+            fs::create_dir_all(&via_alias).unwrap();
+            let alias_str = alias_dir.to_string_lossy().replace('\\', "/");
+            fs::write(via_alias.join(".git"), format!("gitdir: {alias_str}\n")).unwrap();
+            let r_alias = git_raw_response(&via_alias);
+            assert_eq!(r_alias.status, 403);
+            assert!(String::from_utf8_lossy(&r_alias.body).contains("symlink_blocked"));
+            assert!(super::super::run_git_bounded(&via_alias, &["branch", "--show-current"]).is_none());
+
+            // 4. `commondir` pointing through a symlink/junction is also rejected.
+            let fake_admin = via_alias.join("admin");
+            fs::create_dir_all(&fake_admin).unwrap();
+            fs::write(fake_admin.join("commondir"), format!("{alias_str}\n")).unwrap();
+            let fake_admin_str = fake_admin.to_string_lossy().replace('\\', "/");
+            fs::write(via_alias.join(".git"), format!("gitdir: {fake_admin_str}\n")).unwrap();
+            let r_common = git_raw_response(&via_alias);
+            assert_eq!(r_common.status, 403);
+            assert!(String::from_utf8_lossy(&r_common.body).contains("symlink_blocked"));
+            remove_dir_redirect(&alias_dir);
+        }
+
+        // 5. Legitimate linked worktree continues to work.
+        let wt_dir = base.join("linked-wt");
+        let wt_arg = wt_dir.to_string_lossy().into_owned();
+        assert!(run_git(&victim, &["worktree", "add", "-b", "topic", &wt_arg]).status.success());
+        let resp = git_raw_response(&wt_dir);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["branch"], "topic");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
 include!("roots_tests.rs");

@@ -165,9 +165,14 @@ pub(super) fn preflight_head<'a>(
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)
+            | Resource::CustomScriptRun(_)
+            | Resource::HookTimerRun(_)
     ) || (head.method != "GET"
         && matches!(res, Resource::PeerIdentityHost | Resource::PeerIdentityPin
-            | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke | Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
+            | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke | Resource::CustomHarnesses
+            | Resource::CustomScripts | Resource::CustomScriptsConfig | Resource::CustomScript(_)
+            | Resource::HookTimers | Resource::HookTimer(_)
+            | Resource::WakeStatus | Resource::Experiments(_)));
     // Only signed-in, non-worker console sessions can use cookie auth here.
     // The general cookie and mutation Origin checks below still apply.
     let mailbox_bearer = mailbox && !(web_host_cookie_auth && prompt_routes::user_input(head, token));
