@@ -68,7 +68,7 @@ impl AssetStamp {
         stamps
     }
 
-    fn read(path: PathBuf) -> Self {
+    pub(super) fn read(path: PathBuf) -> Self {
         let seen = fs::symlink_metadata(&path)
             .ok()
             .and_then(|meta| Some((meta.modified().ok()?, meta.len())));

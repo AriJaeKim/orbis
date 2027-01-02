@@ -6,7 +6,7 @@ const { join } = require("node:path");
 const ROOT = join(__dirname, "..");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const navScript = readFileSync(join(ROOT, "web/assets/collapsible_bottom_nav.js"), "utf8");
-const markup = readFileSync(join(ROOT, "web/index.html"), "utf8").match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
+const markup = require("./support/web_page.cjs").rawPage().match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
 
 test("flat navigation reuses the four bound targets, follows deep links and releases desktop styles", t => {
   const { window: w } = new JSDOM('<main class="app-main"><div id="tab-overview"><div class="fw-chats-main"></div></div></main>' + markup, { runScripts: "outside-only" });

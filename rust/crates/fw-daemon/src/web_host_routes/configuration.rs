@@ -38,6 +38,8 @@ struct CachedWebUiIndex {
     path: PathBuf,
     mtime: SystemTime,
     len: u64,
+    /// Size of the stitched page before compaction, for the size limit.
+    uncompacted_len: usize,
     raw_bytes: Arc<[u8]>,
     gzip: OnceLock<Option<(Vec<u8>, String)>>,
     zstd: OnceLock<Option<(Vec<u8>, String)>>,

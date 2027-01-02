@@ -1,0 +1,149 @@
+<div class="fw-system-tools" role="group" aria-label="System">
+<strong>Fleet</strong>
+<button class="mini-btn" type="button" data-system-route="constellation">Open Orbit Map</button>
+<button class="mini-btn" type="button" data-system-route="usage">Usage &amp; Pacing</button>
+<button class="mini-btn" type="button" data-system-route="safety">Safety &amp; Limits</button>
+<button class="mini-btn" type="button" data-system-settings="engine">Engine</button>
+<button class="mini-btn" type="button" data-json-subsystem="hooks">Diagnostics</button>
+<button class="mini-btn" type="button" data-system-settings="about">About</button>
+<button type="button" id="environmentBadge" title="Environment profiles" aria-haspopup="dialog">UNKNOWN</button>
+<div class="mode-switcher-wrap" id="headerModeWrap">
+<button class="mode-switcher-btn" id="headerModeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="headerModeMenu" title="Switch experience mode">
+<span class="led" id="headerModeLed" aria-hidden="true"></span>
+<span class="mode-pill-prefix">Mode:</span>
+<span id="headerModeLabel">Default</span>
+<span class="mode-pill-caret" aria-hidden="true">▾</span>
+</button>
+<div class="mode-switcher-menu" id="headerModeMenu" role="menu" aria-label="Experience mode switcher">
+<div class="mode-menu-head">Experience Mode</div>
+<button class="mode-menu-item is-active" id="modeSimpleBtn" type="button" role="menuitemradio" data-set-mode="default" aria-pressed="true" aria-checked="true">
+<span class="mode-menu-item-main">
+<span class="mode-menu-item-title">Default</span>
+<span class="mode-menu-item-sub">Guided · Calm, minimal Auto prompt orchestrator</span>
+</span>
+<span class="mode-menu-check" aria-hidden="true">✓</span>
+</button>
+<button class="mode-menu-item" id="modeNewBtn" type="button" role="menuitemradio" data-set-mode="vibe" aria-pressed="false" aria-checked="false">
+<span class="mode-menu-item-main">
+<span class="mode-menu-item-title">Vibe Coders</span>
+<span class="mode-menu-item-sub">Vibe Coders · Clean quotas, tempo toggle &amp; quick switchers</span>
+</span>
+<span class="mode-menu-check" aria-hidden="true">✓</span>
+</button>
+<button class="mode-menu-item" id="modeEngineerBtn" type="button" role="menuitemradio" data-set-mode="engineer" aria-pressed="false" aria-checked="false">
+<span class="mode-menu-item-main">
+<span class="mode-menu-item-title">Engineer</span>
+<span class="mode-menu-item-sub">Engineer · Calm bright-box layout &amp; live telemetry</span>
+</span>
+<span class="mode-menu-check" aria-hidden="true">✓</span>
+</button>
+<button class="mode-menu-item" id="modeProBtn" type="button" role="menuitemradio" data-set-mode="complex" aria-pressed="false" aria-checked="false">
+<span class="mode-menu-item-main">
+<span class="mode-menu-item-title">Complex</span>
+<span class="mode-menu-item-sub">Pro Mode · Full telemetry, pace math, hooks &amp; encryption</span>
+</span>
+<span class="mode-menu-check" aria-hidden="true">✓</span>
+</button>
+<div class="mode-menu-div" hidden style="display:none !important;"></div>
+<button class="mode-menu-onboard-btn" id="modeMenuOnboardingBtn" type="button" role="menuitem" hidden style="display:none !important;">
+<span>Replay Onboarding Tutorial</span>
+<span aria-hidden="true">→</span>
+</button>
+</div>
+</div>
+<button class="keycap-btn" id="openSettingsBtn" type="button" aria-label="Open Settings" title="Settings">
+<span>Settings</span>
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<circle cx="12" cy="12" r="3"/>
+<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+</svg>
+</button>
+</div>
+<details class="fw-declutter-details" id="fwSafetyTeamGateDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Live Team Gate Pools</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="panel" id="safetyTeamGatePanel" data-min-id="safety-team-gate">
+<div class="panel-head">
+<div class="panel-title"><span class="led accent"></span><span>Live Team Gate Pools</span></div>
+<div class="fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="pace">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="pace" title="View Pace & Team Gate JSON">JSON</button>
+<button class="fw-min-btn" type="button" data-min-target="safety-team-gate" aria-expanded="true" aria-label="Minimize Team Gate Pools" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div id="safetyTeamGateBody"><div class="live-empty-note">Loading team_gate.json…</div></div>
+</div>
+</div>
+</details>
+<section class="panel" aria-labelledby="fleetThreadsTitle">
+<div class="panel-head"><h2 class="panel-title" id="fleetThreadsTitle">Network activity</h2></div>
+<div class="stack" id="fleetThreads">Loading live threads...</div>
+</section>
+<!-- SIMPLE FLEET (Devices, Memory & What's Running) -->
+<div class="simple-only simple-shell">
+<div class="simple-tier-only simple-rocker-card" id="simpleTempoCard" data-overview-block="tempoCard" data-min-id="overview-simple-tempo">
+<div class="simple-rocker-meta">
+<div class="simple-rocker-label">Build Tempo <span class="tag mono" id="buildTempoSyncTag">Synced</span></div>
+<div class="simple-rocker-desc" id="simplePaceDesc">Checks edits carefully before applying</div>
+</div>
+<div class="fw-head-right">
+<div class="rocker-switch" role="group" aria-label="Safe or Fast mode">
+<button class="rocker-opt is-active" id="paceSafeBtn" type="button" data-pace="safe" aria-pressed="true">Safe</button>
+<button class="rocker-opt" id="paceFastBtn" type="button" data-pace="fast" aria-pressed="false">Fast</button>
+</div>
+<button class="fw-min-btn" type="button" data-min-target="overview-simple-tempo" aria-expanded="true" aria-label="Minimize Build Tempo" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Remember project notes automatically</div>
+<div class="switch-sub">Helps assistants find files faster without re-explaining</div>
+</div>
+<button class="hw-toggle" id="simpleRagToggle" type="button" role="switch" aria-checked="true" aria-label="Remember project notes automatically"></button>
+</div>
+<div class="panel simple-safety-list" id="fleetSafetySimpleSection" data-min-id="fleet-safety-simple">
+<div class="panel-head" style="margin-bottom:4px;">
+<div>
+<h1 class="display-head">Safety guard settings</h1>
+<p class="section-sub">Guard preferences require valid rules and client registration. Enforcement is unverified.</p>
+<div class="trust-pill" data-trust-pill="safety-simple" style="margin-top:8px;"><span class="led"></span><span>100% Local · Zero Phone-Home</span></div>
+</div>
+<div class="fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="safety" title="View Safety JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" type="button" data-custom-config-add="safety" title="Create a custom safety rule">+ New Custom Rule</button>
+</div>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Path guard</div>
+<div class="switch-sub mono">guard_paths</div>
+</div>
+<button class="hw-toggle" id="simpleSafeFiles" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="protectFiles" aria-label="Path guard preference"></button>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Protected branch guard</div>
+<div class="switch-sub mono">guard_protected_branches</div>
+</div>
+<button class="hw-toggle" id="simpleSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Command guard</div>
+<div class="switch-sub mono">guard_commands</div>
+</div>
+<button class="hw-toggle" id="simpleSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
+</div>
+<div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
+</div>
+</div>

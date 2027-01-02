@@ -448,6 +448,7 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
             tmp_path = Path(tmp)
             shutil.copyfile(ROOT / "VERSION", tmp_path / "VERSION")
             shutil.copytree(ROOT / "web" / "assets", tmp_path / "web" / "assets")
+            shutil.copytree(ROOT / "web" / "partials", tmp_path / "web" / "partials")
             shutil.copyfile(ROOT / "web" / "index.html", tmp_path / "web" / "index.html")
             app_copy = tmp_path / "android" / "fw-app"
             shutil.copytree(FW_APP, app_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))

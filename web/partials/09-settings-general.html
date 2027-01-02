@@ -1,0 +1,348 @@
+<div class="settings-page is-active" id="settingsPageGeneral" role="tabpanel" aria-labelledby="settingsTabGeneral" data-settings-page-panel="general">
+<div class="fw-settings-tier-head">Everyday</div>
+<div class="setting-group">
+<div class="setting-group-label">OSS reuse</div>
+<div class="setting-row">
+<div>
+<div class="setting-name" id="ossReuseLabel">Check OSS projects before building (permissive licenses only)</div>
+<div class="setting-desc" id="ossReuseHelp">Ask workers to look for reusable code, verify licenses and credit sources before implementation.</div>
+</div>
+<button type="button" class="hw-toggle" id="ossReuseCheck" role="switch" aria-checked="true" aria-labelledby="ossReuseLabel" aria-describedby="ossReuseHelp" disabled></button>
+</div>
+</div>
+<div class="setting-group" data-settings-open
+data-settings-subtitle="Quick presets for how Orbis looks and behaves.">
+<div class="setting-group-label">Experience Presets</div>
+<div class="setting-stack">
+<div>
+<div class="setting-name">Experience Tier</div>
+<div class="setting-desc" id="settingsModeDesc">Default (Guided) — Calm, minimal view with Auto prompt orchestrator and Advanced details tucked away</div>
+</div>
+<div class="segmented is-full is-four" role="group" aria-label="Experience tier preset">
+<button class="seg-btn is-active" id="settingsModeSimpleBtn" type="button" data-set-mode="default" aria-pressed="true">Default</button>
+<button class="seg-btn" id="settingsModeNewBtn" type="button" data-set-mode="vibe" aria-pressed="false">Vibe Coders</button>
+<button class="seg-btn" id="settingsModeEngineerBtn" type="button" data-set-mode="engineer" aria-pressed="false">Engineer</button>
+<button class="seg-btn" id="settingsModeProBtn" type="button" data-set-mode="complex" aria-pressed="false">Complex</button>
+</div>
+<details class="settings-fold" id="settingsModeCompareFold" style="margin-top:6px;">
+<summary>Compare Experience Tiers</summary>
+<div class="settings-fold-body">
+<div class="mode-compare-card" id="settingsModeCompareCard" aria-label="Mode comparison">
+<div class="mode-compare-head">
+<span>Mode Comparison · Tap any row to switch</span>
+<span class="mono">4 tiers</span>
+</div>
+<button class="mode-compare-row is-active" type="button" data-compare-mode="default">
+<span class="mode-compare-name"><span>Default</span><span class="mode-compare-sub">Guided</span></span>
+<span class="mode-compare-desc">Plain English · Live Quota, Quick Prompt &amp; Calm Orbis · Zero dev jargon</span>
+</button>
+<button class="mode-compare-row" type="button" data-compare-mode="vibe">
+<span class="mode-compare-name"><span>Vibe</span><span class="mode-compare-sub">Creative</span></span>
+<span class="mode-compare-desc">Prompt-first + Live Console · Themes, Wallpapers &amp; Companion · Minimal chrome</span>
+</button>
+<button class="mode-compare-row" type="button" data-compare-mode="engineer">
+<span class="mode-compare-name"><span>Engineer</span><span class="mode-compare-sub">Build &amp; Review</span></span>
+<span class="mode-compare-desc">+ Code Reviews, Open PRs, Diffs &amp; Quality Checks (Gate) · Detailed Orbis</span>
+</button>
+<button class="mode-compare-row" type="button" data-compare-mode="complex">
+<span class="mode-compare-name"><span>Complex</span><span class="mode-compare-sub">Full Fleet</span></span>
+<span class="mode-compare-desc">+ Parallel Task Waves (Wave Matrix), Gate Queue, Backlog &amp; Raw Telemetry</span>
+</button>
+</div>
+</div>
+</details>
+<details class="new-advanced-menu new-only" id="newAdvancedOverview" style="margin-top:8px;">
+<summary class="new-advanced-summary">
+<span class="new-advanced-summary-left">
+<span>Advanced (Default Mode)</span>
+<span class="new-advanced-hint">Safety status, clarifying toggle &amp; details</span>
+</span>
+<span class="new-advanced-chevron" aria-hidden="true">▾</span>
+</summary>
+<div class="new-advanced-body">
+<div class="guided-indicator-card" id="newGuidedCard" data-overview-block="tempoCard">
+<div class="guided-indicator-left">
+<span class="guided-shield" aria-hidden="true">
+<svg width="16" height="16" viewBox="0 0 18 18" fill="none">
+<path d="M9 2.2 14.5 4.5v4.3c0 3.3-2.3 5.7-5.5 7-3.2-1.3-5.5-3.7-5.5-7V4.5L9 2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+<path d="m6.7 9 1.6 1.6 3.1-3.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+</span>
+<div>
+<div class="guided-indicator-title">Safe &amp; Guided</div>
+<div class="guided-indicator-desc">Review which checks are enabled in Safety.</div>
+</div>
+</div>
+<span class="tag">Guided mode</span>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Ask clarifying questions first</div>
+<div class="switch-sub">Asks 2–3 quick questions before making changes</div>
+</div>
+<button class="hw-toggle" id="newAdvClarifyToggle" type="button" role="switch" aria-checked="true" aria-label="Ask clarifying questions first"></button>
+</div>
+<div class="switch-row">
+<div>
+<div class="switch-label">Model routing &amp; telemetry</div>
+<div class="switch-sub">Auto-selects best model family · 100% local safety checks</div>
+</div>
+<span class="tag mono">Auto</span>
+</div>
+</div>
+</details>
+<div class="setting-row" style="padding-top:4px; gap:8px; flex-wrap:wrap;">
+<span class="setting-desc">Replay the 30s tour or read plain-English definitions</span>
+<div style="display:flex; gap:6px; flex-wrap:wrap;">
+<button class="mini-btn" id="settingsOpenGlossaryBtn" type="button">? Guide &amp; Glossary</button>
+<button class="mini-btn is-accent" id="settingsOpenOnboardingBtn" type="button">Replay Onboarding Tutorial</button>
+</div>
+</div>
+</div>
+</div>
+<div class="setting-group" id="fwReplySettings"
+data-settings-subtitle="Reply alerts and chat bubbles.">
+<div class="setting-group-label">Reply defaults</div>
+<div class="setting-desc">On this device, chat settings take priority over project settings. Projects use these defaults.</div>
+<label class="setting-row">
+<span class="setting-name">Notifications · in-app reply alerts</span>
+<input type="checkbox" id="fwReplyNotifications">
+</label>
+<label class="setting-row">
+<span class="setting-name">Automatic bubbles</span>
+<input type="checkbox" id="fwReplyBubbles">
+</label>
+<div class="setting-desc">Bubbles use Android notifications and require Message Bubbles in Phone Settings. You can still open a bubble manually when automatic bubbles are off.</div>
+<details>
+<summary>Project &amp; Chat Overrides</summary>
+<div id="fwReplyOverrides"></div>
+</details>
+</div>
+<!-- End reply settings -->
+<div class="setting-group" id="settingsMaxUsageGroup"
+data-settings-subtitle="Usage caps that pause new work.">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">Subscription Optimization</div>
+<div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+<span class="fw-backing-file-info mono" data-backing-subsystem="token_mode">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="token_mode" title="View Token Mode JSON">JSON</button>
+</div>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Maximize Token Mode</div>
+<div class="setting-desc" id="settingsMaxUsageDesc">Waiting for settings</div>
+</div>
+<button class="hw-toggle" id="settingsMaxUsageToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
+</div>
+<div class="maxu-settings-chips" id="settingsMaxUsageChips" role="group" aria-label="Quick toggle Maximize Token Mode levers">
+<button class="maxu-mini-chip" type="button" data-maxu-mod="kickoff" aria-pressed="false"><span class="led"></span><span>5h Kickoff</span></button>
+<button class="maxu-mini-chip" type="button" data-maxu-mod="glidePath" aria-pressed="false"><span class="led"></span><span>Glide Path</span></button>
+<button class="maxu-mini-chip" type="button" data-maxu-mod="endBurn" aria-pressed="false"><span class="led"></span><span>End Burn</span></button>
+<button class="maxu-mini-chip" type="button" data-maxu-mod="cacheBatch" aria-pressed="false"><span class="led"></span><span>Cache Batch</span></button>
+<button class="maxu-mini-chip" type="button" data-maxu-mod="spillover" aria-pressed="false"><span class="led"></span><span>Spillover</span></button>
+</div>
+<div class="setting-row" style="padding-top:2px;">
+<span class="mono" style="font-size:10.5px; color:var(--ink-3);" id="settingsMaxUsageNote">Waiting for provider readings</span>
+<button class="mini-btn is-accent" id="settingsOpenQuotasBtn" type="button">Open Usage limits</button>
+</div>
+</div>
+<div class="fw-settings-tier-head">Advanced &amp; Connection</div>
+<div class="setting-group" id="fwAppConnectionCard"
+data-settings-subtitle="Server URL, updates and reload.">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">App &amp; Connection</div>
+<span class="tag mono" id="fwCurrentOriginTag">—</span>
+</div>
+<div class="setting-desc">Configure the Fleet Watch server URL, check GitHub releases with SHA256 verification, remove the auto-updater completely, or reload the interface.</div>
+<div class="customize-field is-full" style="margin-top:4px;">
+<label for="fwServerUrlInput">Server URL</label>
+<div class="settings-prompt-row" style="margin-top:4px;">
+<input class="settings-input mono" id="fwServerUrlInput" type="url" placeholder="http://127.0.0.1:39180" autocomplete="off" aria-label="Fleet Watch Server URL">
+<button class="keycap-btn is-accent" id="fwServerUrlSaveBtn" type="button">Save</button>
+<button class="mini-btn" id="fwServerUrlResetBtn" type="button">Reset</button>
+</div>
+</div>
+<div class="fw-app-conn-actions" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
+<button class="mini-btn is-accent" id="fwServerUrlOpenBtn" type="button" hidden>Switch &amp; Open</button>
+<button class="mini-btn is-accent" id="fwCheckUpdatesBtn" type="button">Check for Updates</button>
+<button class="mini-btn" id="fwReloadPageBtn" type="button">↻ Reload Page</button>
+</div>
+<div class="setting-desc mono" id="fwAppConnStatus" role="status" aria-live="polite" style="margin-top:6px;">Origin active</div>
+<details class="settings-fold" id="settingsUpdaterAdvancedFold" style="margin-top:8px;">
+<summary>Update Verification &amp; Auto-Updater Controls</summary>
+<div class="settings-fold-body">
+<div class="fw-updater-panel" id="fwUpdaterMetaPanel">
+<div class="fw-updater-meta-grid">
+<div class="fw-updater-meta-item">
+<span class="fw-updater-meta-lbl">Current</span>
+<span class="tag mono" id="fwUpdaterCurrentTag">—</span>
+</div>
+<div class="fw-updater-meta-item">
+<span class="fw-updater-meta-lbl">Latest GitHub</span>
+<span class="tag mono" id="fwUpdaterLatestTag">—</span>
+</div>
+<div class="fw-updater-meta-item">
+<span class="fw-updater-meta-lbl">SHA256</span>
+<span class="tag mono" id="fwUpdaterShaTag">—</span>
+</div>
+<div class="fw-updater-meta-item">
+<span class="fw-updater-meta-lbl">Rollback SHA</span>
+<span class="tag mono" id="fwUpdaterRollbackTag">—</span>
+</div>
+<div class="fw-updater-meta-item">
+<span class="fw-updater-meta-lbl">Updater</span>
+<span class="tag mono" id="fwUpdaterStateTag">—</span>
+</div>
+</div>
+<div class="fw-updater-removal-bar" id="fwUpdaterRemovalBar">
+<button class="mini-btn fw-danger-btn" id="fwRemoveUpdaterBtn" type="button">Remove Auto-Updater</button>
+<button class="mini-btn is-ok" id="fwRestoreUpdaterBtn" type="button" hidden>Restore Auto-Updater</button>
+</div>
+<div class="fw-updater-confirm" id="fwUpdaterRemoveConfirm" role="alertdialog" aria-label="Confirm Remove Auto-Updater" hidden>
+<div class="fw-updater-confirm-copy">Completely removes auto-update checks and schedules — zero background network calls. You can restore it anytime.</div>
+<div class="fw-updater-confirm-actions">
+<button class="keycap-btn fw-danger-btn" id="fwConfirmRemoveUpdaterBtn" type="button">Confirm Complete Removal</button>
+<button class="mini-btn" id="fwCancelRemoveUpdaterBtn" type="button">Cancel</button>
+</div>
+</div>
+</div>
+</div>
+</details>
+</div>
+<details class="setting-group fw-monitor" id="restartPanel"><summary class="setting-group-label">Restart Daemon</summary></details>
+<div class="setting-group" id="settingsLoginAccessGroup" data-settings-open
+data-settings-subtitle="Login status and what remote (Tailscale) access needs.">
+<div class="setting-row">
+<div class="setting-group-label" style="margin:0;">Login &amp; Remote Access</div>
+<span class="tag mono" id="fwLoginAccessTag" role="status" aria-live="polite">Checking…</span></div>
+<div class="setting-desc" id="fwLoginAccessDetail">Reading /v1/auth/status…</div>
+<div class="setting-desc" id="fwLoginAccessHelp" hidden>
+Enable Login on the host computer, then sign in from this device.</div>
+<div id="fwLoginSetup"></div>
+<div class="setting-row">
+<span class="setting-desc mono" id="fwLoginAccessOrigin"></span>
+<button class="mini-btn" id="fwLoginAccessRefreshBtn" type="button">
+Check again
+</button>
+</div>
+</div>
+<div class="setting-group is-fold-card" id="settingsOverviewBlocksGroup"
+data-settings-subtitle="Which cards show on Overview, and in what order.">
+<details class="settings-fold" id="settingsOverviewBlocksFold">
+<summary><span class="setting-group-label">Overview Blocks</span>
+</summary>
+<div class="settings-fold-body">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-desc" style="margin:0;">Show or hide Overview cards such as Open PRs, CORE Gate Queue, and Backlog.</div>
+<button class="mini-btn" id="settingsResetCustomizeBtn" type="button" aria-label="Reset Overview Blocks and Provider Blocks to defaults">Reset Defaults</button>
+</div>
+<div id="settingsOverviewBlocksList" class="setting-stack"></div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="fileVisibility"
+data-settings-subtitle="Rules for which files agents can see.">
+<details class="settings-fold" id="settingsFileVisibilityFold">
+<summary><span class="setting-group-label">File Visibility &amp; Access</span>
+</summary>
+<div class="settings-fold-body">
+<strong id="visibilityActive" role="status">Checking saved access...</strong>
+<p class="setting-desc">Specific requires an allowed path. An empty list blocks everything. Exclusions apply in both restricted modes. Workspace and system safety checks always apply.</p>
+<fieldset disabled style="border:0;padding:0;min-width:0">
+<label>Access mode
+<select id="visibilityMode">
+<option value="specific">Specific (Allowlist Only)</option>
+<option value="exclusions">Full Access + Exclusions</option>
+<option value="full_access">Full Access</option>
+</select>
+</label>
+<p class="setting-desc" id="visibilityHint"></p>
+<div id="visibilityRules"></div>
+<button type="button" class="chip-btn" id="visibilitySave">Save</button>
+<p class="setting-desc">Test Path checks the saved policy only. It does not grant access or open the file.</p>
+<label>Test Path <input id="visibilityPath" placeholder="Absolute path" autocomplete="off"></label>
+<button type="button" class="chip-btn" id="visibilityCheck">Check</button>
+</fieldset>
+<button type="button" class="chip-btn" id="visibilityReload">Reload saved rules</button>
+<button type="button" class="chip-btn" id="visibilityReset" hidden>Reset Policy</button>
+<div role="status" class="setting-desc" id="visibilityResult"></div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="settingsQuickJumpGroup"
+data-settings-subtitle="Jump straight to a Settings section.">
+<details class="settings-fold" id="settingsQuickJumpFold">
+<summary>Quick Jump &amp; Live Commands</summary>
+<div class="settings-fold-body">
+<div class="quick-chips">
+<button class="chip-btn" type="button" data-cfw-jump="constellation">Orbit map</button>
+<button class="chip-btn" type="button" data-cfw-jump="limits">Pace &amp; Quotas</button>
+<button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
+<button class="chip-btn" type="button" data-cfw-jump="pipeline">Hooks &amp; Pipeline</button>
+<button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
+<button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
+</div>
+</div>
+</details>
+</div>
+<div class="setting-group" id="fwPhoneSettingsGroup"
+data-settings-subtitle="Phone-only layout options." hidden>
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">Phone Settings</div>
+<span class="tag mono" id="fwPhoneEnvTag">Browser</span>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Server URL</div>
+<div class="setting-desc">Change which Fleet Watch server the phone app connects to.</div>
+</div>
+<button class="mini-btn" id="fwPhoneServerUrlBtn" type="button">Server URL</button>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Reload Page</div>
+<div class="setting-desc">Reload the Fleet Watch interface.</div>
+</div>
+<button class="mini-btn" id="fwPhoneReloadBtn" type="button">&#8635; Reload Page</button>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Update APK</div>
+<div class="setting-desc">Check for and install the latest Fleet Watch Android app.</div>
+</div>
+<button class="mini-btn is-accent" id="fwPhoneUpdateApkBtn" type="button">Update APK</button>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Android Settings</div>
+<div class="setting-desc">Manage settings in the Orbis Android app.</div>
+</div>
+<button class="mini-btn" id="fwPhoneAndroidSettingsBtn" type="button">Open Android Settings</button>
+</div>
+<div class="setting-row" id="fwPhonePipRow" hidden>
+<div>
+<div class="setting-name">Picture-in-Picture</div>
+<div class="setting-desc" id="fwPhonePipDesc">Keep Orbis in a floating mini window when you switch apps.</div>
+</div>
+<button class="mini-btn" id="fwPhoneEnterPipBtn" type="button">Enter PiP</button>
+<button class="hw-toggle" id="fwPhonePipToggle" type="button" role="switch" aria-checked="false" aria-label="Picture-in-Picture"></button>
+</div>
+<div class="setting-row" id="fwPhoneBubblesRow">
+<div>
+<div class="setting-name">Page Bubbles</div>
+<div class="setting-desc" id="fwPhoneBubblesDesc">Show floating page bubbles over other apps.</div>
+</div>
+<button class="hw-toggle" id="fwPhoneBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Page Bubbles"></button>
+</div>
+<div class="setting-row" id="fwMessageBubblesRow" hidden>
+<div>
+<div class="setting-name">Message Bubbles</div>
+<div class="setting-desc" id="fwMessageBubblesStatus" role="status"></div>
+</div>
+<button class="mini-btn is-accent" id="fwFloatMessageBubble" type="button">Float Bubble</button>
+<button class="mini-btn" id="fwTestMessageBubble" type="button">Test Bubble</button>
+<button class="hw-toggle" id="fwMessageBubblesToggle" type="button" role="switch" aria-checked="false" aria-label="Message Bubbles"></button>
+</div>
+</div>
+</div>

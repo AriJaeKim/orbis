@@ -618,3 +618,185 @@ fn get_healthz_returns_expected_payload_without_auth() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["environment"], "production");
 }
+
+fn get_index(cfg: &WebHostConfig) -> Response {
+    crate::web_host_routes::respond_web_ui_index(None, Some(cfg))
+}
+
+fn part_line(target: &str) -> String {
+    format!("<!--#part {target}-->\n")
+}
+
+/// A directory holding `index.html` with `body` and `partials/a.html`.
+fn partial_dir(label: &str, body: &str) -> PathBuf {
+    let dir = temp_dir(label);
+    fs::create_dir_all(dir.join("partials")).unwrap();
+    fs::write(dir.join("partials/a.html"), "<p>one</p>\n").unwrap();
+    let page = format!("<html><body>\n{body}</body></html>\n");
+    fs::write(dir.join("index.html"), page).unwrap();
+    dir
+}
+
+fn assert_refused(cfg: &WebHostConfig, status: u16, code: &str, case: &str) {
+    let resp = get_index(cfg);
+    assert_eq!(resp.status, status, "{case}");
+    assert_eq!(parse_json_body(&resp)["error"]["code"], code, "{case}");
+}
+
+#[test]
+fn get_root_stitches_disk_partials_and_invalidates_on_partial_edit() {
+    for use_ui_dir in [true, false] {
+        let dir = partial_dir("index-partials", &part_line("partials/a.html"));
+        let cfg = if use_ui_dir {
+            WebHostConfig::new().with_ui_dir(&dir)
+        } else {
+            WebHostConfig::new().with_web_ui_index_path(dir.join("index.html"))
+        };
+        let first = get_index(&cfg);
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, b"<html><body>\n<p>one</p>\n</body></html>\n");
+        let tag = first.header("ETag").unwrap();
+        let cached = crate::web_host_routes::respond_web_ui_index_with_token(
+            None,
+            Some(&cfg),
+            None,
+            None,
+            Some(tag),
+            false,
+        );
+        assert_eq!(cached.status, 304);
+        assert_eq!(cfg.index_cache_stats(), (1, 1));
+
+        // Only the partial changes; index.html keeps its size and time.
+        fs::write(dir.join("partials/a.html"), "<p>second</p>\n").unwrap();
+        let edited = get_index(&cfg);
+        assert_eq!(
+            edited.body,
+            b"<html><body>\n<p>second</p>\n</body></html>\n"
+        );
+        assert_ne!(edited.header("ETag"), Some(tag));
+        assert_eq!(cfg.index_cache_stats(), (1, 2));
+
+        fs::remove_file(dir.join("partials/a.html")).unwrap();
+        assert_refused(&cfg, 404, "web_ui_partial_missing", "removed partial");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn get_root_rejects_invalid_missing_and_nested_partials() {
+    for (target, status, code) in [
+        ("../secret.html", 403, "web_ui_forbidden"),
+        ("partials/../secret.html", 403, "web_ui_forbidden"),
+        ("partials/sub/nested.html", 403, "web_ui_forbidden"),
+        ("partials\\a.html", 403, "web_ui_forbidden"),
+        ("assets/a.html", 403, "web_ui_forbidden"),
+        ("partials/a.js", 403, "web_ui_forbidden"),
+        ("", 403, "web_ui_forbidden"),
+        ("partials/missing.html", 404, "web_ui_partial_missing"),
+        ("partials/nested.html", 500, "web_ui_invalid_partial"),
+    ] {
+        let dir = partial_dir("index-partial-refused", &part_line(target));
+        fs::write(dir.join("secret.html"), "secret\n").unwrap();
+        fs::write(
+            dir.join("partials/nested.html"),
+            part_line("partials/a.html"),
+        )
+        .unwrap();
+        assert_refused(
+            &WebHostConfig::new().with_ui_dir(&dir),
+            status,
+            code,
+            target,
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn get_root_bounds_partial_count_and_size() {
+    let dir = partial_dir(
+        "index-partial-bounds",
+        &part_line("partials/a.html").repeat(64),
+    );
+    // Longer than its directive line, so the stitched page is larger than the shell.
+    fs::write(dir.join("partials/a.html"), "x".repeat(100)).unwrap();
+    let cfg = WebHostConfig::new().with_ui_dir(&dir);
+    let full = get_index(&cfg);
+    assert_eq!(full.status, 200);
+    // The warm stitched page must still meet a lower limit.
+    let size = full.body.len();
+    assert_eq!(
+        get_index(&cfg.clone().with_max_web_ui_bytes(size)).status,
+        200
+    );
+    let below = cfg.clone().with_max_web_ui_bytes(size - 1);
+    assert_refused(&below, 503, "web_ui_too_large", "stitched total");
+
+    fs::write(
+        dir.join("index.html"),
+        part_line("partials/a.html").repeat(65),
+    )
+    .unwrap();
+    assert_refused(&cfg, 503, "web_ui_too_large", "65 directives");
+
+    fs::write(dir.join("index.html"), part_line("partials/a.html")).unwrap();
+    fs::write(dir.join("partials/a.html"), "x".repeat(200)).unwrap();
+    let small = cfg.with_max_web_ui_bytes(100);
+    assert_refused(&small, 503, "web_ui_too_large", "one partial");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_root_refuses_a_redirected_partials_directory() {
+    let dir = partial_dir("index-partial-link", &part_line("partials/a.html"));
+    let outside = partial_dir("index-partial-outside", "");
+    let link = dir.join("partials");
+    fs::remove_dir_all(&link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("partials"), &link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.join("partials"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_refused(
+        &WebHostConfig::new().with_ui_dir(&dir),
+        403,
+        "web_ui_forbidden",
+        "link",
+    );
+    // Unlink before recursive cleanup so it cannot reach the target.
+    #[cfg(unix)]
+    fs::remove_file(&link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&link).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn embedded_and_disk_repo_index_serve_byte_identical_html() {
+    let index = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join("web/index.html");
+    let mut embedded = WebHostConfig::new();
+    embedded.demo_mode = true;
+    let mut disk = WebHostConfig::new().with_web_ui_index_path(&index);
+    disk.demo_mode = true;
+    let (embedded, disk) = (get_index(&embedded), get_index(&disk));
+    assert_eq!((embedded.status, disk.status), (200, 200));
+    assert!(!String::from_utf8_lossy(&disk.body).contains("<!--#part"));
+    assert!(
+        embedded.body == disk.body,
+        "embedded and disk dashboards differ"
+    );
+}

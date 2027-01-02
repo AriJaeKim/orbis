@@ -93,7 +93,7 @@ test("a timed-out request releases the next Fleet poll even if fetch ignores abo
 });
 
 test("Fleet renders host badges and live work, pauses hidden polls and never invents an offline count", async t => {
-  const html = fs.readFileSync("web/index.html", "utf8");
+  const html = require("./support/web_page.cjs").rawPage();
   assert.ok(html.includes('src="/assets/bundles/fleet-threads.js"'));
   const dom = new JSDOM(html.slice(html.indexOf('<section class="tab-panel" id="tab-fleet"'),
     html.indexOf("<!-- SIMPLE FLEET")), { url: "https://localhost/", runScripts: "outside-only", pretendToBeVisual: true });

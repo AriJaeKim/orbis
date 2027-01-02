@@ -45,7 +45,18 @@ fn webview_index_wire_variants() {
         at(NOW),
     );
     assert_eq!(css.status, 200);
-    let source = std::fs::read_to_string(path).unwrap();
+    let web_dir = path.parent().unwrap();
+    let source: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .split_inclusive('\n')
+        .map(|line| {
+            let part = line.trim_end().strip_prefix("<!--#part ");
+            match part.and_then(|rest| rest.strip_suffix("-->")) {
+                Some(part) => std::fs::read_to_string(web_dir.join(part)).unwrap(),
+                None => line.to_owned(),
+            }
+        })
+        .collect();
     let compact: String = source
         .split_inclusive('\n')
         .map(|line| {

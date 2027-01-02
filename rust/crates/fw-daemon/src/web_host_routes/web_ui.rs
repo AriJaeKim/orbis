@@ -26,8 +26,9 @@ fn cached_index(
         && entry.demo_mode == cfg.demo_mode
         && entry.path == path
         && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
-        // Compaction can make the cached body smaller than the marked source.
-        && (!cfg.demo_mode || len.saturating_add(DEMO_MARKER.len() as u64) <= cfg.max_web_ui_bytes as u64)
+        // Compaction can make the cached body smaller than the stitched, marked source.
+        && entry.uncompacted_len.saturating_add(if cfg.demo_mode { DEMO_MARKER.len() } else { 0 })
+            <= cfg.max_web_ui_bytes
         && entry.mtime == mtime
         && entry.len == len
         && AssetStamp::all_current(&entry.asset_stamps)
@@ -37,31 +38,6 @@ fn cached_index(
         return Some(hit);
     }
     None
-}
-
-fn load_web_ui_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
-    // An explicit overlay must pass the disk checks, even when it disappears.
-    if cfg.ui_dir.is_some() || cfg.web_ui_index_path.is_some() {
-        return load_or_cache_web_ui_index(cfg, &resolve_web_ui_index_path(cfg)?);
-    }
-    if !cfg.has_web_ui() {
-        return Err(error(404, "not_found"));
-    }
-    load_embedded_index(cfg)
-}
-
-fn load_embedded_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
-    let bytes = embedded_assets::EMBEDDED_WEB_UI_INDEX;
-    if bytes.len() > cfg.max_web_ui_bytes {
-        return Err(error(503, "web_ui_too_large"));
-    }
-    // An empty cache key cannot match a validated regular file. Never open it.
-    let key = Path::new("");
-    let mtime = SystemTime::UNIX_EPOCH;
-    if let Some(hit) = cached_index(cfg, key, mtime, bytes.len() as u64) {
-        return Ok(hit);
-    }
-    prepare_web_ui_index(cfg, key, bytes.to_vec(), Some(mtime))
 }
 
 pub(super) fn load_or_cache_web_ui_index(
@@ -130,17 +106,23 @@ pub(super) fn load_or_cache_web_ui_index(
 
     let cache_mtime = file_meta.modified().ok().or(disk_mtime)
         .filter(|_| raw.len() as u64 == file_meta.len());
-    prepare_web_ui_index(cfg, path, raw, cache_mtime)
+    // The cache is keyed on the file on disk; partial stamps cover the rest.
+    let source_len = raw.len() as u64;
+    let (raw, partial_stamps) = index_variants::stitch_disk_index(cfg, path, raw)
+        .inspect_err(|_| clear_web_ui_index_cache(cfg))?;
+    prepare_web_ui_index(cfg, path, raw, source_len, cache_mtime, partial_stamps)
 }
 
 fn prepare_web_ui_index(
     cfg: &WebHostConfig,
     path: &Path,
     mut raw: Vec<u8>,
+    source_len: u64,
     cache_mtime: Option<SystemTime>,
+    mut asset_stamps: Vec<AssetStamp>,
 ) -> Result<Arc<CachedWebUiIndex>, Response> {
     let max_bytes = cfg.max_web_ui_bytes;
-    let actual_len = raw.len() as u64;
+    let uncompacted_len = raw.len();
     // Mark the document before hashing/compression and before any startup script runs.
     if cfg.demo_mode {
         let Some(start) = raw.windows(5).position(|w| w.eq_ignore_ascii_case(b"<html")) else {
@@ -168,7 +150,7 @@ fn prepare_web_ui_index(
         raw.splice(insert_at..insert_at, panel.iter().copied());
     }
 
-    let mut asset_stamps = boot::compile(cfg, &mut raw);
+    asset_stamps.extend(boot::compile(cfg, &mut raw));
     asset_stamps.extend(asset_versions::add_versions(cfg, &mut raw));
     let tag = etag(&raw);
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
@@ -176,7 +158,8 @@ fn prepare_web_ui_index(
         demo_mode: cfg.demo_mode,
         path: path.to_path_buf(),
         mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
-        len: actual_len,
+        len: source_len,
+        uncompacted_len,
         raw_bytes,
         gzip: OnceLock::new(),
         zstd: OnceLock::new(),
@@ -471,7 +454,9 @@ mod boot;
 mod bundles;
 mod embedded_assets;
 mod embedded_bundles;
+mod embedded_partials;
 mod index_variants;
+use index_variants::load_web_ui_index;
 mod manifest;
 pub(super) use manifest::CachedManifest;
 pub(super) use asset_versions::AssetStamp;
@@ -688,6 +673,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
 
 #[cfg(test)]
 mod embedded_tests {
+    use super::index_variants::{embedded_index_bytes, load_embedded_index};
     use super::*;
     use std::collections::HashSet;
 
@@ -698,7 +684,7 @@ mod embedded_tests {
         let page = std::str::from_utf8(&normal.raw_bytes).unwrap();
         let unversioned: String = page.split("?v=").enumerate()
             .map(|(i, part)| if i == 0 { part } else { &part[16..] }).collect();
-        let mut expected = embedded_assets::EMBEDDED_WEB_UI_INDEX.to_vec();
+        let mut expected = embedded_index_bytes().unwrap().to_vec();
         boot::compile(&cfg, &mut expected);
         assert!(unversioned.as_bytes() == expected);
         cfg.demo_mode = true;
@@ -736,7 +722,7 @@ mod embedded_tests {
         let spa = respond_web_ui_spa_fallback_with_token(Some(&cfg), None, None, None, false);
         assert_eq!(spa.status, 404);
         // The warm cache must still enforce a lower limit after marking.
-        let small = cfg.with_max_web_ui_bytes(embedded_assets::EMBEDDED_WEB_UI_INDEX.len());
+        let small = cfg.with_max_web_ui_bytes(embedded_index_bytes().unwrap().len());
         assert_eq!(respond_web_ui_index(None, Some(&small)).status, 503);
     }
 

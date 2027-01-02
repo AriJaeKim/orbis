@@ -2,10 +2,10 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
-const { bundle, stylesheetImports } = require("./support/web_page.cjs");
+const { bundle, stylesheetImports, rawPage } = require("./support/web_page.cjs");
 
 const ROOT = join(__dirname, "..");
-const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
+const html = rawPage();
 const embeddedAssetsRs = readFileSync(
   join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8",

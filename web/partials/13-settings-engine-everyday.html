@@ -1,0 +1,270 @@
+<div class="fw-settings-tier-head">Everyday</div>
+<div class="setting-group" id="settingsDelegationGroup" data-settings-open
+data-settings-subtitle="Where delegated work goes.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Auto Task Delegation</div>
+<span class="tag mono" id="settingsDelegationSyncTag">Syncing…</span>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Auto-Delegate</div>
+<div class="setting-desc" id="settingsDelegateDesc">Smart · Auto-split · up to 4 parallel streams</div>
+</div>
+<button class="hw-toggle" id="settingsAutoDelegateToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Auto-Delegate"></button>
+</div>
+<div class="setting-row">
+<div><div class="setting-name">Always delegate while on</div>
+<div class="setting-desc">Send eligible Auto thread prompts to a worker. Provider pins, approval checks and limits still apply.</div></div>
+<button class="hw-toggle" id="settingsAlwaysDelegate" type="button" role="switch" aria-label="Always delegate while on" aria-checked="false"></button>
+</div>
+<details id="manualDelegate">
+<summary>Launch a worker</summary>
+<label>Parent thread ID <input id="delegateParent" required></label>
+<label>Provider <select id="delegateTarget"></select></label>
+<label>Model <input id="delegateModel" maxlength="128"></label>
+<datalist id="delegateAgyModels">
+<option value="gemini-4-neon">Gemini 4 Neon</option>
+<option value="gemini-4-carbon">Gemini 4 Carbon</option>
+</datalist>
+<label>Task <textarea id="delegateTask" required></textarea></label>
+<button type="button" class="mini-btn" id="delegateLaunch">Delegate</button>
+<div class="setting-desc" role="status" id="delegateStatus">Add providers in Settings. Custom targets need a loopback text endpoint.</div>
+</details>
+<div class="delegation-mode-list" role="radiogroup" aria-label="Auto Task Delegation mode">
+<button class="delegation-mode-btn" id="delModeOffBtn" type="button" role="radio" aria-checked="false" data-del-mode="off">
+<div class="delegation-mode-copy">
+<div class="delegation-mode-title">Off · Single agent</div>
+<div class="delegation-mode-sub">Runs one focused agent sequentially with zero fan-out</div>
+</div>
+<span class="delegation-radio" aria-hidden="true"></span>
+</button>
+<button class="delegation-mode-btn is-active" id="delModeSmartBtn" type="button" role="radio" aria-checked="true" data-del-mode="smart">
+<div class="delegation-mode-copy">
+<div class="delegation-mode-title">Smart · Auto-split</div>
+<div class="delegation-mode-sub">Splits independent subtasks automatically across isolated worktrees</div>
+</div>
+<span class="delegation-radio" aria-hidden="true"></span>
+</button>
+<button class="delegation-mode-btn" id="delModeFullBtn" type="button" role="radio" aria-checked="false" data-del-mode="full">
+<div class="delegation-mode-copy">
+<div class="delegation-mode-title">Full Fleet · Parallel + blind review</div>
+<div class="delegation-mode-sub">Parallel multi-stream fan-out paired with independent blind review</div>
+</div>
+<span class="delegation-radio" aria-hidden="true"></span>
+</button>
+</div>
+<div class="setting-row">
+<label class="setting-name" for="settingsStreamsInput">Parallel workstreams</label>
+<span class="tag mono" id="settingsStreamsTag"></span>
+</div>
+<div class="num-preset-row" id="settingsStreamsGrid">
+<input class="num-stepper-input mono" id="settingsStreamsInput" type="number" min="1" max="64" step="1" inputmode="numeric" placeholder="∞">
+<div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
+<button class="stream-btn" type="button" data-del-streams="1">1</button>
+<button class="stream-btn" type="button" data-del-streams="2">2</button>
+<button class="stream-btn" type="button" data-del-streams="3">3</button>
+<button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+<button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
+</div>
+</div>
+</div>
+<div class="setting-group fw-wave-card" id="fwEngineLoopsGroup"
+data-settings-subtitle="Background loops and their schedules.">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">Improvement &amp; 24/7 Autopilot Loops</div>
+<span class="tag mono" id="fwEngineLoopsStatusTag">—</span>
+</div>
+<div class="fw-loops-head-actions">
+<button class="mini-btn is-accent fw-loop-add-btn" id="fwEngineAddCustomLoopBtn" type="button" title="Create a custom Continuous Improvement or 24/7 Autopilot loop">+ New Loop</button>
+<button class="mini-btn" id="fwEngineLoopsOpenFleetBtn" type="button">Open in Fleet</button>
+</div>
+</div>
+<div class="setting-desc">Edit prompts, cadence, provider, and active status for all loops via
+<code class="mono">/v1/loops/catalog</code> and <code class="mono">/v1/schedules</code>.</div>
+<div class="fw-wave-status mono" id="fwEngineLoopsStatusBanner" role="status" aria-live="polite" style="margin:6px 0 4px;"></div>
+<div class="fw-loops-mini-head">Continuous Improvement Loops</div>
+<div class="fw-loops-mini-list" id="fwEngineImprovementLoopsList"></div>
+<div class="fw-loops-mini-head" style="margin-top:10px;">24/7 Autopilot Loops</div>
+<div class="fw-loops-mini-list" id="fwEngineAutopilotLoopsList"></div>
+</div>
+<div class="setting-group fw-wave-card" id="fwEngineRagEngineGroup"
+data-settings-subtitle="Retrieval index status.">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">RAG Engine Type</div>
+<span class="tag mono" id="fwEngineRagActiveTag">—</span>
+<button class="mini-btn" id="fwRagEngineRefreshBtn" type="button" title="Refresh active RAG engine from /v1/rag/engine">↻ Sync</button>
+</div>
+<div class="setting-desc">Choose how Orbis searches the index.</div>
+<div class="settings-prompt-row" style="margin-top:6px;">
+<select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
+<option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small</option>
+<option value="binary_compact_1bit">1-Bit Binary Compact</option>
+<option value="fts5_keyword_only" selected>FTS5 Keyword-Only (Default)</option>
+<option value="external_http">Custom HTTP / External</option>
+<option value="tree_index">Markdown Tree Index</option>
+<option value="hybrid">Hybrid Tree + Keyword</option>
+<option value="off">Off</option>
+</select>
+<button class="keycap-btn is-accent" id="fwEngineRagApplyBtn" type="button">Apply</button>
+</div>
+<input class="settings-input mono" id="fwEngineRagCustomUrl" type="url"
+placeholder="External RAG endpoint URL (e.g. http://127.0.0.1:6333)" aria-label="External RAG endpoint URL" style="margin-top:6px;" hidden>
+<div class="fw-wave-status mono" id="fwEngineRagStatus" role="status" aria-live="polite" style="margin-top:6px;">—</div>
+<span class="fw-backing-file-info mono" data-backing-subsystem="rag">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="rag" title="View RAG JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomRagBtn" type="button" data-custom-config-add="rag"
+title="Add a custom RAG source or endpoint">+ Add Custom RAG Source</button>
+<section id="systemRagContents" aria-label="Rag Server"></section>
+<div class="fw-custom-cfg-section" data-custom-config-list="rag"></div>
+</div>
+<div class="setting-group"
+data-settings-subtitle="Describe behavior changes in plain English.">
+<div class="setting-group-label">Customizability Prompt</div>
+<div class="setting-desc">Describe how Fleet Watch should behave in plain English. Changes apply live.</div>
+<div class="settings-prompt-row">
+<input class="settings-input" id="settingsCustomInput" type="text" placeholder="e.g. Burn Claude + pause schedules">
+<button class="keycap-btn is-accent" id="settingsCustomApply" type="button">Apply</button>
+</div>
+<div class="quick-chips">
+<button class="chip-btn" type="button" data-custom-chip="Burn Claude + Pause Schedules">Burn Claude + Pause Schedules</button>
+<button class="chip-btn" type="button" data-custom-chip="Strict Safety">Strict Safety</button>
+<button class="chip-btn" type="button" data-custom-chip="Local-First Bonsai">Local-First Bonsai</button>
+<button class="chip-btn" type="button" data-custom-chip="Auto Pace + Resume">Auto Pace + Resume</button>
+</div>
+<div class="receipt-box" id="settingsReceipt"></div>
+</div>
+<div class="fw-settings-tier-head">Advanced &amp; Developer</div>
+<div class="setting-group is-fold-card" id="settingsCoreGroup"
+data-settings-subtitle="Core daemon options.">
+<details class="settings-fold" id="settingsCoreFold">
+<summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
+<div class="settings-fold-body">
+<div class="setting-desc">
+Run the bundled local Rust engine, or check that your own daemon or binary responds.
+This page keeps using its own daemon.
+</div>
+<div class="core-connect-card">
+<div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection (Settings)">
+<button class="seg-btn is-active" id="settingsCoreBundledBtn" type="button" role="radio" aria-checked="true"
+data-core-mode="bundled"><span>Bundled Rust Core</span><span class="seg-btn-sub mono">(fw-core)</span></button>
+<button class="seg-btn" id="settingsCoreCustomBtn" type="button" role="radio" aria-checked="false" data-core-mode="custom"><span>Custom Core</span><span
+class="seg-btn-sub mono">Daemon / Binary</span></button>
+</div>
+<div class="setting-group-label">Install / Connect Your Own Core</div>
+<div id="settingsCoreBundledPane">
+<div class="core-cmd-row">
+<code class="core-cmd-code" id="settingsCoreInstallCmd">curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh</code>
+<button class="mini-btn" id="settingsCopyCoreInstallBtn" type="button">Copy</button>
+</div>
+<div class="core-status-msg" id="settingsCoreBundledStatus" style="margin-top:6px;">
+Bundled Rust Core (fw-core) · Local IPC unverified · Cloud relay unknown
+</div>
+</div>
+<div id="settingsCoreCustomPane" style="display:none;">
+<div class="customize-field is-full">
+<label for="settingsCustomCoreEndpoint">Custom Daemon Endpoint URL or Local Binary Path</label>
+<div class="settings-prompt-row" style="margin-top:4px;">
+<input class="settings-input mono" id="settingsCustomCoreEndpoint" type="text" placeholder="http://127.0.0.1:7842 or /usr/local/bin/fw-core"
+aria-label="Custom daemon endpoint or local binary path">
+<button class="keycap-btn is-accent" id="settingsVerifyCustomCoreBtn" type="button">Verify</button>
+</div>
+</div>
+<div class="core-cmd-row" style="margin-top:6px;">
+<code class="core-cmd-code" id="settingsCoreBridgeCmd">fw-core serve --bind 127.0.0.1:7842 --local-only</code>
+<button class="mini-btn" id="settingsCopyCoreBridgeBtn" type="button">Copy</button>
+</div>
+<div class="core-status-msg" id="settingsCoreCustomStatus" role="status" aria-live="polite" style="margin-top:6px;">
+Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.
+</div>
+</div>
+</div>
+</div>
+</details>
+</div>
+<details class="core-connect-card" id="userCores">
+<summary class="setting-group-label">User Cores</summary>
+<p class="setting-desc">Define a role and routing rules. Blank targets use the current selection. A chat choice overrides the Auto-Delegate default.</p>
+<select class="tool-select" id="coreEditChoice" aria-label="Edit Core"></select>
+<button type="button" class="mini-btn" id="coreNew">New</button>
+<button type="button" class="mini-btn" id="coreClone">Duplicate</button>
+<button type="button" class="mini-btn" id="coreRemove">Delete</button>
+<div id="coreFields" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;margin:14px 0"></div>
+<button type="button" class="keycap-btn is-accent" id="coreSave">Save Core</button>
+<button type="button" class="mini-btn" id="coreCopy">Copy AI Template</button>
+<button type="button" class="mini-btn" id="coreSchema">Download Schema</button>
+<details><summary>Import JSON</summary>
+<textarea id="corePaste" class="fw-proj-textarea" aria-label="Core JSON" maxlength="65536"></textarea>
+<button type="button" class="mini-btn" id="coreImport">Load into editor</button>
+</details>
+<p role="status" id="coreMessage"></p>
+</details>
+<!-- Safety & Hooks (Under the Hood) -->
+<div class="setting-group" id="settingsEngineSafetyGroup"
+data-settings-subtitle="Guards and hooks that block risky actions.">
+<details class="fwx-routing-details" id="fwxSafetyHooksDetails">
+<summary class="fwx-routing-summary">
+<span class="fwx-routing-summary-left">
+<span class="setting-group-label" style="margin:0;">Safety &amp; Hooks</span>
+<span class="tag mono" id="uthHooksSummaryTag">Local preferences</span>
+</span>
+<span class="fwx-routing-chev" aria-hidden="true">▾</span>
+</summary>
+<div class="fwx-routing-body">
+<div class="uth-card" id="underTheHoodCard">
+<div class="uth-card-head">
+<div class="uth-card-title-row">
+<span class="led" id="uthLed"></span>
+<span class="uth-card-title">Under the Hood</span>
+<span class="tag" id="uthStatusTag">Zero-Opinion Default</span>
+</div>
+<button class="keycap-btn" id="underTheHoodBtn" type="button" aria-pressed="false">Apply</button>
+</div>
+<div class="uth-card-desc">
+Zero-opinion preset: resets Auto-Delegate to Off · Single agent and keeps optional modules off until you opt in (RAG index, schedules, plugins, skills, and flashy visuals).
+</div>
+<div class="uth-card-foot mono">
+<span id="uthModuleCount">11 / 14 optional modules active</span>
+<span id="uthSafetyFootNote">Client hooks unchanged</span>
+</div>
+<div class="uth-hooks-row" id="uthHooksRow">
+<div class="uth-hooks-info">
+<div class="uth-hooks-title">
+<span>Pre-Tool &amp; Safety Hooks</span>
+<span class="tag mono" id="uthHooksBadge">Local preferences</span>
+</div>
+<div class="uth-hooks-sub">Local preferences only. Use Safety for the
+daemon guard settings. This switch never changes client hooks.</div>
+</div>
+<button class="hw-toggle" id="uthHooksToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle local hook preferences"></button>
+</div>
+<details class="uth-granular-details" id="uthGranularHooksDetails">
+<summary>
+<span class="ob-collapse-head-left">
+<span class="ob-collapse-chev" aria-hidden="true">▸</span>
+<span>Local hook preferences</span>
+</span>
+<span class="tag mono" id="uthGranularHooksTag">Local preferences</span>
+</summary>
+<div class="pro-hook-list" id="settingsGranularHooksList" style="margin-top:8px;"></div>
+</details>
+<div class="uth-hooks-row" id="uthCoreLinkRow">
+<div class="uth-hooks-info">
+<div class="uth-hooks-title">
+<span>Local Engine Core</span>
+<span class="tag mono" id="uthCoreBadge">Bundled fw-core</span>
+</div>
+<div class="uth-hooks-sub">Switch between Bundled Rust Core (fw-core) or connect your own custom daemon.</div>
+</div>
+<button class="mini-btn is-accent" id="uthOpenCoreBtn" type="button">Configure Core</button>
+</div>
+</div>
+<div class="quick-chips">
+<button class="chip-btn" type="button" id="engineJumpSafetyBtn">Open Safety Tab</button>
+<button class="chip-btn" type="button" id="engineJumpHooksBtn">Open Hooks &amp; Pipeline</button>
+<button class="chip-btn" type="button" id="engineRefreshLiveBtn">Refresh /v1/live</button>
+<button class="chip-btn" type="button" data-json-subsystem="hooks">Hooks JSON</button>
+</div>
+</div>
+</details>
+</div>

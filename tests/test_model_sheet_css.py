@@ -2,14 +2,20 @@
 
 from pathlib import Path
 import re
+import sys
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+try:
+    from tools.atlas_sources import read_stitched_index
+finally:
+    sys.path.pop(0)
 
 
 class ModelSheetCssTests(unittest.TestCase):
     def test_index_loads_model_sheet_css_root_relative(self) -> None:
-        html = (REPO_ROOT / "web/index.html").read_text(encoding="utf-8")
+        html = read_stitched_index(REPO_ROOT)
         bundle = "assets/styles/chat-main-design-system-b.css"
         self.assertIn(
             f'<link id="fwChatMainDesignSystemCssB" rel="stylesheet" href="{bundle}">',

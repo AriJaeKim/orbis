@@ -1,0 +1,72 @@
+<dialog id="fwLoopEditDialog" aria-labelledby="fwLoopEditTitle">
+<header class="fw-le-head">
+<div class="fw-le-title-wrap">
+<span class="led accent" id="fwLoopEditLed"></span>
+<span class="fw-le-title" id="fwLoopEditTitle">Edit Loop</span>
+<span class="tag mono" id="fwLoopEditModeTag">—</span>
+</div>
+<button class="mini-btn fw-le-btn" id="fwLoopEditCloseBtn" type="button" aria-label="Close Loop Editor">Close</button>
+</header>
+<form class="fw-le-form" id="fwLoopEditForm" method="dialog" novalidate>
+<div class="fw-le-body">
+<div class="fw-le-field">
+<label class="fw-le-label" for="fwLoopEditName">Loop Name / Title</label>
+<input class="settings-input fw-le-input" id="fwLoopEditName" type="text" maxlength="96" autocomplete="off" required placeholder="e.g. UI/UX Polish or Nightly Perf Audit">
+</div>
+<div class="fw-le-grid">
+<div class="fw-le-field">
+<label class="fw-le-label" for="fwLoopEditCategory">Category</label>
+<select class="tool-select fw-le-select" id="fwLoopEditCategory" aria-label="Loop Category">
+<option value="improvement">Continuous Improvement</option>
+<option value="autopilot">24/7 Autopilot</option>
+</select>
+</div>
+<div class="fw-le-field">
+<label class="fw-le-label" for="fwLoopEditProvider">Provider</label>
+<select class="tool-select fw-le-select" id="fwLoopEditProvider" aria-label="Loop Provider"></select>
+</div>
+</div>
+<div class="fw-le-field">
+<label class="fw-le-label" for="fwLoopEditCadence">Cadence / Schedule</label>
+<div class="fw-le-cadence-row">
+<select class="tool-select fw-le-select" id="fwLoopEditCadencePreset" aria-label="Cadence Preset">
+<option value="every 15m">Every 15m</option>
+<option value="every 30m">Every 30m</option>
+<option value="hourly">Hourly</option>
+<option value="every 4h">Every 4h</option>
+<option value="every 6h">Every 6h</option>
+<option value="every 12h">Every 12h</option>
+<option value="daily">Daily</option>
+<option value="custom">Custom cron / interval…</option>
+</select>
+<input class="settings-input mono fw-le-input" id="fwLoopEditCadence" type="text" autocomplete="off" spellcheck="false" placeholder="every 15m, hourly, daily, or 0 7 * * *">
+</div>
+</div>
+<div class="fw-le-field">
+<div class="fw-le-label-row">
+<label class="fw-le-label" for="fwLoopEditPrompt">Prompt / Instructions</label>
+<span class="fw-le-meta mono" id="fwLoopEditPromptMeta">0 chars</span>
+</div>
+<textarea class="settings-input mono fw-le-textarea" id="fwLoopEditPrompt" rows="6" placeholder="Describe the exact instructions executed on each tick of this loop…"></textarea>
+</div>
+<div class="fw-le-status-row">
+<div class="fw-le-status-copy">
+<span class="fw-le-label">Loop Status</span>
+<span class="fw-le-meta mono" id="fwLoopEditStatusLabel">Active — runs automatically on schedule</span>
+</div>
+<button class="hw-toggle" id="fwLoopEditStatusToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Loop Active or Paused"></button>
+</div>
+<div class="fw-wave-status mono fw-le-feedback" id="fwLoopEditStatusBanner" role="status" aria-live="polite"></div>
+</div>
+<footer class="fw-le-foot">
+<div class="fw-le-foot-left">
+<button class="mini-btn fw-le-btn" id="fwLoopEditRunNowBtn" type="button" title="Run this loop immediately via POST /v1/schedules/<id>/run">▶ Run Now</button>
+<button class="mini-btn fw-danger-btn fw-le-btn" id="fwLoopEditDeleteBtn" type="button" hidden>Reset Override</button>
+</div>
+<div class="fw-le-foot-right">
+<button class="keycap-btn fw-le-btn" id="fwLoopEditCancelBtn" type="button">Cancel</button>
+<button class="keycap-btn is-accent fw-le-btn" id="fwLoopEditSaveBtn" type="submit">Save Loop</button>
+</div>
+</footer>
+</form>
+</dialog>

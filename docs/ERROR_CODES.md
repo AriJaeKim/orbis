@@ -203,8 +203,8 @@ in `fw-daemon` and `fw-http-proto`. Dynamically selected codes are outside this 
 | 500 | `serialization_failed`, `thread_interrupt_save_failed`, `thread_lock`, `thread_ownership_failed` |
 | 500 | `thread_read_failed`, `thread_reply_save_failed`, `thread_run_read_failed`, `thread_run_save_failed` |
 | 500 | `thread_store_error`, `thread_user_message_save_failed`, `threads_unavailable`, `ui_theme_store_corrupt` |
-| 500 | `ui_theme_store_unavailable`, `unsafe_project_store`, `upload_write_failed`, `web_ui_missing_html` |
-| 500 | `web_ui_read_failed` |
+| 500 | `ui_theme_store_unavailable`, `unsafe_project_store`, `upload_write_failed`, `web_ui_invalid_partial` |
+| 500 | `web_ui_missing_html`, `web_ui_read_failed` |
 | 501 | `delegate_logs_disabled`, `reviews_disabled`, `runner_unconfigured`, `verify_disabled` |
 | 502 | `fetch_dns_failed`, `fetch_invalid_response`, `fetch_too_many_redirects`, `fetch_transport_failed` |
 | 502 | `forbidden_model`, `git_error`, `git_output_limit`, `invalid_device_screenshot` |

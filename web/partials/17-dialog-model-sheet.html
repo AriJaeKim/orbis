@@ -1,0 +1,33 @@
+<dialog id="fwModelSheet" aria-label="Choose model and effort">
+<div class="fw-ms-panel">
+<div class="fw-ms-handle" aria-hidden="true"></div>
+<div class="fw-ms-head">
+<button class="fw-ms-close" id="fwMsCloseBtn" type="button" aria-label="Close model picker">&times;</button>
+<input class="fw-ms-search" id="fwMsSearch" type="search" placeholder="Find a model" autocomplete="off" aria-label="Find a model">
+<label class="fw-ms-filter">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+<path d="M3 6h18M6 12h12M10 18h4"/>
+</svg>
+<span id="fwMsFilterLabel" aria-hidden="true">All</span>
+<select id="fwMsProviders" aria-label="Filter by provider"></select>
+</label>
+<button class="fw-ms-done" id="fwMsDoneBtn" type="button">Done</button>
+</div>
+<div class="fw-ms-list" id="fwMsList" role="group" aria-label="Available models"></div>
+<div class="fw-ms-footer">
+<div class="fw-ms-row-group">
+<span class="fw-ms-row-label">Reasoning Effort</span>
+<div class="fw-ms-pill-row" id="fwMsEffortRow" role="group" aria-label="Reasoning effort"></div>
+</div>
+<div class="fw-ms-row-group">
+<span class="fw-ms-row-label">Access Mode</span>
+<div class="fw-ms-pill-row" id="fwMsAccessRow" role="group" aria-label="Access mode">
+<button class="fw-ms-pill" type="button" data-ms-access="Default">Default (Workspace)</button>
+<button class="fw-ms-pill" type="button" data-ms-access="Read-Only">Read-Only</button>
+<button class="fw-ms-pill" type="button" data-ms-access="Full Access">Full Access</button>
+</div>
+</div>
+<span class="fw-ms-summary" id="fwMsSummary" aria-live="polite"></span>
+</div>
+</div>
+</dialog>

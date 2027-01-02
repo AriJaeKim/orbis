@@ -1,0 +1,292 @@
+<div class="inbox-backdrop" id="inboxBackdrop" role="dialog" aria-modal="true" aria-label="Important Inbox">
+<div class="inbox-drawer" id="fwRightDrawer">
+<div class="fw-rdrawer-handle" aria-hidden="true"></div>
+<div class="fw-rdrawer-top">
+<button class="fw-rdrawer-close-btn" id="closeInboxBtn" type="button" aria-label="Close right drawer" title="Close"
+style="border:none;background:transparent;box-shadow:none;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;"><svg width="18" height="18"
+viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path
+d="m12 5 7 7-7 7"/></svg></button>
+<div class="fw-rdrawer-tabs" id="fwRightDrawerTabs" role="tablist" aria-label="Right drawer sections">
+<button class="fw-rdrawer-tab is-active" type="button" role="tab" aria-selected="true" data-rdrawer-tab="inbox">
+<span>Inbox</span>
+<span class="inbox-count-pill" id="inboxDrawerBadge">0</span>
+</button>
+<button class="fw-rdrawer-tab" type="button" role="tab" aria-selected="false" data-rdrawer-tab="files">
+<span>Files</span>
+</button>
+<button class="fw-rdrawer-tab" type="button" role="tab" aria-selected="false" data-rdrawer-tab="git">
+<span>Git / PRs</span>
+</button>
+<button class="fw-rdrawer-tab" type="button" role="tab" aria-selected="false" data-rdrawer-tab="json">JSON / Trace</button>
+</div>
+</div>
+<div class="fw-rdrawer-pane is-active" id="fwRightPaneInbox" data-rdrawer-pane="inbox" role="tabpanel">
+<button class="fw-reconnect-pill" id="fwTailscaleReconnectPill" type="button" role="status" aria-live="polite" hidden title="Tap to retry live Tailscale connection">
+<span class="fw-reconnect-dot" aria-hidden="true"></span>
+<span class="fw-reconnect-text" id="fwTailscaleReconnectText">Reconnecting to Tailscale…</span>
+<span class="fw-reconnect-age mono" id="fwTailscaleReconnectAge"></span>
+</button>
+<div class="inbox-head">
+<div>
+<div class="inbox-head-title-row">
+<span class="sheet-title" id="inboxTitle">Important Inbox</span>
+</div>
+<div class="inbox-head-sub">Founder high-signal only · Routine PR &amp; CORE ticks suppressed</div>
+</div>
+<div class="inbox-head-actions">
+<button class="mini-btn" id="inboxMarkAllReadBtn" type="button">Mark All Read</button>
+</div>
+</div>
+<div class="inbox-filters" role="group" aria-label="Filter inbox items">
+<button class="inbox-filter-btn is-active" type="button" data-inbox-filter="all" aria-pressed="true">All</button>
+<button class="inbox-filter-btn" type="button" data-inbox-filter="decision" aria-pressed="false">Needs Decision</button>
+<button class="inbox-filter-btn" type="button" data-inbox-filter="unread" aria-pressed="false">Unread</button>
+</div>
+<div class="inbox-list" id="inboxList"></div>
+<div class="inbox-foot">
+<span class="mono">Derived live from /v1/live · Local ack only</span>
+<button class="mini-btn" id="inboxResetBtn" type="button">Refresh Live</button>
+</div>
+</div>
+<div class="fw-rdrawer-pane" id="fwRightPaneFiles" data-rdrawer-pane="files" role="tabpanel" hidden></div>
+<div class="fw-rdrawer-pane" id="fwRightPaneGit" data-rdrawer-pane="git" role="tabpanel" hidden></div>
+<section class="fw-rdrawer-pane" id="fwRightPaneJson" data-rdrawer-pane="json" data-transient role="tabpanel" aria-labelledby="fwJiTitle" hidden>
+<header class="fw-ji-head">
+<div class="fw-ji-title-wrap">
+<span class="led" id="fwJiLed"></span>
+<span class="fw-ji-title" id="fwJiTitle">Live JSON Inspector</span>
+<span class="tag mono" id="fwJiSourceTag">—</span>
+</div>
+<div class="fw-ji-actions">
+<button class="mini-btn" id="fwJiRefreshBtn" type="button" title="Fetch fresh live JSON">↻ Refresh</button>
+<button class="mini-btn is-accent" id="fwJiCopyBtn" type="button" title="Copy JSON to clipboard">Copy JSON</button>
+<button class="mini-btn" id="fwJiCloseBtn" type="button" aria-label="Close JSON Inspector">Close</button>
+</div>
+</header>
+<div class="fw-ji-tabs" id="fwJiTabs" role="tablist" aria-label="Fleet Watch subsystems"></div>
+<div class="fw-ji-body">
+<pre class="fw-ji-pre" id="fwJiPre" tabindex="0">Select a subsystem to inspect live JSON…</pre>
+</div>
+<footer class="fw-ji-foot mono">
+<span id="fwJiFootMeta">Redacted · Live telemetry</span>
+<span id="fwJiFootTime">—</span>
+</footer>
+</section>
+<section class="fw-rdrawer-pane" id="fwThreadInspectorDialog" data-rdrawer-pane="threads" data-transient role="tabpanel" aria-labelledby="fwTiHeading" hidden>
+<div class="fw-ti-handle" aria-hidden="true"></div>
+<header class="fw-ti-head">
+<div class="fw-ti-title">
+<button class="fw-ti-close" id="fwTiCloseBtn" type="button" aria-label="Close agents">×</button>
+<span id="fwTiHeading">Agents</span>
+</div>
+<div class="fw-ti-actions">
+<button class="mini-btn" id="fwTiRefreshBtn" type="button" title="Refresh threads">↻ Refresh</button>
+</div>
+</header>
+<div class="fw-ti-filters" id="fwTiFilterBar">
+<div class="fw-ti-filter-chips" role="group" aria-label="Filter threads">
+<button class="fw-ti-chip is-active" type="button" data-ti-filter="all">All</button>
+<button class="fw-ti-chip" type="button" data-ti-filter="running">Running</button>
+<button class="fw-ti-chip" type="button" data-ti-filter="completed">Completed</button>
+<button class="fw-ti-chip" type="button" data-ti-filter="scheduled">Scheduled</button>
+</div>
+<span class="mono" id="fwTiMeta" style="font-size:11px;color:var(--ink-2);">Loading…</span>
+</div>
+<div id="fwTiRagBar" style="display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid rgba(255,255,255,0.06);">
+<input id="fwTiSearchInput" type="search" placeholder="Search all threads &amp; conversations (RAG)…" autocomplete="off"
+aria-label="Search all threads and conversations"
+style="flex:1;min-width:0;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.12);
+              background:rgba(255,255,255,0.04);color:var(--ink-1,#f8fafc);font-size:12px;outline:none;" />
+<button class="mini-btn" id="fwTiSearchClearBtn" type="button" style="display:none;min-height:28px;padding:0 10px;border-radius:999px;font-size:11px;">Clear</button>
+</div>
+<div class="fw-ti-body" id="fwTiBody"></div>
+</section>
+<section class="fw-rdrawer-pane" id="fwProvUsageDialog" data-rdrawer-pane="provider" data-transient role="tabpanel" aria-labelledby="fwPuTitle" hidden>
+<header class="fw-ti-head">
+<div class="fw-ti-title">
+<span class="led accent" id="fwPuLed"></span>
+<span id="fwPuTitle">Provider Activity</span>
+</div>
+<div class="fw-ti-actions">
+<button class="mini-btn" id="fwPuCloseBtn" type="button" aria-label="Close">Close</button>
+</div>
+</header>
+<div class="fw-ti-body" id="fwPuBody"></div>
+</section>
+<section class="fw-rdrawer-pane" id="glossaryBackdrop" data-rdrawer-pane="guide" data-transient role="tabpanel" aria-labelledby="glossaryTitle" hidden>
+<div class="sheet-head">
+<div>
+<span class="sheet-title" id="glossaryTitle">Quick Guide &amp; Glossary</span>
+<div class="setting-desc" style="margin-top:1px;">What Fleet Watch is, what makes it special, and plain-English terms.</div>
+</div>
+<button class="keycap-btn" id="closeGlossaryBtn" type="button" aria-label="Close Quick Guide and Glossary">Close</button>
+</div>
+<div class="glossary-body">
+<div class="glossary-hero" id="glossaryWhatIsFw">
+<div class="glossary-section-label" style="margin-top:0; color:var(--accent);">What is Fleet Watch?</div>
+<div class="glossary-hero-title">Mission control for all your AI agents, subscriptions, and devices.</div>
+<p class="glossary-hero-copy">Instead of juggling separate chat tabs, CLI windows, and quota dashboards across Claude, Codex, Gemini, and local GPUs, you give
+one goal in plain English&mdash;and Fleet Watch routes, paces, tests, and tracks the work across your devices while keeping you in charge.</p>
+</div>
+<div class="glossary-section-label">What makes it special</div>
+<div class="glossary-special-grid" id="glossarySpecialGrid">
+<div class="glossary-special-item">
+<strong>One Hub, Every AI &amp; Device</strong>
+<span>Bring your own subscriptions, API keys, and local GPUs. Monitor and steer work from your phone, desktop, or wearables.</span>
+</div>
+<div class="glossary-special-item">
+<strong>Pace-Aware Quota Engine</strong>
+<span>Tracks 5-hour and weekly limits in real time so you avoid surprise lockouts, burn resetting windows on purpose, and never see unknown guessed as 0%.</span>
+</div>
+<div class="glossary-special-item">
+<strong>Built-In Safety &amp; Blind Reviews</strong>
+<span>Automated tests and independent cross-model reviews check every AI change before it ever asks for your approval.</span>
+</div>
+<div class="glossary-special-item">
+<strong>24/7 Autonomous Loop</strong>
+<span>Keeps your queue moving around the clock&mdash;draining tests, pacing across quota resets, restoring context cleanly, and waking you only for real decisions.</span>
+</div>
+<div class="glossary-special-item">
+<strong>Simple or Pro, Total Control</strong>
+<span>Start with one plain-English prompt box in Simple mode, or switch to Pro to toggle every meter, guard, hook, and live map node on or off.</span>
+</div>
+</div>
+<div class="glossary-section-label">Key Terms</div>
+<div class="glossary-grid">
+<div class="glossary-card">
+<div class="glossary-term"><span>Orbis · Live Map</span><span class="glossary-aka">Visualizer</span></div>
+<div class="glossary-def">An interactive map of your devices, safety checks, and AI providers; switch between Calm (at-a-glance) and Detailed views anytime.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Quality Checks</span><span class="glossary-aka">Gate</span></div>
+<div class="glossary-def">Automated test and safety verification that every AI change must pass before it is marked ready to approve or merge.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Parallel Tasks</span><span class="glossary-aka">Wave Matrix</span></div>
+<div class="glossary-def">A visual planner showing which AI tasks can run at the same time safely versus which ones should wait in sequence.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Auto-Tests</span><span class="glossary-aka">CORE</span></div>
+<div class="glossary-def">Fleet Watch&rsquo;s built-in test suite that automatically checks code health, build stability, and regressions in the background.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Reviews</span><span class="glossary-aka">Open PRs</span></div>
+<div class="glossary-def">Completed AI work waiting for your quick approval or inspection, with test results already attached.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Live Quota</span><span class="glossary-aka">Providers &amp; Compute</span></div>
+<div class="glossary-def">Real-time remaining usage across your cloud AI subscriptions and local GPU models — unknown readings are never guessed as 0%.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Live Console</span><span class="glossary-aka">Execution Console</span></div>
+<div class="glossary-def">The live stream under your prompt box showing active subagents, reasoning steps, and real-time progress events.</div>
+</div>
+<div class="glossary-card">
+<div class="glossary-term"><span>Agent Brain</span><span class="glossary-aka">Orchestrator</span></div>
+<div class="glossary-def">The coordinator picks a model and splits work
+across devices. Client hooks require separate registration.</div>
+</div>
+</div>
+</div>
+<div class="glossary-foot">
+<span class="setting-desc">Want a guided walkthrough of modes and prompting?</span>
+<div style="display:flex; gap:8px;">
+<button class="keycap-btn is-accent" id="glossaryReplayTourBtn" type="button">Replay Tour</button>
+<button class="keycap-btn" id="glossaryDoneBtn" type="button">Done</button>
+</div>
+</div>
+</section>
+<section class="fw-rdrawer-pane" id="orbGuideBackdrop" data-rdrawer-pane="orbit-guide" data-transient role="tabpanel" aria-labelledby="orbGuideTitle" hidden>
+<div class="sheet-head">
+<div>
+<span class="sheet-title" id="orbGuideTitle">Orbis &amp; Fleet Nodes Guide</span>
+<div class="setting-desc" style="margin-top:1px;">Controls, rings from center outward, and plain-English status meanings.</div>
+</div>
+<button class="keycap-btn" id="closeOrbGuideBtn" type="button" aria-label="Close Visualizer Guide">Close</button>
+</div>
+<div class="orb-guide-tabs" role="tablist" aria-label="Guide sections">
+<button class="orb-guide-tab is-active" id="orbGuideTabControls" type="button" role="tab" aria-selected="true" data-orb-guide-jump="controls">Orbis Controls</button>
+<button class="orb-guide-tab" id="orbGuideTabLegend" type="button" role="tab" aria-selected="false" data-orb-guide-jump="legend">Orbis Legend</button>
+</div>
+<div class="orb-guide-body" id="orbGuideBody">
+<div class="orb-guide-section-head" id="orbGuideControlsSection">
+<span class="led accent"></span>
+<span>Orbis Controls &amp; Gestures</span>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">2D / 3D</span>
+<div class="orb-guide-desc"><strong>2D Calm</strong> shows a flat orbital map; <strong>3D Orbis</strong> switches to a rotatable 3D sphere; <strong>3D
+Flashy</strong> adds luminous multi-hop beams.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">Labels</span>
+<div class="orb-guide-desc">Cycles node labels between <strong>Compact</strong> (offset text), <strong>Full</strong> (collision-avoiding pills), or
+<strong>Off</strong> for unobstructed routes.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">&minus; / + / Reset</span>
+<div class="orb-guide-desc"><strong>Zoom out</strong>, <strong>zoom in</strong>, and <strong>recenter</strong> the camera to its calibrated default angle.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">Live Feed</span>
+<div class="orb-guide-desc"><strong>REAL LIVE</strong> only: packets fire solely from real /v1/live activity (running agents, gate jobs, heartbeats, new
+entries). Focus filters: All Live, Providers, CORE Gate &amp; PRs, Hooks &amp; Safety, Unknown &ne; 0%.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">Orbis Prompter</span>
+<div class="orb-guide-desc">Dispatch live goals and Fleet Watch commands directly into the visualizer, synced with Overview settings.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">Tap / Drag / Pinch</span>
+<div class="orb-guide-desc"><strong>Tap a node</strong> to inspect agent/provider stats and toggle it; <strong>drag</strong> to orbit or pan; <strong>pinch / scroll</strong> to zoom.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-guide-key">Arrowheads &amp; Trails</span>
+<div class="orb-guide-desc">Bidirectional comet trails show live <strong>outbound dispatches &amp; inbound results</strong> along each route; active paths glow while idle paths dim.</div>
+</div>
+<div class="orb-guide-section-head" id="orbGuideLegendSection">
+<span class="led"></span>
+<span>Orbis Legend</span>
+</div>
+<div class="orb-guide-subhead">Rings (Center Outward)</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge"><span class="orb-legend-dot" style="background: var(--orb-accent-gold);"></span>Core</span>
+<div class="orb-guide-desc"><strong>Your Hub</strong> (this computer / local Fleet Watch core) &mdash; coordinates your AI tools, pacing, and local health.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge"><span class="orb-legend-dot" style="background: var(--orb-text-muted);"></span>Inner Ring</span>
+<div class="orb-guide-desc"><strong>Devices &amp; Tools</strong> (Your Phone, Other Computers, Storage, Skills) &mdash; connected screens, machines, memory, and helpers.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge"><span class="orb-legend-dot" style="background: var(--orb-ok);"></span>Mid Ring</span>
+<div class="orb-guide-desc"><strong>Control &amp; Safety</strong> (Usage Daemon, Safety Hooks, Test Gate, PRs) &mdash; tracks limits, blocks unsafe actions, and checks changes.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge"><span class="orb-legend-dot" style="background: var(--orb-info);"></span>Outer Ring</span>
+<div class="orb-guide-desc"><strong>AI Providers</strong> (Claude, Codex, Gemini, Local AI) &mdash; the models answering prompts and handling overflow.</div>
+</div>
+<div class="orb-guide-subhead">Status Colors &amp; Line Styles</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge is-active-state"><span class="orb-legend-line is-solid"></span>Solid glow</span>
+<div class="orb-guide-desc"><strong>Active / Healthy</strong> &mdash; Online and running normally; glowing lines show live activity flowing between nodes.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge is-capped-state"><span class="orb-legend-dot" style="background: var(--orb-warn);"></span>Amber</span>
+<div class="orb-guide-desc"><strong>Slowing / Caution</strong> &mdash; Approaching a usage limit or slowed down by pacing to keep you from hitting a cap.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge is-attention-state"><span class="orb-legend-dot" style="background: var(--orb-crit);"></span>Red</span>
+<div class="orb-guide-desc"><strong>Cap Reached / Attention</strong> &mdash; Usage cap reached, a safety hook blocked an action, or something needs your attention.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge is-unknown-state"><span class="orb-legend-line is-dashed"></span>Dashed</span>
+<div class="orb-guide-desc"><strong>Unknown (never assumed 0%)</strong> &mdash; Reading is missing or stale; Fleet Watch shows it as unknown and never guesses <code>0%</code>.</div>
+</div>
+<div class="orb-guide-item">
+<span class="orb-legend-badge is-offline-state"><span class="orb-legend-dot" style="background: var(--orb-text-dim); opacity: 0.65;"></span>Dim</span>
+<div class="orb-guide-desc"><strong>Offline / Standby</strong> &mdash; Turned off, unreachable, or waiting quietly in standby until needed.</div>
+</div>
+</div>
+</section>
+</div>
+</div>

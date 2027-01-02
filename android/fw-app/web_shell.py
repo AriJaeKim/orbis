@@ -26,6 +26,9 @@ ASSET_SUFFIXES = (".js", ".css", ".svg", ".png", ".woff2", ".json", ".ico")
 BUNDLES_DIR = "bundles"
 MAX_BUNDLE_PARTS = 256
 BUNDLE_PART_LINE = {".js": ("//#part ", ""), ".css": ("/*#part ", "*/")}
+# The page lists its parts the same way (web_ui/index_variants.rs).
+MAX_INDEX_PARTS = 64
+INDEX_PART_LINE = re.compile(rb"<!--#part (partials/[A-Za-z0-9._-]+\.html)-->\r?\n?")
 # What Rust trims. str.strip() would also remove \x1c to \x1f.
 RUST_WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
@@ -185,6 +188,27 @@ def _served(root: Path, path: Path) -> bytes:
     return bytes(joined)
 
 
+def _stitched_index(web_dir: Path) -> bytes:
+    """The page the daemon serves: index.html with each part line replaced by its file."""
+    lines = _read(web_dir / "index.html").splitlines(keepends=True)
+    parts = 0
+    for number, line in enumerate(lines):
+        if b"<!--#part" not in line:
+            continue
+        match = INDEX_PART_LINE.fullmatch(line)
+        parts += 1
+        if match is None or parts > MAX_INDEX_PARTS:
+            raise ValueError(f"The daemon refuses this page part: {line[:120]!r}")
+        data = _read(web_dir.joinpath(*match[1].decode("ascii").split("/")))
+        if b"<!--#part" in data:
+            raise ValueError(f"The daemon refuses nested page parts: {match[1]!r}")
+        lines[number] = data
+    index = b"".join(lines)
+    if len(index) > MAX_FILE_BYTES:
+        raise ValueError(f"Larger than the daemon serves: {web_dir / 'index.html'}")
+    return index
+
+
 def _is_bundle_part(rel_path: str) -> bool:
     return rel_path.startswith(BUNDLES_DIR + "/") and rel_path.count("/") > 1
 
@@ -204,7 +228,7 @@ def build_shell(web_dir: Path) -> dict[str, bytes]:
         versions[rel_path] = blake3_hex(files["assets/" + rel_path])[:VERSION_HEX_LEN]
     if not files:
         raise ValueError(f"No dashboard assets in {root}")
-    index = _read(web_dir / "index.html")
+    index = _stitched_index(web_dir)
     # Match web_ui/boot.rs before versioning and hashing the packed document.
     if b'data-fw-boot="now"' in index:
         index = re.sub(rb"(?m)^ +(?=<)", b"", index)

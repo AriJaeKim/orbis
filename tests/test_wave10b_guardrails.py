@@ -972,7 +972,7 @@ class VerifyGuardrailWiringTests(GuardrailRepository):
 
 class SafetyGuardrailsWebStaticTests(unittest.TestCase):
     def test_web_module_loaded_and_contains_all_five_keys_and_toggles_wiring(self):
-        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        index_html = "".join(p.read_text(encoding="utf-8") for p in [ROOT / "web/index.html", *ROOT.glob("web/partials/*.html")])
         self.assertIn('<script defer src="assets/safety_guardrails_panel.js"></script>', index_html)
         self.assertIn('id="fleetSafetyProSection"', index_html)
 

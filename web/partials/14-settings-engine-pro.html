@@ -1,0 +1,230 @@
+<div class="setting-group is-fold-card" id="settingsAutomationGroup"
+data-settings-subtitle="Hook timers and custom scripts.">
+<details class="settings-fold">
+<summary><span class="setting-group-label">Hook Timers &amp; Custom Scripts</span>
+</summary>
+<div class="settings-fold-body">
+<section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
+<div class="setting-desc">Dashboard session · Run only trusted files. Settings and arguments use plain text. Network and read-only flags are advisory.
+Output is capped and redacted.</div>
+<div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
+<div id="scriptRows"></div>
+<div id="timerRows"></div>
+<form id="automationEdit" hidden>
+<div style="display:grid;gap:8px">
+<strong id="automationTitle"></strong>
+<label>Name <input name="title" required></label>
+<label>Description <input name="description"></label>
+<label>Executable or script path <input name="path" required></label>
+<label>Arguments (JSON array) <input name="args" required value="[]"></label>
+<label>Working directory <input name="directory"></label>
+<label>Timeout (ms) <input name="timeout" type="number" min="1" placeholder="Daemon default"></label>
+<fieldset id="scriptOptions">
+<label>Run with <select name="invocation"><option>direct</option><option>python</option><option>node</option><option>deno</option><option>ruby</option></select></label>
+<label>Permission <select name="policy"><option value="confirm">Confirm each run within allowlist</option><option
+value="allowlist">Allowlisted directories</option><option value="unrestricted">Unrestricted directories</option></select></label>
+<label><input name="enabled" type="checkbox" checked> Enabled</label>
+</fieldset>
+<fieldset id="timerOptions">
+<label>Schedule <select name="kind"><option value="interval">Every (seconds)</option><option value="once">Once after (seconds)</option><option
+value="cron">Cron (UTC)</option></select></label>
+<label>Seconds or five-field cron <input name="schedule" required></label>
+<label>Maximum runs <input name="limit" type="number" min="1" placeholder="Unlimited"></label>
+<label>Status <select name="lifecycle"><option>paused</option><option>active</option></select></label>
+</fieldset>
+<div><button class="mini-btn is-accent" type="submit">Save</button>
+<button class="mini-btn" type="button" id="automationCancel">Cancel</button></div>
+</div>
+</form>
+<pre id="automationOutput" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre>
+</section>
+</div>
+</details>
+</div>
+<div class="setting-group" id="settingsProEnvGroup"
+data-settings-subtitle="Advanced environment settings.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Pro Operator Envelope</div>
+<span class="tag mono" id="settingsProEnvSummaryTag">3/5 fleet · RAM 90%</span>
+</div>
+<details class="ob-collapse" id="settingsComputeDetails">
+<summary>
+<span class="ob-collapse-head-left">
+<span class="ob-collapse-chev" aria-hidden="true">▸</span>
+<span class="ob-section-title" style="color:var(--ink);">Computers &amp; Compute Fleet</span>
+</span>
+<span class="tag mono" id="settingsComputeCountTag">Unknown</span>
+</summary>
+<div class="ob-collapse-body">
+<div class="compute-chip-grid" id="settingsComputeFleetGrid" role="group" aria-label="Computers and compute fleet"></div>
+</div>
+</details>
+<details class="ob-collapse" id="settingsGatesDetails">
+<summary>
+<span class="ob-collapse-head-left">
+<span class="ob-collapse-chev" aria-hidden="true">▸</span>
+<span class="ob-section-title" style="color:var(--ink);">Hardware &amp; Resource Gates</span>
+</span>
+<span class="tag mono" id="settingsGatesSummaryTag">RAM 90% · CPU 85% · Disk 25GB</span>
+</summary>
+<div class="ob-collapse-body">
+<div class="gate-grid">
+<div class="gate-block">
+<div class="gate-head">
+<span class="gate-label">RAM Gate %</span>
+<span class="tag mono" id="settingsRamGateTag">90%</span>
+</div>
+<div class="num-preset-row">
+<input class="num-stepper-input mono" id="settingsRamGateInput" type="number" min="50" max="98" value="90" aria-label="RAM gate percentage">
+<div class="num-preset-chips" role="group" aria-label="RAM gate presets">
+<button class="stream-btn" type="button" data-env-ram="75">75%</button>
+<button class="stream-btn" type="button" data-env-ram="85">85%</button>
+<button class="stream-btn is-active" type="button" data-env-ram="90">90%</button>
+<button class="stream-btn" type="button" data-env-ram="95">95%</button>
+</div>
+</div>
+</div>
+<div class="gate-block">
+<div class="gate-head">
+<span class="gate-label">CPU Gate %</span>
+<span class="tag mono" id="settingsCpuGateTag">85%</span>
+</div>
+<div class="num-preset-row">
+<input class="num-stepper-input mono" id="settingsCpuGateInput" type="number" min="50" max="100" value="85" aria-label="CPU gate percentage">
+<div class="num-preset-chips" role="group" aria-label="CPU gate presets">
+<button class="stream-btn" type="button" data-env-cpu="70">70%</button>
+<button class="stream-btn" type="button" data-env-cpu="80">80%</button>
+<button class="stream-btn" type="button" data-env-cpu="90">90%</button>
+<button class="stream-btn" type="button" data-env-cpu="off">Off</button>
+</div>
+</div>
+</div>
+<div class="gate-block">
+<div class="gate-head">
+<span class="gate-label">Base Parallel Test &amp; Build Runs</span>
+<span class="tag mono" id="settingsHeavyJobsTag">2 runs</span>
+</div>
+<div class="gate-sub">
+Base count of heavy local test suites and builds run at once.
+Auto-Adjust Capabilities can raise it up to 16 when RAM and CPU have headroom.
+</div>
+<div class="num-preset-row">
+<input class="num-stepper-input mono" id="settingsHeavyJobsInput" type="number"
+min="1" max="16" value="2" placeholder="Auto" aria-label="Base parallel test and build runs">
+<div class="num-preset-chips" role="group" aria-label="Base parallel test and build runs presets">
+<button class="stream-btn" type="button" data-env-jobs="1">1</button>
+<button class="stream-btn is-active" type="button" data-env-jobs="2">2</button>
+<button class="stream-btn" type="button" data-env-jobs="3">3</button>
+<button class="stream-btn" type="button" data-env-jobs="auto">Auto</button>
+</div>
+</div>
+</div>
+<div class="gate-block">
+<div class="gate-head">
+<span class="gate-label">Storage / Disk Free Gate</span>
+<span class="tag mono" id="settingsDiskGateTag">25 GB min</span>
+</div>
+<div class="gate-sub">Pauses new builds, worktrees, and caches if free disk space drops below this floor.</div>
+<div class="num-preset-row">
+<span class="num-stepper-wrap">
+<input class="num-stepper-input mono" id="settingsDiskGateInput" type="number" min="5" max="500" value="25" placeholder="Auto" aria-label="Storage and disk free gate in GB">
+<span class="num-stepper-unit">GB</span>
+</span>
+<div class="num-preset-chips" role="group" aria-label="Storage and disk free gate presets">
+<button class="stream-btn" type="button" data-env-disk="10">10 GB</button>
+<button class="stream-btn is-active" type="button" data-env-disk="25">25 GB</button>
+<button class="stream-btn" type="button" data-env-disk="50">50 GB</button>
+<button class="stream-btn" type="button" data-env-disk="100">100 GB</button>
+<button class="stream-btn" type="button" data-env-disk="auto">Auto</button>
+</div>
+</div>
+</div>
+</div>
+</div>
+</details>
+<details class="ob-collapse" id="settingsTls">
+<summary><span class="ob-section-title">Network security</span></summary>
+<div class="ob-collapse-body">
+<div class="ob-option-row">
+<label for="pqTlsMode" class="ob-option-name">TLS 1.3 key exchange</label>
+<select id="pqTlsMode" class="pro-env-input" disabled>
+<option value="hybrid_preferred">Hybrid PQ (Preferred)</option>
+<option value="hybrid_required">Hybrid PQ (Required)</option>
+<option value="standard">Standard TLS</option>
+</select>
+</div>
+<div class="ob-option-sub">Applies to new native HTTPS and peer delegation connections. Preferred allows classical fallback. Required rejects classical
+peers. This setting does not enable HTTPS or change Tailscale Serve.</div>
+<div class="ob-option-row">
+<span>Last dashboard request &middot; key exchange</span>
+<output class="tag mono" id="pqTlsGroup">Unknown</output>
+</div>
+<div class="ob-option-sub">HTTP and externally terminated TLS show Unknown.</div>
+<div class="ob-option-sub" role="status" id="pqTlsStatus"></div>
+</div>
+</details>
+<details class="ob-collapse" id="settingsTailscaleDetails">
+<summary>
+<span class="ob-collapse-head-left">
+<span class="ob-collapse-chev" aria-hidden="true">▸</span>
+<span class="ob-section-title" style="color:var(--ink);">Tailscale Envs</span>
+</span>
+<span class="tag mono" id="settingsTailscaleSummaryTag">Mesh ON</span>
+</summary>
+<div class="ob-collapse-body">
+<div class="ob-option-row">
+<div>
+<div class="ob-option-name">Tailscale Mesh Enabled</div>
+<div class="ob-option-sub">Routes remote workers &amp; mobile telemetry over your private tailnet.</div>
+</div>
+<button class="hw-toggle" id="settingsTailscaleToggle" type="button" role="switch" aria-checked="true" aria-label="Tailscale Mesh Enabled"></button>
+</div>
+<div>
+<div class="ob-option-name" style="margin-bottom:4px;">Tailnet Hosts / MagicDNS</div>
+<input class="pro-env-input" id="settingsTailscaleHostsInput" type="text" placeholder="workstation.example.com, linux-ci.example.com" aria-label="Tailnet hosts or MagicDNS">
+</div>
+<div class="ob-option-row">
+<div>
+<div class="ob-option-name">Private Phone HTTPS Bridge</div>
+<div class="ob-option-sub">Exposes TLS-pinned mobile approval dashboard over Tailscale Serve.</div>
+</div>
+<button class="hw-toggle" id="settingsPhoneBridgeToggle" type="button" role="switch" aria-checked="true" aria-label="Private Phone HTTPS Bridge"></button>
+</div>
+<div class="ob-option-row" id="settingsTailscaleLiveRow" style="align-items:flex-start;flex-direction:column;gap:6px;">
+<div style="width:100%;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+<div class="ob-option-name">Live Tailnet Telemetry</div>
+<span class="tag mono" id="settingsTailscaleLiveStatus">Loading…</span>
+</div>
+<div class="ob-option-sub mono" id="settingsTailscaleLiveHost">Fetching /v1/tailscale/status…</div>
+<div id="settingsTailscaleServePorts" style="display:flex;flex-wrap:wrap;gap:5px;width:100%;"></div>
+</div>
+<div id="fwFleetMeshMount"></div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="fwEngineJsonGroup"
+data-settings-subtitle="Raw JSON for each subsystem.">
+<details class="settings-fold" id="settingsJsonInspectorFold">
+<summary><span class="setting-group-label">Live Subsystem JSON Inspector</span>
+</summary>
+<div class="settings-fold-body">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div class="setting-desc" style="margin:0;">Inspect live (redacted) daemon JSON payloads.</div>
+<button class="mini-btn is-accent fw-view-json-pill" id="engineViewJsonBtn" type="button" data-json-subsystem="hooks">{ } View JSON</button>
+</div>
+<div class="setting-desc">Inspect live (redacted) JSON payloads from runtime telemetry, toggles, schedules, and RAG endpoints.</div>
+</div>
+</details>
+</div>
+<div class="setting-group" id="settingsDiagnosticsGroup"
+data-settings-subtitle="Logs and health checks.">
+<div class="setting-group-label">Diagnostics &amp; Reset</div>
+<details id="traceInspector"><summary>Daemon trace history</summary></details>
+<div class="setting-row">
+<div>
+<div class="setting-name">Reset Appearance &amp; Companion</div>
+<div class="setting-desc">Restore Obsidian theme, Solid background &amp; turn Companion OFF</div>
+</div>
+<button class="mini-btn" id="engineResetAppearanceBtn" type="button">Reset</button>
+</div>
+</div>

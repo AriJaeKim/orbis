@@ -1,13 +1,13 @@
 // node --expose-gc tools/bench_webview.cjs <base-sha>
 // Offline JSDOM measurements. No live requests or browser paint estimates.
-// indexBytes: web/index.html alone. bytes: that page, its bundles as served (including the ones
+// indexBytes: web/index.html with its partials joined. bytes: that page, its bundles as served (including the ones
 // loaded on demand) and the two other files below. The gzip sizes compress each file separately.
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { gzipSync } = require("node:zlib");
 const vm = require("node:vm");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const { bundle, dashboardPage } = require("../tests/support/web_page.cjs");
+const { bundle, dashboardPage, rawPage } = require("../tests/support/web_page.cjs");
 const paths = ["assets/orch_thinking_pipeline.js",
   "assets/styles/theme-surface-parity-20261211-b.css"];
 const base = process.argv[2];
@@ -52,7 +52,7 @@ async function hiddenLanes(html) {
 async function measure(revision) {
   const read = path => revision ? execFileSync("git", ["show", revision + ":web/" + path],
     { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }) : readFileSync("web/" + path, "utf8");
-  const index = read("index.html");
+  const index = rawPage(read);
   const bundles = [...index.matchAll(/ (?:src|href)="\/assets\/bundles\/([^"]+)"/g)].map(m => m[1]);
   const files = [index, ...paths.map(read), ...bundles.map(name => bundle(name, read))];
   const html = dashboardPage(read);

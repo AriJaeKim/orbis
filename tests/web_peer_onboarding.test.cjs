@@ -261,7 +261,7 @@ test("peer settings entry opens setup and a successful apply refreshes visible m
   const {window, document} = env;
   const fs = require("node:fs");
   const vm = require("node:vm");
-  const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").rawPage();
   for (const id of ["peerPairingTemplate", "peerNodesTemplate"]) {
     const start = html.indexOf('<template id="' + id + '"');
     assert.ok(start > 0);

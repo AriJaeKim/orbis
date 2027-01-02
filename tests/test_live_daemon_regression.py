@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    from tools.atlas_sources import read_stitched_index
+finally:
+    sys.path.pop(0)
 WEB_INDEX = ROOT / "web" / "index.html"
 EXE = ".exe" if os.name == "nt" else ""
 STARTUP_TIMEOUT_S = 60
@@ -313,7 +319,7 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertGreater(versions, 0)
         css_status, _, css = self._raw("GET", "/assets/bundles/boot.css")
         self.assertEqual(css_status, 200)
-        compact = re.sub(r"(?m)^ +(?=<)", "", WEB_INDEX.read_bytes().decode("utf-8"))
+        compact = re.sub(r"(?m)^ +(?=<)", "", read_stitched_index(ROOT))
         link = '<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">'
         style = '<style id="fwBootStyle">' + css.decode("utf-8") + "</style>"
         self.assertIn(style, unversioned)

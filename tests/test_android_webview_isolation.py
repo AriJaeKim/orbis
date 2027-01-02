@@ -430,6 +430,7 @@ class DashboardTests(unittest.TestCase):
             root = Path(tmp)
             shutil.copyfile(ROOT / "VERSION", root / "VERSION")
             shutil.copytree(ROOT / "web" / "assets", root / "web" / "assets")
+            shutil.copytree(ROOT / "web" / "partials", root / "web" / "partials")
             shutil.copyfile(ROOT / "web" / "index.html", root / "web" / "index.html")
             app = root / "android" / "fw-app"
             shutil.copytree(fw.FW_APP, app, ignore=shutil.ignore_patterns("build", "__pycache__"))

@@ -1,0 +1,427 @@
+<div class="pro-only stack">
+<div class="fleet-head-row">
+<div class="fleet-head-copy">
+<h1 class="display-head">Fleet Infrastructure</h1>
+<p class="section-sub">Autopilot loops, RAG stores, schedules, services, and safety guardrails.</p>
+</div>
+<div id="fleetTopActionsBar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;touch-action:none;">
+<button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button"
+draggable="false" data-fleet-top-btn="add-provider"
+title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
+<button class="mini-btn fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="false"
+data-fleet-top-btn="view-json" data-json-subsystem="hooks" title="Drag to reorder · Inspect live subsystem JSON">{ } View JSON</button>
+<button class="mini-btn" id="fleetMoveTopBtnsBtn" type="button" title="Move these buttons between top and bottom of Fleet" aria-label="Move top buttons"
+style="padding:4px 8px;opacity:0.78;">⇅</button>
+</div>
+</div>
+<div class="fleet-delegate-strip" id="fleetDelegateStrip" data-min-id="fleet-delegate">
+<div class="fleet-delegate-info">
+<span class="led accent" id="fleetDelegateLed"></span>
+<div style="min-width:0;">
+<div class="setting-name" id="fleetDelegateTitle">Auto-Delegate · Smart · Auto-split</div>
+<div class="setting-desc mono" id="fleetDelegateSub">Max parallel streams: 4 · Ready</div>
+</div>
+</div>
+<div class="fw-head-right">
+<div class="fleet-delegate-controls">
+<div class="segmented" role="group" aria-label="Fleet Auto-Delegate quick switch">
+<button class="seg-btn" type="button" data-del-mode="off">Off</button>
+<button class="seg-btn is-active" type="button" data-del-mode="smart">Smart</button>
+<button class="seg-btn" type="button" data-del-mode="full">Full Fleet</button>
+</div>
+<button class="mini-btn" id="fleetOpenDelegateSettings" type="button">Configure</button>
+</div>
+<button class="fw-min-btn" type="button" data-min-target="fleet-delegate" aria-expanded="true" aria-label="Minimize Auto-Delegate bar" title="Minimize / Expand">&minus;</button>
+</div>
+<button id="fleetDelegatePreference" type="button" role="switch" aria-checked="false"
+aria-labelledby="fleetPreferenceLabel" aria-describedby="fleetPreferenceHelp">
+<span class="hw-toggle" aria-hidden="true" aria-checked="false"></span>
+<span>
+<span class="setting-name" id="fleetPreferenceLabel">Prefer Local LLM, Colab &amp; Other Computers</span>
+<span class="setting-desc" id="fleetPreferenceHelp">Try connected Tailscale peers, local Qwen and Colab before cloud CLIs.</span>
+</span>
+</button>
+</div>
+<div class="sub-tabs" role="tablist" aria-label="Fleet sections">
+<button class="sub-tab is-active" type="button" data-fleet-sub="loops">Loops</button>
+<button class="sub-tab" type="button" data-fleet-sub="rag">RAG &amp; Stores</button>
+<button class="sub-tab" type="button" data-fleet-sub="schedules">Schedules</button>
+<button class="sub-tab" type="button" data-fleet-sub="plugins">Services</button>
+<button class="sub-tab" type="button" data-fleet-sub="skills">Skills</button>
+<button class="sub-tab" type="button" data-fleet-sub="coach">Coach Loop</button>
+<button class="sub-tab" type="button" data-fleet-sub="safety">Safety</button>
+</div>
+<div class="fleet-subpanel" id="fleet-rag">
+<button class="mini-btn" type="button" data-system-settings="engine">RAG Engine &amp; index</button>
+<details class="panel" id="fwVectorCatalog">
+<summary class="panel-head">Vector collections</summary>
+<div class="panel-body">
+<p class="section-sub">Search stays within one project. Shared collections are separate. Personal vectors also require Personal RAG and explicit permission on each request.</p>
+<div class="fw-wave-action-row">
+<button class="keycap-btn" id="fwVectorNew" type="button">New collection</button>
+<button class="mini-btn" id="fwVectorReload" type="button">Reload</button>
+<span class="fw-wave-status" id="fwVectorStatus" role="status"></span>
+</div>
+<form id="fwVectorForm" hidden>
+<fieldset style="border:0;padding:8px 0;display:grid;gap:8px;min-width:0">
+<legend id="fwVectorTitle">New project collection</legend>
+<label>Project ID <input class="settings-input mono" name="project" required placeholder="my-project"></label>
+<label>Domain <select class="settings-input" name="domain">
+<option>symbols</option><option>docs</option><option>threads</option><option>lessons</option><option>personal</option>
+</select></label>
+<label>Custom ID <input class="settings-input mono" name="custom" placeholder="Leave blank for the default collection"></label>
+<small>Use lowercase letters, digits, dots, hyphens or underscores for IDs. Leave Custom ID blank to configure the default for this project and domain.</small>
+<label>Display name <input class="settings-input" name="label" required></label>
+<label><input type="checkbox" name="enabled"> Enabled for indexing and search</label>
+<div class="fw-wave-action-row">
+<button class="keycap-btn is-accent" type="submit">Save collection</button>
+<button class="keycap-btn" id="fwVectorCancel" type="button">Cancel</button>
+</div>
+</fieldset>
+</form>
+<div class="fw-vc-wrap">
+<table class="fw-vc-table" style="width:100%;text-align:left">
+<thead><tr><th>Project</th><th>Domain</th><th>Name</th><th>Dense vectors</th><th>Bytes</th><th>Updated</th><th>State</th><th></th></tr></thead>
+<tbody id="fwVectorRows"></tbody>
+</table>
+</div>
+</div>
+</details>
+<details class="panel" id="fwWindows">
+<summary class="panel-head">Context windows</summary>
+<form class="panel-body fw-cw">
+<strong>Auto-Clear &gt; Auto-Compact</strong>
+<p class="fw-cw-note">At the clear threshold, only the current prompt, system instructions, pinned context and active restore handoff remain in the request.</p>
+<fieldset class="fw-cw-fields" disabled hidden>
+<div class="fw-cw-flags">
+<label class="fw-cw-flag"><input type="checkbox" name="auto_clear_enabled"><span>Auto-Clear</span></label>
+<label class="fw-cw-flag"><input type="checkbox" name="auto_compact_enabled"><span>Auto-Compact</span></label>
+<label class="fw-cw-flag"><input type="checkbox" name="auto_select_window"><span>Optimal windows by task, model and effort</span></label>
+</div>
+<p class="fw-cw-note">Blank token limits use existing percentage or trigger settings. Profiles inherit missing limits from global settings.</p>
+<div data-global></div>
+<h4 class="fw-cw-heading">Profiles</h4>
+<p class="fw-cw-note">The profile with the most matching fields wins. Ties favor model, then task, then effort. Presets use medium effort and the default model capacity.</p>
+<div class="fw-cw-profiles" data-profiles></div>
+</fieldset>
+<div class="fw-cw-actions">
+<div class="fw-cw-tools" data-tools hidden>
+<div class="fw-cw-preset">
+<span class="fw-cw-caption" aria-hidden="true">Starting preset</span>
+<select class="settings-input" aria-label="Starting preset" title="Starting preset for a new profile"><option value="">Custom profile</option></select>
+</div>
+<button type="button" class="keycap-btn" data-add>Add profile</button>
+<button type="submit" class="keycap-btn is-accent">Save windows</button>
+</div>
+<button type="button" class="keycap-btn" data-reload>Reload</button>
+</div>
+<output class="fw-cw-status" role="status">Open this card to load context window settings.</output>
+</form>
+</details>
+<details class="panel" id="fwPersonalRag">
+<summary class="panel-head">Personal RAG</summary>
+<form class="panel-body" id="fwPersonalRagForm">
+<label><input type="checkbox" id="fwPersonalRagEnabled" disabled> Enable personal file retrieval</label>
+<p>Search eligible local text files when you send a prompt. Matching excerpts can be included in requests to your selected model.</p>
+<label for="fwPersonalRagRoots">Search roots (one absolute path per line)</label>
+<textarea class="settings-input mono" id="fwPersonalRagRoots" rows="4" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+<label for="fwPersonalRagExcluded">Excluded files or folders (one absolute path per line)</label>
+<textarea class="settings-input mono" id="fwPersonalRagExcluded" rows="4" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+<p>Search skips protected system folders, common secret files, binary files, and links. Each search has a time and file limit.</p>
+<div class="fw-wave-action-row">
+<button class="keycap-btn is-accent" id="fwPersonalRagSave" type="submit" disabled>Save personal RAG settings</button>
+<button class="keycap-btn" id="fwPersonalRagLoad" type="button">Reload settings</button>
+<span id="fwPersonalRagStatus" class="fw-wave-status" role="status"></span>
+</div>
+</form>
+</details>
+<details class="panel" id="fwStandingGrants">
+<summary class="panel-head">Standing Grants <span class="tag mono" id="fwStandingGrantsBadge">Unknown</span></summary>
+<form class="panel-body" id="fwStandingGrantsForm">
+<div id="fwMultiFamilyApprovalCard" style="margin-bottom:12px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-raised)">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+<label for="fwMultiFamilyApprovalToggle" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+<input type="checkbox" id="fwMultiFamilyApprovalToggle">
+<span>Auto-approve on multi-family adversarial sign-off</span>
+</label>
+<select class="settings-input" id="fwMultiFamilyApprovalMin" aria-label="Minimum distinct agent families" style="width:auto;min-width:110px" disabled>
+<option value="2">2 families</option>
+<option value="3">3 families</option>
+<option value="4">4 families</option>
+<option value="5">5 families</option>
+</select>
+</div>
+<label for="fwAdversarialReviewToggle" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;margin:8px 0 2px">
+<input type="checkbox" id="fwAdversarialReviewToggle" checked>
+<span>Adversarial reviewing (actively hunt and fix flaws before sign-off)</span>
+</label>
+<p style="margin:6px 0 4px;font-size:12px;color:var(--ink-2)">When enabled, any eligible change signed off by independent adversarial reviews from
+multiple distinct agent families (e.g., Claude + Gemini + Codex) with all found flaws fixed can be auto-approved.</p>
+<span id="fwMultiFamilyApprovalStatus" class="fw-wave-status" role="status"></span>
+</div>
+<label for="fwStandingGrantsContent">Standing grants (Markdown)</label>
+<textarea class="settings-input mono" id="fwStandingGrantsContent" rows="10" style="display:block;width:100%;box-sizing:border-box" disabled></textarea>
+<div class="fw-wave-action-row">
+<button class="keycap-btn is-accent" id="fwStandingGrantsSave" type="submit" disabled>Save grants</button>
+<button class="keycap-btn" id="fwStandingGrantsReset" type="button" disabled>Reset to template</button>
+<button class="keycap-btn" id="fwStandingGrantsLoad" type="button">Reload grants</button>
+<span id="fwStandingGrantsStatus" class="fw-wave-status" role="status"></span>
+</div>
+</form>
+</details>
+<details class="panel" id="fwAgentRules">
+<summary class="panel-head">Global Agent Rules <span class="tag mono" id="fwAgentRulesBadge">Unknown</span></summary>
+<form class="panel-body" id="fwAgentRulesForm">
+<p class="fw-ar-meta">Saving SHARED_AGENT_RULES.md updates Gemini, Claude and Codex. Re-sync checks the full files, including each harness footer.</p>
+<p class="fw-ar-meta mono" id="fwAgentRulesMeta"></p>
+<label for="fwAgentRulesContent">Shared agent rules (Markdown)</label>
+<textarea class="settings-input mono" id="fwAgentRulesContent" rows="14" spellcheck="false" disabled></textarea>
+<details>
+<summary>Preview shared text</summary>
+<pre class="fw-ar-preview" id="fwAgentRulesPreview"></pre>
+</details>
+<div class="fw-ar-diff" id="fwAgentRulesDiff" aria-label="Changes from disk" hidden></div>
+<div class="fw-wave-action-row">
+<button class="keycap-btn is-accent" id="fwAgentRulesSave" type="submit" disabled>Re-sync</button>
+<button class="keycap-btn" id="fwAgentRulesRevert" type="button" disabled>Discard edits</button>
+<button class="keycap-btn" id="fwAgentRulesLoad" type="button">Reload from disk</button>
+<span id="fwAgentRulesStatus" class="fw-wave-status" role="status"></span>
+</div>
+<table class="fw-ar-table" aria-label="Harness sync status">
+<thead><tr><th>Harness</th><th>State</th><th>File SHA-256</th><th>Path</th></tr></thead>
+<tbody id="fwAgentRulesHarness"></tbody>
+</table>
+</form>
+</details>
+<details class="panel" id="fwClientDownloads">
+<summary class="panel-head">Mobile &amp; Desktop Apps <span class="tag mono">APK · IPA · DMG</span></summary>
+<div class="panel-body">
+<p>Download the latest stable release or rolling preview builds directly from GitHub Releases. Verify downloads against <code>SHA256SUMS.txt</code> (or
+<code>SHA256SUMS-preview.txt</code> for previews).</p>
+<div class="fw-wave-action-row" style="flex-wrap:wrap;gap:8px">
+<a class="keycap-btn is-accent" href="https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-android.apk" target="_blank" rel="noopener noreferrer">Android APK (Latest)</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-android-preview.apk" target="_blank" rel="noopener noreferrer">Android APK (Preview)</a>
+<a class="keycap-btn is-accent" href="https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa" target="_blank" rel="noopener noreferrer">iOS IPA (Latest)</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa" target="_blank" rel="noopener noreferrer">iOS IPA (Preview)</a>
+<a class="keycap-btn is-accent" href="https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-macos-arm64.dmg" target="_blank" rel="noopener noreferrer">macOS DMG (Latest)</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-macos-arm64-preview.dmg" target="_blank" rel="noopener noreferrer">macOS DMG (Preview)</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-windows-x64-setup.exe" target="_blank" rel="noopener noreferrer">Windows Installer</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-linux-x86_64.AppImage" target="_blank" rel="noopener noreferrer">Linux AppImage</a>
+<a class="keycap-btn" href="https://github.com/AriJaeKim/orbis/releases" target="_blank" rel="noopener noreferrer">All Releases &amp; Checksums</a>
+</div>
+<p class="dim" style="margin-top:8px;font-size:12px">Android: enable unknown apps or install via ADB. iOS: sideload the unsigned IPA with AltStore,
+SideStore, or Xcode. macOS: open the DMG and drag Orbis to Applications.</p>
+</div>
+</details>
+<div class="stack frc-stores" id="fleetStoresList"></div>
+</div>
+<div class="fleet-subpanel is-active" id="fleet-loops">
+<div class="panel fw-wave-card" id="fwWaveBLoopsPanel">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led accent" id="fwLoopsLed"></span>
+<span>Autonomous Loops Catalog</span>
+<span class="tag mono" id="fwLoopsStatusTag">—</span>
+</div>
+<div class="fw-head-right fw-loops-head-actions">
+<button class="mini-btn is-accent fw-loop-add-btn" id="fwAddCustomLoopBtn" type="button" title="Create a custom Continuous Improvement or 24/7 Autopilot loop">+ New Loop</button>
+<button class="mini-btn" id="fwLoopsRefreshBtn" type="button" title="Refresh loop catalog from /v1/loops/catalog">↻ Refresh</button>
+</div>
+</div>
+<p class="section-sub" style="margin:0 0 8px;">Continuous Improvement and 24/7 Autopilot loops — edit prompts, cadence, and provider live.</p>
+<div class="fw-wave-status mono" id="fwLoopsBanner" role="status" aria-live="polite" style="margin-bottom:12px;">Loading loop catalog…</div>
+<div class="fw-loops-section">
+<div class="fw-loops-section-head">
+<span class="fw-loops-section-title">Continuous Improvement Loops</span>
+<span class="tag mono" id="fwImprovementLoopsCountTag">6 curated</span>
+</div>
+<div class="fw-loops-grid" id="fwImprovementLoopsGrid" aria-label="Continuous Improvement Loops"></div>
+</div>
+<div class="fw-loops-section" style="margin-top:14px;">
+<div class="fw-loops-section-head">
+<span class="fw-loops-section-title">24/7 Autopilot Loops</span>
+<span class="tag mono" id="fwAutopilotLoopsCountTag">6 curated</span>
+</div>
+<div class="fw-loops-grid" id="fwAutopilotLoopsGrid" aria-label="24/7 Autopilot Loops"></div>
+</div>
+</div>
+</div>
+<div class="fleet-subpanel" id="fleet-schedules"></div>
+<div class="fleet-subpanel" id="fleet-plugins"></div>
+<div class="fleet-subpanel" id="fleet-skills"></div>
+<div class="fleet-subpanel" id="fleet-coach">
+<div class="panel" id="fwFleetCoachPanel">
+<div class="panel-head" style="margin-bottom:8px;">
+<div class="panel-title"><span class="led" id="fwCoachLed"></span><span>Coach Loop</span><span class="tag mono" id="fwCoachModeTag" role="status">Loading…</span></div>
+<span class="tag mono" id="fwCoachLessonsTag">Lessons (—)</span>
+</div>
+<p class="section-sub" id="fwCoachSummary" style="margin-top:0;">Checking Coach Loop status…</p>
+<div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px;">
+<button type="button" class="mini-btn" id="fwCoachRunTick">Run Tick Now</button>
+<button type="button" class="mini-btn" id="fwCoachReload">Refresh lessons</button>
+<span role="status" class="section-sub" id="fwCoachTickResult"></span>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;" id="fwCoachGatesRow">
+<span class="tag mono">mode: unknown</span>
+<span class="tag mono">auto_tick: unknown</span>
+<span class="tag mono">auto_refresh: unknown</span>
+<span class="tag mono">lessons_store: unknown</span>
+</div>
+<div class="fw-ti-section-label" id="fwCoachPendingHdr">Pending L2 Approvals (—)</div>
+<div id="fwCoachPendingList" class="stack" style="gap:6px;margin-bottom:12px;"></div>
+<div class="fw-ti-section-label" id="fwCoachLessonsHdr">Active Lessons (—)</div>
+<div id="fwCoachLessonsList" class="stack" style="gap:6px;"></div>
+</div>
+</div>
+<div class="fleet-subpanel" id="fleet-safety">
+<div class="stack" id="fleetSafetyProSection">
+<div class="safety-pro-head">
+<div class="safety-pro-head-copy">
+<h1 class="display-head">Policy &amp; Hook Settings</h1>
+<p class="section-sub">Guard selections require an enabled config, valid rules and client registration. Enforcement is unverified.</p>
+<div class="trust-pill" data-trust-pill="safety-pro" style="margin-top:4px;"><span class="led"></span><span>100% Local · Zero Phone-Home</span></div>
+</div>
+<button class="keycap-btn is-accent" id="simBlockBtn" type="button">Refresh Audit</button>
+</div>
+<div class="panel" id="proSafetyRulesPanel" data-min-id="safety-rules">
+<div class="panel-head">
+<div class="panel-title"><span class="led"></span><span>Safety Rules &amp; Interceptors</span></div>
+<div class="fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="safety" title="View Safety JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomRuleBtn" type="button" data-custom-config-add="safety" title="Create a custom safety rule">+ New Custom Rule</button>
+<span class="tag mono" id="safetyRulesCountTag">Config unknown</span>
+<button class="fw-min-btn" type="button" data-min-target="safety-rules" aria-expanded="true" aria-label="Minimize Safety Rules" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="stack">
+<div class="switch-row">
+<div style="min-width:0;flex:1;">
+<div class="switch-label">Path guard</div>
+<div class="switch-sub mono">guard_paths</div>
+</div>
+<button class="hw-toggle" id="proSafeFiles" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="protectFiles" aria-label="Path guard preference"></button>
+</div>
+<div class="switch-row">
+<div style="min-width:0;flex:1;">
+<div class="switch-label">Protected branch guard</div>
+<div class="switch-sub mono">guard_protected_branches</div>
+</div>
+<button class="hw-toggle" id="proSafeDeploy" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="confirmLive" aria-label="Protected branch guard preference"></button>
+</div>
+<div class="switch-row">
+<div style="min-width:0;flex:1;">
+<div class="switch-label">Command guard</div>
+<div class="switch-sub mono">guard_commands</div>
+</div>
+<button class="hw-toggle" id="proSafeSecrets" type="button" role="switch" disabled aria-checked="false"
+data-safety-key="redactSecrets" aria-label="Command guard preference"></button>
+</div>
+</div>
+<div class="fw-custom-cfg-section" data-custom-config-list="safety"></div>
+</div>
+<details class="fw-declutter-details" id="fwSafetyHooksDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Hooks &amp; Pre-Tools</span>
+<span class="tag mono" id="fwSafetyHooksMirrorPill">Config unknown</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="panel" id="proSafetyHooksPanel" data-min-id="safety-hooks">
+<div class="panel-head">
+<div class="panel-title"><span class="led accent"></span><span>Hooks &amp; Pre-Tools</span><span class="tag accent mono">PRO</span></div>
+<div class="fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="hooks">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="hooks" title="View Hooks JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomHookBtn" type="button" data-custom-config-add="hooks" title="Create a custom hook">+ New Custom Hook</button>
+<span class="tag mono" id="safetyGranularHooksTag">Config unknown</span>
+<button class="fw-min-btn" type="button" data-min-target="safety-hooks" aria-expanded="true" aria-label="Minimize Hooks and Pre-Tools" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="pro-hook-list" id="safetyGranularHooksList"></div>
+<div class="pro-hook-editor-bar" id="fwHookModeButtons" style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;"></div>
+<form id="fwHookEditForm" style="display:grid;gap:6px;margin:8px 0;" novalidate>
+<input name="hook" id="fwHookEditName" type="text" readonly class="mono" placeholder="Select a hook mode above" style="font-size:12px;" />
+<textarea name="config" id="fwHookEditConfig" rows="3" class="mono" placeholder='{"enabled": true}' style="font-size:12px;"></textarea>
+<div style="display:flex;align-items:center;gap:8px;">
+<button class="mini-btn" type="submit">Save Hook Config</button>
+<span class="mono" id="fwHookEditFeedback" role="status" aria-live="polite" style="font-size:11px;"></span>
+</div>
+</form>
+<section id="fwTokenEfficiency" style="display:grid;gap:10px;margin:12px 0"></section>
+<div id="fwHookHealth" style="display:grid;gap:6px;margin:8px 0;">
+<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+<button class="mini-btn" type="button" id="fwHookHealthCheckBtn">Check Hook Health</button>
+<button class="mini-btn" type="button" id="fwHookRepairPreviewBtn">Preview Repair</button>
+<button class="mini-btn" type="button" id="fwHookRepairApplyBtn">Apply Repair</button>
+<span class="mono" id="fwHookHealthStatus" role="status" aria-live="polite" style="font-size:11px;"></span>
+</div>
+<ul class="mono" id="fwHookHealthList" style="font-size:11px;margin:0;padding-left:16px;"></ul>
+</div>
+<p class="setting-desc">Configure guard and independent hook modes directly against the daemon. Enable auto-refill to start queued work as soon as a slot frees up.</p>
+<div class="fw-custom-cfg-section" data-custom-config-list="hooks"></div>
+</div>
+</div>
+</details>
+<details class="fw-declutter-details" id="fwSafetyAuditDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led"></span>
+<span>Recent Run Log</span>
+<span class="tag mono" id="fwSafetyAuditMirrorPill">Events</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="panel" id="proAuditPanel" data-min-id="safety-audit">
+<div class="panel-head">
+<div class="panel-title"><span class="led"></span><span>Recent Run Log</span></div>
+<div class="fw-head-right">
+<span class="tag mono" id="auditCountTag">3 events</span>
+<button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Run Log" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="stack" id="safetyAuditList"></div>
+</div>
+</div>
+</details>
+</div>
+</div>
+</div>
+<div class="panel companion-card is-hidden" id="companionCard" data-min-id="overview-companion">
+<div class="panel-head" style="margin-bottom:8px;">
+<div class="panel-title">
+<span class="led" id="companionMoodLed"></span>
+<span id="companionHeaderName">Mika</span>
+<span class="tag mono" id="companionMoodBadge">Unknown</span>
+<span class="fw-min-summary" id="companionMinSummary">All clear · listening to /v1/live</span>
+</div>
+<div class="fw-head-right">
+<button class="mini-btn" id="companionCustomizeBtn" type="button" aria-label="Customize Companion in Appearance">Style</button>
+</div>
+</div>
+<div class="companion-body" id="companionBody">
+<div class="companion-hero">
+<div class="companion-avatar-frame" id="companionAvatarFrame" aria-hidden="true"></div>
+<div class="companion-speech">
+<div class="companion-speech-line" id="companionMoodLine">Watching live telemetry — ready when you are!</div>
+<div class="companion-persona-line" id="companionPersonaLine">Calm co-pilot · cheers wins, flags quota holds</div>
+</div>
+</div>
+<div class="companion-quick-chips" role="group" aria-label="Companion quick prompts">
+<button class="chip-btn" type="button" data-companion-prompt="status">Fleet status?</button>
+<button class="chip-btn" type="button" data-companion-prompt="quota">Quota check</button>
+<button class="chip-btn" type="button" data-companion-prompt="queue">CORE queue</button>
+</div>
+<div class="companion-chat-log" id="companionChatLog" aria-live="polite"></div>
+<form class="companion-chat-form" id="companionChatForm" novalidate>
+<input class="settings-input" id="companionChatInput" type="text" maxlength="200" placeholder="Chat locally with your companion…" aria-label="Message companion">
+<button class="keycap-btn is-accent" id="companionChatSendBtn" type="submit">Send</button>
+</form>
+</div>
+</div>

@@ -1,0 +1,17 @@
+<dialog id="environmentEditor" aria-labelledby="environmentTitle">
+<form>
+<div class="actions"><h2 id="environmentTitle">Environment profiles</h2><button type="button" id="envClose">Close</button></div>
+<p id="envCurrent"></p>
+<label>Saved on this site<select id="envList"></select></label>
+<label>Name<input name="profileName" required></label>
+<label>Base URL<input name="baseUrl" type="url" placeholder="https://staging.example.com" required></label>
+<label>Environment tag<input name="tag" placeholder="staging" required></label>
+<label>Notes<textarea name="notes" placeholder="Stored in this browser. Leave out secrets."></textarea></label>
+<div class="actions">
+<button type="button" id="envDelete">Delete</button>
+<button type="submit">Save</button>
+<button type="button" id="envSwitch">Switch &amp; Open</button>
+</div>
+<output aria-live="polite"></output>
+</form>
+</dialog>

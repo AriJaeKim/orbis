@@ -137,7 +137,7 @@ class ArchitectureMapTests(unittest.TestCase):
         self.assertIn(f"| API route families | {len(groups)} |", catalog)
 
     def test_named_scripts_and_low_churn_format(self):
-        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        page = atlas.read(ROOT / "web/index.html")
         expected_ids = re.findall(r'<script\b[^>]*\bid="([\w-]+)"', page)
         doc = MAP.read_text(encoding="utf-8")
         named = doc.split("### Named scripts\n")[1].split("\n### Scripts loaded on demand")[0]
@@ -163,6 +163,7 @@ class ArchitectureMapTests(unittest.TestCase):
             )
         }
         html_target = (ROOT / "web/index.html").resolve()
+        html_targets = {html_target, *(ROOT / "web/partials").resolve().glob("*.html")}
         orig_read_text = Path.read_text
         shifted_files = set()
 
@@ -171,16 +172,16 @@ class ArchitectureMapTests(unittest.TestCase):
             if path_obj in rust_targets:
                 shifted_files.add(path_obj)
                 return ("// volatile comment line\n" * 500) + text
-            if path_obj == html_target:
+            if path_obj.resolve() in html_targets:
                 # Pad inside fold cards too, between the summary and its first label.
                 padding = "\n<!-- volatile comment line -->\n" * 5
-                shifted_files.add(path_obj)
+                shifted_files.add(path_obj.resolve())
                 return padding + text.replace("</summary>", "</summary>" + padding)
             return text
 
         with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
             shifted = atlas.render().encode("utf-8")
-        self.assertEqual(shifted_files, rust_targets | {html_target})
+        self.assertEqual(shifted_files, rust_targets | html_targets)
         self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in ARCHITECTURE_MAP.md")
 
     def test_gitattributes_marks_generated_monolithic_docs(self):
@@ -189,7 +190,7 @@ class ArchitectureMapTests(unittest.TestCase):
         self.assertIn("docs/FEATURE_CATALOG.md linguist-generated=true", attrs)
 
     def test_dashboard_assets(self):
-        page = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        page = atlas.read(ROOT / "web/index.html")
         doc = self.document.split("### Dashboard assets in document order")[1]
         linked = re.findall(r'<script[^>]+src="/?(assets/[^"]+)"', page)
         self.assertEqual(re.findall(r'`(assets/[^`]+)`', doc.split("### Named scripts")[0]), linked)

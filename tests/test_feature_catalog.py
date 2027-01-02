@@ -777,7 +777,7 @@ class FeatureCatalogTests(unittest.TestCase):
                 "rust/crates/fw-daemon/src/auto_policy.rs",
             )
         }
-        html_target = (ROOT / "web/index.html").resolve()
+        html_targets = {(ROOT / "web/index.html").resolve(), *(ROOT / "web/partials").resolve().glob("*.html")}
         orig_read_text = Path.read_text
 
         def shifted_read_text(path_obj, *args, **kwargs):
@@ -785,7 +785,7 @@ class FeatureCatalogTests(unittest.TestCase):
             resolved = path_obj.resolve()
             if resolved in rust_targets:
                 return ("// volatile comment line\n" * 500) + text
-            if resolved == html_target:
+            if resolved in html_targets:
                 return ("<!-- volatile comment line -->\n" * 50) + text
             return text
 

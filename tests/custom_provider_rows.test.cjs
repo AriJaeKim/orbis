@@ -11,7 +11,7 @@ const plan = read("11-compute-prioritization-plan.js");
 const form = read("47-handle-overview-block-toggle-click.js");
 const sync = read("61-custom-provider-sync.js");
 const cards = read("12-clamp-popover-to-viewport.js");
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").rawPage();
 
 function between(source, start, end) {
   const a = source.indexOf(start);
