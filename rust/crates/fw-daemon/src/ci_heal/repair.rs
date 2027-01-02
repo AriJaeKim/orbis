@@ -319,9 +319,10 @@ fn budget_error_code(err: BudgetError) -> String {
 }
 
 pub(super) fn unquote_git_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
+    let without_cr = raw.strip_suffix('\r').unwrap_or(raw);
+    let trimmed_outer = without_cr.trim();
+    if trimmed_outer.len() >= 2 && trimmed_outer.starts_with('"') && trimmed_outer.ends_with('"') {
+        let inner = &trimmed_outer[1..trimmed_outer.len() - 1];
         let bytes = inner.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
@@ -368,7 +369,7 @@ pub(super) fn unquote_git_path(raw: &str) -> String {
         }
         String::from_utf8_lossy(&out).into_owned()
     } else {
-        trimmed.to_owned()
+        without_cr.trim_start().to_owned()
     }
 }
 

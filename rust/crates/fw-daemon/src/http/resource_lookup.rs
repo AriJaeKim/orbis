@@ -467,6 +467,14 @@ mod lookup {
                 return (!id.is_empty() && !id.contains('/'))
                     .then_some(Resource::PrCiRerun(id));
             }
+            if let Some(id) = rest.strip_suffix("/ci-heal/verify") {
+                return (!id.is_empty() && !id.contains('/'))
+                    .then_some(Resource::PrCiHealVerify(id));
+            }
+            if let Some(id) = rest.strip_suffix("/ci-heal/record-failure") {
+                return (!id.is_empty() && !id.contains('/'))
+                    .then_some(Resource::PrCiHealRecordFailure(id));
+            }
             return None;
         }
         None

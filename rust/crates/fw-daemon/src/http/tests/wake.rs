@@ -14,6 +14,8 @@ fn wake_inbox_and_pr_routes_require_bearer() {
         delete_req("/v1/prs/watch/pr_1", ""),
         get("/v1/prs/pr_1/ci-logs", ""),
         post("/v1/prs/pr_1/ci-rerun", "", b""),
+        post("/v1/prs/pr_1/ci-heal/verify", "", b"{}"),
+        post("/v1/prs/pr_1/ci-heal/record-failure", "", b"{}"),
     ] {
         let r = send_session(Some(&svc), &raw);
         assert_unauthorized(&r, &String::from_utf8_lossy(&raw));
@@ -164,6 +166,8 @@ fn pr_routes_are_unavailable_without_a_watcher() {
         delete_req("/v1/prs/watch/pr_1", &hdr),
         get("/v1/prs/pr_1/ci-logs", &hdr),
         post("/v1/prs/pr_1/ci-rerun", &hdr, b""),
+        post("/v1/prs/pr_1/ci-heal/verify", &hdr, b"{}"),
+        post("/v1/prs/pr_1/ci-heal/record-failure", &hdr, b"{}"),
     ] {
         let r = send_session(Some(&svc), &raw);
         assert_eq!(r.status, 503, "{}", String::from_utf8_lossy(&raw));
@@ -415,8 +419,99 @@ fn delegate_isolation_validates_and_reports_provisioned_worktree() {
     assert_eq!(b["delegate"]["worktree"], "C:/wt/del_iso");
     assert_eq!(fake.provisioned.lock().unwrap().len(), 1);
 
-    let r = send(&svc, r#","id":"del_plain""#);
+    let r = send_session(Some(&svc), &post("/v1/delegates", &hdr, br#"{"id":"del_plain","parent_thread_id":"thr_iso","provider":"codex","model":"gpt-5.3-codex","prompt":"go"}"#));
     assert_eq!(r.status, 201);
     assert_eq!(body(&r)["isolation"], json!({"mode":"none"}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pr_ci_heal_verify_and_record_failure_routes_are_pure_and_persist_ltl3_halt() {
+    use crate::merge_train::test_repo::{TempDir, run_git};
+    use crate::pr_watch::PrWatcher;
+    use crate::pr_watch::tests::{FakeGh, URL, view};
+
+    let dir = TempDir::new().unwrap();
+    let (repo, trees) = (dir.path().join("repo"), dir.path().join("trees"));
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&trees).unwrap();
+    run_git(&repo, &["init", "-b", "dev"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/auth.rs"), "pub fn check() -> bool {\n    false\n}\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let sha_base = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let (root, mut svc, _) = session_harness();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let gh = std::sync::Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", &sha_base, vec![], "")));
+    let watcher = PrWatcher::new(gh, svc.wake_inbox(), None).unwrap();
+    svc.set_pr_watcher(Some(std::sync::Arc::new(watcher)));
+    let worktrees = WorktreeService::new(&trees, &repo).unwrap();
+
+    let send_pr = |raw: &[u8]| -> Response {
+        let (s, p) = (status(), providers());
+        route_with_services(
+            raw,
+            &Snapshot { status: &s.into(), providers: &p },
+            Some(&svc),
+            Some(&worktrees),
+            Some(&bearer()),
+            at(NOW),
+        )
+    };
+
+    let watch_body = format!(r#"{{"url":"{URL}"}}"#);
+    let created = send_pr(&post("/v1/prs/watch", &hdr, watch_body.as_bytes()));
+    assert_eq!(created.status, 201);
+    let id = body(&created)["id"].as_str().unwrap().to_owned();
+
+    let diff_a = "diff --git a/src/auth.rs b/src/auth.rs\n\
+                  --- a/src/auth.rs\n\
+                  +++ b/src/auth.rs\n\
+                  @@ -1,3 +1,3 @@\n\
+                   pub fn check() -> bool {\n\
+                  -    false\n\
+                  +    true\n\
+                   }\n";
+    let verify_payload = json!({
+        "changed_paths": ["src/auth.rs"],
+        "unified_diff": diff_a,
+        "anchors": [{"path": "src/auth.rs", "line": 2}],
+        "baseline_failing_tests": ["auth::check"],
+        "post_repair_failing_tests": ["auth::check"],
+    });
+    let verify_path = format!("/v1/prs/{id}/ci-heal/verify");
+    let record_path = format!("/v1/prs/{id}/ci-heal/record-failure");
+
+    // Calling `/ci-heal/verify` twice is pure and never double-records or halts!
+    for _ in 0..2 {
+        let r = send_pr(&post(&verify_path, &hdr, verify_payload.to_string().as_bytes()));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body(&r)["passed"], true);
+        assert_eq!(body(&r)["report"]["ltl3_verdict"], "inconclusive");
+    }
+
+    // Recording once records FailedOnce (inconclusive); recording identical diff again halts (`false`).
+    let rec_payload = json!({ "unified_diff": diff_a });
+    let r1 = send_pr(&post(&record_path, &hdr, rec_payload.to_string().as_bytes()));
+    assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+    assert_eq!(body(&r1)["ltl3_verdict"], "inconclusive");
+    assert_eq!(body(&r1)["oscillation_halted"], false);
+
+    let r2 = send_pr(&post(&record_path, &hdr, rec_payload.to_string().as_bytes()));
+    assert_eq!(r2.status, 200);
+    assert_eq!(body(&r2)["ltl3_verdict"], "false");
+    assert_eq!(body(&r2)["oscillation_halted"], true);
+
+    // Subsequent verify reflects the persisted oscillation halt.
+    let r3 = send_pr(&post(&verify_path, &hdr, verify_payload.to_string().as_bytes()));
+    assert_eq!(r3.status, 200);
+    assert_eq!(body(&r3)["passed"], false);
+    assert_eq!(body(&r3)["violation"]["kind"], "mr2_state_oscillation");
+
+    assert_eq!(send_pr(&get(&verify_path, &hdr)).status, 405);
+    assert_eq!(send_pr(&get(&record_path, &hdr)).status, 405);
     let _ = std::fs::remove_dir_all(&root);
 }

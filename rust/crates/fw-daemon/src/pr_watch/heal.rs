@@ -343,13 +343,12 @@ impl PrWatcher {
 
     /// Verify a candidate CI repair against the local repository tree (`git ls-tree`),
     /// MR1–MR3 metamorphic safety gates, and persisted LTL3 failed-repair history.
-    /// Failed post-repair states (unresolved test failures, regressions, replays, or
-    /// `A -> B -> A` oscillations) are automatically persisted into [`BudgetStore`].
+    /// Pure read-only verification: never mutates [`BudgetStore`] or records failed states.
     pub fn ci_heal_verify_repair(
         &self,
         id: &str,
         candidate: &PrRepairCandidate<'_>,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<Result<MetamorphicReport, MetamorphicViolation>, PrWatchError> {
         let (pr, head_sha) = self.watched_pr_and_head(id)?;
         let pr_url = pr.url();
@@ -363,7 +362,6 @@ impl PrWatcher {
         {
             let state_hash =
                 ci_heal::post_repair_state_hash(candidate.unified_diff, Some(&tracked_tree));
-            let _ = self.record_pr_failed_state(&pr_url, &head_sha, &state_hash, now)?;
             return Ok(Err(MetamorphicViolation::Mr2StateOscillation { state_hash }));
         }
         let prior_hashes = persisted
@@ -380,34 +378,7 @@ impl PrWatcher {
             baseline_failing_tests: candidate.baseline_failing_tests,
             post_repair_failing_tests: candidate.post_repair_failing_tests,
         };
-        match ci_heal::validate_repair_with_metamorphic_gate(&input) {
-            Ok(mut report) => {
-                if !candidate.post_repair_failing_tests.is_empty() {
-                    report.ltl3_verdict = self.record_pr_failed_state(
-                        &pr_url,
-                        &head_sha,
-                        &report.candidate_state_hash,
-                        now,
-                    )?;
-                }
-                Ok(Ok(report))
-            }
-            Err(violation) => {
-                if matches!(
-                    &violation,
-                    MetamorphicViolation::Mr2IdenticalReplay { .. }
-                        | MetamorphicViolation::Mr2StateOscillation { .. }
-                        | MetamorphicViolation::Mr3RegressionIntroduced { .. }
-                ) {
-                    let state_hash = ci_heal::post_repair_state_hash(
-                        candidate.unified_diff,
-                        Some(&tracked_tree),
-                    );
-                    let _ = self.record_pr_failed_state(&pr_url, &head_sha, &state_hash, now)?;
-                }
-                Ok(Err(violation))
-            }
-        }
+        Ok(ci_heal::validate_repair_with_metamorphic_gate(&input))
     }
 
     /// Record a failed CI repair diff for a watched PR into the LTL3 oscillation monitor,

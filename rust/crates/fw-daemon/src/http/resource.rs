@@ -301,6 +301,8 @@ pub(super) enum Resource<'a> {
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.
     PrCiRerun(&'a str),
+    /// `POST /v1/prs/{id}/ci-heal/verify` & `POST /v1/prs/{id}/ci-heal/record-failure`.
+    PrCiHealVerify(&'a str), PrCiHealRecordFailure(&'a str),
     /// `POST /v1/merge-train/plan`.
     MergeTrainPlan,
     /// `POST /v1/merge-train/build`.
@@ -397,7 +399,7 @@ impl Resource<'_> {
                 | Self::SecretsRequest | Self::SecretsSubmit(_) | Self::SecretsConsume(_)
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
-                | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
+                | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_) | Self::PrCiHealVerify(_) | Self::PrCiHealRecordFailure(_)
                 | Self::MergeTrainPlan | Self::MergeTrainBuild
         ) || (self == Self::PromptSteer && !estop_input::steer_ack(head.body)));
         if !matches!(self, Self::Estop | Self::PeerEstop) && !admission {
@@ -694,7 +696,7 @@ mod estop_tests {
             "/v1/delegates", "/v1/dispatch/evaluate", "/v1/adhoc", "/v1/transcribe",
             "/v1/models/refresh", "/v1/models/probe", "/v1/models/registry/probe",
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
-            "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
+            "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun", "/v1/prs/one/ci-heal/verify", "/v1/prs/one/ci-heal/record-failure",
             "/v1/merge-train/plan", "/v1/merge-train/build",
             "/v1/devices/demo/action", "/v1/devices/demo/screenshot", "/v1/preview/screenshot",
             "/v1/preview/snapshot", "/v1/preview/fetch",

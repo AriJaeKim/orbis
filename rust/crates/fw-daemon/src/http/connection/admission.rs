@@ -36,7 +36,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_) | Resource::ImportService
         | Resource::LocalLlmStart | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot | Resource::PreviewFetch
-        | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
+        | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_) | Resource::PreviewOpen
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe

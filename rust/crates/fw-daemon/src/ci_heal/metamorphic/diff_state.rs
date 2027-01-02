@@ -21,9 +21,9 @@ pub(super) fn git_blob_oid_sha1(bytes: &[u8]) -> String {
 }
 
 fn normalize_diff_header_path(raw: &str, side: HeaderSide) -> Option<String> {
-    let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
+    let without_ts = raw.split('\t').next().unwrap_or(raw).trim_start();
     let unquoted = repair::unquote_git_path(without_ts);
-    let mut s = unquoted.trim();
+    let mut s = unquoted.as_str();
     if s.is_empty() || s == "/dev/null" {
         return None;
     }
@@ -195,9 +195,9 @@ pub fn state_hash_from_diff(unified_diff: &str) -> String {
 
 #[derive(Clone, Debug)]
 enum HunkOp {
-    Context(String),
-    Remove(String),
-    Add(String),
+    Context(String, bool),
+    Remove(String, bool),
+    Add(String, bool),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -229,13 +229,45 @@ fn ensure_file(files: &mut Vec<ParsedFileDiff>) -> &mut ParsedFileDiff {
     files.last_mut().expect("file diff present")
 }
 
+fn split_diff_lines_preserving_cr(unified_diff: &str) -> impl Iterator<Item = (&str, bool)> {
+    let text = unified_diff.strip_suffix('\n').unwrap_or(unified_diff);
+    let empty = unified_diff.is_empty();
+    let mut iter = text.split('\n');
+    std::iter::from_fn(move || {
+        if empty {
+            return None;
+        }
+        let raw = iter.next()?;
+        if let Some(stripped) = raw.strip_suffix('\r') {
+            Some((stripped, true))
+        } else {
+            Some((raw, false))
+        }
+    })
+}
+
 fn parse_unified_diff(unified_diff: &str) -> Vec<ParsedFileDiff> {
     let mut files: Vec<ParsedFileDiff> = Vec::new();
     let mut in_hunk = false;
     let mut hunk_rem: Option<(usize, usize)> = None;
     let mut last_op_was_post = false;
+    let mut awaiting_eof_marker = false;
 
-    for line in unified_diff.lines() {
+    for (line, had_cr) in split_diff_lines_preserving_cr(unified_diff) {
+        if awaiting_eof_marker {
+            if line.starts_with("\\ No newline at end of file") {
+                if let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
+                    if last_op_was_post {
+                        hunk.no_newline_after_post = true;
+                    } else if let Some(HunkOp::Remove(_, prev_cr)) = hunk.ops.last_mut() {
+                        *prev_cr = false;
+                    }
+                }
+                awaiting_eof_marker = false;
+                continue;
+            }
+            awaiting_eof_marker = false;
+        }
         if let Some((a_raw, b_raw)) = repair::parse_diff_git_paths(line) {
             files.push(ParsedFileDiff {
                 old_path: normalize_diff_header_path(&a_raw, HeaderSide::Old),
@@ -269,13 +301,13 @@ fn parse_unified_diff(unified_diff: &str) -> Vec<ParsedFileDiff> {
                 .last_mut()
                 .expect("hunk present");
             if let Some(added) = line.strip_prefix('+') {
-                hunk.ops.push(HunkOp::Add(added.to_owned()));
+                hunk.ops.push(HunkOp::Add(added.to_owned(), had_cr));
                 last_op_was_post = true;
                 if let Some((_, n)) = hunk_rem.as_mut() {
                     *n = n.saturating_sub(1);
                 }
             } else if let Some(removed) = line.strip_prefix('-') {
-                hunk.ops.push(HunkOp::Remove(removed.to_owned()));
+                hunk.ops.push(HunkOp::Remove(removed.to_owned(), had_cr));
                 last_op_was_post = false;
                 if let Some((o, _)) = hunk_rem.as_mut() {
                     *o = o.saturating_sub(1);
@@ -283,10 +315,12 @@ fn parse_unified_diff(unified_diff: &str) -> Vec<ParsedFileDiff> {
             } else if line.starts_with("\\ No newline at end of file") {
                 if last_op_was_post {
                     hunk.no_newline_after_post = true;
+                } else if let Some(HunkOp::Remove(_, prev_cr)) = hunk.ops.last_mut() {
+                    *prev_cr = false;
                 }
             } else if line.is_empty() || line.starts_with(' ') {
                 let ctx = line.strip_prefix(' ').unwrap_or("");
-                hunk.ops.push(HunkOp::Context(ctx.to_owned()));
+                hunk.ops.push(HunkOp::Context(ctx.to_owned(), had_cr));
                 last_op_was_post = true;
                 if let Some((o, n)) = hunk_rem.as_mut() {
                     *o = o.saturating_sub(1);
@@ -296,6 +330,7 @@ fn parse_unified_diff(unified_diff: &str) -> Vec<ParsedFileDiff> {
             if hunk_rem == Some((0, 0)) {
                 in_hunk = false;
                 hunk_rem = None;
+                awaiting_eof_marker = true;
             }
         } else if (line.starts_with('+') && !line.starts_with("+++ "))
             || (line.starts_with('-') && !line.starts_with("--- "))
@@ -306,9 +341,9 @@ fn parse_unified_diff(unified_diff: &str) -> Vec<ParsedFileDiff> {
             }
             let hunk = cur.hunks.last_mut().expect("implicit hunk");
             if let Some(added) = line.strip_prefix('+') {
-                hunk.ops.push(HunkOp::Add(added.to_owned()));
+                hunk.ops.push(HunkOp::Add(added.to_owned(), had_cr));
             } else if let Some(removed) = line.strip_prefix('-') {
-                hunk.ops.push(HunkOp::Remove(removed.to_owned()));
+                hunk.ops.push(HunkOp::Remove(removed.to_owned(), had_cr));
             }
         }
     }
@@ -401,22 +436,48 @@ fn parse_header_line(line: &str, files: &mut Vec<ParsedFileDiff>) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEnding {
+    None,
+    Lf,
+    Crlf,
+}
+
+fn split_base_lines_exact(base_bytes: &[u8]) -> Option<Vec<(&str, LineEnding)>> {
+    let text = std::str::from_utf8(base_bytes).ok()?;
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while let Some(nl) = rest.find('\n') {
+        let before_nl = &rest[..nl];
+        if let Some(stripped) = before_nl.strip_suffix('\r') {
+            lines.push((stripped, LineEnding::Crlf));
+        } else {
+            lines.push((before_nl, LineEnding::Lf));
+        }
+        rest = &rest[nl + 1..];
+    }
+    if !rest.is_empty() {
+        lines.push((rest, LineEnding::None));
+    }
+    Some(lines)
+}
+
 fn apply_hunks_to_base(base_bytes: &[u8], hunks: &[ParsedHunk]) -> Option<Vec<u8>> {
     if hunks.iter().any(|h| !h.has_header) {
         return None;
     }
-    let base_text = std::str::from_utf8(base_bytes).ok()?.replace("\r\n", "\n");
-    let mut trailing_nl = base_bytes.is_empty() || base_text.ends_with('\n');
-    let base_lines: Vec<&str> = if base_text.is_empty() {
-        Vec::new()
+    let base_lines = split_base_lines_exact(base_bytes)?;
+    let default_nl = if base_lines.iter().any(|(_, e)| *e == LineEnding::Crlf)
+        && !base_lines.iter().any(|(_, e)| *e == LineEnding::Lf)
+    {
+        LineEnding::Crlf
     } else {
-        base_text
-            .strip_suffix('\n')
-            .unwrap_or(&base_text)
-            .split('\n')
-            .collect()
+        LineEnding::Lf
     };
-    let mut out_lines: Vec<String> = Vec::with_capacity(base_lines.len());
+    let mut out_lines: Vec<(String, LineEnding)> = Vec::with_capacity(base_lines.len());
     let mut cursor = 0usize;
     for hunk in hunks {
         let start = if hunk.old_count == 0 && hunk.old_start == 0 {
@@ -429,35 +490,64 @@ fn apply_hunks_to_base(base_bytes: &[u8], hunks: &[ParsedHunk]) -> Option<Vec<u8
         if start < cursor || start > base_lines.len() {
             return None;
         }
-        out_lines.extend(base_lines[cursor..start].iter().map(|s| (*s).to_owned()));
+        for &(text, ending) in &base_lines[cursor..start] {
+            out_lines.push((text.to_owned(), ending));
+        }
         cursor = start;
         for op in &hunk.ops {
             match op {
-                HunkOp::Context(expected) | HunkOp::Remove(expected) => {
-                    if base_lines.get(cursor).copied() != Some(expected.as_str()) {
+                HunkOp::Context(expected, had_cr) => {
+                    let &(base_text, base_ending) = base_lines.get(cursor)?;
+                    if base_text != expected.as_str()
+                        && !(base_ending == LineEnding::None
+                            && *had_cr
+                            && base_text.strip_suffix('\r') == Some(expected.as_str()))
+                    {
                         return None;
                     }
-                    if matches!(op, HunkOp::Context(_)) {
-                        out_lines.push(expected.clone());
+                    out_lines.push((base_text.to_owned(), base_ending));
+                    cursor += 1;
+                }
+                HunkOp::Remove(expected, had_cr) => {
+                    let &(base_text, base_ending) = base_lines.get(cursor)?;
+                    if base_text != expected.as_str()
+                        && !(base_ending == LineEnding::None
+                            && *had_cr
+                            && base_text.strip_suffix('\r') == Some(expected.as_str()))
+                    {
+                        return None;
                     }
                     cursor += 1;
                 }
-                HunkOp::Add(added) => out_lines.push(added.clone()),
+                HunkOp::Add(added, had_cr) => {
+                    let ending = if *had_cr { LineEnding::Crlf } else { default_nl };
+                    out_lines.push((added.clone(), ending));
+                }
             }
         }
-        if cursor == base_lines.len() {
-            trailing_nl = !hunk.no_newline_after_post;
+        if cursor == base_lines.len()
+            && let Some((_, last_ending)) = out_lines.last_mut()
+        {
+            if hunk.no_newline_after_post {
+                *last_ending = LineEnding::None;
+            } else if *last_ending == LineEnding::None {
+                *last_ending = default_nl;
+            }
         }
     }
-    out_lines.extend(base_lines[cursor..].iter().map(|s| (*s).to_owned()));
-    if out_lines.is_empty() {
-        return Some(Vec::new());
+    for &(text, ending) in &base_lines[cursor..] {
+        out_lines.push((text.to_owned(), ending));
     }
-    let mut joined = out_lines.join("\n");
-    if trailing_nl {
-        joined.push('\n');
+    let mut out = Vec::new();
+    for (text, ending) in out_lines {
+        out.extend_from_slice(text.as_bytes());
+        match ending {
+            LineEnding::Lf => out.push(b'\n'),
+            LineEnding::Crlf => out.extend_from_slice(b"\r\n"),
+            LineEnding::None => {}
+        }
     }
-    Some(joined.into_bytes())
+    Some(out)
 }
 
 fn try_tree_post_state_hash(
@@ -477,22 +567,20 @@ fn try_tree_post_state_hash(
         let new_path = fd.new_path.as_deref().or(fd.old_path.as_deref())?;
         let (mode, new_oid) = if fd.added {
             let mode = fd.new_mode.clone().unwrap_or_else(|| "100644".to_owned());
-            let oid = match &fd.index_new_oid {
-                Some(full) => full.clone(),
-                None if fd.is_binary => return None,
-                None => git_blob_oid_sha1(&apply_hunks_to_base(&[], &fd.hunks)?),
+            let oid = if fd.is_binary {
+                fd.index_new_oid.clone()?
+            } else {
+                git_blob_oid_sha1(&apply_hunks_to_base(&[], &fd.hunks)?)
             };
             (mode, oid)
         } else {
             let old_path = fd.old_path.as_deref().unwrap_or(new_path);
             let (prev_mode, prev_oid) = state.get(old_path)?.clone();
             let mode = fd.new_mode.clone().unwrap_or(prev_mode);
-            let oid = if fd.hunks.is_empty() && !fd.is_binary {
-                fd.index_new_oid.clone().unwrap_or(prev_oid)
-            } else if let Some(full) = &fd.index_new_oid {
-                full.clone()
-            } else if fd.is_binary {
-                return None;
+            let oid = if fd.is_binary {
+                fd.index_new_oid.clone()?
+            } else if fd.hunks.is_empty() {
+                prev_oid
             } else {
                 let base_bytes = tree.read_base_blob(old_path, &prev_oid)?;
                 git_blob_oid_sha1(&apply_hunks_to_base(&base_bytes, &fd.hunks)?)
@@ -573,20 +661,29 @@ fn canonical_diff_post_state_hash(files: &[ParsedFileDiff], raw_diff: &str) -> S
             let has_post = hunk
                 .ops
                 .iter()
-                .any(|op| matches!(op, HunkOp::Context(_) | HunkOp::Add(_)));
+                .any(|op| matches!(op, HunkOp::Context(..) | HunkOp::Add(..)));
             if has_post {
                 hasher.update(b"hunk_post\0");
                 for op in &hunk.ops {
-                    if let HunkOp::Context(line) | HunkOp::Add(line) = op {
+                    if let HunkOp::Context(line, had_cr) | HunkOp::Add(line, had_cr) = op {
                         hasher.update(line.as_bytes());
+                        if *had_cr {
+                            hasher.update(b"\r");
+                        }
                         hasher.update(b"\n");
                     }
+                }
+                if hunk.no_newline_after_post {
+                    hasher.update(b"no_eof_nl\0");
                 }
             } else {
                 hasher.update(b"hunk_del\0");
                 for op in &hunk.ops {
-                    if let HunkOp::Remove(line) = op {
+                    if let HunkOp::Remove(line, had_cr) = op {
                         hasher.update(line.as_bytes());
+                        if *had_cr {
+                            hasher.update(b"\r");
+                        }
                         hasher.update(b"\n");
                     }
                 }

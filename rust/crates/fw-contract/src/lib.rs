@@ -270,6 +270,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("DELETE", "/v1/prs/links/{id}", Operator, "Remove a thread pull request link", true),
     route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
     route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
+    route("POST", "/v1/prs/{id}/ci-heal/verify", Operator, "Verify a candidate CI repair against MR1-MR3 and LTL3 gates", true),
+    route("POST", "/v1/prs/{id}/ci-heal/record-failure", Operator, "Record a failed CI repair diff into the LTL3 oscillation monitor", true),
     route("POST", "/v1/merge-train/plan", Operator, "Plan a conflict-free merge train", true),
     route("POST", "/v1/merge-train/build", Operator, "Build and check a merge train without merging it", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),

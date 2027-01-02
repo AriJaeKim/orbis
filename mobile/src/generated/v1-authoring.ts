@@ -138,6 +138,10 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postPrsWatch); },
     async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
       return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id)); },
+    async postPrsIdCiHealRecordFailure<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postPrsIdCiHealRecordFailure, id)); },
+    async postPrsIdCiHealVerify<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postPrsIdCiHealVerify, id)); },
     async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id)); },
     async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {

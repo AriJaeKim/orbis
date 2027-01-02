@@ -178,6 +178,8 @@ export const V1_ROUTES = Object.freeze({
   putPrsSettings: "/v1/prs/settings",
   postPrsWatch: "/v1/prs/watch",
   deletePrsWatchId: "/v1/prs/watch/{id}",
+  postPrsIdCiHealRecordFailure: "/v1/prs/{id}/ci-heal/record-failure",
+  postPrsIdCiHealVerify: "/v1/prs/{id}/ci-heal/verify",
   getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
   postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
   postPushRegister: "/v1/push/register",

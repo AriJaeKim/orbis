@@ -8,8 +8,8 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | --- | --- |
 | Workspace crates | 11 |
 | API route families | 76 |
-| API paths | 324 |
-| API operations (excluding HEAD) | 412 |
+| API paths | 326 |
+| API operations (excluding HEAD) | 414 |
 | MCP tools | 81 |
 | CLI commands | 21 |
 | Web tabs | 4 |
@@ -119,7 +119,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Local thread images | `/v1/media/local`, `/v1/media/probe` |
 | Merge train | `/v1/merge-train/build`, `/v1/merge-train/plan` |
 | OBP/1 WebSocket | `/v1/sync/stream` |
-| PR watch & CI logs | `/v1/prs`, `/v1/prs/links`, `/v1/prs/links/{id}`, `/v1/prs/settings`, `/v1/prs/watch`, `/v1/prs/watch/{id}`, `/v1/prs/{id}/ci-logs`, `/v1/prs/{id}/ci-rerun` |
+| PR watch & CI logs | `/v1/prs`, `/v1/prs/links`, `/v1/prs/links/{id}`, `/v1/prs/settings`, `/v1/prs/watch`, `/v1/prs/watch/{id}`, `/v1/prs/{id}/ci-heal/record-failure`, `/v1/prs/{id}/ci-heal/verify`, `/v1/prs/{id}/ci-logs`, `/v1/prs/{id}/ci-rerun` |
 | Preview | `/v1/preview/fetch`, `/v1/preview/html/prepare`, `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/snapshot`, `/v1/preview/status` |
 | Private push alerts | `/v1/push/register`, `/v1/push/unregister` |
 | Runtime switches & capabilities | `/v1/capabilities`, `/v1/toggles` |

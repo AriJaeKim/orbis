@@ -605,9 +605,12 @@ pub fn verify_metamorphic_repair(input: &MetamorphicCheckInput<'_>) -> Metamorph
             max_lines: input.max_diff_lines,
         });
     }
-    for path in extract_declared_diff_paths(input.unified_diff) {
+    let diff_touched_paths = extract_declared_diff_paths(input.unified_diff);
+    for path in &diff_touched_paths {
         if !changed_set.contains(path.as_str()) {
-            violations.push(MetamorphicViolation::Mr1UndeclaredDiffPath { path });
+            violations.push(MetamorphicViolation::Mr1UndeclaredDiffPath {
+                path: path.clone(),
+            });
         }
     }
     if let Err(violation) = repair::validate_repair_diff(input.changed_paths, input.unified_diff) {
@@ -657,12 +660,12 @@ pub fn verify_metamorphic_repair(input: &MetamorphicCheckInput<'_>) -> Metamorph
     } else {
         match validate_anchors(input.anchors, input.tracked_tree) {
             Ok(valid) => {
-                let overlaps = norm_changed
+                let overlaps = diff_touched_paths
                     .iter()
                     .any(|c| valid.iter().any(|a| anchor_matches_path(&a.path, c)));
                 if !overlaps {
                     violations.push(MetamorphicViolation::Mr3AnchorMismatch {
-                        changed_paths: norm_changed,
+                        changed_paths: diff_touched_paths,
                     });
                 }
                 validated_anchors = valid;

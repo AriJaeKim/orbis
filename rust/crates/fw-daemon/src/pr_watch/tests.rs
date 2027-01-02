@@ -864,27 +864,44 @@ fn pr_watcher_wires_guarded_draft_git_tree_metamorphic_gate_and_oscillation_halt
         .unwrap();
     assert!(matches!(ghost_res, Err(MetamorphicViolation::Mr3InvalidAnchor { .. })));
 
-    // 2. Attempt A (`base -> A`) passes MR1–MR3 safety but still fails `auth::check`, recording H(A).
+    // 2. Attempt A (`base -> A`) passes MR1–MR3 safety even when `auth::check` is still listed
+    //    in `post_repair_failing_tests`; pure `verify` never persists failed states on its own,
+    //    so calling `verify` twice in a row does NOT trigger `IdenticalReplay` or halt oscillation!
     std::fs::write(repo.path().join("src/auth.rs"), "pub fn check() -> bool {\n    true\n}\n").unwrap();
     let diff_base_to_a = format!("{}\n", run_git(repo.path(), &["diff"]));
-    let rep_a = watcher
-        .ci_heal_verify_repair(
-            &id,
-            &PrRepairCandidate {
-                repo_root: repo.path(),
-                git_rev: None,
-                line_counts: &[("src/auth.rs", 3)],
-                changed_paths: &["src/auth.rs"],
-                unified_diff: &diff_base_to_a,
-                anchors: std::slice::from_ref(&anchor_auth),
-                baseline_failing_tests: &["auth::check"],
-                post_repair_failing_tests: &["auth::check"],
-            },
-            now(),
-        )
+    let cand_a = PrRepairCandidate {
+        repo_root: repo.path(),
+        git_rev: None,
+        line_counts: &[("src/auth.rs", 3)],
+        changed_paths: &["src/auth.rs"],
+        unified_diff: &diff_base_to_a,
+        anchors: std::slice::from_ref(&anchor_auth),
+        baseline_failing_tests: &["auth::check"],
+        post_repair_failing_tests: &["auth::check"],
+    };
+    let rep_a1 = watcher
+        .ci_heal_verify_repair(&id, &cand_a, now())
         .unwrap()
-        .expect("MR1-MR3 pass while recording unresolved failure");
-    assert_eq!(rep_a.ltl3_verdict, Ltl3Verdict::Inconclusive);
+        .expect("first pure verify passes without recording failed state");
+    let rep_a2 = watcher
+        .ci_heal_verify_repair(&id, &cand_a, now())
+        .unwrap()
+        .expect("second pure verify also passes without IdenticalReplay");
+    assert_eq!(rep_a1.ltl3_verdict, Ltl3Verdict::Inconclusive);
+    assert_eq!(rep_a2.ltl3_verdict, Ltl3Verdict::Inconclusive);
+    assert!(watcher.ci_heal_budget().state_for(URL).unwrap().is_none());
+
+    // Explicitly record Attempt A's failure via `ci_heal_record_failed_repair` (no double-record).
+    assert_eq!(
+        watcher
+            .ci_heal_record_failed_repair(&id, &diff_base_to_a, Some(repo.path()), now())
+            .unwrap(),
+        Ltl3Verdict::Inconclusive
+    );
+    assert_eq!(
+        watcher.ci_heal_budget().state_for(URL).unwrap().unwrap().repair_state_hashes.len(),
+        1
+    );
 
     // Commit A and advance watched PR to sha_a.
     run_git(repo.path(), &["add", "."]);
@@ -908,27 +925,34 @@ fn pr_watcher_wires_guarded_draft_git_tree_metamorphic_gate_and_oscillation_halt
     lock(&gh.views).insert(URL.into(), VecDeque::from([Ok(view("OPEN", &sha_b, failing(), ""))]));
     watcher.tick(now() + chrono::Duration::seconds(10));
 
-    // 4. Attempt 3 (`B -> A` reverting `src/extra.rs` back to `1`) hits MR2 oscillation and halts PR.
+    // 4. Attempt 3 (`B -> A` reverting `src/extra.rs` back to `1`) hits MR2 oscillation in pure `verify`
+    //    without mutating persisted halt state until `ci_heal_record_failed_repair` persists the failure.
     std::fs::write(repo.path().join("src/extra.rs"), "pub fn extra() -> i32 {\n    1\n}\n").unwrap();
     let diff_b_to_a = format!("{}\n", run_git(repo.path(), &["diff"]));
     let anchor_extra = DiagnosticAnchor { path: "src/extra.rs".into(), line: Some(2), column: None };
-    let osc_res = watcher
-        .ci_heal_verify_repair(
-            &id,
-            &PrRepairCandidate {
-                repo_root: repo.path(),
-                git_rev: None,
-                line_counts: &[("src/extra.rs", 3)],
-                changed_paths: &["src/extra.rs"],
-                unified_diff: &diff_b_to_a,
-                anchors: &[anchor_extra],
-                baseline_failing_tests: &["auth::check"],
-                post_repair_failing_tests: &[],
-            },
-            now(),
-        )
-        .unwrap();
-    assert!(matches!(osc_res, Err(MetamorphicViolation::Mr2StateOscillation { .. })));
+    let cand_b_to_a = PrRepairCandidate {
+        repo_root: repo.path(),
+        git_rev: None,
+        line_counts: &[("src/extra.rs", 3)],
+        changed_paths: &["src/extra.rs"],
+        unified_diff: &diff_b_to_a,
+        anchors: &[anchor_extra],
+        baseline_failing_tests: &["auth::check"],
+        post_repair_failing_tests: &[],
+    };
+    let osc_res1 = watcher.ci_heal_verify_repair(&id, &cand_b_to_a, now()).unwrap();
+    let osc_res2 = watcher.ci_heal_verify_repair(&id, &cand_b_to_a, now()).unwrap();
+    assert!(matches!(osc_res1, Err(MetamorphicViolation::Mr2StateOscillation { .. })));
+    assert!(matches!(osc_res2, Err(MetamorphicViolation::Mr2StateOscillation { .. })));
+    assert!(!watcher.ci_heal_budget().state_for(URL).unwrap().unwrap().oscillation_halted);
+
+    assert_eq!(
+        watcher
+            .ci_heal_record_failed_repair(&id, &diff_b_to_a, Some(repo.path()), now())
+            .unwrap(),
+        Ltl3Verdict::False
+    );
+    assert!(watcher.ci_heal_budget().state_for(URL).unwrap().unwrap().oscillation_halted);
 
     // 5. Advisory endpoint and guarded repair drafter both surface the persisted LTL3 halt
     //    without spending any repair budget slot.

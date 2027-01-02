@@ -236,6 +236,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_)
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild => "POST",
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => "DELETE",
     }

@@ -311,3 +311,190 @@ fn post_repair_state_hash_detects_base_a_b_a_across_advancing_heads_in_git_and_d
             .any(|v| matches!(v, MetamorphicViolation::Mr2StateOscillation { .. }))
     );
 }
+
+#[test]
+fn diff_state_preserves_no_eof_newline_crlf_and_ignores_forged_full_index_oid() {
+    use crate::merge_train::test_repo::{TempDir, run_git};
+    let run_git_raw = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let repo = TempDir::new().unwrap();
+    run_git(repo.path(), &["init", "-b", "dev"]);
+    run_git(repo.path(), &["config", "core.autocrlf", "false"]);
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+
+    // 1. No-trailing-newline file: `base` -> `A` (still no trailing newline) -> `B` (adds newline) -> `A` (strips newline).
+    std::fs::write(repo.path().join("src/no_nl.rs"), b"pub fn v() -> i32 { 0 }").unwrap();
+    // 2. CRLF file: `base` -> `A` -> `B` -> `A`, preserving `\r\n` bytes for exact git blob SHA-1 OIDs!
+    std::fs::write(
+        repo.path().join("src/crlf.rs"),
+        b"pub fn crlf() -> i32 {\r\n    10\r\n}\r\n",
+    )
+    .unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+    let sha_base = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    // State A: edit both no-trailing-newline and CRLF files.
+    std::fs::write(repo.path().join("src/no_nl.rs"), b"pub fn v() -> i32 { 1 }").unwrap();
+    std::fs::write(
+        repo.path().join("src/crlf.rs"),
+        b"pub fn crlf() -> i32 {\r\n    20\r\n}\r\n",
+    )
+    .unwrap();
+    let patch_base_to_a = run_git_raw(repo.path(), &["diff"]);
+    assert!(
+        patch_base_to_a.contains("\\ No newline at end of file"),
+        "expected no-newline marker in patch: {patch_base_to_a}"
+    );
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "A"]);
+    let sha_a = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    // State B: add a trailing newline to `no_nl.rs` and advance `crlf.rs` to 30.
+    std::fs::write(repo.path().join("src/no_nl.rs"), b"pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::write(
+        repo.path().join("src/crlf.rs"),
+        b"pub fn crlf() -> i32 {\r\n    30\r\n}\r\n",
+    )
+    .unwrap();
+    let patch_a_to_b = run_git_raw(repo.path(), &["diff"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "B"]);
+    let sha_b = run_git(repo.path(), &["rev-parse", "HEAD"]);
+
+    // Candidate 3 on top of B: revert `no_nl.rs` back to no-trailing-newline and `crlf.rs` back to 20 (exact state A!).
+    std::fs::write(repo.path().join("src/no_nl.rs"), b"pub fn v() -> i32 { 1 }").unwrap();
+    std::fs::write(
+        repo.path().join("src/crlf.rs"),
+        b"pub fn crlf() -> i32 {\r\n    20\r\n}\r\n",
+    )
+    .unwrap();
+    let patch_b_to_a = run_git_raw(repo.path(), &["diff"]);
+
+    let tree_base = TrackedRepoTree::from_git_repo(repo.path(), &sha_base).unwrap();
+    let tree_a = TrackedRepoTree::from_git_repo(repo.path(), &sha_a).unwrap();
+    let tree_b = TrackedRepoTree::from_git_repo(repo.path(), &sha_b).unwrap();
+
+    // Exact projected state from `base` + `patch_base_to_a` must equal actual committed `tree_a`
+    // (evaluated via a no-op empty-hunk mode preservation or reverting from `tree_b`)!
+    let hash_a_from_base = post_repair_state_hash(&patch_base_to_a, Some(&tree_base));
+    let hash_b_from_a = post_repair_state_hash(&patch_a_to_b, Some(&tree_a));
+    let hash_a_from_b = post_repair_state_hash(&patch_b_to_a, Some(&tree_b));
+    assert_ne!(hash_a_from_base, hash_b_from_a, "adding trailing newline / changing CRLF must change tree hash");
+    assert_eq!(
+        hash_a_from_base, hash_a_from_b,
+        "no-trailing-newline and CRLF reconstruction must match Git's exact blob SHA-1 OIDs across commits"
+    );
+
+    // 3. Forged full-length 40-hex `index` OID in the diff header MUST NOT override reconstructed hunk content!
+    let forged_oid = "f".repeat(40);
+    let forged_patch = concat!(
+        "diff --git a/src/no_nl.rs b/src/no_nl.rs\n",
+        "index 1111111111111111111111111111111111111111..ffffffffffffffffffffffffffffffffffffffff 100644\n",
+        "--- a/src/no_nl.rs\n",
+        "+++ b/src/no_nl.rs\n",
+        "@@ -1 +1 @@\n",
+        "-pub fn v() -> i32 { 1 }\n",
+        "+pub fn v() -> i32 { 1 }\n",
+        "\\ No newline at end of file\n",
+        "diff --git a/src/crlf.rs b/src/crlf.rs\n",
+        "index 2222222222222222222222222222222222222222..ffffffffffffffffffffffffffffffffffffffff 100644\n",
+        "--- a/src/crlf.rs\n",
+        "+++ b/src/crlf.rs\n",
+        "@@ -1,3 +1,3 @@\n",
+        " pub fn crlf() -> i32 {\r\n",
+        "-    30\r\n",
+        "+    20\r\n",
+        " }\r\n",
+    );
+    let _ = forged_oid;
+    let hash_forged = post_repair_state_hash(forged_patch, Some(&tree_b));
+    assert_eq!(
+        hash_forged, hash_a_from_base,
+        "forged 40-hex index OID must be ignored in favor of reconstructed hunk content"
+    );
+}
+
+#[test]
+fn mr1_rejects_trailing_whitespace_quoted_filename_aliasing_declared_path() {
+    let tree = TrackedRepoTree::from_tracked_paths(["src/auth.rs"]);
+    let anchor = DiagnosticAnchor { path: "src/auth.rs".into(), line: Some(1), column: None };
+    // Git quotes filenames ending in a trailing space or escaped `\040` / `\t`; unquoting must preserve
+    // trailing whitespace so `"b/src/auth.rs "` cannot alias declared `"src/auth.rs"`!
+    for quoted_path in ["\"b/src/auth.rs \"", "\"b/src/auth.rs\\040\"", "\"b/src/auth.rs\\t\""] {
+        let diff = format!(
+            "diff --git \"a/src/auth.rs\" {quoted_path}\n\
+             --- \"a/src/auth.rs\"\n\
+             +++ {quoted_path}\n\
+             @@ -1 +1 @@\n\
+             -let ok = false;\n\
+             +let ok = true;\n"
+        );
+        let report = verify_metamorphic_repair(&MetamorphicCheckInput {
+            changed_paths: &["src/auth.rs"],
+            unified_diff: &diff,
+            anchors: std::slice::from_ref(&anchor),
+            tracked_tree: &tree,
+            prior_failed_state_hashes: &[],
+            max_changed_files: DEFAULT_MAX_REPAIR_FILES,
+            max_diff_lines: DEFAULT_MAX_REPAIR_DIFF_LINES,
+            baseline_failing_tests: &["auth::smoke"],
+            post_repair_failing_tests: &[],
+        });
+        assert!(!report.mr1_passed, "trailing-whitespace filename {quoted_path} must not alias src/auth.rs");
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| matches!(v, MetamorphicViolation::Mr1UndeclaredDiffPath { .. })),
+            "expected Mr1UndeclaredDiffPath for {quoted_path}, got {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn mr3_requires_anchor_overlap_with_actual_diff_touched_paths_not_just_declared_paths() {
+    let tree = TrackedRepoTree::from_tracked_paths(["src/auth/login.rs", "src/billing/invoice.rs"]);
+    let anchor = DiagnosticAnchor {
+        path: "src/auth/login.rs".into(),
+        line: Some(1),
+        column: None,
+    };
+    // Caller declares BOTH the anchored file (`src/auth/login.rs`) and an unrelated file
+    // (`src/billing/invoice.rs`), while the actual unified diff ONLY edits `src/billing/invoice.rs`!
+    let diff_only_billing = "diff --git a/src/billing/invoice.rs b/src/billing/invoice.rs\n\
+                             --- a/src/billing/invoice.rs\n\
+                             +++ b/src/billing/invoice.rs\n\
+                             @@ -1 +1 @@\n\
+                             -let total = 0;\n\
+                             +let total = 1;\n";
+    let report = verify_metamorphic_repair(&MetamorphicCheckInput {
+        changed_paths: &["src/auth/login.rs", "src/billing/invoice.rs"],
+        unified_diff: diff_only_billing,
+        anchors: &[anchor],
+        tracked_tree: &tree,
+        prior_failed_state_hashes: &[],
+        max_changed_files: DEFAULT_MAX_REPAIR_FILES,
+        max_diff_lines: DEFAULT_MAX_REPAIR_DIFF_LINES,
+        baseline_failing_tests: &["auth::login"],
+        post_repair_failing_tests: &[],
+    });
+    assert!(report.mr1_passed, "MR1 passes when diff paths are a subset of declared changed_paths");
+    assert!(
+        !report.mr3_passed,
+        "MR3 must reject declaring an untouched anchor file while editing an unrelated file"
+    );
+    assert!(report.violations.contains(&MetamorphicViolation::Mr3AnchorMismatch {
+        changed_paths: vec!["src/billing/invoice.rs".into()],
+    }));
+}
