@@ -52,7 +52,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 pub(super) struct Metadata {
     pub tables: Option<BTreeSet<String>>,
     columns: HashMap<&'static str, Vec<String>>,
-    pub indexes: Option<Vec<Vec<String>>>,
+    indexes: HashMap<&'static str, Vec<Vec<String>>>,
     pub repos: Option<Vec<String>>,
     roots: HashMap<&'static str, BTreeMap<String, PathBuf>>,
 }
@@ -63,6 +63,12 @@ impl Metadata {
             .entry(table)
             .or_insert_with(|| load_table_columns(conn, table))
             .clone()
+    }
+
+    pub fn indexes(&mut self, conn: &Connection, table: &'static str) -> &[Vec<String>] {
+        self.indexes
+            .entry(table)
+            .or_insert_with(|| load_table_indexes(conn, table))
     }
 }
 
