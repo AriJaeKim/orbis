@@ -164,7 +164,7 @@ fn choose_peer(
     if let Some(other) = ranked
         .iter()
         .position(|(node, _)| !mesh.contains_key(&node.node_id))
-        && ranked[other].1 <= ranked[winner].1
+        && (other < winner || ranked[other].1 <= ranked[winner].1)
     {
         winner = other;
     }
@@ -252,9 +252,9 @@ pub(super) fn ranked_nodes_with_derp<'a>(
         .collect();
     let sort_key = |(_, score, cos, disk_probed): &(&NodeCapacitySample, f64, f64, bool)| {
         (
+            Reverse(*disk_probed),
             score_order_key(*score),
             Reverse(score_order_key(*cos)),
-            Reverse(*disk_probed),
         )
     };
     scored.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| a.0.node_id.cmp(&b.0.node_id)));
@@ -272,7 +272,9 @@ pub(super) fn decision(ranked: &[(&NodeCapacitySample, f64)], checked: usize) ->
         Some((node, score)) => BalanceDecision::Selected {
             node_id: node.node_id.clone(),
             score,
-            reason: if ranked.iter().skip(1).any(|(_, other)| *other < score) {
+            reason: if node.node_id != "local"
+                && ranked.iter().skip(1).any(|(_, other)| *other < score)
+            {
                 "peer_power_of_two"
             } else {
                 "lowest_weighted_load"
@@ -635,5 +637,57 @@ mod tests {
         assert!(cache.fleet_refresh.last.is_none());
         drop(cache);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verified_healthy_local_disk_outranks_lighter_unknown_disk_peers() {
+        let policy = BalancePolicy::default();
+        // Unknown-disk peers have a lower CPU/RAM score (10% vs 45% on local),
+        // and sort alphabetically ahead of "local".
+        let nodes = [
+            sample("a-peer.net.ts.net", 10.0, 10.0),
+            sample("b-peer.net.ts.net", 12.0, 12.0),
+            sample("local", 45.0, 45.0),
+        ];
+        let derp_two_peers = BTreeMap::from([
+            ("a-peer.net.ts.net".into(), false),
+            ("b-peer.net.ts.net".into(), false),
+        ]);
+
+        for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
+            for derp in [&BTreeMap::new(), &derp_two_peers] {
+                let ranked = ranked_nodes_with_derp(
+                    &policy,
+                    &nodes,
+                    &[],
+                    true,
+                    derp,
+                    demand,
+                    NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+                );
+                assert_eq!(ranked[0].0.node_id, "local", "{demand:?}, derp={derp:?}");
+                assert!(matches!(
+                    decision(&ranked, nodes.len()),
+                    BalanceDecision::Selected {
+                        ref node_id,
+                        reason: "lowest_weighted_load",
+                        ..
+                    } if node_id == "local"
+                ));
+            }
+
+            // When local disk fails its floor (`Gated`), local fails closed and spills to the peer.
+            let gated = ranked_nodes_with_derp(
+                &policy,
+                &nodes,
+                &[],
+                true,
+                &BTreeMap::new(),
+                demand,
+                NodeDiskTelemetry::Gated,
+            );
+            assert!(gated.iter().all(|(n, _)| n.node_id != "local"));
+            assert_eq!(gated[0].0.node_id, "a-peer.net.ts.net");
+        }
     }
 }

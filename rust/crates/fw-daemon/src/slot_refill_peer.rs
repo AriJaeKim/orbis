@@ -41,11 +41,16 @@ pub(super) fn hosts(
             continue;
         };
         let key = provider.as_str();
+        let demand = if c.is_heavy_local {
+            crate::workload_balancer::PlacementDemand::HeavyBuild
+        } else {
+            route.demand
+        };
         let Ok(fleet) = b.filtered_snapshot(
             None,
             None,
             None,
-            (PlacementScope::Peers, crate::workload_balancer::PlacementDemand::ZeroHeavyReview),
+            (PlacementScope::Peers, demand),
             &[format!("provider:{key}")],
             |name, r| {
                 crate::workload_balancer::linked::permitted(&policy, &route.category, name)
@@ -389,5 +394,98 @@ mod tests {
             assert!(matches!(running().settle(Seen::Ended(state), now),
                 Some(PeerEnd::State(s)) if s == state));
         }
+    }
+
+    #[test]
+    fn slot_refill_peer_hosts_classifies_demand_consistently_with_delegate_placement() {
+        use crate::auto_policy::{AutoDelegateMode, AutoPolicy, AutoPolicyStore, PeerRole};
+        let root = crate::storage::tests::TempDir::new("slot-refill-peer-demand");
+        let store = AutoPolicyStore::new(root.path());
+        let mut policy = AutoPolicy {
+            auto_delegate_mode: AutoDelegateMode::FullFleet,
+            auto_adjust_capabilities: false,
+            ..Default::default()
+        };
+        policy
+            .peer_roles
+            .insert("linked.example.org".into(), PeerRole::FullWorker);
+        store
+            .replace(serde_json::from_value(json!(policy)).unwrap(), 1)
+            .unwrap();
+
+        // `simulated_link` populates `linked.example.org` with `active_heavy_jobs: 1`.
+        // Setting `max_heavy_jobs: 1` saturates heavy slots (`1/1`) while allowing EF1 reviews.
+        let balancer = WorkloadBalancer::new(root.path().to_path_buf());
+        balancer.simulated_link();
+        balancer
+            .patch_policy(crate::workload_balancer::BalancePolicyPatch {
+                max_heavy_jobs: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let toggles = ToggleState::default();
+        let now = chrono::Utc::now();
+        let status = crate::dispatch_eval::usage::catch_up_burn_tests::raw_snapshot(now, 20.0);
+        let snap: SlotSnapshot = serde_json::from_value(json!({
+            "active_slots_per_pool": {"local": 0},
+            "active_slots_per_host": {"local": 0},
+            "active_heavy_local": 1,
+            "current_ram_pct": 30,
+            "active_conflict_keys": [],
+            "provider_gates": {"codex": "allow"},
+            "burn_mode_providers": []
+        }))
+        .unwrap();
+
+        let check = |task_id: &str, prompt: &str, is_heavy_local: bool| {
+            let mut routes = Routes::new(root.path(), &toggles, &status, None);
+            let provider = routes
+                .select(
+                    task_id,
+                    prompt,
+                    String::new(),
+                    Default::default(),
+                    &snap,
+                    fw_core::elastic_pools::RefillMode::Always,
+                )
+                .expect("route selected");
+            let mut candidates = [RefillCandidate {
+                task_id: task_id.into(),
+                priority: 4,
+                required_pool: LOCAL_POOL.into(),
+                provider: provider.clone(),
+                is_heavy_local,
+                remote_eligible: true,
+                conflict_key: None,
+            }];
+            let found = hosts(Some(&balancer), &toggles, &mut candidates, &store, &routes);
+            (candidates[0].remote_eligible, found.contains_key(&provider))
+        };
+
+        assert_eq!(
+            check("ro-review", "[portable read-only] Review API layout", false),
+            (true, true)
+        );
+        assert_eq!(
+            check(
+                "ro-test",
+                "[portable read-only] Review and run cargo test across daemon",
+                false
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            check(
+                "ro-clippy",
+                "[portable read-only] Review and run cargo clippy across daemon",
+                false
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            check("heavy-local", "[portable read-only] Review API layout", true),
+            (false, false)
+        );
     }
 }

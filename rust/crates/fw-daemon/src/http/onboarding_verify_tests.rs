@@ -155,3 +155,80 @@ fn onboarding_verify_reports_a_receiver_that_is_too_old() {
     let (status, _) = mesh.send(&post("/v1/peers?scope=handoff_preflight_v0", &mesh.peer, b"{}"));
     assert!(matches!(status, 400 | 401 | 404 | 405), "{status}");
 }
+
+#[test]
+fn preflight_and_peer_receive_gate_mechanical_and_explicit_verification_test_or_clippy() {
+    let pc = NewComputer::new();
+    pc.set_up(&wanted(), "first");
+    pc.mesh
+        .server
+        .workload_balancer
+        .as_ref()
+        .unwrap()
+        .patch_policy(crate::workload_balancer::BalancePolicyPatch {
+            max_heavy_jobs: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let policy = crate::auto_policy::AutoPolicy {
+        auto_adjust_capabilities: false,
+        ..Default::default()
+    };
+    write_json(
+        &pc.mesh.root.join(crate::auto_policy::AUTO_POLICY_FILE_NAME),
+        &json!(policy),
+    );
+    let (t_st, t_body) = pc.mesh.owner_post(
+        "/v1/threads",
+        json!({
+            "id": "local-parent",
+            "title": "Local",
+            "provider": "codex",
+            "model": MODEL
+        }),
+    );
+    assert_eq!(t_st, 201, "{t_body}");
+    let (w_st, w_body) = pc.mesh.owner_post(
+        "/v1/delegates",
+        json!({
+            "id": "active-local-write",
+            "parent_thread_id": "local-parent",
+            "provider": "codex",
+            "model": MODEL,
+            "permission_mode": "supervised",
+            "prompt": "Implement local feature"
+        }),
+    );
+    assert_eq!(w_st, 201, "{w_body}");
+    assert_eq!(pc.mesh.svc.active_write_count(), Some(1));
+
+    // Read-only non-build research passes preflight and peer-receive (`ZeroHeavyReview` EF1).
+    let (pre_st, pre_ok) = pc.peer("POST", PREFLIGHT, &pc.handoff("ro_research_ok").to_string());
+    assert_eq!((pre_st, &pre_ok["eligible"]), (200, &json!(true)), "{pre_ok}");
+    let (recv_st, recv_ok) = pc.peer("POST", HANDOFF, &pc.handoff("ro_research_ok").to_string());
+    assert_eq!(recv_st, 201, "{recv_ok}");
+
+    // `Mechanical` and explicit `Verification` running `cargo test` or `cargo clippy` must
+    // classify as `HeavyBuild` and fail closed when heavy slots are full on both preflight and receive.
+    for (id, kind, prompt) in [
+        ("handoff_mech", "mechanical", "Summarize the public interface."),
+        ("handoff_v_test", "verification", "Run cargo test across the daemon crate"),
+        ("handoff_v_clippy", "verification", "Run cargo clippy across the daemon crate"),
+    ] {
+        let mut req = pc.handoff(id);
+        req["task_kind"] = json!(kind);
+        req["prompt"] = json!(prompt);
+        let (st, pre) = pc.peer("POST", PREFLIGHT, &req.to_string());
+        assert_eq!(st, 200, "{id}: {pre}");
+        assert_eq!(
+            (&pre["eligible"], &pre["stage"], &pre["blockers"]),
+            (&json!(false), &json!("placement"), &json!(["delegation_saturated"])),
+            "{id}: {pre}"
+        );
+        assert_eq!(
+            pc.peer_code("POST", HANDOFF, &req),
+            (503, "delegation_saturated".into()),
+            "{id}"
+        );
+    }
+}

@@ -445,15 +445,19 @@ pub(super) fn respond_dispatch_evaluate(
             && let Some(b) = balancer.filter(|b| b.linked())
             && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
         {
-            use crate::workload_balancer::{PlacementDemand, PlacementScope, linked};
+            use crate::workload_balancer::{DemandInput, PlacementDemand, PlacementScope, linked};
             let provider = peers::provider_key(provider.as_str());
             let requirements = delegate_requirements(&[], provider)?;
             let scope = if local_allowed { PlacementScope::Fleet } else { PlacementScope::Peers };
-            let demand = if matches!(task.task_kind, TaskKind::Review | TaskKind::BlindReview | TaskKind::Verification | TaskKind::Research) {
-                PlacementDemand::ZeroHeavyReview
-            } else {
-                PlacementDemand::HeavyBuild
-            };
+            let demand = PlacementDemand::classify(DemandInput {
+                read_only: plan.isolation == "none",
+                uses_worktree: plan.isolation != "none",
+                task_kind: task.task_kind,
+                category: &classification.suggested_category,
+                prompt: &input.prompt,
+                prompt_context: task.prompt_context.as_deref(),
+                task_packet: input.task_packet.as_ref(),
+            });
             let linked_live = live.map(crate::live_routes::LiveServices::without_fleet_peers);
             plan.placement = Some(b.filtered_snapshot(linked_live.as_ref(), sessions, telemetry, (scope, demand),
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
@@ -617,4 +621,86 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         .unwrap();
     // Current Claude models are also eligible without the ML allowlist.
     assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
+}
+
+#[cfg(test)]
+#[test]
+fn dispatch_evaluate_fleet_placement_uses_shared_demand_classifier() {
+    use crate::auto_policy::{AutoPolicy, PeerRole};
+    let dir = crate::storage::tests::temp_root("dispatch-fleet-demand");
+    let toggles = ToggleStore::new(&dir);
+    let auto_store = AutoPolicyStore::new(&dir);
+    let mut fleet = AutoPolicy {
+        auto_delegate_mode: AutoDelegateMode::FullFleet,
+        auto_adjust_capabilities: false,
+        ..Default::default()
+    };
+    fleet
+        .peer_roles
+        .insert("linked.example.org".into(), PeerRole::FullWorker);
+    std::fs::write(auto_store.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+
+    // `simulated_link` reports `active_heavy_jobs: 1` on `linked.example.org` with `provider:codex`
+    // (`gpt-6.3-astra`). Capping `max_heavy_jobs: 1` saturates heavy slots (`1/1`) while leaving
+    // local without `provider:codex` so fleet placement evaluates the linked peer directly.
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(dir.clone());
+    balancer.simulated_link();
+    balancer
+        .patch_policy(crate::workload_balancer::BalancePolicyPatch {
+            max_heavy_jobs: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let svc = SessionService::new(
+        crate::threads::ThreadStore::open(&dir).unwrap(),
+        std::sync::Arc::new(crate::runner::StubAgentRunner::new()),
+    );
+    let live = delegate_guards::healthy();
+    let telemetry =
+        crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let status = crate::dispatch_eval::usage::catch_up_burn_tests::raw_snapshot(now, 20.0);
+    let providers = json!({
+        "claude": { "enabled": false },
+        "antigravity": { "enabled": false }
+    });
+    let snap = Snapshot { status: &status.into(), providers: &providers };
+    let services = crate::slot_refill_publisher::live::pools::Services {
+        toggles: Some(&toggles),
+        sessions: Some(&svc),
+        live: Some(&live),
+        balancer: Some(&balancer),
+        telemetry: Some(&telemetry),
+        web: None,
+    };
+
+    let eval_placement = |kind: &str, prompt: &str| {
+        let body = json!({
+            "task_kind": kind,
+            "risk_level": "low",
+            "prompt": prompt
+        })
+        .to_string();
+        let raw = format!(
+            "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let resp = respond_dispatch_evaluate(&head, &snap, now, None, Some(&auto_store), &services);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        serde_json::from_slice::<Value>(&resp.body).unwrap()["placement"].clone()
+    };
+
+    let pure_ro = eval_placement("verification", "Verify OpenAPI schema descriptions");
+    assert_eq!(pure_ro["status"], "selected", "{pure_ro}");
+    assert_eq!(pure_ro["node_id"], "linked.example.org", "{pure_ro}");
+
+    for (kind, prompt) in [
+        ("verification", "Run cargo test across the daemon crate"),
+        ("verification", "Run cargo clippy across the daemon crate"),
+        ("mechanical", "Verify OpenAPI schema descriptions"),
+    ] {
+        let saturated = eval_placement(kind, prompt);
+        assert_eq!(saturated["status"], "saturated", "{kind} / {prompt}: {saturated}");
+    }
 }

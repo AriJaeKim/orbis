@@ -435,4 +435,171 @@ fn inferred_build_and_test_read_only_tasks_use_heavy_build_demand() {
         assert_eq!(st, 503, "case {idx} should saturate HeavyBuild: {body}");
         assert_eq!(body["error"]["code"], expected_code, "case {idx}: {body}");
     }
+
+    // Explicit `Verification` / `Review` without build/test keywords gets ZeroHeavyReview (201),
+    // while explicit `Verification` / `Review` with `cargo test`, `cargo clippy`, `builds`,
+    // `compiling`, or `rebuild` MUST use HeavyBuild (503) on both local and peer-receive paths.
+    let (ok_st, ok_body) = place(json!({
+        "id": "explicit-verification-pure-ro",
+        "parent_thread_id": "main-console",
+        "provider": "codex",
+        "model": "gpt-6.2-sol",
+        "target_node": "local",
+        "permission_mode": "read_only",
+        "task_kind": "verification",
+        "prompt": "Verify the OpenAPI schema matches documented fields"
+    }));
+    assert_eq!(ok_st, 201, "{ok_body}");
+
+    for (idx, expected_code, payload) in [
+        (
+            "auto-explicit-verification-test",
+            "delegate_provider_unavailable",
+            json!({
+                "id": "auto-explicit-verification-test",
+                "parent_thread_id": "main-console",
+                "provider": "auto",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Run cargo test across the daemon crate"
+            }),
+        ),
+        (
+            "auto-explicit-verification-clippy",
+            "delegate_provider_unavailable",
+            json!({
+                "id": "auto-explicit-verification-clippy",
+                "parent_thread_id": "main-console",
+                "provider": "auto",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Run cargo clippy across the daemon crate"
+            }),
+        ),
+        (
+            "explicit-verification-test",
+            "delegation_saturated",
+            json!({
+                "id": "explicit-verification-test",
+                "parent_thread_id": "main-console",
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Run cargo test across the daemon crate"
+            }),
+        ),
+        (
+            "explicit-verification-clippy",
+            "delegation_saturated",
+            json!({
+                "id": "explicit-verification-clippy",
+                "parent_thread_id": "main-console",
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Run cargo clippy across the daemon crate"
+            }),
+        ),
+        (
+            "explicit-review-builds",
+            "delegation_saturated",
+            json!({
+                "id": "explicit-review-builds",
+                "parent_thread_id": "main-console",
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "review",
+                "prompt": "Verify release builds succeed cleanly"
+            }),
+        ),
+        (
+            "explicit-verification-compiling",
+            "delegation_saturated",
+            json!({
+                "id": "explicit-verification-compiling",
+                "parent_thread_id": "main-console",
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Check compiling of all workspace targets"
+            }),
+        ),
+        (
+            "explicit-verification-rebuild",
+            "delegation_saturated",
+            json!({
+                "id": "explicit-verification-rebuild",
+                "parent_thread_id": "main-console",
+                "provider": "codex",
+                "model": "gpt-6.2-sol",
+                "target_node": "local",
+                "permission_mode": "read_only",
+                "task_kind": "verification",
+                "prompt": "Rebuild the workspace artifacts cleanly"
+            }),
+        ),
+    ] {
+        let (st, body) = place(payload);
+        assert_eq!(st, 503, "case {idx} should saturate HeavyBuild: {body}");
+        assert_eq!(body["error"]["code"], expected_code, "case {idx}: {body}");
+    }
+
+    // Peer-receive context (`prepared_project: Some(...)`, explicit `task_kind: Some(link_kind)`):
+    let peer_receive = |id: &str, prompt: &str| {
+        let raw = serde_json::to_vec(&json!({
+            "id": id,
+            "parent_thread_id": "main-console",
+            "provider": "codex",
+            "model": "gpt-6.2-sol",
+            "target_node": "local",
+            "permission_mode": "read_only",
+            "task_kind": "verification",
+            "prompt": prompt
+        }))
+        .unwrap();
+        match place_delegate(
+            &raw,
+            &svc,
+            &snap,
+            Some(&toggles),
+            Some(&auto_policy),
+            BalanceContext {
+                prepared_project: Some(None),
+                authenticated: true,
+                balancer: Some(&balancer),
+                live: Some(&live),
+                telemetry: Some(&telemetry),
+                ..Default::default()
+            },
+            now,
+        ) {
+            Ok(DelegatePlacement::Local(resp)) | Err(resp) => {
+                (resp.status, serde_json::from_slice::<Value>(&resp.body).unwrap())
+            }
+            Ok(DelegatePlacement::Remote { .. }) => panic!("unexpected remote placement"),
+        }
+    };
+    let (peer_ok_st, peer_ok_body) = peer_receive(
+        "peer-recv-pure-verify",
+        "Verify the OpenAPI schema matches documented fields",
+    );
+    assert_eq!(peer_ok_st, 201, "{peer_ok_body}");
+    for (id, prompt) in [
+        ("peer-recv-cargo-test", "Run cargo test across the daemon crate"),
+        ("peer-recv-cargo-clippy", "Run cargo clippy across the daemon crate"),
+    ] {
+        let (st, body) = peer_receive(id, prompt);
+        assert_eq!(st, 503, "{id} should saturate HeavyBuild on peer-receive: {body}");
+        assert_eq!(body["error"]["code"], "delegation_saturated", "{id}: {body}");
+    }
 }

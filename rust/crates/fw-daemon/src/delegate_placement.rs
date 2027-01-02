@@ -1,12 +1,5 @@
 use delegate_guards::delegate_requirements;
 
-fn prompt_implies_heavy_build_or_test(category: &str, prompt: &str) -> bool {
-    crate::oss_reuse::is_build(category, prompt)
-        || prompt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').any(|w| {
-            matches!(w.to_ascii_lowercase().as_str(), "build" | "compile" | "test" | "tests" | "testing" | "pytest" | "jest" | "vitest")
-        })
-}
-
 fn place_delegate(
     body: &[u8],
     svc: &SessionService,
@@ -289,7 +282,7 @@ fn place_admitted_delegate(
     let mut link_kind = task.task_kind;
     let risk_level = task.risk_level;
     let mut demand_kind = task.task_kind;
-    let mut inferred_heavy = false;
+    let demand_category;
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
@@ -321,7 +314,6 @@ fn place_admitted_delegate(
             .map_err(|(status, code)| error(status, code))?;
         if input.task_kind.is_none() {
             build = crate::oss_reuse::is_build(&route_policy.category, &packet_prompt);
-            inferred_heavy = prompt_implies_heavy_build_or_test(&route_policy.category, &packet_prompt);
             task.task_kind = DispatchEvalRequest::inferred(&route_policy.category, task.paths()).task_kind;
         }
         if admitted.auto_adjust_capabilities {
@@ -329,6 +321,7 @@ fn place_admitted_delegate(
         }
         link_kind = task.task_kind;
         demand_kind = task.task_kind;
+        demand_category = route_policy.category.clone();
         route_policy.task = Some(task);
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
@@ -343,13 +336,15 @@ fn place_admitted_delegate(
         local_limit = Some(route_policy.max_concurrent_local_requests);
         Some(route_policy)
     } else {
+        let cat = auto_policy
+            .and_then(|s| s.load().ok())
+            .unwrap_or_default()
+            .classify_prompt(&packet_prompt, task.paths())
+            .suggested_category;
         if input.task_kind.is_none() {
-            let cat = crate::auto_policy::AutoPolicy::default()
-                .classify_prompt(&packet_prompt, task.paths())
-                .suggested_category;
-            inferred_heavy = prompt_implies_heavy_build_or_test(&cat, &packet_prompt);
             demand_kind = DispatchEvalRequest::inferred(&cat, task.paths()).task_kind;
         }
+        demand_category = cat;
         None
     };
     let parent = svc.get_thread(&input.parent_thread_id).map_err(map_service_error)?;
@@ -401,22 +396,17 @@ fn place_admitted_delegate(
     let mut ranked_placement = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
-    let packet_heavy = input.task_packet.as_ref().is_some_and(|p| {
-        !p.scope.write_paths.is_empty()
-            || !matches!(p.task_kind, fw_contract::delegation_contract::TaskKind::Review | fw_contract::delegation_contract::TaskKind::Research)
-    });
-    let review_kind = matches!(
-        demand_kind,
-        crate::dispatch_eval::TaskKind::Review | crate::dispatch_eval::TaskKind::BlindReview
-            | crate::dispatch_eval::TaskKind::Verification | crate::dispatch_eval::TaskKind::Research
+    let placement_demand = crate::workload_balancer::PlacementDemand::classify(
+        crate::workload_balancer::DemandInput {
+            read_only: mode == PermissionMode::ReadOnly,
+            uses_worktree: isolation.is_some() || input.worktree.is_some() || build,
+            task_kind: demand_kind,
+            category: &demand_category,
+            prompt: &packet_prompt,
+            prompt_context: input.prompt_context.as_deref(),
+            task_packet: input.task_packet.as_ref(),
+        },
     );
-    let placement_demand = if mode == PermissionMode::ReadOnly && isolation.is_none()
-        && input.worktree.is_none() && !build && !inferred_heavy && !packet_heavy && review_kind
-    {
-        crate::workload_balancer::PlacementDemand::ZeroHeavyReview
-    } else {
-        crate::workload_balancer::PlacementDemand::HeavyBuild
-    };
     let (provider, model, effort) = if let Some(record) = &custom {
         let model = input.model.as_ref().filter(|m| m.as_str() != "auto")
             .or(record.default_model.as_ref()).ok_or_else(|| error(400, "missing_model"))?;
@@ -442,7 +432,7 @@ fn place_admitted_delegate(
         // Compare transport choices against the same local sample and hold.
         let local_sample = std::cell::OnceCell::new();
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
-            local_sample.get_or_init(|| balancer.implicit_local_for(svc, balance.telemetry, ram_pct, placement_demand))
+            local_sample.get_or_init(|| balancer.implicit_local_for(live, svc, balance.telemetry, ram_pct, placement_demand))
                 .as_ref().is_ok_and(|allowed| allowed(name))
         });
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)

@@ -21,6 +21,43 @@ pub(super) enum NodeDiskTelemetry {
     Gated,
 }
 
+/// Return `true` when `category` or `prompt` implies heavy build, compile, lint, or test work.
+#[must_use]
+pub(crate) fn prompt_implies_heavy_build_or_test(category: &str, prompt: &str) -> bool {
+    crate::oss_reuse::is_build(category, prompt)
+        || prompt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .any(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "build"
+                        | "builds"
+                        | "rebuild"
+                        | "compile"
+                        | "compiling"
+                        | "clippy"
+                        | "test"
+                        | "tests"
+                        | "testing"
+                        | "pytest"
+                        | "jest"
+                        | "vitest"
+                )
+            })
+}
+
+/// Inputs for canonical 0-heavy-slot vs heavy-build placement demand classification.
+#[derive(Clone, Copy)]
+pub(crate) struct DemandInput<'a> {
+    pub read_only: bool,
+    pub uses_worktree: bool,
+    pub task_kind: crate::dispatch_eval::TaskKind,
+    pub category: &'a str,
+    pub prompt: &'a str,
+    pub prompt_context: Option<&'a str>,
+    pub task_packet: Option<&'a fw_contract::delegation_contract::TaskPacket>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlacementDemand {
     /// Heavy build or write workload requiring 1 heavy build slot.
@@ -31,6 +68,43 @@ pub enum PlacementDemand {
 }
 
 impl PlacementDemand {
+    /// Classify whether a request qualifies for 0-heavy-slot EF1 concurrent review admission
+    /// (`ZeroHeavyReview`) or must occupy a heavy build slot (`HeavyBuild`).
+    #[must_use]
+    pub(crate) fn classify(input: DemandInput<'_>) -> Self {
+        let review_kind = matches!(
+            input.task_kind,
+            crate::dispatch_eval::TaskKind::Review
+                | crate::dispatch_eval::TaskKind::BlindReview
+                | crate::dispatch_eval::TaskKind::Verification
+                | crate::dispatch_eval::TaskKind::Research
+        );
+        let packet_heavy = input.task_packet.is_some_and(|p| {
+            !p.scope.write_paths.is_empty()
+                || p.requires_worktree()
+                || !matches!(
+                    p.task_kind,
+                    fw_contract::delegation_contract::TaskKind::Review
+                        | fw_contract::delegation_contract::TaskKind::Research
+                )
+                || prompt_implies_heavy_build_or_test(input.category, &p.objective)
+        });
+        let context_heavy = input
+            .prompt_context
+            .is_some_and(|ctx| prompt_implies_heavy_build_or_test(input.category, ctx));
+        if input.read_only
+            && !input.uses_worktree
+            && review_kind
+            && !packet_heavy
+            && !context_heavy
+            && !prompt_implies_heavy_build_or_test(input.category, input.prompt)
+        {
+            Self::ZeroHeavyReview
+        } else {
+            Self::HeavyBuild
+        }
+    }
+
     #[must_use]
     pub const fn is_zero_heavy(self) -> bool {
         matches!(self, Self::ZeroHeavyReview)

@@ -6,6 +6,7 @@ mod host_limits;
 pub(crate) mod linked;
 mod peer_health;
 mod routes;
+pub(crate) use host_limits::DemandInput;
 pub use host_limits::PlacementDemand;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
@@ -384,27 +385,32 @@ impl WorkloadBalancer {
     pub(crate) fn implicit_local<'a>(&'a self, sessions: &SessionService,
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>,
     ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
-        self.implicit_local_for(sessions, telemetry, admitted_ram_pct, PlacementDemand::HeavyBuild)
+        self.implicit_local_for(None, sessions, telemetry, admitted_ram_pct, PlacementDemand::HeavyBuild)
     }
 
-    pub(crate) fn implicit_local_for<'a>(&'a self, sessions: &SessionService,
+    pub(crate) fn implicit_local_for<'a>(&'a self, live: Option<&'a LiveServices>, sessions: &SessionService,
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>, demand: PlacementDemand,
     ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let (local, held) = Capacity::local(&policy, Some(sessions), telemetry);
         Ok(move |provider: &str| {
-            !held && self.local_allowed_for(provider, &policy, &local, admitted_ram_pct, demand)
+            !held && self.local_allowed_for(live, provider, &policy, &local, admitted_ram_pct, demand)
         })
     }
 
     #[cfg(test)]
     fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
         admitted_ram_pct: Option<f64>) -> bool {
-        self.local_allowed_for(provider, policy, local, admitted_ram_pct, PlacementDemand::HeavyBuild)
+        let healthy = crate::http::delegate_guards::healthy();
+        self.local_allowed_for(Some(&healthy), provider, policy, local, admitted_ram_pct, PlacementDemand::HeavyBuild)
     }
 
-    fn local_allowed_for(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
-        admitted_ram_pct: Option<f64>, demand: PlacementDemand) -> bool {
+    fn local_allowed_for(&self, live: Option<&LiveServices>, provider: &str, policy: &BalancePolicy,
+        local: &Capacity, admitted_ram_pct: Option<f64>, demand: PlacementDemand) -> bool {
+        let disk = self.local_disk_telemetry(live);
+        if matches!(disk, host_limits::NodeDiskTelemetry::Gated) {
+            return false;
+        }
         let ram = local.ram_pct.or(admitted_ram_pct);
         let scaling = policy.node_slots(
             "local", ram, local.cpu_pct, self.allow_scale_up(), false,
@@ -419,10 +425,7 @@ impl WorkloadBalancer {
         };
         if demand.is_zero_heavy() {
             if local.cpu_pct.is_some() || jobs >= scaling.effective_slots || policy.has_cpu_guard("local") {
-                policy.admits_ef1_node(
-                    "local", ram, local.cpu_pct, jobs, scaling.effective_slots,
-                    host_limits::NodeDiskTelemetry::Unknown,
-                )
+                policy.admits_ef1_node("local", ram, local.cpu_pct, jobs, scaling.effective_slots, disk)
             } else {
                 ram.is_some_and(|r| r.is_finite() && (0.0..=fw_core::drfh::EF1_MAX_RAM_PCT).contains(&r))
             }

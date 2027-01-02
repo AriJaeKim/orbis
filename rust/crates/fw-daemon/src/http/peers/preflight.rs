@@ -144,9 +144,9 @@ fn placeable(input: &CreateDelegateBody, task: &PeerTask<'_>) -> Result<(), Resp
     use crate::{
         threads::project_assignment::{assignment, permits},
         web_host_routes::schedule_runner::admission,
-        workload_balancer::BalanceDecision,
+        workload_balancer::{BalanceDecision, DemandInput, PlacementDemand},
     };
-    let &PeerTask { b, svc, snap, toggles, live, telemetry, now, .. } = task;
+    let &PeerTask { b, svc, snap, toggles, policy, live, telemetry, now, .. } = task;
     let provider = input.provider.as_str();
     let model = input.model.as_deref().ok_or_else(|| error(400, "missing_model"))?;
     crate::managed::check(provider).map_err(|(status, code)| error(status, code))?;
@@ -189,13 +189,32 @@ fn placeable(input: &CreateDelegateBody, task: &PeerTask<'_>) -> Result<(), Resp
         )
         .map_err(delegate_guards::LaunchGateDenial::into_response)?,
     );
+    let task_kind = input
+        .task_kind
+        .unwrap_or(crate::dispatch_eval::TaskKind::Implementation);
+    let paths = input.touched_paths.as_deref().unwrap_or_default();
+    let category = policy
+        .and_then(|s| s.load().ok())
+        .unwrap_or_default()
+        .classify_prompt(&input.prompt, paths)
+        .suggested_category;
+    let demand = PlacementDemand::classify(DemandInput {
+        read_only: input.permission_mode == Some(crate::runner::PermissionMode::ReadOnly),
+        uses_worktree: input.worktree.is_some()
+            || input.isolation.as_deref().is_some_and(|mode| mode != "none"),
+        task_kind,
+        category: &category,
+        prompt: &input.prompt,
+        prompt_context: input.prompt_context.as_deref(),
+        task_packet: input.task_packet.as_ref(),
+    });
     let placement = b.snapshot_for(
         live,
         Some(svc),
         telemetry,
         PlacementScope::Local,
         &input.required_capabilities,
-        crate::workload_balancer::PlacementDemand::ZeroHeavyReview,
+        demand,
     )?;
     match placement.decision {
         BalanceDecision::Selected { .. } => Ok(()),
