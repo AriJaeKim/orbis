@@ -396,4 +396,302 @@
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn node_read_only_fs_scopes_allow_fs_read_and_discloses_wildcard() {
+        let root = temp_root("fw-custom-scripts-node-scope");
+        let store = CustomScriptsStore::new(&root);
+        let script_dir = store.default_scripts_dir().to_path_buf();
+        let work_dir = root.join("work");
+        fs::create_dir_all(&script_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let perms = ScriptPermissions {
+            read_only_fs: true,
+            allow_network: false,
+            ..ScriptPermissions::default()
+        };
+        assert!(node_permission_flags_for_version("v22.12.0", &perms, Some(&script_dir), &work_dir).is_empty());
+
+        let expected_script_dir =
+            crate::cli_paths::strip_windows_verbatim_prefix(fs::canonicalize(&script_dir).unwrap());
+        let expected_work_dir =
+            crate::cli_paths::strip_windows_verbatim_prefix(fs::canonicalize(&work_dir).unwrap());
+        let canon_script_dir = fs::canonicalize(&script_dir).unwrap();
+        let canon_work_dir = fs::canonicalize(&work_dir).unwrap();
+
+        let scoped = node_permission_flags_for_version(
+            "v22.13.0",
+            &perms,
+            Some(&canon_script_dir),
+            &canon_work_dir,
+        );
+        assert!(scoped.contains(&"--permission".to_owned()));
+        assert!(!scoped.contains(&"--allow-fs-read=*".to_owned()), "flags={scoped:?}");
+        assert!(
+            scoped.contains(&format!("--allow-fs-read={}", expected_script_dir.to_string_lossy())),
+            "flags={scoped:?}"
+        );
+        assert!(
+            scoped.contains(&format!("--allow-fs-read={}", expected_work_dir.to_string_lossy())),
+            "flags={scoped:?}"
+        );
+        assert!(!scoped.contains(&"--allow-net".to_owned()));
+
+        // Deduplicates when working_dir == script_dir.
+        let deduped = node_permission_flags_for_version(
+            "v24.0.0",
+            &perms,
+            Some(&canon_script_dir),
+            &canon_script_dir,
+        );
+        assert_eq!(
+            deduped.iter().filter(|f| f.starts_with("--allow-fs-read=")).count(),
+            1,
+            "flags={deduped:?}"
+        );
+
+        let mut net_perms = perms.clone();
+        net_perms.allow_network = true;
+        let v25_flags = node_permission_flags_for_version(
+            "v25.0.0",
+            &net_perms,
+            Some(&canon_script_dir),
+            &canon_work_dir,
+        );
+        assert!(v25_flags.contains(&"--allow-net".to_owned()), "flags={v25_flags:?}");
+
+        // enforcement() must disclose "filesystem_read" if wildcard read is ever passed,
+        // and omit it when --allow-fs-read is tightly scoped.
+        let record = CustomScriptRecord {
+            id: "node_scope".into(),
+            name: "node_scope".into(),
+            description: String::new(),
+            path: script_dir.join("a.js").to_string_lossy().into_owned(),
+            invocation: InvocationMethod::Node,
+            default_args: Vec::new(),
+            env: BTreeMap::new(),
+            permissions: perms,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            script_blake3: None,
+            last_run_at_ms: None,
+            last_exit_code: None,
+        };
+        let (_, wildcard_unenforced) = enforcement(
+            &record,
+            "test_mode",
+            &["--permission".to_owned(), "--allow-fs-read=*".to_owned()],
+        );
+        assert!(wildcard_unenforced.contains(&"filesystem_read".to_owned()));
+        let (scoped_mode, scoped_unenforced) = enforcement(&record, "test_mode", &scoped);
+        assert_eq!(scoped_mode, "test_mode+node_permissions");
+        assert!(!scoped_unenforced.contains(&"filesystem_read".to_owned()));
+        assert!(!scoped_unenforced.contains(&"filesystem".to_owned()));
+
+        // End-to-end check on Node >= 22.13 when installed.
+        if probe_node_version().is_some_and(|v| node_permission_support(&v).0) {
+            let outside_secret = root.join("outside_secret.txt");
+            fs::write(&outside_secret, "TOP_SECRET").unwrap();
+            fs::write(script_dir.join("helper.txt"), "SCRIPT_DIR_OK").unwrap();
+            fs::write(work_dir.join("work.txt"), "WORK_DIR_OK").unwrap();
+            write_script(
+                &script_dir,
+                "read_allowed.js",
+                "const fs = require('fs'); const path = require('path');\n\
+                 const h = fs.readFileSync(path.join(__dirname, 'helper.txt'), 'utf8').trim();\n\
+                 console.log(h + '|' + fs.readFileSync('work.txt', 'utf8').trim());",
+            );
+            write_script(
+                &script_dir,
+                "read_outside.js",
+                "const fs = require('fs'); console.log(fs.readFileSync(process.argv[2], 'utf8'));",
+            );
+            store
+                .set_allowed_dirs(vec![
+                    script_dir.to_string_lossy().into_owned(),
+                    work_dir.to_string_lossy().into_owned(),
+                ])
+                .unwrap();
+            let mut ok_req = script_req("read_ok", "read_allowed.js", InvocationMethod::Node);
+            ok_req.permissions.read_only_fs = true;
+            ok_req.permissions.working_dir = Some(work_dir.to_string_lossy().into_owned());
+            store.create(ok_req, test_now()).unwrap();
+            let ok_run = store.run("read_ok", Default::default(), test_now()).unwrap();
+            assert!(ok_run.success, "stderr={}", ok_run.stderr);
+            assert_eq!(ok_run.stdout.trim(), "SCRIPT_DIR_OK|WORK_DIR_OK");
+            assert!(!ok_run.unenforced.contains(&"filesystem_read".to_owned()));
+
+            let mut deny_req = script_req("read_deny", "read_outside.js", InvocationMethod::Node);
+            deny_req.permissions.read_only_fs = true;
+            deny_req.permissions.working_dir = Some(work_dir.to_string_lossy().into_owned());
+            deny_req.default_args = vec![outside_secret.to_string_lossy().into_owned()];
+            store.create(deny_req, test_now()).unwrap();
+            let deny_run = store.run("read_deny", Default::default(), test_now()).unwrap();
+            assert!(!deny_run.success, "outside read unexpectedly succeeded: {}", deny_run.stdout);
+            assert!(
+                deny_run.stderr.contains("ERR_ACCESS_DENIED")
+                    || deny_run.stderr.contains("FileSystemRead"),
+                "stderr={}",
+                deny_run.stderr
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn node_read_only_fs_discloses_filesystem_read_when_permission_flags_absent() {
+        let script_dir = Path::new("/tmp/scripts");
+        let work_dir = Path::new("/tmp/work");
+        let read_only_perms = ScriptPermissions {
+            read_only_fs: true,
+            allow_network: false,
+            ..ScriptPermissions::default()
+        };
+        let mut record = CustomScriptRecord {
+            id: "node_unscoped".into(),
+            name: "node_unscoped".into(),
+            description: String::new(),
+            path: "/tmp/scripts/a.js".into(),
+            invocation: InvocationMethod::Node,
+            default_args: Vec::new(),
+            env: BTreeMap::new(),
+            permissions: read_only_perms.clone(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            script_blake3: None,
+            last_run_at_ms: None,
+            last_exit_code: None,
+        };
+
+        // Node < 22.13 or failed probe leaves runtime flags empty.
+        for probe_out in ["v22.12.0", "v20.11.0", ""] {
+            let flags = node_permission_flags_for_version(
+                probe_out,
+                &read_only_perms,
+                Some(script_dir),
+                work_dir,
+            );
+            assert!(flags.is_empty(), "probe={probe_out}");
+            let (mode, unenforced) = enforcement(&record, "sandbox", &flags);
+            assert_eq!(mode, "sandbox");
+            assert!(
+                unenforced.contains(&"filesystem_read".to_owned()),
+                "probe={probe_out}, unenforced={unenforced:?}"
+            );
+        }
+
+        // Non-empty flags without `--permission` also disclose `filesystem_read`.
+        let (_, no_perm_unenforced) = enforcement(
+            &record,
+            "sandbox",
+            &["--no-warnings".to_owned()],
+        );
+        assert!(no_perm_unenforced.contains(&"filesystem_read".to_owned()));
+
+        // Non-read-only Node script does not claim `filesystem_read` is unenforced.
+        record.permissions.read_only_fs = false;
+        let (_, rw_unenforced) = enforcement(&record, "sandbox", &[]);
+        assert!(!rw_unenforced.contains(&"filesystem_read".to_owned()));
+    }
+
+    #[test]
+    fn direct_executable_safety_rejects_win32_ads_and_trailing_dot_space() {
+        for bad_ext in ["t.bat.", "t.bat..", "t.cmd. ", "t.ps1.", "t.sh "] {
+            assert_eq!(
+                validate_direct_executable_safety(Path::new(bad_ext)),
+                Err(CustomScriptsError::PathForbidden(
+                    "shell_script_extension_forbidden"
+                )),
+                "ext={bad_ext}"
+            );
+        }
+        for bad_bin in ["cmd.exe.", "pwsh.exe ", "powershell.", "bash. "] {
+            assert_eq!(
+                validate_direct_executable_safety(Path::new(bad_bin)),
+                Err(CustomScriptsError::PathForbidden("shell_binary_forbidden")),
+                "bin={bad_bin}"
+            );
+        }
+        assert_eq!(validate_direct_executable_safety(Path::new("tool.exe")), Ok(()));
+
+        let root = temp_root("fw-custom-scripts-direct-win32");
+        let store = CustomScriptsStore::new(&root);
+        fs::create_dir_all(store.default_scripts_dir()).unwrap();
+        let dot_err = store.create(
+            script_req("dot_bat", "t.bat.", InvocationMethod::Direct),
+            test_now(),
+        );
+        assert_eq!(
+            dot_err,
+            Err(CustomScriptsError::PathForbidden(
+                "shell_script_extension_forbidden"
+            ))
+        );
+
+        #[cfg(windows)]
+        {
+            for ads_ext in [
+                r"C:\scripts\t.bat:st",
+                r"C:\scripts\t.bat::$DATA",
+                r"C:\scripts\t.cmd:stream",
+                r"C:\scripts\t.ps1:ads",
+            ] {
+                assert_eq!(
+                    validate_direct_executable_safety(Path::new(ads_ext)),
+                    Err(CustomScriptsError::PathForbidden(
+                        "shell_script_extension_forbidden"
+                    )),
+                    "ads_ext={ads_ext}"
+                );
+            }
+            for ads_bin in [
+                r"C:\scripts\cmd.exe:st",
+                r"C:\scripts\pwsh.exe::$DATA",
+                r"C:\scripts\cmd:st",
+            ] {
+                assert_eq!(
+                    validate_direct_executable_safety(Path::new(ads_bin)),
+                    Err(CustomScriptsError::PathForbidden(
+                        "shell_binary_forbidden"
+                    )),
+                    "ads_bin={ads_bin}"
+                );
+            }
+            for bad_comp in [
+                r"C:\scripts\tool.exe:st",
+                r"C:\scripts\tool.exe.",
+                r"C:\scripts\tool.exe ",
+                r"C:\scripts\dir.\tool.exe",
+                r"C:\scripts\dir \tool.exe",
+            ] {
+                assert_eq!(
+                    validate_direct_executable_safety(Path::new(bad_comp)),
+                    Err(CustomScriptsError::PathForbidden(
+                        "invalid_win32_path_component"
+                    )),
+                    "bad_comp={bad_comp}"
+                );
+            }
+            assert_eq!(
+                validate_direct_executable_safety(Path::new(
+                    r"C:\Program Files\Tools\tool.exe"
+                )),
+                Ok(())
+            );
+            let ads_create = store.create(
+                script_req("ads_bat", "t.bat:st", InvocationMethod::Direct),
+                test_now(),
+            );
+            assert_eq!(
+                ads_create,
+                Err(CustomScriptsError::PathForbidden(
+                    "shell_script_extension_forbidden"
+                ))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
 include!("routes_tests.rs");

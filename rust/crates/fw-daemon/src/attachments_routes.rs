@@ -20,12 +20,13 @@ use chrono::{DateTime, Utc};
 use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_core::json::{Limits, parse_strict};
 use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
+use fw_meters::ChildGuard;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -40,6 +41,11 @@ pub const MAX_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 /// Maximum time the transcription command may run.
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(90);
 const TRANSCRIBE_POLL: Duration = Duration::from_millis(50);
+const TRANSCRIBE_PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const TRANSCRIBE_KILL_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const TRANSCRIBE_STDOUT_LIMIT_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum transcript length returned to the client.
 const MAX_TRANSCRIPT_CHARS: usize = 8_000;
 
@@ -272,6 +278,25 @@ fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
+struct TempAudioGuard(PathBuf);
+
+impl TempAudioGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempAudioGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn with_temp_audio_guard<T>(path: PathBuf, f: impl FnOnce(&Path) -> T) -> T {
+    let guard = TempAudioGuard(path);
+    f(guard.path())
+}
+
 fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Response {
     // Fail closed before touching the disk when no backend is configured.
     let cmd = std::env::var(TRANSCRIBE_CMD_ENV)
@@ -301,8 +326,7 @@ fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Respons
         Ok(p) => p,
         Err(e) => return map_attachment_err(e),
     };
-    let result = run_transcriber(&cmd, &saved);
-    let _ = std::fs::remove_file(&saved);
+    let result = with_temp_audio_guard(saved, |path| run_transcriber(&cmd, path));
     match result {
         Ok(text) => json_response(
             200,
@@ -322,45 +346,76 @@ fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Respons
 
 fn run_transcriber(cmd: &str, audio: &Path) -> Result<String, &'static str> {
     let mut command = fw_core::child_env::command(cmd, fw_core::child_env::Child::Operator);
+    command.arg(audio);
+    run_transcriber_command(command, TRANSCRIBE_TIMEOUT)
+}
+
+fn run_transcriber_command(mut command: Command, timeout: Duration) -> Result<String, &'static str> {
     command
-        .arg(audio)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
     }
-    let mut child = command.spawn().map_err(|_| "transcribe_spawn_failed")?;
-    let mut stdout = child.stdout.take().ok_or("transcribe_spawn_failed")?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    // Detached reader: a descendant holding stdout open can never block the daemon.
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stdout).take(64 * 1024).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
+    let mut guard =
+        ChildGuard::spawn_in_tree(&mut command).map_err(|_| "transcribe_spawn_failed")?;
+    let mut stdout = guard
+        .child_mut()
+        .stdout
+        .take()
+        .ok_or("transcribe_spawn_failed")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    // Detached reader: an escaped descendant holding stdout open cannot block the daemon.
+    if std::thread::Builder::new()
+        .name("fw-transcribe-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stdout)
+                .take(TRANSCRIBE_STDOUT_LIMIT_BYTES)
+                .read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .is_err()
+    {
+        guard.kill_and_wait();
+        return Err("transcribe_spawn_failed");
+    }
     let start = Instant::now();
-    let deadline = start + TRANSCRIBE_TIMEOUT;
-    match wait_child_until(&mut child, deadline, TRANSCRIBE_POLL, TimeoutPolicy::KillAndWait) {
-        Ok(Some(status)) => {
-            if !status.success() {
-                return Err("transcribe_failed");
-            }
-            let remaining = TRANSCRIBE_TIMEOUT.saturating_sub(start.elapsed());
-            let Ok(out) = rx.recv_timeout(remaining) else {
-                return Err("transcribe_timeout");
-            };
-            let text: String = String::from_utf8_lossy(&out)
-                .trim()
-                .chars()
-                .take(MAX_TRANSCRIPT_CHARS)
-                .collect();
-            Ok(text)
+    let deadline = start + timeout;
+    let status = match wait_child_until(
+        &mut guard,
+        deadline,
+        TRANSCRIBE_POLL,
+        TimeoutPolicy::KillAndWait,
+    ) {
+        Ok(Some(status)) => status,
+        _ => {
+            guard.kill_and_wait();
+            drop(guard);
+            let _ = rx.recv_timeout(TRANSCRIBE_KILL_DRAIN_GRACE);
+            return Err("transcribe_timeout");
         }
-        _ => Err("transcribe_timeout"),
+    };
+    // Kill any surviving descendants still holding stdout open before draining the pipe.
+    guard.kill_and_wait();
+    drop(guard);
+    if !status.success() {
+        return Err("transcribe_failed");
     }
+    let remaining = timeout.saturating_sub(start.elapsed());
+    let drain_grace = remaining.min(TRANSCRIBE_PIPE_DRAIN_GRACE);
+    let Ok(out) = rx.recv_timeout(drain_grace) else {
+        return Err("transcribe_timeout");
+    };
+    let text: String = String::from_utf8_lossy(&out)
+        .trim()
+        .chars()
+        .take(MAX_TRANSCRIPT_CHARS)
+        .collect();
+    Ok(text)
 }
 
 #[cfg(test)]

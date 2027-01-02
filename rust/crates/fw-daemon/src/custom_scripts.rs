@@ -359,7 +359,7 @@ fn build_shell_free_command(
     working_dir: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
-    runtime_flags: &[&str],
+    runtime_flags: &[String],
     has_stdin: bool,
 ) -> Command {
     let mut cmd = match record.invocation {

@@ -1,8 +1,11 @@
 use super::config::SubprocessRunnerConfig;
 use crate::runner::{AgentProvider, CommandPlan, RunnerError};
-use fw_core::direct_cli_runner::{
-    CLAUDE_ENABLE_TOOL_SEARCH_ENV, ensure_claude_resume_prompt, is_claude_resume_args,
-    CLAUDE_DEFAULTS, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, claude_env_value,
+use fw_core::{
+    direct_cli_runner::{
+        CLAUDE_DEFAULTS, CLAUDE_ENABLE_TOOL_SEARCH_ENV, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
+        claude_env_value, ensure_claude_resume_prompt, is_claude_resume_args,
+    },
+    path_safety::{has_invalid_win32_path_component, normalized_win32_file_name},
 };
 use std::{
     collections::BTreeMap,
@@ -134,8 +137,9 @@ pub(super) fn normalized_plan_env(
 }
 
 pub(crate) fn is_forbidden_shell_script(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
+    normalized_win32_file_name(path)
+        .and_then(|name| Path::new(name).extension())
+        .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
@@ -216,6 +220,12 @@ pub(crate) fn canonicalize_allowed_executable(path: &Path) -> Result<PathBuf, Ru
             path.display()
         )));
     }
+    if has_invalid_win32_path_component(path) {
+        return Err(RunnerError::InvalidInput(format!(
+            "executable path '{}' contains a disallowed trailing dot/space or ':' stream specifier",
+            path.display()
+        )));
+    }
     if is_forbidden_shell_script(path) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{}' (.cmd/.bat) is forbidden for shell-free safety",
@@ -228,6 +238,12 @@ pub(crate) fn canonicalize_allowed_executable(path: &Path) -> Result<PathBuf, Ru
             path.display()
         ))
     })?;
+    if has_invalid_win32_path_component(&canonical) {
+        return Err(RunnerError::InvalidInput(format!(
+            "executable path '{}' contains a disallowed trailing dot/space or ':' stream specifier",
+            canonical.display()
+        )));
+    }
     if is_forbidden_shell_script(&canonical) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{}' (.cmd/.bat) is forbidden for shell-free safety",
@@ -321,6 +337,11 @@ pub(super) fn validate_plan_for_spawn(
     }
 
     let program_path = Path::new(program);
+    if has_invalid_win32_path_component(program_path) {
+        return Err(RunnerError::InvalidInput(format!(
+            "program '{program}' contains a disallowed trailing dot/space or ':' stream specifier"
+        )));
+    }
     if is_forbidden_shell_script(program_path) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{program}' (.cmd/.bat) is forbidden for shell-free safety"

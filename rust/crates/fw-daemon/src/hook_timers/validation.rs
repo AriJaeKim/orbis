@@ -46,8 +46,8 @@ pub(super) fn validate_optional_description(raw: Option<String>) -> Result<Optio
 
 pub(super) fn is_forbidden_hook_script(path: &Path) -> bool {
     is_forbidden_shell_script(path)
-        || path
-            .extension()
+        || normalized_win32_file_name(path)
+            .and_then(|name| Path::new(name).extension())
             .and_then(OsStr::to_str)
             .is_some_and(|ext| {
                 let lower = ext.to_ascii_lowercase();
@@ -56,7 +56,8 @@ pub(super) fn is_forbidden_hook_script(path: &Path) -> bool {
 }
 
 pub(super) fn is_forbidden_shell_program(path: &Path) -> bool {
-    path.file_stem()
+    normalized_win32_file_name(path)
+        .and_then(|name| Path::new(name).file_stem())
         .and_then(OsStr::to_str)
         .is_some_and(|stem| {
             let lower = stem.to_ascii_lowercase();
@@ -91,6 +92,12 @@ pub fn validate_command(raw: &str) -> Result<String, HookTimerError> {
     }
 
     let path = Path::new(trimmed);
+    if has_invalid_win32_path_component(Path::new(raw)) || has_invalid_win32_path_component(path) {
+        return Err(HookTimerError::InvalidInput(
+            "command path components must not end in '.' or ' ' or contain ':' stream specifiers"
+                .into(),
+        ));
+    }
     if has_parent_dir_component(path) {
         return Err(HookTimerError::InvalidInput(
             "command must not contain parent directory traversal ('..')".into(),
