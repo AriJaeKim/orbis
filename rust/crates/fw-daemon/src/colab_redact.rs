@@ -4,7 +4,7 @@
 //! `key=` assignments or Colab tunnel URLs. [`scrub_colab_text`] removes all of them so no
 //! credential-shaped word survives into the status payload.
 
-use fw_core::secrets::{REDACTED, redact_string};
+use fw_core::secrets::{REDACTED, has_url_credentials, redact_string};
 
 /// Words that, when they head an assignment (`name=value`), hold a credential.
 const SECRET_NAMES: &[&str] = &[
@@ -80,6 +80,109 @@ fn is_auth_header_name(name: &str) -> bool {
     )
 }
 
+fn is_auth_scheme_name(name: &str) -> bool {
+    matches!(normalize_name(name).as_str(), "bearer" | "basic")
+}
+
+fn find_http_url_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"http") {
+            if bytes[i + 4..].starts_with(b"://") {
+                return Some(i);
+            }
+            if i + 8 <= bytes.len()
+                && (bytes[i + 4] == b's' || bytes[i + 4] == b'S')
+                && bytes[i + 5..].starts_with(b"://")
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn url_end_index(s: &str, url_start: usize, enclosing: Option<OpenQuote>) -> usize {
+    if let Some(q) = enclosing
+        && let Some(end) = find_quote_close(&s[url_start..], q)
+    {
+        let close_len = if q.escaped { 2 } else { 1 };
+        return url_start + end - close_len;
+    }
+    let tail = &s[url_start..];
+    if let Some(idx) = tail.find(['"', '\'']) {
+        let end = if idx > 0 && tail.as_bytes()[idx - 1] == b'\\' {
+            idx - 1
+        } else {
+            idx
+        };
+        return url_start + end;
+    }
+    let mut end = s.len();
+    while end > url_start {
+        match s.as_bytes()[end - 1] {
+            b')' if !s[url_start..end - 1].contains('(') => end -= 1,
+            b'}' if !s[url_start..end - 1].contains('{') => end -= 1,
+            b']' if !s[url_start..end - 1].contains('[') => end -= 1,
+            _ => break,
+        }
+    }
+    end
+}
+
+fn consume_url_or_userinfo<'a>(
+    s: &'a str,
+    enclosing: Option<OpenQuote>,
+    buf: &mut String,
+) -> Option<&'a str> {
+    if let Some(http_idx) = find_http_url_start(s) {
+        let prefix = if http_idx > 0
+            && s.as_bytes()[http_idx - 1] == b'+'
+            && s[..http_idx - 1]
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'.' | b'-'))
+                .any(|b| b.is_ascii_alphabetic())
+        {
+            let scheme_len = s[..http_idx - 1]
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'.' | b'-'))
+                .count();
+            &s[..http_idx - 1 - scheme_len]
+        } else {
+            &s[..http_idx]
+        };
+        if !prefix.is_empty() {
+            buf.push_str(&redact_string(prefix));
+        }
+        buf.push_str("<url>");
+        let end = url_end_index(s, http_idx, enclosing);
+        return Some(&s[end..]);
+    }
+    if has_url_credentials(s)
+        && let Some(scheme_sep) = s.find("://")
+    {
+        let scheme_start = scheme_sep
+            - s[..scheme_sep]
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'.' | b'-'))
+                .count();
+        if scheme_start < scheme_sep && s.as_bytes()[scheme_start].is_ascii_alphabetic() {
+            if scheme_start > 0 {
+                buf.push_str(&redact_string(&s[..scheme_start]));
+            }
+            let end = url_end_index(s, scheme_start, enclosing);
+            buf.push_str(&redact_string(&s[scheme_start..end]));
+            return Some(&s[end..]);
+        }
+    }
+    None
+}
+
 fn is_upper_env_name(name: &str) -> bool {
     let trimmed = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     (2..=128).contains(&trimmed.len())
@@ -97,13 +200,37 @@ struct OpenQuote {
 
 fn opening_quote(s: &str) -> Option<(OpenQuote, &str)> {
     if let Some(rest) = s.strip_prefix("\\\"") {
-        Some((OpenQuote { ch: '"', escaped: true }, rest))
+        Some((
+            OpenQuote {
+                ch: '"',
+                escaped: true,
+            },
+            rest,
+        ))
     } else if let Some(rest) = s.strip_prefix("\\'") {
-        Some((OpenQuote { ch: '\'', escaped: true }, rest))
+        Some((
+            OpenQuote {
+                ch: '\'',
+                escaped: true,
+            },
+            rest,
+        ))
     } else if let Some(rest) = s.strip_prefix('"') {
-        Some((OpenQuote { ch: '"', escaped: false }, rest))
+        Some((
+            OpenQuote {
+                ch: '"',
+                escaped: false,
+            },
+            rest,
+        ))
     } else if let Some(rest) = s.strip_prefix('\'') {
-        Some((OpenQuote { ch: '\'', escaped: false }, rest))
+        Some((
+            OpenQuote {
+                ch: '\'',
+                escaped: false,
+            },
+            rest,
+        ))
     } else {
         None
     }
@@ -221,6 +348,7 @@ fn scrub_inline(inner: &str, depth: u8) -> String {
 fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
     let mut buf = String::new();
     let mut rest = word;
+    let mut enclosing_quote: Option<OpenQuote> = None;
 
     while !rest.is_empty() {
         if let Some(quote) = state.open_quote {
@@ -262,8 +390,10 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                 break;
             }
             let unclosed = rest.split(';').find_map(|part| {
-                unclosed_opening_quote(part)
-                    .or_else(|| part.split_once('=').and_then(|(_, v)| unclosed_opening_quote(v)))
+                unclosed_opening_quote(part).or_else(|| {
+                    part.split_once('=')
+                        .and_then(|(_, v)| unclosed_opening_quote(v))
+                })
             });
             if let Some(q) = unclosed {
                 state.open_quote = Some(q);
@@ -278,6 +408,10 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                 state.redact_next = 0;
                 if let Some(end) = find_quote_close(after_open, quote) {
                     push_redacted(&mut buf);
+                    let close_len = if quote.escaped { 2 } else { 1 };
+                    if is_auth_scheme_name(&after_open[..end - close_len]) {
+                        state.redact_next = 1;
+                    }
                     rest = &after_open[end..];
                     continue;
                 }
@@ -285,11 +419,19 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                 state.open_quote = Some(quote);
                 break;
             }
+            if is_auth_scheme_name(rest) {
+                state.redact_next = 1;
+                push_redacted(&mut buf);
+                break;
+            }
             state.redact_next -= 1;
             if state.redact_next == 0
                 && let Some(comma) = rest.find(',')
                 && rest[comma + 1..].contains([':', '='])
             {
+                if is_auth_scheme_name(&rest[..comma]) {
+                    state.redact_next = 1;
+                }
                 push_redacted(&mut buf);
                 rest = &rest[comma..];
                 continue;
@@ -307,6 +449,16 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             }
         }
 
+        if let Some(q) = enclosing_quote
+            && let Some(end) = find_quote_close(rest, q)
+            && end == if q.escaped { 2 } else { 1 }
+        {
+            enclosing_quote = None;
+            buf.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+
         let parsed_pair = if let Some((q, after_open)) = opening_quote(rest)
             && let Some(key_end) = find_quote_close(after_open, q)
             && let Some(sep) = after_open[key_end..].chars().next()
@@ -319,6 +471,11 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                 &after_open[key_end + sep.len_utf8()..],
                 true,
             ))
+        } else if opening_quote(rest).is_none()
+            && let Some(tail) = consume_url_or_userinfo(rest, enclosing_quote, &mut buf)
+        {
+            rest = tail;
+            continue;
         } else if let Some(idx) = rest.find([':', '=', ',', '}', ']', ')', ';']) {
             let sep = rest.as_bytes()[idx] as char;
             if matches!(sep, ':' | '=') {
@@ -331,54 +488,46 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
         };
 
         let Some((key_raw, sep, val_rest, key_was_quoted)) = parsed_pair else {
-            if let Some((q, after_open)) = opening_quote(rest)
-                && let Some(end) = find_quote_close(after_open, q)
-            {
+            if let Some((q, after_open)) = opening_quote(rest) {
                 let open_len = rest.len() - after_open.len();
-                let close_len = if q.escaped { 2 } else { 1 };
-                let scrubbed = scrub_inline(&after_open[..end - close_len], depth);
+                if let Some(end) = find_quote_close(after_open, q) {
+                    let close_len = if q.escaped { 2 } else { 1 };
+                    let inner = &after_open[..end - close_len];
+                    let scrubbed = scrub_inline(inner, depth);
+                    buf.push_str(&rest[..open_len]);
+                    buf.push_str(&scrubbed);
+                    buf.push_str(&after_open[end - close_len..end]);
+                    if is_auth_scheme_name(inner) {
+                        state.redact_next = 1;
+                    }
+                    rest = &after_open[end..];
+                    continue;
+                }
                 buf.push_str(&rest[..open_len]);
-                buf.push_str(&scrubbed);
-                buf.push_str(&after_open[end - close_len..end]);
-                rest = &after_open[end..];
+                enclosing_quote = Some(q);
+                rest = after_open;
                 continue;
             }
-            let atom_end = rest
-                .find([',', '}', ']', ')', ';'])
-                .unwrap_or(rest.len());
-            let atom = &rest[..atom_end];
-            let lower = atom.to_ascii_lowercase();
-            if lower.contains("http://") || lower.contains("https://") {
-                buf.push_str("<url>");
+            let atom_end = if let Some(q) = enclosing_quote
+                && let Some(q_end) = find_quote_close(rest, q)
+            {
+                let close_len = if q.escaped { 2 } else { 1 };
+                rest[..q_end - close_len]
+                    .find([',', '}', ']', ')', ';'])
+                    .unwrap_or(q_end - close_len)
             } else {
-                buf.push_str(&redact_string(atom));
+                rest.find([',', '}', ']', ')', ';']).unwrap_or(rest.len())
+            };
+            let atom = &rest[..atom_end];
+            if is_auth_scheme_name(atom) {
+                state.redact_next = 1;
+            } else if atom_end == rest.len() && is_auth_header_name(atom) {
+                state.redact_next = 2;
             }
-            if atom_end == rest.len() {
-                let bare = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-                match bare {
-                    "authorization" | "proxy-authorization" => state.redact_next = 2,
-                    "bearer" | "basic" => state.redact_next = 1,
-                    _ => {}
-                }
-            }
+            buf.push_str(&redact_string(atom));
             rest = &rest[atom_end..];
             continue;
         };
-
-        if !key_was_quoted && sep == ':' && val_rest.starts_with("//") {
-            let uri_end = rest
-                .find([',', '}', ']', ')', '"', '\''])
-                .unwrap_or(rest.len());
-            let uri = &rest[..uri_end];
-            let scheme = normalize_name(key_raw);
-            if matches!(scheme.as_str(), "http" | "https") {
-                buf.push_str("<url>");
-            } else {
-                buf.push_str(&redact_string(uri));
-            }
-            rest = &rest[uri_end..];
-            continue;
-        }
 
         if sep == ':' && is_cookie_header_name(key_raw) {
             buf.push_str(key_raw);
@@ -403,7 +552,7 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                 state.redact_next = 2;
                 break;
             }
-            if matches!(val_rest.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+            if is_auth_scheme_name(val_rest) {
                 buf.push_str(key_raw);
                 buf.push(sep);
                 push_redacted(&mut buf);
@@ -413,22 +562,28 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
         }
 
         let is_secret_pair = is_secret_name(key_raw)
+            || is_auth_scheme_name(key_raw)
             || (sep == '='
                 && (key_raw.is_empty() || (!val_rest.is_empty() && is_upper_env_name(key_raw))));
         if is_secret_pair {
             buf.push_str(key_raw);
             buf.push(sep);
             if val_rest.is_empty() {
-                if sep == ':' {
-                    state.redact_next = 1;
-                } else {
-                    push_redacted(&mut buf);
-                }
+                state.redact_next = 1;
+                break;
+            }
+            if is_auth_scheme_name(val_rest) {
+                push_redacted(&mut buf);
+                state.redact_next = 1;
                 break;
             }
             if let Some((q, after_open)) = opening_quote(val_rest) {
                 if let Some(end) = find_quote_close(after_open, q) {
                     push_redacted(&mut buf);
+                    let close_len = if q.escaped { 2 } else { 1 };
+                    if is_auth_scheme_name(&after_open[..end - close_len]) {
+                        state.redact_next = 1;
+                    }
                     rest = &after_open[end..];
                     continue;
                 }
@@ -439,12 +594,18 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             if let Some(comma) = val_rest.find(',')
                 && val_rest[comma + 1..].contains([':', '='])
             {
+                if is_auth_scheme_name(&val_rest[..comma]) {
+                    state.redact_next = 1;
+                }
                 push_redacted(&mut buf);
                 rest = &val_rest[comma..];
                 continue;
             }
             if key_was_quoted {
                 let trimmed_end = val_rest.trim_end_matches(['}', ']', ')']);
+                if is_auth_scheme_name(trimmed_end) {
+                    state.redact_next = 1;
+                }
                 push_redacted(&mut buf);
                 rest = &val_rest[trimmed_end.len()..];
                 continue;
@@ -453,23 +614,34 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             break;
         }
 
+        if is_auth_scheme_name(key_raw) {
+            state.redact_next = 1;
+        }
         buf.push_str(&redact_string(key_raw));
         buf.push(sep);
         if val_rest.is_empty() {
+            if sep == '=' {
+                state.redact_next = 1;
+            }
             break;
         }
         if let Some((q, after_open)) = opening_quote(val_rest) {
             let open_len = val_rest.len() - after_open.len();
             if let Some(end) = find_quote_close(after_open, q) {
                 let close_len = if q.escaped { 2 } else { 1 };
-                let scrubbed = scrub_inline(&after_open[..end - close_len], depth);
+                let inner = &after_open[..end - close_len];
+                let scrubbed = scrub_inline(inner, depth);
                 buf.push_str(&val_rest[..open_len]);
                 buf.push_str(&scrubbed);
                 buf.push_str(&after_open[end - close_len..end]);
+                if is_auth_scheme_name(inner) {
+                    state.redact_next = 1;
+                }
                 rest = &after_open[end..];
                 continue;
             }
             buf.push_str(&val_rest[..open_len]);
+            enclosing_quote = Some(q);
             rest = after_open;
             continue;
         }
@@ -493,189 +665,4 @@ pub(crate) fn scrub_colab_text(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrub_removes_bearer_header_and_assignments() {
-        let out = scrub_colab_text("RuntimeError: Authorization: Bearer SECRET token=SECRET");
-        assert!(!out.contains("SECRET"), "{out}");
-        assert!(out.starts_with("RuntimeError:"), "{out}");
-    }
-
-    #[test]
-    fn scrub_handles_key_assignments_urls_and_plain_text() {
-        let out =
-            scrub_colab_text("failed key=abc123 api_key=zzz https://colab.example/t/abc see log");
-        assert!(!out.contains("abc123") && !out.contains("zzz") && !out.contains("colab.example"));
-        assert!(out.ends_with("see log"), "{out}");
-        assert_eq!(
-            scrub_colab_text("plain  failure   text"),
-            "plain failure text"
-        );
-    }
-
-    #[test]
-    fn scrub_redacts_bearer_without_authorization_word() {
-        let out = scrub_colab_text("denied: Bearer abcDEF123 afterwards");
-        assert!(!out.contains("abcDEF123"), "{out}");
-        assert!(out.ends_with("afterwards"), "{out}");
-    }
-
-    #[test]
-    fn scrub_redacts_authorization_scheme_glued_to_header_name() {
-        let out = scrub_colab_text("failed Authorization:Bearer abc123 afterwards");
-        assert!(!out.contains("abc123"), "{out}");
-        assert!(out.ends_with("afterwards"), "{out}");
-        let out = scrub_colab_text("Authorization:Basic dXNlcjpwYXNz afterwards");
-        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
-        assert!(out.ends_with("afterwards"), "{out}");
-        let out = scrub_colab_text("proxy-authorization:bearer abc123 afterwards");
-        assert!(!out.contains("abc123"), "{out}");
-    }
-
-    #[test]
-    fn scrub_redacts_name_colon_value_and_spaced_secret_names() {
-        let out = scrub_colab_text("token:abc123 password: hunter2 done");
-        assert!(!out.contains("abc123") && !out.contains("hunter2"), "{out}");
-        assert!(out.ends_with("done"), "{out}");
-    }
-
-    #[test]
-    fn scrub_redacts_double_and_single_quoted_multi_word_secrets() {
-        let out = scrub_colab_text(
-            r#"token="my secret value" password='hunter two' api_key="a \"nested\" tailval" done"#,
-        );
-        for leaked in ["my", "secret", "value", "hunter", "two", "nested", "tailval"] {
-            assert!(!out.contains(leaked), "leaked {leaked} in {out}");
-        }
-        assert!(out.ends_with("done"), "{out}");
-
-        let escaped = scrub_colab_text(r#"{\"token\": \"esc one two\", \"ok\": true}"#);
-        assert!(!escaped.contains("esc") && !escaped.contains("one") && !escaped.contains("two"), "{escaped}");
-        assert!(escaped.contains("true}"), "{escaped}");
-
-        let auth = scrub_colab_text(r#"Authorization: "Bearer super secret tok" after"#);
-        assert!(!auth.contains("super") && !auth.contains("secret") && !auth.contains("tok"), "{auth}");
-        assert!(auth.ends_with("after"), "{auth}");
-
-        let single = scrub_colab_text(r#"token: 'it\'s private here' ok"#);
-        assert!(!single.contains("private") && !single.contains("here"), "{single}");
-        assert!(single.ends_with("ok"), "{single}");
-
-        let unterminated = scrub_colab_text(r#"token="unterminated secret tail"#);
-        assert!(!unterminated.contains("unterminated") && !unterminated.contains("secret") && !unterminated.contains("tail"), "{unterminated}");
-    }
-
-    #[test]
-    fn scrub_redacts_multi_cookie_and_set_cookie_headers() {
-        let cookie = scrub_colab_text("Cookie: a=1; session=secret; b=2\nRuntimeError: boom");
-        for leaked in ["a=1", "session", "secret", "b=2"] {
-            assert!(!cookie.contains(leaked), "leaked {leaked} in {cookie}");
-        }
-        assert!(cookie.ends_with("RuntimeError: boom"), "{cookie}");
-
-        let set_cookie = scrub_colab_text(
-            "Set-Cookie: sid=s3cr3t; Path=/; HttpOnly; SameSite=Strict, other=topsecret\nnext ok",
-        );
-        for leaked in ["sid", "s3cr3t", "other", "topsecret", "Path=/", "HttpOnly"] {
-            assert!(!set_cookie.contains(leaked), "leaked {leaked} in {set_cookie}");
-        }
-        assert!(set_cookie.ends_with("next ok"), "{set_cookie}");
-
-        let json_cookie = scrub_colab_text(
-            r#"{"Cookie": "a=1; session=secret; b=2", "status": 500}"#,
-        );
-        for leaked in ["a=1", "session", "secret", "b=2"] {
-            assert!(!json_cookie.contains(leaked), "leaked {leaked} in {json_cookie}");
-        }
-        assert!(json_cookie.ends_with("500}"), "{json_cookie}");
-
-        let quoted_single = scrub_colab_text("'Cookie: a=1; session=secret; b=2' done");
-        for leaked in ["a=1", "session", "secret", "b=2"] {
-            assert!(!quoted_single.contains(leaked), "leaked {leaked} in {quoted_single}");
-        }
-        assert!(quoted_single.ends_with("done"), "{quoted_single}");
-
-        let quoted_first = scrub_colab_text(r#"Cookie: "a=1"; session=secret; b=2"#);
-        for leaked in ["a=1", "session", "secret", "b=2"] {
-            assert!(!quoted_first.contains(leaked), "leaked {leaked} in {quoted_first}");
-        }
-
-        let glued = scrub_colab_text("Cookie:a=1; session=secret; b=2");
-        for leaked in ["a=1", "session", "secret", "b=2"] {
-            assert!(!glued.contains(leaked), "leaked {leaked} in {glued}");
-        }
-    }
-
-    #[test]
-    fn scrub_carries_multiline_credentials_and_quotes_across_newlines() {
-        for sample in [
-            "password:\nLEAK",
-            "Token:\n  LEAK",
-            "Authorization: Bearer\n LEAK",
-            "token=\"first\nLEAK\"",
-        ] {
-            let out = scrub_colab_text(sample);
-            assert!(!out.contains("LEAK"), "leaked in {out} from {sample:?}");
-            assert!(!out.contains("first"), "leaked in {out} from {sample:?}");
-        }
-
-        let quoted_cookie = scrub_colab_text("'Cookie: a=1;\nsession=LEAK' done");
-        assert!(!quoted_cookie.contains("a=1") && !quoted_cookie.contains("LEAK"), "{quoted_cookie}");
-        assert!(quoted_cookie.ends_with("done"), "{quoted_cookie}");
-
-        let unquoted_cookie = scrub_colab_text("Cookie: a=1; session=LEAK\nRuntimeError: boom");
-        assert!(!unquoted_cookie.contains("LEAK"), "{unquoted_cookie}");
-        assert!(unquoted_cookie.ends_with("RuntimeError: boom"), "{unquoted_cookie}");
-    }
-
-    #[test]
-    fn scrub_redacts_secret_named_first_cookie_quoted_cookie_and_cookies_variants() {
-        for sample in [
-            "Cookie:csrf_token=x; sid=LEAK",
-            r#"{"Cookie":"csrf_token=x; sid=LEAK"}"#,
-            r#"Cookie: "a b"; session=LEAK"#,
-            "Cookies: a=1; session=LEAK",
-            "Cookie2: csrf_token=x; sid=LEAK",
-            "Set-Cookie2: csrf_token=x; sid=LEAK",
-        ] {
-            let out = scrub_colab_text(sample);
-            for leaked in ["LEAK", "sid=", "session=", "=x", "a=1"] {
-                assert!(!out.contains(leaked), "leaked {leaked} in {out} from {sample}");
-            }
-        }
-
-        let json_with_tail =
-            scrub_colab_text(r#"{"Cookie":"csrf_token=x; sid=LEAK","status":500}"#);
-        assert!(!json_with_tail.contains("LEAK") && !json_with_tail.contains("sid="), "{json_with_tail}");
-        assert!(json_with_tail.ends_with("\"status\":500}"), "{json_with_tail}");
-    }
-
-    #[test]
-    fn scrub_redacts_all_secrets_in_compact_json_and_comma_separated_tokens() {
-        let multi_spaced = scrub_colab_text(r#"{"token":"a b","password":"c LEAK"}"#);
-        for leaked in ["\"a", "b\"", "\"c", "LEAK"] {
-            assert!(!multi_spaced.contains(leaked), "leaked {leaked} in {multi_spaced}");
-        }
-
-        let second_spaced = scrub_colab_text(r#"{"token":"abc","password":"hunter LEAK"}"#);
-        for leaked in ["abc", "hunter", "LEAK"] {
-            assert!(!second_spaced.contains(leaked), "leaked {leaked} in {second_spaced}");
-        }
-
-        let after_non_secret = scrub_colab_text(r#"{"status":500,"token":"LEAK"}"#);
-        assert!(!after_non_secret.contains("LEAK"), "{after_non_secret}");
-        assert!(after_non_secret.contains("\"status\":500"), "{after_non_secret}");
-
-        for extra in [
-            r#"{"status":500,"token": "LEAK"}"#,
-            r#"{"nested":{"token":"LEAK"}}"#,
-            "status=500,token=LEAK",
-            r#"token="a b",password="c LEAK""#,
-        ] {
-            let out = scrub_colab_text(extra);
-            assert!(!out.contains("LEAK"), "leaked in {out} from {extra}");
-        }
-    }
-}
+mod tests;
