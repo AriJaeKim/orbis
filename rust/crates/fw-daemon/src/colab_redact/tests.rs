@@ -287,3 +287,49 @@ fn scrub_redacts_glued_comma_ipv6_and_userinfo_urls() {
         assert!(out.ends_with("done"), "missing tail in {out} from {sample}");
     }
 }
+
+#[test]
+fn scrub_redacts_secrets_in_prefixes_before_embedded_urls_and_userinfo() {
+    for sample in [
+        "password:LEAK,https://h/x",
+        "Client(auth='LEAK',url='https://h')",
+        "Cookie:session=LEAK;url=https://h",
+        "password:LEAK,postgres://u:p@h",
+    ] {
+        let out = scrub_colab_text(sample);
+        for leaked in ["LEAK", "u:p", "https://h"] {
+            assert!(
+                !out.contains(leaked),
+                "leaked {leaked} in {out} from {sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scrub_rearms_when_consumed_redact_next_word_is_itself_a_secret_marker() {
+    for sample in [
+        "token=\npassword: LEAK",
+        "custom_flag=\npassword: LEAK",
+        "token=\nAuthorization: Bearer LEAK",
+        "custom_flag=\nCookie: session=LEAK; a=1",
+        "token=\nBearer LEAK",
+    ] {
+        let out = scrub_colab_text(sample);
+        assert!(!out.contains("LEAK"), "leaked in {out} from {sample:?}");
+    }
+}
+
+#[test]
+fn scrub_preserves_redact_next_across_punctuation_and_quoted_header_tuples() {
+    for sample in [
+        r#"["Bearer", "LEAK"]"#,
+        "Bearer, LEAK",
+        "(Bearer) LEAK",
+        r#"("Authorization", "LEAK")"#,
+        "[('Authorization', 'token LEAK')]",
+    ] {
+        let out = scrub_colab_text(sample);
+        assert!(!out.contains("LEAK"), "leaked in {out} from {sample}");
+    }
+}

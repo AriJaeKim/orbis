@@ -84,6 +84,10 @@ fn is_auth_scheme_name(name: &str) -> bool {
     matches!(normalize_name(name).as_str(), "bearer" | "basic")
 }
 
+fn is_punctuation_only(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_punctuation())
+}
+
 fn find_http_url_start(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -132,9 +136,35 @@ fn url_end_index(s: &str, url_start: usize, enclosing: Option<OpenQuote>) -> usi
     end
 }
 
+fn scrub_url_prefix(prefix: &str, state: &mut ScrubState, depth: u8, buf: &mut String) {
+    if prefix.is_empty() {
+        return;
+    }
+    if depth <= MAX_INLINE_SCRUB_DEPTH
+        && find_http_url_start(prefix).is_none()
+        && !prefix.contains("://")
+    {
+        let mut prefix_state = ScrubState::default();
+        buf.push_str(&scrub_word(prefix, &mut prefix_state, depth + 1));
+        if prefix_state.in_cookie && !prefix.ends_with(['=', ':']) {
+            state.in_cookie = true;
+            state.cookie_is_header_line = prefix_state.cookie_is_header_line;
+            state.cookie_end_quote = prefix_state.cookie_end_quote;
+        }
+        if let Some(q) = prefix_state.open_quote {
+            state.open_quote = Some(q);
+            state.resume_cookie_after_quote = prefix_state.resume_cookie_after_quote;
+        }
+    } else {
+        buf.push_str(&redact_string(prefix));
+    }
+}
+
 fn consume_url_or_userinfo<'a>(
     s: &'a str,
     enclosing: Option<OpenQuote>,
+    state: &mut ScrubState,
+    depth: u8,
     buf: &mut String,
 ) -> Option<&'a str> {
     if let Some(http_idx) = find_http_url_start(s) {
@@ -156,7 +186,7 @@ fn consume_url_or_userinfo<'a>(
             &s[..http_idx]
         };
         if !prefix.is_empty() {
-            buf.push_str(&redact_string(prefix));
+            scrub_url_prefix(prefix, state, depth, buf);
         }
         buf.push_str("<url>");
         let end = url_end_index(s, http_idx, enclosing);
@@ -173,7 +203,7 @@ fn consume_url_or_userinfo<'a>(
                 .count();
         if scheme_start < scheme_sep && s.as_bytes()[scheme_start].is_ascii_alphabetic() {
             if scheme_start > 0 {
-                buf.push_str(&redact_string(&s[..scheme_start]));
+                scrub_url_prefix(&s[..scheme_start], state, depth, buf);
             }
             let end = url_end_index(s, scheme_start, enclosing);
             buf.push_str(&redact_string(&s[scheme_start..end]));
@@ -345,6 +375,52 @@ fn scrub_inline(inner: &str, depth: u8) -> String {
     redact_string(inner)
 }
 
+fn parse_pair(rest: &str) -> Option<(&str, char, &str, bool)> {
+    if let Some((q, after_open)) = opening_quote(rest)
+        && let Some(key_end) = find_quote_close(after_open, q)
+        && let Some(sep) = after_open[key_end..].chars().next()
+        && matches!(sep, ':' | '=')
+    {
+        let key_total = (rest.len() - after_open.len()) + key_end;
+        return Some((
+            &rest[..key_total],
+            sep,
+            &after_open[key_end + sep.len_utf8()..],
+            true,
+        ));
+    }
+    let idx = rest.find([':', '=', ',', '{', '}', '[', ']', '(', ')', ';'])?;
+    let sep = rest.as_bytes()[idx] as char;
+    matches!(sep, ':' | '=').then_some((&rest[..idx], sep, &rest[idx + 1..], false))
+}
+
+fn consumed_word_introduces_secret(s: &str) -> bool {
+    let trimmed = s.trim_start_matches(['{', '}', '[', ']', '(', ')', ',', ';']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((key_raw, sep, _, _)) = parse_pair(trimmed) {
+        return is_cookie_header_name(key_raw)
+            || is_auth_header_name(key_raw)
+            || is_auth_scheme_name(key_raw)
+            || is_secret_name(key_raw)
+            || sep == '=';
+    }
+    let candidate = if let Some((q, after_open)) = opening_quote(trimmed)
+        && let Some(end) = find_quote_close(after_open, q)
+    {
+        let close_len = if q.escaped { 2 } else { 1 };
+        let tail = &after_open[end..];
+        if !tail.is_empty() && !is_punctuation_only(tail) {
+            return false;
+        }
+        &after_open[..end - close_len]
+    } else {
+        trimmed
+    };
+    is_cookie_header_name(candidate) || is_auth_header_name(candidate)
+}
+
 fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
     let mut buf = String::new();
     let mut rest = word;
@@ -403,43 +479,6 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             break;
         }
 
-        if state.redact_next > 0 {
-            if let Some((quote, after_open)) = opening_quote(rest) {
-                state.redact_next = 0;
-                if let Some(end) = find_quote_close(after_open, quote) {
-                    push_redacted(&mut buf);
-                    let close_len = if quote.escaped { 2 } else { 1 };
-                    if is_auth_scheme_name(&after_open[..end - close_len]) {
-                        state.redact_next = 1;
-                    }
-                    rest = &after_open[end..];
-                    continue;
-                }
-                push_redacted(&mut buf);
-                state.open_quote = Some(quote);
-                break;
-            }
-            if is_auth_scheme_name(rest) {
-                state.redact_next = 1;
-                push_redacted(&mut buf);
-                break;
-            }
-            state.redact_next -= 1;
-            if state.redact_next == 0
-                && let Some(comma) = rest.find(',')
-                && rest[comma + 1..].contains([':', '='])
-            {
-                if is_auth_scheme_name(&rest[..comma]) {
-                    state.redact_next = 1;
-                }
-                push_redacted(&mut buf);
-                rest = &rest[comma..];
-                continue;
-            }
-            push_redacted(&mut buf);
-            break;
-        }
-
         let trimmed = rest.trim_start_matches(['{', '}', '[', ']', '(', ')', ',', ';']);
         if trimmed.len() < rest.len() {
             buf.push_str(&rest[..rest.len() - trimmed.len()]);
@@ -459,32 +498,66 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             continue;
         }
 
-        let parsed_pair = if let Some((q, after_open)) = opening_quote(rest)
-            && let Some(key_end) = find_quote_close(after_open, q)
-            && let Some(sep) = after_open[key_end..].chars().next()
-            && matches!(sep, ':' | '=')
-        {
-            let key_total = (rest.len() - after_open.len()) + key_end;
-            Some((
-                &rest[..key_total],
-                sep,
-                &after_open[key_end + sep.len_utf8()..],
-                true,
-            ))
-        } else if opening_quote(rest).is_none()
-            && let Some(tail) = consume_url_or_userinfo(rest, enclosing_quote, &mut buf)
+        if state.redact_next > 0 && is_punctuation_only(rest) {
+            buf.push_str(rest);
+            break;
+        }
+
+        if state.redact_next > 0 {
+            if consumed_word_introduces_secret(rest) {
+                state.redact_next = 0;
+            } else {
+                if let Some((quote, after_open)) = opening_quote(rest) {
+                    state.redact_next = 0;
+                    if let Some(end) = find_quote_close(after_open, quote) {
+                        push_redacted(&mut buf);
+                        let close_len = if quote.escaped { 2 } else { 1 };
+                        let inner = &after_open[..end - close_len];
+                        if is_auth_header_name(inner) {
+                            state.redact_next = 2;
+                        } else if is_auth_scheme_name(inner) || is_secret_name(inner) {
+                            state.redact_next = 1;
+                        }
+                        rest = &after_open[end..];
+                        continue;
+                    }
+                    push_redacted(&mut buf);
+                    state.open_quote = Some(quote);
+                    break;
+                }
+                if is_auth_scheme_name(rest) {
+                    state.redact_next = 1;
+                    push_redacted(&mut buf);
+                    break;
+                }
+                state.redact_next -= 1;
+                if state.redact_next == 0
+                    && let Some(comma) = rest.find(',')
+                    && rest[comma + 1..].contains([':', '='])
+                {
+                    let head = &rest[..comma];
+                    if is_auth_header_name(head) {
+                        state.redact_next = 2;
+                    } else if is_auth_scheme_name(head) || is_secret_name(head) {
+                        state.redact_next = 1;
+                    }
+                    push_redacted(&mut buf);
+                    rest = &rest[comma..];
+                    continue;
+                }
+                push_redacted(&mut buf);
+                break;
+            }
+        }
+
+        let parsed_pair = if opening_quote(rest).is_none()
+            && let Some(tail) =
+                consume_url_or_userinfo(rest, enclosing_quote, state, depth, &mut buf)
         {
             rest = tail;
             continue;
-        } else if let Some(idx) = rest.find([':', '=', ',', '}', ']', ')', ';']) {
-            let sep = rest.as_bytes()[idx] as char;
-            if matches!(sep, ':' | '=') {
-                Some((&rest[..idx], sep, &rest[idx + 1..], false))
-            } else {
-                None
-            }
         } else {
-            None
+            parse_pair(rest)
         };
 
         let Some((key_raw, sep, val_rest, key_was_quoted)) = parsed_pair else {
@@ -497,7 +570,12 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
                     buf.push_str(&rest[..open_len]);
                     buf.push_str(&scrubbed);
                     buf.push_str(&after_open[end - close_len..end]);
-                    if is_auth_scheme_name(inner) {
+                    if is_cookie_header_name(inner) {
+                        state.cookie_pending = true;
+                        state.cookie_is_header_line = false;
+                    } else if is_auth_header_name(inner) {
+                        state.redact_next = 2;
+                    } else if is_auth_scheme_name(inner) || is_secret_name(inner) {
                         state.redact_next = 1;
                     }
                     rest = &after_open[end..];
@@ -513,15 +591,16 @@ fn scrub_word(word: &str, state: &mut ScrubState, depth: u8) -> String {
             {
                 let close_len = if q.escaped { 2 } else { 1 };
                 rest[..q_end - close_len]
-                    .find([',', '}', ']', ')', ';'])
+                    .find([',', '{', '}', '[', ']', '(', ')', ';'])
                     .unwrap_or(q_end - close_len)
             } else {
-                rest.find([',', '}', ']', ')', ';']).unwrap_or(rest.len())
+                rest.find([',', '{', '}', '[', ']', '(', ')', ';'])
+                    .unwrap_or(rest.len())
             };
             let atom = &rest[..atom_end];
             if is_auth_scheme_name(atom) {
                 state.redact_next = 1;
-            } else if atom_end == rest.len() && is_auth_header_name(atom) {
+            } else if is_auth_header_name(atom) {
                 state.redact_next = 2;
             }
             buf.push_str(&redact_string(atom));
