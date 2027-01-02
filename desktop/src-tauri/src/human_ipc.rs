@@ -12,12 +12,15 @@ use fw_contract::payload::{
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tauri::{Manager, State, WebviewWindow, Window, WindowEvent};
+use tauri::{AppHandle, Manager, State, WebviewWindow, Window, WindowEvent};
 
 const MAIN_WINDOW: &str = "main";
 const SCHEMA_VERSION: u8 = 1;
 const IO_DEADLINE: Duration = Duration::from_secs(25);
+/// Quit waits for revocation, so an unresponsive daemon gets only this long after the connect.
+const CLOSE_DEADLINE: Duration = Duration::from_millis(1500);
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPOND_BYTES: usize = 32 * 1024;
 const MAX_CHECK_BYTES: usize = 1024;
@@ -84,6 +87,8 @@ struct Jar {
     session: Option<Session>,
     /// Changes on every clear, so a sign-in that finishes afterwards is not stored.
     epoch: u64,
+    /// Revocations started by a close, which a quit must not cut off.
+    closing: Vec<JoinHandle<()>>,
 }
 
 /// The owner's session for the current daemon. Memory only, and deliberately without `Debug`.
@@ -121,6 +126,24 @@ impl OwnerJar {
             jar.session = None;
         }
         jar.session.as_ref().map(|s| s.cookie.clone())
+    }
+
+    /// Sign out here at once and revoke in the background, so a close never stalls the window.
+    fn end_session(&self, api: impl FnOnce() -> Option<LocalApi> + Send + 'static) {
+        let (_, Some(session)) = self.take() else { return };
+        let worker = std::thread::spawn(move || {
+            if let Some(api) = api() { let _ = revoke(&session, &api, CLOSE_DEADLINE); }
+        });
+        let mut jar = self.lock();
+        jar.closing.retain(|worker| !worker.is_finished());
+        jar.closing.push(worker);
+    }
+
+    /// End the session and wait for every close-time revocation. Each one is bounded.
+    fn finish(&self, api: impl FnOnce() -> Option<LocalApi> + Send + 'static) {
+        self.end_session(api);
+        let closing = std::mem::take(&mut self.lock().closing);
+        for worker in closing { let _ = worker.join(); }
     }
 
     /// Drop a rejected cookie, but not a newer one.
@@ -190,9 +213,15 @@ fn build_request(api: &LocalApi, method: &str, path: &str, cookie: Option<&str>,
     request
 }
 
-/// Send one request. Takes the body so that it is always wiped, and never retries.
 fn exchange(
     api: &LocalApi, method: &str, path: &str, cookie: Option<&str>, body: Option<Vec<u8>>,
+) -> Result<Reply, OwnerError> {
+    exchange_within(api, method, path, cookie, body, IO_DEADLINE)
+}
+
+/// Send one request. Takes the body so that it is always wiped, and never retries.
+fn exchange_within(
+    api: &LocalApi, method: &str, path: &str, cookie: Option<&str>, body: Option<Vec<u8>>, timeout: Duration,
 ) -> Result<Reply, OwnerError> {
     let request = build_request(api, method, path, cookie, body.as_deref());
     if let Some(body) = body { wipe(body); }
@@ -200,8 +229,8 @@ fn exchange(
         wipe(request);
         return Err(OwnerError::unsent(OFFLINE));
     };
-    let deadline = Instant::now() + IO_DEADLINE;
-    let written = stream.set_write_timeout(Some(IO_DEADLINE)).and_then(|()| stream.write_all(&request));
+    let deadline = Instant::now() + timeout;
+    let written = stream.set_write_timeout(Some(timeout)).and_then(|()| stream.write_all(&request));
     wipe(request);
     // Part of the request may have arrived, so the result is unknown.
     written.map_err(|_| OwnerError::lost("no_reply"))?;
@@ -291,16 +320,16 @@ fn login(jar: &OwnerJar, api: &LocalApi, epoch: u64, username: String, password:
     };
     if let Err(unused) = jar.store(epoch, Session { api: api.clone(), cookie }) {
         // Signed out or closed meanwhile. Revoke the session nobody will use.
-        let _ = revoke(&unused, api);
+        let _ = revoke(&unused, api, IO_DEADLINE);
         return Err(OwnerError::unsent(SIGN_IN));
     }
     Ok(session)
 }
 
 /// The app is already signed out here. This revokes the session on the daemon that issued it.
-fn revoke(session: &Session, api: &LocalApi) -> Result<(), OwnerError> {
+fn revoke(session: &Session, api: &LocalApi, timeout: Duration) -> Result<(), OwnerError> {
     if session.api != *api { return Ok(()) }
-    let reply = exchange(api, "POST", "/v1/auth/logout", Some(&session.cookie), Some(b"{}".to_vec()))?;
+    let reply = exchange_within(api, "POST", "/v1/auth/logout", Some(&session.cookie), Some(b"{}".to_vec()), timeout)?;
     if matches!(reply.status, 200 | 401) { Ok(()) } else { Err(OwnerError::from_reply(&reply)) }
 }
 
@@ -359,10 +388,27 @@ fn main_only(label: &str) -> Result<(), OwnerError> {
     if label == MAIN_WINDOW { Ok(()) } else { Err(OwnerError::unsent("main_window_only")) }
 }
 
+fn current_api() -> Option<LocalApi> {
+    with_local_api(|api| Ok(api.clone())).ok()
+}
+
 /// Closing the main window ends the session, including when it only hides to the tray.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() == MAIN_WINDOW && matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
-        window.state::<OwnerJar>().take();
+        window.state::<OwnerJar>().end_session(current_api);
+    }
+}
+
+/// Tray Quit and every other normal exit: revoke before the process and its cookie are gone.
+pub fn on_exit(app: &AppHandle) {
+    app.state::<OwnerJar>().finish(current_api);
+}
+
+/// This app has already dropped its cookie, so a daemon that is not running is not a failed sign-out.
+fn signed_out(revoked: Result<(), OwnerError>) -> Result<SessionResponse, OwnerError> {
+    match revoked {
+        Err(error) if error != OwnerError::unsent(OFFLINE) => Err(error),
+        _ => Ok(SessionResponse { authenticated: false }),
     }
 }
 
@@ -394,8 +440,7 @@ pub async fn owner_logout(window: WebviewWindow, jar: State<'_, OwnerJar>) -> Re
     // Sign out here first, so a stopped daemon cannot keep this app signed in.
     let (_, session) = jar.take();
     let Some(session) = session else { return Ok(SessionResponse { authenticated: false }) };
-    run(window, jar, move |_, api| revoke(&session, api)).await?;
-    Ok(SessionResponse { authenticated: false })
+    signed_out(run(window, jar, move |_, api| revoke(&session, api, IO_DEADLINE)).await)
 }
 
 #[tauri::command]

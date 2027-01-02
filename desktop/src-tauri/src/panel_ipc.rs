@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 
+mod cockpit;
 mod estop;
 mod hud;
 mod settings_put;
@@ -46,7 +47,7 @@ fn panel_deadline(route: &str) -> std::time::Duration {
         "/v1/diagnostics/export" => DIAGNOSTICS_IO_DEADLINE,
         "/v1/worktrees/prune" => std::time::Duration::from_secs(60),
         _ if onboarding::owns(route) => onboarding::DEADLINE,
-        _ => IO_DEADLINE,
+        _ => cockpit::deadline(route).unwrap_or(IO_DEADLINE),
     }
 }
 
@@ -69,6 +70,7 @@ fn memory_id(id: &str) -> bool {
 
 fn matches_route(pattern: &str, route: &str) -> bool {
     if matches!(pattern, EVENTS | SETTLEMENT) { return monitoring::turn_route(pattern, route); }
+    if matches!(pattern, cockpit::MEMORIES | cockpit::MEMORY) { return cockpit::project_route(pattern, route); }
     let Some(id) = route_param(pattern, route) else { return pattern == route };
     match pattern {
         DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
@@ -169,6 +171,16 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", onboarding::VERIFY, true),
     ("POST", onboarding::MODEL_PROBE, false),
     ("GET", onboarding::READINESS, true),
+    // The Colab card, the Home cockpit reads and one project's memory.
+    ("GET", cockpit::COLAB_STATUS, true),
+    ("POST", cockpit::COLAB_START, true),
+    ("POST", cockpit::COLAB_STOP, true),
+    ("PATCH", cockpit::COLAB_SETTINGS, true),
+    ("GET", cockpit::LIVE, true),
+    ("GET", cockpit::LOCAL_LLM_STATUS, false),
+    ("GET", cockpit::MEMORIES, false),
+    ("POST", cockpit::MEMORIES, false),
+    ("DELETE", cockpit::MEMORY, false),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -367,6 +379,8 @@ fn valid_post(route: &str, payload: &Value) -> bool {
             && payload["request_id"].as_str().is_some_and(valid_identifier)
             && payload["interrupt_running_work"] == true,
         "/v1/worktrees/prune" => payload == &serde_json::json!({"dry_run": true}),
+        cockpit::COLAB_START => cockpit::start(payload),
+        cockpit::MEMORIES => cockpit::new_memory(payload),
         _ => onboarding::valid_post(route, payload),
     }
 }
@@ -409,7 +423,12 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         ("PATCH", Some(ref payload)) if route == SCHEDULE_INCIDENT && valid_incident_patch(payload) => {
             Some(encode_json_body(payload)?)
         }
+        ("PATCH", Some(ref payload)) if route == cockpit::COLAB_SETTINGS && cockpit::settings_patch(payload) => {
+            Some(encode_json_body(payload)?)
+        }
         ("GET" | "DELETE", None) => None,
+        // The card's bodyless stop: the daemon picks the runtime. Its targeted and verify forms stay closed.
+        ("POST", None) if route == cockpit::COLAB_STOP => None,
         ("PUT", Some(ref payload)) if route == AGENT_MEMORY => {
             let encoded = encode_json_body(payload)?;
             if !valid_memory_put(payload) || encoded.len() > MAX_MEMORY_PUT_BODY_BYTES {
@@ -441,7 +460,11 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;
             let small = matches!(route, "/v1/loops/toggle" | DECIDE | RUNTIME_CANCEL | BACKLOG_RELEASE | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
-            let limit = if small { 4096 } else { 64 * 1024 };
+            let limit = match route {
+                cockpit::MEMORIES => cockpit::MAX_MEMORY_BODY_BYTES,
+                _ if small => 4096,
+                _ => 64 * 1024,
+            };
             if encoded.len() > limit {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
             }
