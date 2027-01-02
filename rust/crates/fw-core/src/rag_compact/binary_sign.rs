@@ -28,11 +28,13 @@ const FINGERPRINT_OFFSET: usize = STORE_MAGIC.len() + size_of::<u32>() * 2 + siz
 const HEADER_BYTES: usize = FINGERPRINT_OFFSET + FINGERPRINT_BYTES;
 
 #[cfg(test)]
-static SIDECAR_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static SIDECAR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn sidecar_build_count() -> usize {
-    SIDECAR_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+    SIDECAR_BUILDS.with(std::cell::Cell::get)
 }
 
 fn fingerprint_f32_rows(rows: &[&[f32]]) -> [u8; FINGERPRINT_BYTES] {
@@ -208,7 +210,7 @@ impl BinarySignSidecar {
     /// Returns `None` when `index` is empty or `index.dimensions() != SIGN_DIMS`.
     pub fn from_index(index: &QuantizedIndex) -> Option<Self> {
         #[cfg(test)]
-        SIDECAR_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SIDECAR_BUILDS.with(|c| c.set(c.get() + 1));
         if index.dimensions() != SIGN_DIMS || index.is_empty() {
             return None;
         }
