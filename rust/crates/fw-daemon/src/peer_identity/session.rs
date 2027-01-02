@@ -23,6 +23,7 @@ const RENEW_EARLY_MS: u64 = 30_000;
 const WINDOW: usize = 2048;
 const WORD: usize = u64::BITS as usize;
 const MAX_PER_PEER: usize = 4;
+const MAX_OUTBOUND_SESSIONS: usize = 64;
 
 #[derive(Default)]
 struct ReplayWindow {
@@ -75,12 +76,98 @@ struct PeerSessionSvid {
 struct Outbound {
     id: String,
     learned_ms: u64,
+    last_used: u64,
     sequence: u128,
+}
+
+#[derive(Default)]
+struct OutboundCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, String), Outbound>,
+}
+
+impl OutboundCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn learn_at(&mut self, root: &Path, peer: &str, status: u16, head: &[u8], now: u64) {
+        if status != 200 || now == 0 {
+            return;
+        }
+        let Ok(head) = std::str::from_utf8(head) else {
+            return;
+        };
+        let Some(id) = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case(HEADER))
+            .map(|(_, value)| value.trim())
+        else {
+            return;
+        };
+        if key_id(id).is_none() {
+            return;
+        }
+        let pair = (root.into(), peer.to_ascii_lowercase());
+        if self.entries.get(&pair).is_some_and(|s| s.id == id) {
+            return;
+        }
+        self.entries.retain(|_, s| fresh(s.learned_ms, now, TTL_MS));
+        if !self.entries.contains_key(&pair) {
+            while self.entries.len() >= MAX_OUTBOUND_SESSIONS {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        let tick = self.next_tick();
+        self.entries.insert(
+            pair,
+            Outbound {
+                id: id.into(),
+                learned_ms: now,
+                last_used: tick,
+                sequence: 0,
+            },
+        );
+    }
+
+    fn forget(&mut self, root: &Path, peer: &str, rejected: &str) {
+        let pair = (root.into(), peer.to_ascii_lowercase());
+        if self.entries.get(&pair).is_some_and(|s| s.id == rejected) {
+            self.entries.remove(&pair);
+        }
+    }
+
+    fn next_at(
+        &mut self,
+        root: &Path,
+        receiver: &str,
+        key: &str,
+        now: u64,
+    ) -> Option<(String, [u8; NONCE_BYTES])> {
+        let tick = self.next_tick();
+        let s = self.entries.get_mut(&(root.into(), receiver.into()))?;
+        if key_id(&s.id)? != key || !fresh(s.learned_ms, now, TTL_MS - RENEW_EARLY_MS) {
+            return None;
+        }
+        s.sequence = s.sequence.checked_add(1)?;
+        s.last_used = tick;
+        Some((s.id.clone(), s.sequence.to_be_bytes()))
+    }
 }
 
 type Sessions<T> = LazyLock<Mutex<HashMap<(PathBuf, String), T>>>;
 static INBOUND: Sessions<Vec<PeerSessionSvid>> = LazyLock::new(Mutex::default);
-static OUTBOUND: Sessions<Outbound> = LazyLock::new(Mutex::default);
+static OUTBOUND: LazyLock<Mutex<OutboundCache>> = LazyLock::new(Mutex::default);
 
 fn fresh(start: u64, now: u64, ttl: u64) -> bool {
     start != 0 && now.checked_sub(start).is_some_and(|age| age < ttl)
@@ -123,8 +210,13 @@ pub(crate) fn mint(root: &Path, peer: &VerifiedPeerRequest, now_secs: u64) -> Op
             .entry((root.into(), peer.sender_peer_id.clone()))
             .or_default();
         grants.retain(|s| key_id(&s.id) == Some(peer.key_id.as_str()));
-        if grants.len() >= MAX_PER_PEER {
-            return None;
+        while grants.len() >= MAX_PER_PEER {
+            let oldest = grants
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.minted_ms)
+                .map_or(0, |(i, _)| i);
+            grants.remove(oldest);
         }
         let id = format!(
             "{PREFIX}{}.{}",
@@ -185,57 +277,18 @@ pub(crate) fn verify(
 /// Do not discard a replacement session learned by a concurrent request.
 pub(crate) fn forget(root: &Path, peer: &str, rejected: &str) {
     if let Ok(mut cache) = OUTBOUND.lock() {
-        let pair = (root.into(), peer.to_ascii_lowercase());
-        if cache.get(&pair).is_some_and(|s| s.id == rejected) {
-            cache.remove(&pair);
-        }
+        cache.forget(root, peer, rejected);
     }
 }
 pub(crate) fn learn(root: &Path, peer: &str, status: u16, head: &[u8]) {
-    let Ok(mut cache) = OUTBOUND.lock() else {
-        return;
-    };
-    let pair = (root.into(), peer.to_ascii_lowercase());
-    let Ok(head) = std::str::from_utf8(head) else {
-        return;
-    };
-    let Some(id) = head
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case(HEADER))
-        .map(|(_, value)| value.trim())
-    else {
-        return;
-    };
-    if status != 200 || key_id(id).is_none() || cache.get(&pair).is_some_and(|s| s.id == id) {
-        return;
+    if let Ok(mut cache) = OUTBOUND.lock() {
+        cache.learn_at(root, peer, status, head, SystemBootClock.boot_ms());
     }
-    let now = SystemBootClock.boot_ms();
-    cache.retain(|_, s| fresh(s.learned_ms, now, TTL_MS));
-    cache.insert(
-        pair,
-        Outbound {
-            id: id.into(),
-            learned_ms: now,
-            sequence: 0,
-        },
-    );
 }
 
 pub(super) fn next(root: &Path, receiver: &str, key: &str) -> Option<(String, [u8; NONCE_BYTES])> {
     let mut cache = OUTBOUND.lock().ok()?;
-    let s = cache.get_mut(&(root.into(), receiver.into()))?;
-    if key_id(&s.id)? != key
-        || !fresh(
-            s.learned_ms,
-            SystemBootClock.boot_ms(),
-            TTL_MS - RENEW_EARLY_MS,
-        )
-    {
-        return None;
-    }
-    s.sequence = s.sequence.checked_add(1)?;
-    Some((s.id.clone(), s.sequence.to_be_bytes()))
+    cache.next_at(root, receiver, key, SystemBootClock.boot_ms())
 }
 
 #[cfg(test)]
