@@ -14,6 +14,7 @@
 pub mod budget;
 pub mod classify;
 pub mod distill;
+pub mod metamorphic;
 pub mod repair;
 
 pub use budget::{
@@ -25,7 +26,14 @@ pub use classify::{
     Classification, FailureClass, RecommendedAction, SanitizedLog, classify_log,
     sanitize_untrusted_log,
 };
+pub use metamorphic::{
+    AnchorValidationError, DEFAULT_MAX_REPAIR_DIFF_LINES, DEFAULT_MAX_REPAIR_FILES,
+    DiagnosticAnchor, Ltl3Verdict, MetamorphicCheckInput, MetamorphicReport, MetamorphicViolation,
+    MonitorState, OscillationMonitor, TrackedRepoTree, parse_anchor_path, state_hash_from_diff,
+    validate_anchor, validate_anchors, verify_metamorphic_repair,
+};
 pub use repair::{
     MAX_OPEN_PRS_CAP, RepairDenialReason, RepairDraftOutcome, RepairGateContext,
-    RepairPolicyViolation, RepairRequest, draft_repair_packet, validate_repair_diff,
+    RepairPolicyViolation, RepairRequest, draft_repair_packet, draft_repair_packet_guarded,
+    validate_repair_diff, validate_repair_with_metamorphic_gate,
 };

@@ -1,5 +1,6 @@
 //! Read-only SQLite scanner for T3 threads with queued `freshContext=true` restores.
 use super::{CandidateTurn, WatchdogConfig, elapsed_secs};
+use crate::immune_ddca::{DdcaConfig, DdcaContext, DdcaObservation, DdcaRunState, fnv1a_64};
 use crate::t3_chat::{parse_json_timestamp_ms, parse_sql_timestamp_ms, sendable, valid};
 use crate::t3_pending::{Interaction, interaction};
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
@@ -113,50 +114,30 @@ pub(super) fn collect_candidates_counted(
             break;
         }
         scanned += 1;
-        let (Ok(at), Ok(ordinal), Ok(queued_run_id)) =
-            (row.get(2), row.get(4), row.get::<_, String>(1))
-        else {
+        let (Ok(at), Ok(ordinal), Ok(queued_run_id)) = (row.get(2), row.get(4), row.get::<_, String>(1)) else {
             continue;
         };
         last = Some((at, ordinal, queued_run_id.clone()));
-        let (Ok(thread_id), Ok(payload_raw)) = (row.get::<_, String>(0), row.get::<_, String>(3))
-        else {
+        let (Ok(thread_id), Ok(payload_raw)) = (row.get::<_, String>(0), row.get::<_, String>(3)) else {
             continue;
         };
-        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
-            continue;
-        };
-        if payload.get("freshContext").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        if !valid(&thread_id) || !seen_threads.insert(thread_id.clone()) {
-            continue;
-        }
-        if !sendable(daemon_dir, &thread_id) {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else { continue; };
+        if payload.get("freshContext").and_then(Value::as_bool) != Some(true)
+            || !valid(&thread_id) || !seen_threads.insert(thread_id.clone())
+            || !sendable(daemon_dir, &thread_id)
+            || !matches!(interaction(db, &thread_id), Ok(Interaction::None))
+        {
             continue;
         }
-        if !matches!(interaction(db, &thread_id), Ok(Interaction::None)) {
-            continue;
-        }
-        let Some((active_run_id, active_started_at_ms)) = find_active_run(db, &thread_id) else {
-            continue;
-        };
-        if !matches!(has_in_flight_work(db, &thread_id, &active_run_id), Ok(false)) {
-            continue;
-        }
-        let Ok(last_activity_ms) =
-            latest_activity_ms(db, &thread_id, &active_run_id, active_started_at_ms)
-        else {
+        let Some((active_run_id, active_started_at_ms)) = find_active_run(db, &thread_id) else { continue; };
+        if !matches!(has_in_flight_work(db, &thread_id, &active_run_id), Ok(false)) { continue; }
+        let Ok((last_activity_ms, ddca)) = latest_activity_and_ddca(db, &thread_id, &active_run_id, active_started_at_ms) else {
             continue;
         };
         let queued_checkpoint_id = extract_checkpoint_id(&payload);
         candidates.push(CandidateTurn {
-            thread_id,
-            active_run_id,
-            active_started_at_ms,
-            last_activity_ms,
-            queued_run_id,
-            queued_checkpoint_id,
+            thread_id, active_run_id, active_started_at_ms, last_activity_ms,
+            queued_run_id, queued_checkpoint_id, ddca: Some(ddca),
         });
     }
     (candidates, scanned)
@@ -216,8 +197,8 @@ pub(super) fn verify_candidate_still_stuck(
     if !matches!(has_in_flight_work(db, thread_id, active_run_id), Ok(false)) {
         return false;
     }
-    let Ok(last_activity_ms) =
-        latest_activity_ms(db, thread_id, active_run_id, active_started_at_ms)
+    let Ok((last_activity_ms, _)) =
+        latest_activity_and_ddca(db, thread_id, active_run_id, active_started_at_ms)
     else {
         return false;
     };
@@ -340,41 +321,54 @@ fn has_in_flight_work(
     Ok(false)
 }
 
-fn latest_activity_ms(
+fn latest_activity_and_ddca(
     db: &Connection,
     thread_id: &str,
     active_run_id: &str,
     started_at_ms: i64,
-) -> rusqlite::Result<i64> {
+) -> rusqlite::Result<(i64, DdcaContext)> {
     let mut latest = started_at_ms;
     // Fail closed if `orchestration_v2_projection_turn_items` cannot be read.
     // A low-ordinal tool can finish after newer items. Check both bounded
     // windows, preserving payload timestamps from the newest ordinals.
     let mut item_stmt = db.prepare(
-        "SELECT * FROM (SELECT updated_at, payload_json \
+        "SELECT * FROM (SELECT turn_item_id, ordinal, type, status, updated_at, payload_json \
              FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
              ORDER BY ordinal DESC LIMIT ?2) \
-         UNION ALL SELECT * FROM (SELECT updated_at, payload_json \
+         UNION ALL SELECT * FROM (SELECT turn_item_id, ordinal, type, status, updated_at, payload_json \
              FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
              ORDER BY updated_at DESC, ordinal DESC LIMIT ?2)",
     )?;
     let item_rows = item_stmt.query_map(rusqlite::params![active_run_id, ACTIVITY_WINDOW_ROWS], |row| {
-        Ok((row.get::<_, SqlValue>(0)?, row.get::<_, Option<String>>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, SqlValue>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
     })?;
+    let mut items = std::collections::BTreeMap::new();
     for row in item_rows {
-        let (updated_at, payload_raw) = row?;
+        let (item_id, ordinal, item_type, status, updated_at, payload_raw) = row?;
         if let Some(ms) = parse_sql_timestamp_ms(&updated_at) {
             latest = latest.max(ms);
         }
-        if let Some(raw) = payload_raw
-            && let Ok(payload) = serde_json::from_str::<Value>(&raw)
-        {
+        let parsed = payload_raw.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        if let Some(payload) = &parsed {
             for key in ["completedAt", "updatedAt", "startedAt"] {
                 if let Some(ms) = payload.get(key).and_then(parse_json_timestamp_ms) {
                     latest = latest.max(ms);
                 }
             }
         }
+        items.entry((ordinal, item_id)).or_insert((item_type, status, parsed));
+    }
+    let mut ddca = DdcaRunState::new();
+    let cfg = DdcaConfig::default();
+    for (item_type, status, payload) in items.into_values() {
+        ddca.observe_event(item_to_ddca_obs(&item_type, &status, payload.as_ref()), cfg);
     }
     if table_exists(db, "orchestration_v2_projection_messages")?
         && let Some(val) = db
@@ -390,7 +384,45 @@ fn latest_activity_ms(
     {
         latest = latest.max(ms);
     }
-    Ok(latest)
+    Ok((latest, ddca.context()))
+}
+
+fn item_to_ddca_obs(item_type: &str, status: &str, payload: Option<&Value>) -> DdcaObservation {
+    let status_l = status.to_ascii_lowercase();
+    let type_l = item_type.to_ascii_lowercase();
+    let exit_code = payload.and_then(|p| p.get("exitCode")).and_then(Value::as_i64);
+    let tokens_spent_delta = payload
+        .and_then(|p| p.get("tokens").or_else(|| p.get("tokenCount")).or_else(|| p.get("tokensUsed")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let state_hash = payload
+        .and_then(|p| p.get("stateHash").or_else(|| p.get("diffHash")).or_else(|| p.get("fileHash")))
+        .and_then(Value::as_str)
+        .map(|s| fnv1a_64(s.as_bytes()));
+    let is_failed = matches!(status_l.as_str(), "failed" | "error" | "crashed" | "timed_out")
+        || exit_code.is_some_and(|c| c != 0);
+    let mut obs = DdcaObservation { tokens_spent_delta, state_hash, ..DdcaObservation::default() };
+    if is_failed {
+        let detail = payload
+            .and_then(|p| p.get("error").or_else(|| p.get("code")).or_else(|| p.get("stderr")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sig = format!("{type_l}|{status_l}|{}|{detail}", exit_code.unwrap_or(-1));
+        obs.error_hash = Some(fnv1a_64(&sig.as_bytes()[..sig.len().min(256)]));
+        if status_l == "crashed" || detail.to_ascii_lowercase().contains("panic") {
+            obs.panic_or_crash_events = 1;
+        } else {
+            obs.error_burst_events = 1;
+        }
+    } else if status_l == "completed" {
+        obs.novel_tool_completions = 1;
+        let is_prog = ["file", "edit", "patch", "write", "test"].iter().any(|k| type_l.contains(k))
+            || payload.and_then(|p| p.get("verified")).and_then(Value::as_bool) == Some(true);
+        obs.verified_file_or_test_progress = u32::from(is_prog);
+        obs.clean_pass_events = u32::from(exit_code == Some(0));
+        obs.progress_units_delta = 1 + obs.verified_file_or_test_progress + obs.clean_pass_events;
+    }
+    obs
 }
 
 fn table_exists(db: &Connection, table_name: &str) -> rusqlite::Result<bool> {

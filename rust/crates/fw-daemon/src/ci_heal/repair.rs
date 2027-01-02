@@ -285,6 +285,35 @@ pub fn draft_repair_packet(
     }
 }
 
+/// Draft a bounded repair packet after checking that an LTL3 oscillation monitor has not halted.
+pub fn draft_repair_packet_guarded(
+    req: &RepairRequest<'_>,
+    classification: &Classification,
+    gates: &RepairGateContext<'_>,
+    budget: &BudgetStore,
+    monitor: &super::metamorphic::OscillationMonitor,
+    now: DateTime<Utc>,
+) -> RepairDraftOutcome {
+    if monitor.is_halted() {
+        return RepairDraftOutcome::Denied {
+            denial: RepairDenialReason::BudgetDenied { reason: DenialReason::OscillationHalted },
+        };
+    }
+    draft_repair_packet(req, classification, gates, budget, now)
+}
+
+/// Run MR1–MR3 metamorphic repair verification and return the full report (or first violation).
+pub fn validate_repair_with_metamorphic_gate(
+    input: &super::metamorphic::MetamorphicCheckInput<'_>,
+) -> Result<super::metamorphic::MetamorphicReport, super::metamorphic::MetamorphicViolation> {
+    let report = super::metamorphic::verify_metamorphic_repair(input);
+    if let Some(first) = report.violations.first().cloned() {
+        Err(first)
+    } else {
+        Ok(report)
+    }
+}
+
 fn budget_error_code(err: BudgetError) -> String {
     err.to_string()
 }
@@ -304,42 +333,15 @@ fn unquote_git_path(raw: &str) -> String {
                     break;
                 }
                 match bytes[i] {
-                    b'\\' => {
-                        out.push(b'\\');
-                        i += 1;
-                    }
-                    b'"' => {
-                        out.push(b'"');
-                        i += 1;
-                    }
-                    b't' => {
-                        out.push(b'\t');
-                        i += 1;
-                    }
-                    b'n' => {
-                        out.push(b'\n');
-                        i += 1;
-                    }
-                    b'r' => {
-                        out.push(b'\r');
-                        i += 1;
-                    }
-                    b'a' => {
-                        out.push(0x07);
-                        i += 1;
-                    }
-                    b'b' => {
-                        out.push(0x08);
-                        i += 1;
-                    }
-                    b'f' => {
-                        out.push(0x0c);
-                        i += 1;
-                    }
-                    b'v' => {
-                        out.push(0x0b);
-                        i += 1;
-                    }
+                    b'\\' => { out.push(b'\\'); i += 1; }
+                    b'"' => { out.push(b'"'); i += 1; }
+                    b't' => { out.push(b'\t'); i += 1; }
+                    b'n' => { out.push(b'\n'); i += 1; }
+                    b'r' => { out.push(b'\r'); i += 1; }
+                    b'a' => { out.push(0x07); i += 1; }
+                    b'b' => { out.push(0x08); i += 1; }
+                    b'f' => { out.push(0x0c); i += 1; }
+                    b'v' => { out.push(0x0b); i += 1; }
                     b'0'..=b'7' => {
                         let mut val: u16 = 0;
                         let mut digits = 0;

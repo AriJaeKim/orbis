@@ -75,6 +75,7 @@ pub mod http;
 pub mod http_guards;
 mod idempotency_receipts;
 pub mod idle_compaction;
+pub mod immune_ddca;
 mod inference_transport;
 pub mod keep_awake;
 mod managed;

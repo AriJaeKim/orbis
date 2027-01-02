@@ -824,3 +824,68 @@ fn stamp_without_a_wal_index_needs_a_settled_database() {
     set_age(60);
     assert!(scan::db_wal_stamp(userdata).is_some());
 }
+
+#[test]
+fn ddca_tags_thrashing_turns_while_keeping_productive_turns_normal() {
+    use crate::immune_ddca::{DdcaReason, DdcaVerdict};
+
+    let now_secs = BASE_NOW_SECS;
+    // Productive turn: completed edit/test passes stay Normal and omit anomaly tag.
+    let ok_fix = Fixture::new("ddca-productive");
+    setup_stuck_pair(&ok_fix, now_secs, 40 * 60);
+    let db = ok_fix.db();
+    for (ord, item_type, payload) in [
+        (1, "file_edit", json!({"exitCode": 0, "tokens": 600, "stateHash": "h1"})),
+        (2, "test_run", json!({"exitCode": 0, "tokens": 700, "stateHash": "h2"})),
+    ] {
+        let ts = iso(now_secs - 15 * 60);
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+             VALUES (?1, ?2, 'run-active', ?3, ?4, 'completed', ?5, ?6)",
+            rusqlite::params![format!("ok-{ord}"), THREAD_ID, ord, item_type, ts, payload.to_string()],
+        ).unwrap();
+    }
+    let mut ok_sent = Vec::new();
+    let ok_report = run_pass_with(
+        &ok_fix.live, &ok_fix.threads, WatchdogConfig::default(), now_secs * MS_PER_SEC,
+        |_, _, plan, _| { ok_sent.push(plan.clone()); ok_receipt(plan) },
+    );
+    assert_eq!(ok_report.scanned, 1);
+    assert_eq!(ok_report.ddca_warned, 0);
+    assert_eq!(ok_report.ddca_quarantined, 0);
+    assert!(!ok_sent[0].message.contains("[ddca="));
+
+    // Thrashing turn: repeated identical tool errors + A->B->A oscillation cross Quarantine.
+    let bad_fix = Fixture::new("ddca-thrashing");
+    setup_stuck_pair(&bad_fix, now_secs, 40 * 60);
+    let bad_db = bad_fix.db();
+    for (ord, state_hash) in [(1, "a"), (2, "b"), (3, "a")] {
+        let ts = iso(now_secs - 15 * 60);
+        bad_db.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+             VALUES (?1, ?2, 'run-active', ?3, 'command_execution', 'failed', ?4, ?5)",
+            rusqlite::params![
+                format!("bad-{ord}"), THREAD_ID, ord, ts,
+                json!({"exitCode": 1, "error": "boom", "tokens": 12000, "stateHash": state_hash}).to_string()
+            ],
+        ).unwrap();
+    }
+    let mut cursor = None;
+    let cands = scan::collect_candidates(&bad_db, bad_fix.live.daemon_dir.as_deref().unwrap(), &mut cursor);
+    let ctx = cands[0].ddca.expect("ddca context populated");
+    assert_eq!(ctx.verdict, DdcaVerdict::Quarantine);
+    assert_eq!(ctx.reason, DdcaReason::RepeatedErrorBurst);
+    assert!(ctx.repeated_error_count >= 1);
+    assert!(ctx.oscillation_count >= 1);
+
+    let mut bad_sent = Vec::new();
+    let bad_report = run_pass_with(
+        &bad_fix.live, &bad_fix.threads, WatchdogConfig::default(), now_secs * MS_PER_SEC,
+        |_, _, plan, _| { bad_sent.push(plan.clone()); ok_receipt(plan) },
+    );
+    assert_eq!(bad_report.scanned, 1);
+    assert_eq!(bad_report.ddca_quarantined, 1);
+    assert!(bad_sent[0].message.contains("[ddca=quarantine "));
+}
