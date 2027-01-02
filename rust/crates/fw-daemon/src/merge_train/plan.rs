@@ -5,6 +5,7 @@ use super::{
     GitMergeTreeOps, MAX_TRAIN_SLICES, MergeTrainError, MergeTreeOutcome, RegenerationStep,
     TouchedPath,
     generated::regeneration_steps,
+    mwis::{self, MwisNode},
     normalize_oid,
     probe::{needs_probe, par_map},
 };
@@ -147,20 +148,57 @@ pub fn plan_train(
         pairwise_conflicts.push(PairwiseConflict { pr_a: a.min(b), pr_b: a.max(b), detail });
     }
 
-    // Phase 3: Deterministic ordering — prefer fewer conflicts first so one noisy PR does
-    // not displace multiple clean PRs, then by priority ASC, then pr_number ASC.
-    base_clean.sort_by_key(|BaseMerged { slice: s, .. }| {
+    // Phase 3: Solve exact Maximum Weight Independent Set (MWIS) over the conflict graph
+    // (generated-artifact collisions were already quotiented out of `pairwise_conflicts`).
+    let mwis_nodes: Vec<MwisNode> = base_clean
+        .iter()
+        .map(|BaseMerged { slice: s, .. }| MwisNode {
+            key: s.pr_number,
+            weight: mwis::slice_weight(s.priority),
+        })
+        .collect();
+    let index_by_pr: BTreeMap<u64, usize> = base_clean
+        .iter()
+        .enumerate()
+        .map(|(idx, BaseMerged { slice: s, .. })| (s.pr_number, idx))
+        .collect();
+    let conflict_edges: Vec<(usize, usize)> = pairwise_conflicts
+        .iter()
+        .filter_map(|c| Some((*index_by_pr.get(&c.pr_a)?, *index_by_pr.get(&c.pr_b)?)))
+        .collect();
+    let selected_set: BTreeSet<usize> =
+        mwis::solve(&mwis_nodes, &conflict_edges).selected.into_iter().collect();
+
+    // Deterministic ordering within selected and excluded sets: fewer conflicts first so
+    // clean PRs land ahead of contentious ones, then priority ASC, then pr_number ASC.
+    let order_key = |entry: &BaseMerged| {
+        let s = &entry.slice;
         let degree = conflict_map.get(&s.pr_number).map_or(0, BTreeMap::len);
         (degree, s.priority, s.pr_number)
-    });
+    };
+    let mut selected_slices: Vec<BaseMerged> = Vec::with_capacity(selected_set.len());
+    let mut excluded_slices: Vec<BaseMerged> =
+        Vec::with_capacity(base_clean.len().saturating_sub(selected_set.len()));
+    for (idx, entry) in base_clean.into_iter().enumerate() {
+        if selected_set.contains(&idx) {
+            selected_slices.push(entry);
+        } else {
+            excluded_slices.push(entry);
+        }
+    }
+    selected_slices.sort_by_key(order_key);
+    excluded_slices.sort_by_key(order_key);
+    selected_slices.extend(excluded_slices);
 
-    // Phase 4: Greedy conflict-free assembly with cumulative merge-tree verification.
+    // Phase 4: Cumulative merge-tree verification on the MWIS-selected subset first; any
+    // excluded slice whose conflict partner was dropped by a cumulative 3-way conflict is
+    // re-checked naturally instead of citing a missing blocker.
     let mut ordered_slices: Vec<TrainSlice> = Vec::new();
     let mut current_commit = base_sha.clone();
     let mut rollup_tree_oid: Option<String> = None;
     let mut stale_generated: BTreeSet<String> = BTreeSet::new();
 
-    for BaseMerged { slice, .. } in base_clean {
+    for BaseMerged { slice, .. } in selected_slices {
         if let Some((&blocking_pr, detail)) = conflict_map
             .get(&slice.pr_number)
             .and_then(|neighbors| {

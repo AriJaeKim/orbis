@@ -43,17 +43,40 @@ pub(super) fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, 
     Ok((200, json!({"ok": true, "id": id, "expires_at": timestamp(expires)?})))
 }
 
-pub(super) fn release(tx: &Transaction, id: &str, r: ReleaseBacklogRequest, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
+pub(super) fn release(
+    tx: &Transaction,
+    id: &str,
+    r: ReleaseBacklogRequest,
+    now: DateTime<Utc>,
+    caller: &Caller,
+    deposits: &mut Vec<PheromoneDeposit>,
+) -> Result<Reply> {
     if r.force {
         // The peer route refuses this first, with a clearer error.
         if !matches!(caller, Caller::Local) { return Err(Error::Invalid); }
         let row = load(tx, id, caller)?;
         if row.lease.is_none() { return refused("not_claimed", id, &row); }
-        reopen(tx, id, now, "lease_force_released")?;
+        let _ = reopen(tx, id, now, "lease_force_released")?;
     } else {
         let lease = r.lease_id.ok_or(Error::Invalid)?;
-        if let Err(reply) = holding(tx, id, &lease, caller)? { return Ok(reply); }
-        reopen(tx, id, now, "lease_released")?;
+        if let Err(reply) = holding(tx, id, &lease, caller)? {
+            if matches!(reply.1["error"].as_str(), Some("lease_expired" | "lease_mismatch")) {
+                let host = match caller {
+                    Caller::Peer { host, .. } => Some((*host).to_owned()),
+                    Caller::Local => sysinfo::System::host_name(),
+                };
+                if let Some(host) = host {
+                    deposits.push(PheromoneDeposit::release_rejected(
+                        ledger_scope(tx),
+                        host,
+                        id.to_owned(),
+                        now.timestamp_millis(),
+                    ));
+                }
+            }
+            return Ok(reply);
+        }
+        let _ = reopen(tx, id, now, "lease_released")?;
     }
     Ok((200, json!({"ok": true, "item": caller.view(tx, id)?})))
 }
