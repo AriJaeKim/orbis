@@ -131,20 +131,23 @@ pub struct PrBudgetState {
     /// Concurrent active attempts for the current `head_sha`, keyed by `job_name`.
     #[serde(default)]
     pub active_attempts: BTreeMap<String, ActiveAttempt>,
+    /// Prior failed repair state hashes monitored by the LTL3 oscillation detector.
+    #[serde(default)]
+    pub repair_state_hashes: Vec<String>,
+    /// True once an `A -> B -> A` oscillation or identical replay halts further repairs.
+    #[serde(default)]
+    pub oscillation_halted: bool,
     pub updated_at: String,
 }
 
 impl PrBudgetState {
     fn new(pr_key: String, head_sha: String, updated_at: String) -> Self {
         Self {
-            pr_key,
-            head_sha,
-            superseded_shas: Vec::new(),
-            job_reruns: BTreeMap::new(),
-            repair_attempts: 0,
-            cancelled_attempts: 0,
-            orphaned_attempts: 0,
+            pr_key, head_sha,
+            superseded_shas: Vec::new(), job_reruns: BTreeMap::new(),
+            repair_attempts: 0, cancelled_attempts: 0, orphaned_attempts: 0,
             active_attempts: BTreeMap::new(),
+            repair_state_hashes: Vec::new(), oscillation_halted: false,
             updated_at,
         }
     }
@@ -167,6 +170,8 @@ pub enum DenialReason {
     JobLimitReached,
     /// The job already has a live rerun or repair.
     AttemptInFlight,
+    /// Repair loop halted by LTL3 `A -> B -> A` oscillation or identical-state replay.
+    OscillationHalted,
 }
 
 /// Outcome of a budget check/consumption request.
@@ -529,6 +534,9 @@ impl BudgetStore {
             if entry.live_attempt(job_name).is_some() {
                 return Err(DenialReason::AttemptInFlight);
             }
+            if entry.oscillation_halted {
+                return Err(DenialReason::OscillationHalted);
+            }
             if entry.repair_attempts >= limit {
                 return Err(DenialReason::RepairBudgetExhausted);
             }
@@ -719,6 +727,44 @@ impl BudgetStore {
             self.commit(&mut live, next)?;
         }
         Ok(cleared)
+    }
+
+    /// Record a failed repair state hash through the LTL3 Moore oscillation monitor.
+    /// Halts further repairs for this PR when `A -> B -> A` oscillation or replay occurs.
+    pub fn record_failed_repair_state(
+        &self,
+        pr_key: &str,
+        head_sha: &str,
+        state_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<super::metamorphic::Ltl3Verdict, BudgetError> {
+        let pr_key = normalize_pr_key(pr_key)?;
+        let head_sha = normalize_head_sha(head_sha)?;
+        let _ = super::metamorphic::normalize_state_hash(state_hash).map_err(BudgetError::InvalidInput)?;
+        let mut live = lock(&self.state);
+        let _guard = self.refresh(&mut live)?;
+        let mut next = live.clone();
+        Self::ensure_capacity(&mut next, &pr_key, now)?;
+        let stamp = now.to_rfc3339();
+        let entry = next
+            .entry(pr_key.clone())
+            .or_insert_with(|| PrBudgetState::new(pr_key, head_sha.clone(), stamp.clone()));
+        if entry.head_sha != head_sha {
+            return Err(BudgetError::InvalidInput("stale_head_sha"));
+        }
+        if entry.oscillation_halted {
+            return Ok(super::metamorphic::Ltl3Verdict::False);
+        }
+        let mut monitor = super::metamorphic::OscillationMonitor::from_failed_history(&entry.repair_state_hashes)
+            .map_err(BudgetError::InvalidInput)?;
+        let verdict = monitor.record_failed_state(state_hash).map_err(BudgetError::InvalidInput)?;
+        entry.repair_state_hashes = monitor.seen_failed_states().to_vec();
+        if monitor.is_halted() {
+            entry.oscillation_halted = true;
+        }
+        entry.updated_at = stamp;
+        self.commit(&mut live, next)?;
+        Ok(verdict)
     }
 
     /// Inspect persisted state for a PR.

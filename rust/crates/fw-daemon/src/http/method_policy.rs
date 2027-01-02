@@ -243,6 +243,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_)
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild => {
             method == "POST"
         }

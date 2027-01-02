@@ -627,4 +627,139 @@ mod suite {
             Err(RepairPolicyViolation::TestDeletionForbidden { .. })
         ));
     }
+
+    #[test]
+    fn metamorphic_gate_mr1_mr2_mr3_accepts_bounded_targeted_fix_and_rejects_violations() {
+        use crate::ci_heal::metamorphic::*;
+
+        let tree = TrackedRepoTree::from_tracked_paths([
+            "src/auth.rs",
+            "src/auth_tests.rs",
+            "src/billing.rs",
+        ])
+        .with_line_counts([("src/auth.rs", 80)]);
+        let anchor = DiagnosticAnchor { path: "src/auth.rs".into(), line: Some(25), column: Some(5) };
+        let good_diff = "diff --git a/src/auth.rs b/src/auth.rs\n\
+                         --- a/src/auth.rs\n\
+                         +++ b/src/auth.rs\n\
+                         @@ -24,2 +24,2 @@\n\
+                         -    return false;\n\
+                         +    true\n";
+        let input = MetamorphicCheckInput {
+            changed_paths: &["src/auth.rs"],
+            unified_diff: good_diff,
+            anchors: std::slice::from_ref(&anchor),
+            tracked_tree: &tree,
+            prior_failed_state_hashes: &[],
+            max_changed_files: DEFAULT_MAX_REPAIR_FILES,
+            max_diff_lines: DEFAULT_MAX_REPAIR_DIFF_LINES,
+            baseline_failing_tests: &["auth::expired_token"],
+            post_repair_failing_tests: &[],
+        };
+        let report = validate_repair_with_metamorphic_gate(&input).expect("clean targeted repair passes");
+        assert!(report.passed());
+        assert_eq!(report.ltl3_verdict, Ltl3Verdict::Inconclusive);
+
+        // MR1 rejects test skip and undeclared diff path and oversized scope.
+        let skip_diff = "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n+#[ignore]\n";
+        let skip_rep = verify_metamorphic_repair(&MetamorphicCheckInput { unified_diff: skip_diff, ..input });
+        assert!(!skip_rep.mr1_passed);
+        assert!(skip_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr1PolicyViolation { .. })));
+
+        let hidden_diff = "diff --git a/src/billing.rs b/src/billing.rs\n--- a/src/billing.rs\n+++ b/src/billing.rs\n+let x = 1;\n";
+        let hidden_rep = verify_metamorphic_repair(&MetamorphicCheckInput { unified_diff: hidden_diff, ..input });
+        assert!(!hidden_rep.mr1_passed);
+        assert!(hidden_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr1UndeclaredDiffPath { .. })));
+
+        let big_rep = verify_metamorphic_repair(&MetamorphicCheckInput { max_diff_lines: 1, ..input });
+        assert!(!big_rep.mr1_passed);
+        assert!(big_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr1DiffTooLarge { .. })));
+
+        // MR2 rejects identical replay (A -> A) and A -> B -> A oscillation.
+        let hash_a = state_hash_from_diff(good_diff);
+        let hash_b = state_hash_from_diff("diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n+let y = 2;\n");
+        let replay_history = vec![hash_a.clone()];
+        let replay_rep = verify_metamorphic_repair(&MetamorphicCheckInput {
+            prior_failed_state_hashes: &replay_history,
+            ..input
+        });
+        assert!(!replay_rep.mr2_passed);
+        assert_eq!(replay_rep.ltl3_verdict, Ltl3Verdict::False);
+        assert!(replay_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr2IdenticalReplay { .. })));
+
+        let osc_history = vec![hash_a, hash_b];
+        let osc_rep = verify_metamorphic_repair(&MetamorphicCheckInput {
+            prior_failed_state_hashes: &osc_history,
+            ..input
+        });
+        assert!(!osc_rep.mr2_passed);
+        assert_eq!(osc_rep.ltl3_verdict, Ltl3Verdict::False);
+        assert!(osc_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr2StateOscillation { .. })));
+
+        // MR3 rejects missing/hallucinated anchors, unrelated changed files, and newly failing tests.
+        let no_anchor_rep = verify_metamorphic_repair(&MetamorphicCheckInput { anchors: &[], ..input });
+        assert!(!no_anchor_rep.mr3_passed);
+        assert!(no_anchor_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr3MissingAnchor)));
+
+        let bad_anchor = DiagnosticAnchor { path: "src/ghost.rs".into(), line: Some(1), column: None };
+        let ghost_rep = verify_metamorphic_repair(&MetamorphicCheckInput { anchors: &[bad_anchor], ..input });
+        assert!(!ghost_rep.mr3_passed);
+        assert!(ghost_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr3InvalidAnchor { .. })));
+
+        let other_root_tree = TrackedRepoTree::from_tracked_paths(["src/auth/mod.rs", "src/billing/mod.rs"]);
+        let root_anchor = DiagnosticAnchor { path: "src/auth/mod.rs".into(), line: Some(1), column: None };
+        let mismatch_rep = verify_metamorphic_repair(&MetamorphicCheckInput {
+            changed_paths: &["src/billing/mod.rs"],
+            unified_diff: "diff --git a/src/billing/mod.rs b/src/billing/mod.rs\n--- a/src/billing/mod.rs\n+++ b/src/billing/mod.rs\n+let z = 3;\n",
+            anchors: &[root_anchor],
+            tracked_tree: &other_root_tree,
+            ..input
+        });
+        assert!(!mismatch_rep.mr3_passed);
+        assert!(mismatch_rep.violations.iter().any(|v| matches!(v, MetamorphicViolation::Mr3AnchorMismatch { .. })));
+
+        let reg_rep = verify_metamorphic_repair(&MetamorphicCheckInput {
+            post_repair_failing_tests: &["billing::tax_roundtrip"],
+            ..input
+        });
+        assert!(!reg_rep.mr3_passed);
+        assert!(reg_rep.violations.iter().any(|v| matches!(
+            v,
+            MetamorphicViolation::Mr3RegressionIntroduced { test } if test == "billing::tax_roundtrip"
+        )));
+    }
+
+    #[test]
+    fn oscillation_monitor_halts_repair_draft_and_persists_in_budget_store() {
+        use crate::ci_heal::metamorphic::{Ltl3Verdict, OscillationMonitor};
+
+        let budget = BudgetStore::new(None).unwrap();
+        let now = Utc::now();
+        let cls = classify_log("error: clippy::needless_return");
+
+        // Guarded draft helper denies immediately once monitor is halted without spending budget.
+        let mut monitor = OscillationMonitor::new();
+        assert_eq!(monitor.record_failed_state("state_a").unwrap(), Ltl3Verdict::Inconclusive);
+        assert_eq!(monitor.record_failed_state("state_b").unwrap(), Ltl3Verdict::Inconclusive);
+        assert_eq!(monitor.record_failed_state("state_a").unwrap(), Ltl3Verdict::False);
+        assert_eq!(
+            draft_repair_packet_guarded(&sample_req(), &cls, &clean_gates(), &budget, &monitor, now),
+            RepairDraftOutcome::Denied {
+                denial: RepairDenialReason::BudgetDenied { reason: DenialReason::OscillationHalted }
+            }
+        );
+        assert!(budget.state_for(PR_URL).unwrap().is_none());
+
+        // BudgetStore itself halts on A -> B -> A and blocks try_consume_repair.
+        assert_eq!(budget.record_failed_repair_state(PR_URL, SHA_A, "aaa111", now).unwrap(), Ltl3Verdict::Inconclusive);
+        assert_eq!(budget.record_failed_repair_state(PR_URL, SHA_A, "bbb222", now).unwrap(), Ltl3Verdict::Inconclusive);
+        assert_eq!(budget.record_failed_repair_state(PR_URL, SHA_A, "aaa111", now).unwrap(), Ltl3Verdict::False);
+        assert_eq!(
+            budget.try_consume_repair(PR_URL, SHA_A, "rust-clippy", now).unwrap(),
+            BudgetDecision::Denied { reason: DenialReason::OscillationHalted }
+        );
+        let state = budget.state_for(PR_URL).unwrap().unwrap();
+        assert!(state.oscillation_halted);
+        assert_eq!(state.repair_attempts, 0);
+    }
 }

@@ -435,3 +435,60 @@ fn capacity_evicts_stale_entry_with_only_dead_owner_attempts() {
     assert!(store.state_for(&extra).unwrap().is_some());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn ltl3_oscillation_halt_is_absorbing_false_for_subsequent_hashes_and_restarts() {
+    use crate::ci_heal::Ltl3Verdict;
+
+    let root = temp_root("ci-heal-ltl3-absorbing-false");
+    let store = BudgetStore::new(Some(&root)).unwrap();
+
+    // A -> B -> A triggers Ltl3Verdict::False and sets oscillation_halted = true.
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_1, "hash_a", now()).unwrap(),
+        Ltl3Verdict::Inconclusive
+    );
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_1, "hash_b", now()).unwrap(),
+        Ltl3Verdict::Inconclusive
+    );
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_1, "hash_a", now()).unwrap(),
+        Ltl3Verdict::False
+    );
+    assert!(store.state_for(PR).unwrap().unwrap().oscillation_halted);
+
+    // Validation and stale-head checks still execute before the absorbing-False short-circuit.
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_1, "", now()).unwrap_err(),
+        BudgetError::InvalidInput("invalid_state_hash")
+    );
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_2, "hash_c", now()).unwrap_err(),
+        BudgetError::InvalidInput("stale_head_sha")
+    );
+
+    // Recording a brand-new hash C after an A -> B -> A halt MUST stay Ltl3Verdict::False.
+    assert_eq!(
+        store.record_failed_repair_state(PR, SHA_1, "hash_c", now()).unwrap(),
+        Ltl3Verdict::False
+    );
+    drop(store);
+
+    // Reload across restart and advance head SHA: absorbing False persists.
+    let reloaded = BudgetStore::new(Some(&root)).unwrap();
+    assert_eq!(
+        reloaded.record_failed_repair_state(PR, SHA_1, "hash_d", now()).unwrap(),
+        Ltl3Verdict::False
+    );
+    reloaded.observe_head_sha(PR, SHA_2, now()).unwrap();
+    assert_eq!(
+        reloaded.record_failed_repair_state(PR, SHA_2, "hash_e", now()).unwrap(),
+        Ltl3Verdict::False
+    );
+    assert_eq!(
+        reloaded.try_consume_repair(PR, SHA_2, "rust-test", now()).unwrap(),
+        BudgetDecision::Denied { reason: DenialReason::OscillationHalted }
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

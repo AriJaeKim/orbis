@@ -61,6 +61,8 @@ Actions:
   analytics-weekly     GET  /v1/analytics/digest/weekly (Markdown)
   merge-train-plan     POST /v1/merge-train/plan (--body JSON)
   merge-train-build    POST /v1/merge-train/build (--body JSON; builds a check commit, never merges)
+  ci-heal-verify       POST /v1/prs/<id>/ci-heal/verify (--id WATCH_ID --body JSON)
+  ci-heal-record-failure POST /v1/prs/<id>/ci-heal/record-failure (--id WATCH_ID --body JSON)
 
 Options:
   --id ID              Resource identifier (thread or numeric trace ID, as listed above)
@@ -207,7 +209,12 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         Err(()) => return invalid_args("--endpoint must be an HTTP loopback origin", as_json),
     };
     let validated_id = match action {
-        "t3-thread" | "thread-output" | "thread-tail" | "traces-delete" => match id.filter(|s| valid_segment(s)) {
+        "t3-thread"
+        | "thread-output"
+        | "thread-tail"
+        | "traces-delete"
+        | "ci-heal-verify"
+        | "ci-heal-record-failure" => match id.filter(|s| valid_segment(s)) {
             Some(tid) => Some(tid),
             None => return invalid_args(&format!("{action} requires a valid --id"), as_json),
         },
@@ -319,6 +326,16 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         }
         "traces-policy" => daemon_request("GET", "/v1/traces/policy", port, &token, "", timeout),
         "traces-policy-set" => daemon_request("PUT", "/v1/traces/policy", port, &token, &body, timeout),
+        "ci-heal-verify" => {
+            let wid = validated_id.unwrap_or_default();
+            let verify_route = format!("/v1/prs/{wid}/ci-heal/verify");
+            daemon_request("POST", verify_route, port, &token, &body, timeout)
+        }
+        "ci-heal-record-failure" => {
+            let wid = validated_id.unwrap_or_default();
+            let record_route = format!("/v1/prs/{wid}/ci-heal/record-failure");
+            daemon_request("POST", record_route, port, &token, &body, timeout)
+        }
         _ => unreachable!("validated above"),
     };
 

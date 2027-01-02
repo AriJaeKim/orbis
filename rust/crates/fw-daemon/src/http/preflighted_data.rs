@@ -75,6 +75,23 @@ pub(super) fn respond(ctx: DispatchContext<'_>, demo: bool) -> Response {
     if matches!(res, Resource::Reviews | Resource::Review(_)) {
         return respond_review(res, head, worktrees, token, web_host.is_some_and(WebHostConfig::has_web_ui), now);
     }
+    let ci_heal_route = match res {
+        Resource::PrCiHealVerify(id) => Some(crate::pr_watch::repair_route::CiHealRoute::Verify(id)),
+        Resource::PrCiHealRecordFailure(id) => {
+            Some(crate::pr_watch::repair_route::CiHealRoute::RecordFailure(id))
+        }
+        _ => None,
+    };
+    if let Some(route) = ci_heal_route {
+        return crate::pr_watch::repair_route::respond_ci_heal(
+            route,
+            head,
+            sessions,
+            worktrees,
+            map_worktree_error,
+            now,
+        );
+    }
     let train_route = match res {
         Resource::MergeTrainPlan => Some(TrainRoute::Plan),
         Resource::MergeTrainBuild => Some(TrainRoute::Build),

@@ -195,6 +195,7 @@ pub(super) fn representation_for(
         | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
+        | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_)
         | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::SchedulePreview
         | Resource::Schedules

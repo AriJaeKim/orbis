@@ -285,14 +285,44 @@ pub fn draft_repair_packet(
     }
 }
 
+/// Draft a bounded repair packet after checking that an LTL3 oscillation monitor has not halted.
+pub fn draft_repair_packet_guarded(
+    req: &RepairRequest<'_>,
+    classification: &Classification,
+    gates: &RepairGateContext<'_>,
+    budget: &BudgetStore,
+    monitor: &super::metamorphic::OscillationMonitor,
+    now: DateTime<Utc>,
+) -> RepairDraftOutcome {
+    if monitor.is_halted() {
+        return RepairDraftOutcome::Denied {
+            denial: RepairDenialReason::BudgetDenied { reason: DenialReason::OscillationHalted },
+        };
+    }
+    draft_repair_packet(req, classification, gates, budget, now)
+}
+
+/// Run MR1–MR3 metamorphic repair verification and return the full report (or first violation).
+pub fn validate_repair_with_metamorphic_gate(
+    input: &super::metamorphic::MetamorphicCheckInput<'_>,
+) -> Result<super::metamorphic::MetamorphicReport, super::metamorphic::MetamorphicViolation> {
+    let report = super::metamorphic::verify_metamorphic_repair(input);
+    if let Some(first) = report.violations.first().cloned() {
+        Err(first)
+    } else {
+        Ok(report)
+    }
+}
+
 fn budget_error_code(err: BudgetError) -> String {
     err.to_string()
 }
 
-fn unquote_git_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
+pub(super) fn unquote_git_path(raw: &str) -> String {
+    let without_cr = raw.strip_suffix('\r').unwrap_or(raw);
+    let trimmed_outer = without_cr.trim();
+    if trimmed_outer.len() >= 2 && trimmed_outer.starts_with('"') && trimmed_outer.ends_with('"') {
+        let inner = &trimmed_outer[1..trimmed_outer.len() - 1];
         let bytes = inner.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
@@ -304,42 +334,15 @@ fn unquote_git_path(raw: &str) -> String {
                     break;
                 }
                 match bytes[i] {
-                    b'\\' => {
-                        out.push(b'\\');
-                        i += 1;
-                    }
-                    b'"' => {
-                        out.push(b'"');
-                        i += 1;
-                    }
-                    b't' => {
-                        out.push(b'\t');
-                        i += 1;
-                    }
-                    b'n' => {
-                        out.push(b'\n');
-                        i += 1;
-                    }
-                    b'r' => {
-                        out.push(b'\r');
-                        i += 1;
-                    }
-                    b'a' => {
-                        out.push(0x07);
-                        i += 1;
-                    }
-                    b'b' => {
-                        out.push(0x08);
-                        i += 1;
-                    }
-                    b'f' => {
-                        out.push(0x0c);
-                        i += 1;
-                    }
-                    b'v' => {
-                        out.push(0x0b);
-                        i += 1;
-                    }
+                    b'\\' => { out.push(b'\\'); i += 1; }
+                    b'"' => { out.push(b'"'); i += 1; }
+                    b't' => { out.push(b'\t'); i += 1; }
+                    b'n' => { out.push(b'\n'); i += 1; }
+                    b'r' => { out.push(b'\r'); i += 1; }
+                    b'a' => { out.push(0x07); i += 1; }
+                    b'b' => { out.push(0x08); i += 1; }
+                    b'f' => { out.push(0x0c); i += 1; }
+                    b'v' => { out.push(0x0b); i += 1; }
                     b'0'..=b'7' => {
                         let mut val: u16 = 0;
                         let mut digits = 0;
@@ -366,7 +369,7 @@ fn unquote_git_path(raw: &str) -> String {
         }
         String::from_utf8_lossy(&out).into_owned()
     } else {
-        trimmed.to_owned()
+        without_cr.trim_start().to_owned()
     }
 }
 
@@ -417,24 +420,22 @@ fn check_forbidden_path(raw_path: &str) -> Result<String, RepairPolicyViolation>
     Ok(norm)
 }
 
-fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
+pub(super) fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?.trim();
     if rest.starts_with('"') {
-        let mut idx = 1;
-        let bytes = rest.as_bytes();
+        let (mut idx, bytes) = (1, rest.as_bytes());
         while idx < bytes.len() {
-            if bytes[idx] == b'\\' {
-                idx += 2;
-                continue;
-            }
+            if bytes[idx] == b'\\' { idx += 2; continue; }
             if bytes[idx] == b'"' {
-                let first = rest[..=idx].to_owned();
-                let second = rest[idx + 1..].trim().to_owned();
-                return Some((first, second));
+                return Some((rest[..=idx].to_owned(), rest[idx + 1..].trim().to_owned()));
             }
             idx += 1;
         }
         None
+    } else if let Some(q) = rest.find(" \"") {
+        Some((rest[..q].to_owned(), rest[q + 1..].trim().to_owned()))
+    } else if rest.starts_with("a/") && let Some(sep) = rest.rfind(" b/") {
+        Some((rest[..sep].to_owned(), rest[sep + 1..].trim().to_owned()))
     } else {
         let (first, second) = rest.split_once(' ')?;
         Some((first.to_owned(), second.trim().to_owned()))
@@ -606,25 +607,22 @@ fn is_test_deletion_line(trimmed: &str) -> bool {
     is_test_definition_line(trimmed) || trimmed.starts_with("#[test_case(")
 }
 
-fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+pub(super) fn parse_hunk_ranges(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ ")?;
     let mut parts = rest[..rest.find(" @@")?].split_whitespace();
-    let parse_count = |spec: &str| -> Option<usize> {
+    let parse_range = |spec: &str| -> Option<(usize, usize)> {
         match spec.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<usize>().ok()?;
-                count.parse::<usize>().ok()
-            }
-            None => {
-                spec.parse::<usize>().ok()?;
-                Some(1)
-            }
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((spec.parse().ok()?, 1)),
         }
     };
-    Some((
-        parse_count(parts.next()?.strip_prefix('-')?)?,
-        parse_count(parts.next()?.strip_prefix('+')?)?,
-    ))
+    let (old_start, old_count) = parse_range(parts.next()?.strip_prefix('-')?)?;
+    let (new_start, new_count) = parse_range(parts.next()?.strip_prefix('+')?)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+pub(super) fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    parse_hunk_ranges(line).map(|(_, old_c, _, new_c)| (old_c, new_c))
 }
 
 /// Validate proposed repair file paths and unified diff text against [`RepairSafetyPolicy`].

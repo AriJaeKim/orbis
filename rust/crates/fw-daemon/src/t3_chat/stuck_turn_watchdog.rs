@@ -89,25 +89,13 @@ impl Default for WatchdogConfig {
 impl WatchdogConfig {
     pub(crate) fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Some(secs) = parse_env_i64(
-            ENV_STUCK_TURN_AGE_SECS,
-            MIN_STUCK_TURN_AGE_SECS,
-            MAX_THRESHOLD_SECS,
-        ) {
+        if let Some(secs) = parse_env_i64(ENV_STUCK_TURN_AGE_SECS, MIN_STUCK_TURN_AGE_SECS, MAX_THRESHOLD_SECS) {
             cfg.stuck_turn_age_secs = secs;
         }
-        if let Some(secs) = parse_env_i64(
-            ENV_STUCK_TURN_IDLE_SECS,
-            MIN_STUCK_TURN_IDLE_SECS,
-            MAX_THRESHOLD_SECS,
-        ) {
+        if let Some(secs) = parse_env_i64(ENV_STUCK_TURN_IDLE_SECS, MIN_STUCK_TURN_IDLE_SECS, MAX_THRESHOLD_SECS) {
             cfg.stuck_turn_idle_secs = secs;
         }
-        if let Some(secs) = parse_env_i64(
-            ENV_BOOKMARK_FRESHNESS_SECS,
-            MIN_BOOKMARK_FRESHNESS_SECS,
-            MAX_THRESHOLD_SECS,
-        ) {
+        if let Some(secs) = parse_env_i64(ENV_BOOKMARK_FRESHNESS_SECS, MIN_BOOKMARK_FRESHNESS_SECS, MAX_THRESHOLD_SECS) {
             cfg.bookmark_freshness_secs = secs;
         }
         cfg
@@ -175,6 +163,7 @@ pub(crate) struct CandidateTurn {
     pub(crate) last_activity_ms: i64,
     pub(crate) queued_run_id: String,
     pub(crate) queued_checkpoint_id: Option<String>,
+    pub(crate) ddca: Option<crate::immune_ddca::DdcaContext>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +204,8 @@ pub(crate) struct PassReport {
     pub(crate) deduplicated: usize,
     pub(crate) skipped: usize,
     pub(crate) failed: usize,
+    pub(crate) ddca_warned: usize,
+    pub(crate) ddca_quarantined: usize,
 }
 
 /// Non-overlapping background ticker for the stuck-turn watchdog.
@@ -235,10 +226,7 @@ struct RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .next_due
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.next_due.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(Instant::now() + self.tick_interval);
         self.running.store(false, Ordering::Release);
     }
@@ -311,15 +299,11 @@ impl StuckTurnWatchdog {
         work: impl FnOnce() + Send + 'static,
     ) -> bool {
         let now = Instant::now();
-        {
-            let guard = self
-                .next_due
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if guard.is_some_and(|due| now < due) {
-                return false;
-            }
+        let guard = self.next_due.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some_and(|due| now < due) {
+            return false;
         }
+        drop(guard);
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -372,6 +356,9 @@ pub(crate) fn decide_escalation(
     if !ml_target_allowed {
         return EscalationDecision::Skip(SkipReason::MlIsolationBlocked);
     }
+    let ddca_tag = candidate.ddca.filter(|d| d.verdict.is_anomalous()).map(|d| {
+        format!(" [ddca={} reason={} k={}m]", d.verdict.as_str(), d.reason.as_str(), d.k_milli)
+    }).unwrap_or_default();
     match bookmark {
         BookmarkStatus::Fresh {
             sha256,
@@ -389,7 +376,7 @@ pub(crate) fn decide_escalation(
             );
             let header = format!(
                 "[stuck-turn-watchdog] Escalated stuck turn (`{}`) after {}s active / {}s idle \
-                 to fresh-context restart for checkpoint `{}`.\n\n",
+                 to fresh-context restart for checkpoint `{}`.{ddca_tag}\n\n",
                 candidate.active_run_id, turn_age_secs, idle_secs, checkpoint_id
             );
             let body_budget = MAX_BODY.saturating_sub(header.len());
@@ -424,7 +411,7 @@ pub(crate) fn decide_escalation(
             let message = format!(
                 "[stuck-turn-watchdog] A fresh-context restore is queued for this thread, \
                  but no fresh bookmark was found (turn `{}` active {}s, idle {}s). \
-                 Please checkpoint and end your turn now so the queued restore can proceed.",
+                 Please checkpoint and end your turn now so the queued restore can proceed.{ddca_tag}",
                 candidate.active_run_id, turn_age_secs, idle_secs
             );
             EscalationDecision::Escalate(Box::new(EscalationPlan {
@@ -527,6 +514,13 @@ where
     for candidate in candidates {
         if crate::estop::active(daemon_dir) {
             break;
+        }
+        if let Some(d) = candidate.ddca {
+            match d.verdict {
+                crate::immune_ddca::DdcaVerdict::Warn => report.ddca_warned += 1,
+                crate::immune_ddca::DdcaVerdict::Quarantine => report.ddca_quarantined += 1,
+                crate::immune_ddca::DdcaVerdict::Normal => {}
+            }
         }
         let bookmark = load_bookmark_status(
             threads,

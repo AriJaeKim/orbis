@@ -51,6 +51,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare | Resource::PreviewOpen
         | Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewStatus
         | Resource::PrCiLogs(_) | Resource::PrCiRerun(_) | Resource::PrLinkCreate
+        | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_)
         | Resource::PrUnlink(_) | Resource::PrUnwatch(_) | Resource::PrWatchCreate
         | Resource::PrWatches
         | Resource::ProjectMemories(_) | Resource::ProjectMemory(..) | Resource::ProjectRules(_)
@@ -357,6 +358,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrUnlink(_)
                 | Resource::PrCiLogs(_)
                 | Resource::PrCiRerun(_)
+                | Resource::PrCiHealVerify(_) | Resource::PrCiHealRecordFailure(_)
                 | Resource::MergeTrainPlan | Resource::MergeTrainBuild
                 | Resource::Approvals
                 | Resource::ApprovalDecide(_) | Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
