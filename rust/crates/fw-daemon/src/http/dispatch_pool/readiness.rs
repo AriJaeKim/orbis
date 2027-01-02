@@ -1,7 +1,8 @@
 //! Each configured listener sleeps in the kernel's accept queue. Only saturated
 //! listeners need a timed wait, so a ready backlog cannot spin the acceptor.
 use super::*;
-use std::sync::Condvar;
+use crate::concurrency::lock_unpoisoned;
+use std::sync::{Condvar, PoisonError};
 
 #[derive(Default)]
 pub(in crate::http) struct Capacity {
@@ -13,7 +14,7 @@ pub(in crate::http) struct Capacity {
 impl Capacity {
     pub(in crate::http) fn notify(&self) {
         // Pair with the predicate check, including releases from SSE and async workers.
-        let _guard = self.listening.lock().unwrap();
+        let _guard = lock_unpoisoned(&self.listening);
         self.available.notify_all();
     }
 
@@ -30,7 +31,7 @@ impl Capacity {
             let mut retry = false;
             for tls in server.listeners() {
                 let index = usize::from(tls.is_some());
-                if !pending[index] || !self.listening.lock().unwrap()[index] {
+                if !pending[index] || !lock_unpoisoned(&self.listening)[index] {
                     continue;
                 }
                 let listener = tls.map_or(&server.listener, |t| &t.socket);
@@ -58,13 +59,13 @@ impl Capacity {
                 && overflow.load(Ordering::Acquire) >= OVERFLOW_READERS
         };
         if full() {
-            let mut guard = self.listening.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.listening);
             while !server.shutdown.load(Ordering::Acquire) && full() {
                 // Independent bound for rechecking stop even if a notification is missed.
                 (guard, _) = self
                     .available
                     .wait_timeout(guard, Duration::from_millis(250))
-                    .unwrap();
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
         !server.shutdown.load(Ordering::Acquire)
@@ -83,7 +84,7 @@ struct Listening<'a> {
 impl Drop for Listening<'_> {
     fn drop(&mut self) {
         // An accept error or panic must also release the sibling before scope joins.
-        self.capacity.listening.lock().unwrap()[self.index] = false;
+        lock_unpoisoned(&self.capacity.listening)[self.index] = false;
         self.wake.signal();
         self.capacity.shutdown(self.server);
         let _ = self.listener.set_nonblocking(true);
@@ -147,7 +148,7 @@ impl LoopbackServer {
                 sockets: Vec::new(),
             };
             listener.set_nonblocking(false)?;
-            capacity.listening.lock().unwrap()[active.index] = true;
+            lock_unpoisoned(&capacity.listening)[active.index] = true;
             while capacity.wait(self, &overflow) {
                 #[cfg(test)]
                 self.dispatch_test
@@ -191,5 +192,42 @@ impl LoopbackServer {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_and_listening_drop_recover_from_poisoned_mutex() {
+        let server = LoopbackServer::bind(0, None)
+            .unwrap()
+            .with_max_active_connections(1);
+        let capacity = Capacity::default();
+        let wake = ParkWake::new().unwrap();
+        let overflow = AtomicUsize::new(OVERFLOW_READERS);
+        lock_unpoisoned(&capacity.listening)[0] = true;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock_unpoisoned(&capacity.listening);
+            panic!("poison listening state");
+        }));
+        assert!(capacity.listening.is_poisoned());
+        capacity.notify();
+        let active = Listening {
+            server: &server,
+            capacity: &capacity,
+            wake: &wake,
+            listener: &server.listener,
+            index: 0,
+            sockets: Vec::new(),
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(active);
+        }))
+        .is_ok());
+        assert!(!lock_unpoisoned(&capacity.listening)[0]);
+        assert!(server.shutdown.load(Ordering::Acquire));
+        assert!(!capacity.wait(&server, &overflow));
     }
 }

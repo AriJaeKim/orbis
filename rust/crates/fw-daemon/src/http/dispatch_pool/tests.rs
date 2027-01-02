@@ -11,6 +11,15 @@ mod estop_reserve;
 mod readiness;
 
 const WAIT: Duration = Duration::from_secs(15);
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+const DRAIN_POLL: Duration = Duration::from_millis(5);
+
+fn wait_for_active_connections(server: &LoopbackServer, at_most: usize) {
+    let deadline = Instant::now() + DRAIN_WAIT;
+    while server.active_connections() > at_most && Instant::now() < deadline {
+        thread::sleep(DRAIN_POLL);
+    }
+}
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let server = Arc::new(server);
@@ -373,12 +382,7 @@ fn health_and_shutdown_bypass_a_stalled_response_writer() {
     assert_eq!(&prefix, b"HTTP/1.1 200 OK");
     probes(addr);
     // The last probe's server worker may still be dropping its connection slot.
-    const PROBE_DRAIN_WAIT: Duration = Duration::from_millis(500);
-    const PROBE_DRAIN_POLL: Duration = Duration::from_millis(5);
-    let drain_deadline = Instant::now() + PROBE_DRAIN_WAIT;
-    while server.active_connections() > 1 && Instant::now() < drain_deadline {
-        thread::sleep(PROBE_DRAIN_POLL);
-    }
+    wait_for_active_connections(&server, 1);
     assert_eq!(
         server.active_connections(),
         1,
@@ -483,4 +487,69 @@ fn status_cache_tracks_meter_toggle_estop_and_validator_changes() {
     let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
     assert!(headers.contains(&format!("Content-Length: {}", body.len())));
     assert_eq!(serde_json::from_str::<Value>(body).unwrap()["status"]["meter"], large);
+}
+
+#[test]
+fn v1_keep_alive_enforces_max_requests_and_closes_cleanly() {
+    use crate::http::stream_io::socket_test::{GET, closed, connect, reply};
+    let mut server = LoopbackServer::bind(0, None).unwrap();
+    let (tx, rx) = mpsc::channel();
+    server.dispatch_test.accepted = Some(tx);
+    let (server, dispatch) = start(server);
+    let addr = server.local_addr().unwrap();
+
+    let mut client = connect(addr);
+    for i in 0..MAX_KEEP_ALIVE_REQUESTS {
+        client.write_all(GET.as_bytes()).unwrap();
+        let expect_reuse = i + 1 < MAX_KEEP_ALIVE_REQUESTS;
+        let body = reply(&mut client, 200, expect_reuse);
+        assert!(body.contains("\"schema_version\""), "{body}");
+    }
+    closed(&mut client);
+    assert_eq!(rx.try_iter().count(), 1);
+
+    let health = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    let mut probe = connect(addr);
+    for i in 0..MAX_KEEP_ALIVE_REQUESTS {
+        probe.write_all(health.as_bytes()).unwrap();
+        let expect_reuse = i + 1 < MAX_KEEP_ALIVE_REQUESTS;
+        reply(&mut probe, 200, expect_reuse);
+    }
+    closed(&mut probe);
+    assert_eq!(rx.try_iter().count(), 1);
+    drop(dispatch);
+    assert_eq!(server.active_connections(), 0);
+}
+
+#[test]
+fn v1_keep_alive_sse_streams_and_shutdown_wakes_idle_connection() {
+    use crate::http::stream_io::socket_test::{BOUND, GET, closed, connect, reply};
+    let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap());
+    let addr = server.local_addr().unwrap();
+
+    // SSE after a persistent /v1/status request switches cleanly to event-stream framing.
+    let mut sse = connect(addr);
+    sse.write_all(GET.as_bytes()).unwrap();
+    reply(&mut sse, 200, true);
+    sse.write_all(
+        b"GET /v1/events/stream HTTP/1.1\r\nHost: localhost\r\n\
+          Accept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+    )
+    .unwrap();
+    let mut header = [0; 12];
+    sse.read_exact(&mut header).unwrap();
+    assert_eq!(&header, b"HTTP/1.1 200");
+
+    // Idle keep-alive /v1/status with full 15s idle timeout wakes promptly on shutdown.
+    let mut idle = connect(addr);
+    idle.write_all(GET.as_bytes()).unwrap();
+    reply(&mut idle, 200, true);
+    let stopped_at = Instant::now();
+    drop(dispatch);
+    assert!(stopped_at.elapsed() < BOUND, "shutdown stalled: {:?}", stopped_at.elapsed());
+    closed(&mut idle);
+    let mut tail = String::new();
+    sse.read_to_string(&mut tail).unwrap();
+    wait_for_active_connections(&server, 0);
+    assert_eq!(server.active_connections(), 0);
 }

@@ -12,6 +12,8 @@ use std::{
 
 const DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS: usize = 64;
 const PENDING_REQUESTS: usize = 64;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(KEEP_ALIVE_IDLE_TIMEOUT_SECS);
+const MAX_KEEP_ALIVE_REQUESTS: usize = 64;
 mod readiness;
 pub(super) use readiness::Capacity;
 const OVERFLOW_READERS: usize = 4;
@@ -284,7 +286,9 @@ impl LoopbackServer {
                     for _ in 0..worker_count {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
-                            .spawn_scoped(scope, || worker(&|| rx.lock().unwrap().recv()))?;
+                            .spawn_scoped(scope, || {
+                                worker(&|| crate::concurrency::lock_unpoisoned(&rx).recv())
+                            })?;
                     }
                     server.accept_loop(tx, &available)
                 })
@@ -324,12 +328,19 @@ impl LoopbackServer {
                 let secure = tls.is_some();
                 let Some((mut stream, mut slot)) = self.open_stream(socket, tls) else { return };
                 let mut reused = false;
+                let mut requests_served = 0usize;
                 while !self.shutdown.load(Ordering::Acquire) {
-                    let Some(selected) = self.select_request(stream, peer, secure, slot, reused) else { break };
+                    let allow_reuse = requests_served + 1 < MAX_KEEP_ALIVE_REQUESTS;
+                    let Some(selected) =
+                        self.select_request(stream, peer, secure, slot, reused, allow_reuse)
+                    else {
+                        break;
+                    };
                     let Some((parked, connection)) = self.dispatch_one(selected, tx, &interrupt) else {
                         break;
                     };
-                    let idle = Duration::from_secs(KEEP_ALIVE_IDLE_TIMEOUT_SECS);
+                    requests_served += 1;
+                    let idle = KEEP_ALIVE_IDLE_TIMEOUT;
                     #[cfg(test)]
                     let idle = self.dispatch_test.idle_timeout.unwrap_or(idle);
                     let Some(next) = parked.wait(&interrupt, secure, idle, &tx.wake) else { break };
@@ -414,7 +425,7 @@ impl LoopbackServer {
     ) -> Option<(Request, bool)> {
         let peer = socket.peer;
         let (stream, slot) = self.open_stream(socket, tls)?;
-        let mut selected = self.select_request(stream, peer, tls.is_some(), slot, false)?;
+        let mut selected = self.select_request(stream, peer, tls.is_some(), slot, false, false)?;
         if let Some(response) = selected.probe {
             write_response(&mut selected.request.stream, response);
             return None;
@@ -445,7 +456,7 @@ impl LoopbackServer {
 
     fn select_request(
         &self, mut stream: crate::tls::HttpStream, peer: SocketAddr, secure: bool,
-        slot: Option<ActiveSlotGuard>, reused: bool,
+        slot: Option<ActiveSlotGuard>, reused: bool, allow_reuse: bool,
     ) -> Option<Selected> {
         let timeout = if slot.is_some() {
             IO_DEADLINE
@@ -475,7 +486,7 @@ impl LoopbackServer {
         };
         // Existing versioned API clients may read to EOF. Legacy and static GET/HEAD
         // routes use HTTP/1.1 persistence by default. Probes remain unqueued.
-        let reuse = parsed.as_ref().is_some_and(|head| {
+        let reuse = allow_reuse && parsed.as_ref().is_some_and(|head| {
             let eligible = match persistence {
                 Persistence::Close => false,
                 Persistence::KeepAlive => true,
