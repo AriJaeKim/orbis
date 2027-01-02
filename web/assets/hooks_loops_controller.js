@@ -99,12 +99,11 @@
 
   async function apiJson(fetchFn, method, url, body) {
     const opts = { method, credentials: "same-origin", redirect: "error", cache: "no-store" };
-    if (body !== undefined) {
-      opts.headers = { "Content-Type": "application/json" };
-      opts.body = JSON.stringify(body);
-    }
+    if (body !== undefined) Object.assign(opts, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    // Hook timer writes are bearer-only, so they go through the connected private bearer.
+    const send = (method !== "GET" && url.startsWith(V1_ROOT + "/hook-timers") && globalThis.fwPrivateFetch) || fetchFn;
     let res, data = null;
-    try { res = await fetchFn(url, opts); } catch (err) { return fail((err && err.message) || "network_error"); }
+    try { res = await send(url, opts); } catch (err) { return fail((err && err.message) || "network_error"); }
     try { data = await res.json(); } catch (_) { data = null; }
     return res.ok ? { ok: true, status: res.status, error: null, data } : { ok: false, status: res.status, error: errText(data, res.status), data };
   }

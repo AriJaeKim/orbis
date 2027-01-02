@@ -86,6 +86,10 @@ impl RefillChecks {
 pub(crate) mod cleanup;
 mod diff;
 mod git;
+pub(crate) use git::{
+    collect_filter_drivers, neutralize_filter_drivers,
+    removal_command as readonly_git_command, validate_workspace_git_dir,
+};
 
 /// Read one local Git fact without fetching, running hooks or forwarding stderr.
 pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<String> {
@@ -164,7 +168,7 @@ const MAX_FILTER_CONFIG_BYTES: usize = 64 * 1024;
 /// keeps the argument list well inside the Windows command-line limit.
 const MAX_FILTER_DRIVERS: usize = 64;
 /// Matches every `filter.<driver>.<var>` key that can run a program or abort on failure.
-const FILTER_DRIVER_KEY_PATTERN: &str = r"^filter\..+\.(clean|smudge|process|required)$";
+const FILTER_DRIVER_KEY_PATTERN: &str = r"^filter\..*\.(clean|smudge|process|required)$";
 /// Per-driver overrides: an empty command disables the driver (Git runs it only when the
 /// command is non-empty) and `required=false` keeps Git from aborting on the disabled driver.
 const FILTER_DRIVER_NEUTRALIZERS: [(&str, &str); 4] = [

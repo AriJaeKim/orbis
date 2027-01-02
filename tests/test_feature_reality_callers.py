@@ -163,8 +163,15 @@ class WebCallers(unittest.TestCase):
         for base in ("hook-timers", "custom-scripts", "memory-files", "feature-requests"):
             expected.update({"/v1/" + base, "/v1/" + base + "/"})
         self.assertEqual(web_callers("", [panel]), expected)
-        for broken in (panel.replace("fetchFn(url, opts)", "fetchFn(other, opts)"),
-                       panel.replace("fetch.bind(globalThis)", "noop.bind(globalThis)")):
+        # The panel has two transports (fetch and the private bearer fetch), so
+        # disconnecting them means breaking both. A stale needle must fail loudly.
+        for breaks in ((("send(url, opts)", "send(other, opts)"),),
+                       (("fetch.bind(globalThis)", "noop.bind(globalThis)"),
+                        ("globalThis.fwPrivateFetch", "globalThis.noopPrivate"))):
+            broken = panel
+            for needle, replacement in breaks:
+                self.assertIn(needle, broken)
+                broken = broken.replace(needle, replacement)
             self.assertFalse(web_callers("", [broken]))
 
     def test_fetch_argument_and_route_must_belong_to_same_invocation(self):

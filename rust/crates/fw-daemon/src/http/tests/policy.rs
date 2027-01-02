@@ -196,3 +196,92 @@ fn mcp_manager_requires_bearer_and_checks_route_methods() {
     let result = preflight_head(&head, Some(&token), false, false, false, false);
     assert_eq!(result.err().unwrap().status, 405);
 }
+
+#[test]
+fn custom_scripts_and_hook_timers_writes_and_runs_require_bearer() {
+    const TOK: &str = "0123456789abcdef0123456789abcdef";
+    let token = BearerToken::new(TOK).unwrap();
+    let cookie = format!(
+        "Cookie: {}={}\r\n",
+        token.session_cookie(),
+        token.legacy_browser_cookie()
+    );
+
+    // Read-only GET routes remain reachable with a console session cookie.
+    for (path, expected) in [
+        ("/v1/custom-scripts", Resource::CustomScripts),
+        ("/v1/custom-scripts/config", Resource::CustomScriptsConfig),
+        ("/v1/custom-scripts/s1", Resource::CustomScript("s1")),
+        ("/v1/hook-timers", Resource::HookTimers),
+        ("/v1/hook-timers/ht-1", Resource::HookTimer("ht-1")),
+        ("/v1/hook-timers/ht-1/logs", Resource::HookTimerLogs("ht-1")),
+    ] {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{cookie}\r\n");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        assert!(
+            preflight_head(&head, Some(&token), false, false, true, false)
+                .is_ok_and(|r| r == expected),
+            "GET {path} should allow cookie auth"
+        );
+        assert_eq!(
+            preflight_head(&head, Some(&token), false, false, false, false)
+                .err()
+                .unwrap()
+                .status,
+            401,
+            "GET {path} must reject cookie when cookie auth disabled"
+        );
+    }
+
+    // All mutating and execution routes strictly require the primary bearer even with
+    // a valid cookie and matching Origin header.
+    for (method, path, expected) in [
+        ("POST", "/v1/custom-scripts", Resource::CustomScripts),
+        ("HEAD", "/v1/custom-scripts", Resource::CustomScripts),
+        ("PUT", "/v1/custom-scripts/config", Resource::CustomScriptsConfig),
+        ("HEAD", "/v1/custom-scripts/config", Resource::CustomScriptsConfig),
+        ("PUT", "/v1/custom-scripts/s1", Resource::CustomScript("s1")),
+        ("PATCH", "/v1/custom-scripts/s1", Resource::CustomScript("s1")),
+        ("DELETE", "/v1/custom-scripts/s1", Resource::CustomScript("s1")),
+        ("POST", "/v1/custom-scripts/s1/run", Resource::CustomScriptRun("s1")),
+        ("POST", "/v1/hook-timers", Resource::HookTimers),
+        ("HEAD", "/v1/hook-timers", Resource::HookTimers),
+        ("PATCH", "/v1/hook-timers/ht-1", Resource::HookTimer("ht-1")),
+        ("DELETE", "/v1/hook-timers/ht-1", Resource::HookTimer("ht-1")),
+        ("POST", "/v1/hook-timers/ht-1/run", Resource::HookTimerRun("ht-1")),
+    ] {
+        let cookie_raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\n{cookie}\r\n"
+        );
+        let cookie_head = parse_head(cookie_raw.as_bytes()).unwrap();
+        assert_eq!(
+            preflight_head(&cookie_head, Some(&token), false, false, true, false)
+                .err()
+                .unwrap()
+                .status,
+            401,
+            "{method} {path} must reject cookie-only auth"
+        );
+
+        let unauth_raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n");
+        let unauth_head = parse_head(unauth_raw.as_bytes()).unwrap();
+        assert_eq!(
+            preflight_head(&unauth_head, Some(&token), false, false, true, false)
+                .err()
+                .unwrap()
+                .status,
+            401,
+            "{method} {path} must reject unauthenticated requests"
+        );
+
+        let bearer_raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer {TOK}\r\n\r\n"
+        );
+        let bearer_head = parse_head(bearer_raw.as_bytes()).unwrap();
+        assert!(
+            preflight_head(&bearer_head, Some(&token), false, false, true, false)
+                .is_ok_and(|r| r == expected),
+            "{method} {path} should allow bearer auth"
+        );
+    }
+}

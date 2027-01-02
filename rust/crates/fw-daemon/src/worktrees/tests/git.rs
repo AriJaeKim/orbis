@@ -512,3 +512,43 @@ fn runner_terminates_descendants_holding_pipes_after_parent_exits() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn relative_git_pointers_resolve_from_a_canonical_base() {
+    use crate::worktrees::git::validate_dot_git_pointer;
+    let root = temp_root("relative-pointer");
+    let admin = root.join("main/.git/worktrees/wt");
+    let linked = root.join("wt");
+    fs::create_dir_all(&admin).unwrap();
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join(".git"), "gitdir: ../main/./.git/worktrees/wt\n").unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    // On Windows `canonicalize` returns a `\\?\` path, which takes `/` and `.` literally.
+    let base = fs::canonicalize(&linked).unwrap();
+    let git_dir =
+        validate_dot_git_pointer(&base, &base.join(".git"), Some("gitdir:")).unwrap();
+    assert_eq!(git_dir, fs::canonicalize(&admin).unwrap());
+    let common = validate_dot_git_pointer(&git_dir, &git_dir.join("commondir"), None).unwrap();
+    assert_eq!(common, fs::canonicalize(root.join("main/.git")).unwrap());
+    let _ = fs::remove_dir_all(&root);
+
+    // A real relative-path linked worktree passes workspace validation (Git 2.48+).
+    let fix = TempGitFixture::new("fw-wt-relative");
+    let wt = fix.base.join("relative-wt");
+    let arg = path_for_git(&wt).to_string_lossy().into_owned();
+    let added = Command::new("git")
+        .args(["worktree", "add", "--relative-paths", "-b", "relative", &arg])
+        .current_dir(&fix.repo)
+        .output()
+        .unwrap();
+    if !added.status.success() {
+        return;
+    }
+    let pointer = fs::read_to_string(wt.join(".git")).unwrap();
+    assert!(pointer.starts_with("gitdir: .."), "{pointer}");
+    let root = fs::canonicalize(&wt).unwrap();
+    let admin = crate::worktrees::validate_workspace_git_dir(&root, DEFAULT_GIT_TIMEOUT)
+        .unwrap()
+        .unwrap();
+    assert!(admin.ends_with("worktrees/relative-wt"), "{}", admin.display());
+}

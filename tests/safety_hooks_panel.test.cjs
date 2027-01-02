@@ -398,3 +398,53 @@ test("hook_timers_disabled renders actionable config guidance while endpoint_una
   assert.match(bodyText, /daemon_hook_timers\.enabled/i);
   assert.doesNotMatch(bodyText, /endpoint_unavailable/);
 });
+
+test("script and hook timer writes use the connected private bearer", async (t) => {
+  const page = require("./support/web_page.cjs").bundle("dashboard.js");
+  const start = page.indexOf('let harnessBearer = "";');
+  const sent = [];
+  const sandbox = { URL, Headers, location: { origin: "https://localhost" }, fetch: async (url, opts) => {
+    sent.push([opts.method, url, opts.headers.get("Authorization")]);
+    return jsonRes(200, {});
+  } };
+  sandbox.window = sandbox;
+  require("node:vm").runInNewContext(page.slice(start, page.indexOf("window.sendProjectPrompt =", start)) + 'harnessBearer = "synthetic";', sandbox);
+  globalThis.fwPrivateFetch = sandbox.fwPrivateFetch;
+  t.after(() => delete globalThis.fwPrivateFetch);
+
+  const plain = [];
+  const { document, safetyHost } = createFakeDom();
+  const api = panelMod.mount({ document, autoLoad: false, fetch: async (url, opts) => {
+    plain.push([opts.method, url]);
+    if (url === "/v1/hook-timers") return jsonRes(200, { hook_timers: [{ id: "ht-1", name: "Lint", status: "active" }] });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [{ id: "sc-1", name: "Audit", permissions: { enabled: true } }] });
+    return jsonRes(200, {});
+  } });
+  await api.refreshAll();
+  for (const tab of ["hooks", "scripts"]) {
+    api.selectTab(tab);
+    await safetyHost.findAll(n => n.textContent === "Run")[0].dispatch("click");
+  }
+  const hooks = require("../web/assets/hooks_loops_controller.js").createController({ fetch: async (url, opts) => {
+    assert.equal(opts.method, "GET", "write bypassed the bearer");
+    return jsonRes(200, { hook_timers: [{ id: "ht-1", name: "Lint", status: "active" }] });
+  } });
+  assert.equal((await hooks.listCustomHooks()).ok, true);
+  await hooks.createCustomHook({ name: "Guard", command: "python", args: [], cadence: "5m", timeout_ms: 5000 });
+  await hooks.updateCustomHook("ht-1", { active: false });
+  await hooks.runCustomHook("ht-1");
+  await hooks.deleteCustomHook("ht-1");
+
+  assert.deepEqual(sent, [
+    ["POST", "/v1/hook-timers/ht-1/run", "Bearer synthetic"],
+    ["POST", "/v1/custom-scripts/sc-1/run", "Bearer synthetic"],
+    ["POST", "/v1/hook-timers", "Bearer synthetic"],
+    ["PATCH", "/v1/hook-timers/ht-1", "Bearer synthetic"],
+    ["POST", "/v1/hook-timers/ht-1/run", "Bearer synthetic"],
+    ["DELETE", "/v1/hook-timers/ht-1", "Bearer synthetic"],
+  ]);
+  assert.ok(plain.length && plain.every(([method]) => method === "GET"));
+  for (const url of ["/v1/custom-scripts/sc-1/other", "/v1/hook-timers-extra"]) {
+    assert.throws(() => sandbox.fwPrivateFetch(url), /Unexpected private API route/);
+  }
+});

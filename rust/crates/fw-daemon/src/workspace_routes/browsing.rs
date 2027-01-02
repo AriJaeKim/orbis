@@ -281,8 +281,23 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Ve
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
     capture_git(build_readonly_git_command(root_dir, args))
+}
+
+fn run_repo_git_bounded(
+    git_dir: &Path,
+    root_dir: &Path,
+    drivers: &std::collections::BTreeSet<String>,
+    args: &[&str],
+) -> Option<(String, bool)> {
+    let mut cmd = crate::worktrees::readonly_git_command(git_dir, root_dir);
+    crate::worktrees::neutralize_filter_drivers(&mut cmd, drivers);
+    cmd.stderr(Stdio::null())
+        .arg("--no-replace-objects")
+        .args(args);
+    capture_git(cmd)
 }
 
 pub(super) fn capture_git(mut cmd: Command) -> Option<(String, bool)> {
@@ -363,12 +378,11 @@ pub(crate) fn respond_git(
     if verify_dir_no_reparse(root_dir).is_err() {
         return error(403, "symlink_blocked");
     }
-
-    let Some((status_stdout, truncated)) = run_git_bounded(
-        root_dir,
-        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
-    ) else {
-        return json_response(
+    let Ok(canonical_root) = fs::canonicalize(root_dir) else {
+        return error(403, "symlink_blocked");
+    };
+    let unavailable = || {
+        json_response(
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION,
@@ -381,7 +395,43 @@ pub(crate) fn respond_git(
                 "status": [],
                 "log": [],
             }),
-        );
+        )
+    };
+    let git_dir = match crate::worktrees::validate_workspace_git_dir(
+        &canonical_root,
+        GIT_COMMAND_TIMEOUT,
+    ) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return unavailable(),
+        Err(crate::worktrees::WorktreeError::ForbiddenPath(_)) => {
+            return error(403, "symlink_blocked");
+        }
+        Err(_) => return unavailable(),
+    };
+    let mut drivers = std::collections::BTreeSet::new();
+    match crate::worktrees::collect_filter_drivers(
+        crate::worktrees::readonly_git_command(&git_dir, &canonical_root),
+        &mut drivers,
+        GIT_COMMAND_TIMEOUT,
+    ) {
+        Ok(()) => {}
+        // Filters that cannot all be listed and disabled block the read.
+        Err(
+            crate::worktrees::WorktreeError::ForbiddenPath(_)
+            | crate::worktrees::WorktreeError::LimitExceeded(_),
+        ) => return error(403, "git_filter_blocked"),
+        Err(_) => return unavailable(),
+    }
+
+    let Some((status_stdout, truncated)) = run_repo_git_bounded(
+        &git_dir,
+        &canonical_root,
+        &drivers,
+        // The flag overrides `.gitmodules` `ignore = none`: a submodule's own filters must not run.
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all",
+            "--ignore-submodules=all"],
+    ) else {
+        return unavailable();
     };
 
     let header = status_stdout.split_once('\0');
@@ -407,9 +457,10 @@ pub(crate) fn respond_git(
     }
 
     let log_limit = MAX_GIT_LOG_ENTRIES.to_string();
-    let log_lines = run_git_bounded(root_dir, &[
+    let log_lines = run_repo_git_bounded(&git_dir, &canonical_root, &drivers, &[
         "log", "--root", "-n", &log_limit, "-z", "--format=%x00%h %s", "--name-only",
-        "--no-renames", "--no-notes", "--no-show-signature", "--diff-merges=first-parent",
+        "--no-renames", "--no-notes", "--no-show-signature", "--no-ext-diff", "--no-textconv",
+        "--diff-merges=first-parent",
     ])
     .map(|(out, _)| git_metadata::log(roots, &out))
     .unwrap_or_default();

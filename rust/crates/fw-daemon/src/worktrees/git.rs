@@ -10,7 +10,7 @@ use super::{
     GIT_WAIT_POLL_INTERVAL, MAX_FILTER_CONFIG_BYTES, MAX_FILTER_DRIVERS, MAX_LIST_BYTES,
     MAX_REV_PARSE_PATH_BYTES, MAX_STDERR_BYTES, PIPE_CHUNK_BYTES, WorktreeError,
 };
-use crate::storage::verify_dir_no_reparse;
+use crate::storage::{is_reparse_or_symlink, verify_dir_no_reparse, verify_file_no_reparse};
 use fw_core::child_wait::{TimeoutPolicy, wait_child_until};
 use fw_core::git_read::Repository;
 use fw_meters::ChildGuard;
@@ -77,7 +77,7 @@ pub(super) fn git_command_with_dirs(git_dir: &Path, work_tree: &Path) -> Command
     cmd
 }
 
-pub(super) fn removal_command(dir: &Path, target: &Path) -> Command {
+pub(crate) fn removal_command(dir: &Path, target: &Path) -> Command {
     let mut cmd = git_command_with_dirs(dir, target);
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "");
@@ -262,6 +262,186 @@ pub(super) fn verify_repo_root(
     Ok(())
 }
 
+fn map_reparse_err(label: &str, err: io::Error) -> WorktreeError {
+    if err.kind() == io::ErrorKind::InvalidData {
+        WorktreeError::ForbiddenPath(format!("{label} is redirected or invalid: {err}"))
+    } else {
+        WorktreeError::Io(err)
+    }
+}
+
+pub(super) fn validate_dot_git_pointer(
+    base: &Path,
+    ptr_file: &Path,
+    prefix: Option<&str>,
+) -> Result<PathBuf, WorktreeError> {
+    let forbidden = |msg: &str| WorktreeError::ForbiddenPath(msg.into());
+    verify_file_no_reparse(ptr_file).map_err(|err| map_reparse_err("git pointer file", err))?;
+    let bytes = crate::storage::read(ptr_file, MAX_REV_PARSE_PATH_BYTES)
+        .map_err(|err| map_reparse_err("git pointer file", err))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| forbidden("git pointer file is not valid UTF-8"))?
+        .trim_end_matches(['\r', '\n']);
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err(forbidden("git pointer file contains invalid characters"));
+    }
+    let raw = match prefix {
+        Some(p) => text
+            .strip_prefix(p)
+            .ok_or_else(|| forbidden("invalid gitdir pointer prefix"))?
+            .trim_start(),
+        None => text,
+    }
+    .trim_end();
+    if raw.is_empty()
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || raw.starts_with(r"\/")
+        || raw.starts_with(r"/\")
+    {
+        return Err(forbidden("git pointer target is forbidden"));
+    }
+    let path = Path::new(raw);
+    let joined = if path.is_relative() {
+        if path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        }) {
+            return Err(forbidden("git pointer uses unsupported relative form"));
+        }
+        let mut resolved_base = base;
+        let mut rel = path;
+        while let Ok(rest) = rel.strip_prefix("..") {
+            resolved_base = resolved_base
+                .parent()
+                .ok_or_else(|| forbidden("git pointer escapes filesystem root"))?;
+            rel = rest;
+        }
+        if rel
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(forbidden("git pointer contains interior parent traversal"));
+        }
+        // A Windows `\\?\` base takes no `/` or `.` segments, so push the names one by one.
+        let mut joined = resolved_base.to_path_buf();
+        joined.extend(
+            rel.components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_))),
+        );
+        joined
+    } else {
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(forbidden("git pointer contains parent traversal"));
+        }
+        path.to_path_buf()
+    };
+    if joined.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
+        return Err(WorktreeError::LimitExceeded(
+            "oversized Git directory path".into(),
+        ));
+    }
+    verify_dir_no_reparse(&joined).map_err(|err| map_reparse_err("git pointer target", err))?;
+    let meta = fs::symlink_metadata(&joined).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            forbidden("git pointer target does not exist")
+        } else {
+            WorktreeError::Io(err)
+        }
+    })?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(forbidden("git pointer target is not a regular directory"));
+    }
+    Ok(fs::canonicalize(&joined)?)
+}
+
+/// Validates `<repo_dir>/.git` and any `gitdir:` / `commondir` pointer chain without
+/// following symlinks or Windows reparse points. Returns `Ok(None)` when `.git` is absent.
+fn validate_dot_git_no_reparse(repo_dir: &Path) -> Result<Option<(PathBuf, bool)>, WorktreeError> {
+    verify_dir_no_reparse(repo_dir).map_err(|err| map_reparse_err("repository dir", err))?;
+    let dot_git = repo_dir.join(".git");
+    let meta = match fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if is_reparse_or_symlink(&meta) {
+        return Err(WorktreeError::ForbiddenPath(
+            ".git is a symlink or reparse point".into(),
+        ));
+    }
+    let (git_dir, is_gitfile) = if meta.is_dir() {
+        verify_dir_no_reparse(&dot_git).map_err(|err| map_reparse_err(".git dir", err))?;
+        (fs::canonicalize(&dot_git)?, false)
+    } else if meta.is_file() {
+        let target = validate_dot_git_pointer(repo_dir, &dot_git, Some("gitdir:"))?;
+        (target, true)
+    } else {
+        return Err(WorktreeError::ForbiddenPath(
+            ".git is not a regular file or directory".into(),
+        ));
+    };
+    let common_ptr = git_dir.join("commondir");
+    match fs::symlink_metadata(&common_ptr) {
+        Ok(cmeta) => {
+            if is_reparse_or_symlink(&cmeta) || !cmeta.is_file() {
+                return Err(WorktreeError::ForbiddenPath(
+                    "commondir is redirected or not a regular file".into(),
+                ));
+            }
+            let common_dir = validate_dot_git_pointer(&git_dir, &common_ptr, None)?;
+            // Linked worktrees (gitfiles) are checked for ownership by the caller; a `.git`
+            // directory has no reason to borrow config from outside its repository.
+            if !is_gitfile && !common_dir.starts_with(fs::canonicalize(repo_dir)?) {
+                return Err(WorktreeError::ForbiddenPath(
+                    "commondir of a .git directory points outside the repository".into(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(WorktreeError::Io(err)),
+    }
+    Ok(Some((git_dir, is_gitfile)))
+}
+
+/// Validates a workspace root's `.git` metadata before running read-only Git commands.
+/// Returns `Ok(None)` when the root has no `.git` marker, and `Err(ForbiddenPath(_))` when
+/// `.git`, `gitdir:`, or `commondir` is redirected, or the git or common directory lies
+/// outside the root and the git directory is not this root's linked-worktree admin directory.
+pub(crate) fn validate_workspace_git_dir(
+    root_dir: &Path,
+    timeout: Duration,
+) -> Result<Option<PathBuf>, WorktreeError> {
+    let Some((git_dir, _)) = validate_dot_git_no_reparse(root_dir)? else {
+        return Ok(None);
+    };
+    let resolved_git_dir = resolve_repo_git_dir(root_dir, "--absolute-git-dir", timeout)?;
+    let common_dir = resolve_repo_git_dir(root_dir, "--git-common-dir", timeout)?;
+    if resolved_git_dir != git_dir {
+        return Err(WorktreeError::ForbiddenPath(
+            "resolved git dir does not match .git marker".into(),
+        ));
+    }
+    let canonical_root = fs::canonicalize(root_dir)?;
+    if !git_dir.starts_with(&canonical_root) || !common_dir.starts_with(&canonical_root) {
+        // The backlink alone is forgeable, so the admin directory must also sit in the
+        // common directory's `worktrees/`.
+        let owned = common_dir != git_dir
+            && git_dir.parent() == Some(common_dir.join("worktrees").as_path());
+        if !owned || super::cleanup::verify_backlink(&canonical_root, &git_dir).is_err() {
+            return Err(WorktreeError::ForbiddenPath(
+                "gitdir redirect outside workspace root is not a linked worktree".into(),
+            ));
+        }
+    }
+    Ok(Some(git_dir))
+}
+
 /// The marker and exact root checks prevent parent discovery from authorizing
 /// a subdirectory when gix cannot open a repository (for example, reftable).
 fn git_path(
@@ -271,8 +451,7 @@ fn git_path(
     timeout: Duration,
 ) -> Result<PathBuf, WorktreeError> {
     let invalid = || WorktreeError::InvalidInput("invalid repository path".into());
-    let marker = root.join(".git").symlink_metadata().map_err(|_| invalid())?;
-    if crate::storage::is_reparse_or_symlink(&marker) || (!marker.is_file() && !marker.is_dir()) {
+    if validate_dot_git_no_reparse(root)?.is_none() {
         return Err(invalid());
     }
     let mut cmd = git_command(root);
@@ -406,7 +585,7 @@ pub(super) fn registered_worktree_head(
 /// Lists the names of every content-filter driver (`filter.<driver>.*`) visible to `cmd`'s
 /// repository context into `drivers`. Global and system config are already excluded by
 /// [`git_command_base`], so this sees repository, worktree and included config.
-pub(super) fn collect_filter_drivers(
+pub(crate) fn collect_filter_drivers(
     mut cmd: Command,
     drivers: &mut BTreeSet<String>,
     timeout: Duration,
@@ -470,7 +649,7 @@ pub(super) fn parse_filter_driver_key(key: &[u8]) -> Result<String, WorktreeErro
 /// `required`; `-c` also reaches Git's own child processes via `GIT_CONFIG_PARAMETERS`.
 /// Files therefore check out and compare as their committed blobs (for example Git LFS
 /// pointers stay pointers).
-pub(super) fn neutralize_filter_drivers(cmd: &mut Command, drivers: &BTreeSet<String>) {
+pub(crate) fn neutralize_filter_drivers(cmd: &mut Command, drivers: &BTreeSet<String>) {
     for driver in drivers {
         for (var, value) in FILTER_DRIVER_NEUTRALIZERS {
             cmd.arg("-c").arg(format!("filter.{driver}.{var}={value}"));

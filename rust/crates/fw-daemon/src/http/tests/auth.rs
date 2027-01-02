@@ -188,7 +188,6 @@ fn dashboard_cookie_mutations_require_same_origin() {
             post("/v1/peers?scope=t3_auto", headers, b"{}"),
             post("/v1/peers?scope=t3_drain", headers, b"{}"),
             post("/v1/peers?scope=t3_forget", headers, b"{}"),
-            post(list, headers, script.as_bytes()),
         ] {
             let denied = send(req);
             assert_eq!(denied.status, 403);
@@ -197,19 +196,21 @@ fn dashboard_cookie_mutations_require_same_origin() {
     }
     assert!(!root.join("calls").exists());
     assert_eq!(send(post(tick, &same, b"{}")).status, 200);
-    assert_eq!(send(post(list, &same, script.as_bytes())).status, 201);
+    // Custom script mutations and runs are strictly bearer-only even with a same-origin cookie.
     let item = "/v1/custom-scripts/inert";
     for req in [
-        post(&format!("{item}/run"), &cross, b"{}"),
-        json_request("PATCH", item, &cross, b"{}"),
-        json_request("PUT", item, &cross, b"{}"),
-        delete_req(item, &cross),
+        post(list, &same, script.as_bytes()),
+        post(&format!("{item}/run"), &same, b"{}"),
+        json_request("PATCH", item, &same, b"{}"),
+        json_request("PUT", item, &same, b"{}"),
+        delete_req(item, &same),
     ] {
         let denied = send(req);
-        assert_eq!(denied.status, 403);
-        assert_eq!(code(&denied), "origin_mismatch");
+        assert_eq!(denied.status, 401);
+        assert_eq!(code(&denied), "unauthorized");
     }
     let bearer = auth(&format!("Bearer {TOKEN}"));
+    assert_eq!(send(post(list, &bearer, script.as_bytes())).status, 201);
     assert_eq!(send(post(tick, &bearer, b"{}")).status, 200);
     assert_eq!(send(get(list, &cross)).status, 200);
 }
@@ -308,26 +309,25 @@ fn dashboard_cookie_authenticates_automation_and_coach_routes() {
     };
     let legacy_cookie = bearer().legacy_browser_cookie();
     let cookie = format!("Cookie: fw_session={legacy_cookie}\r\nOrigin: http://127.0.0.1:7777\r\n");
-    let json = |method, path: &str, payload: Value| {
+    let bearer_hdr = auth(&format!("Bearer {TOKEN}"));
+    let json_with = |headers: &str, method, path: &str, payload: Value| {
         send(&json_request(
             method,
             path,
-            &cookie,
+            headers,
             &serde_json::to_vec(&payload).unwrap(),
         ))
     };
 
     let collection = "/v1/hook-timers";
     assert_eq!(send(&get(collection, "")).status, 401);
-    let created = json(
-        "POST",
-        collection,
-        json!({
-            "name": "repo-health", "command": "git", "args": ["status"],
-            "cadence": {"kind": "interval", "interval_secs": 60},
-            "timeout_ms": 5000
-        }),
-    );
+    let timer_payload = json!({
+        "name": "repo-health", "command": "git", "args": ["status"],
+        "cadence": {"kind": "interval", "interval_secs": 60},
+        "timeout_ms": 5000
+    });
+    assert_eq!(json_with(&cookie, "POST", collection, timer_payload.clone()).status, 401);
+    let created = json_with(&bearer_hdr, "POST", collection, timer_payload);
     assert_eq!(created.status, 201);
     let id = body(&created)["hook_timer"]["id"]
         .as_str()
@@ -337,12 +337,15 @@ fn dashboard_cookie_authenticates_automation_and_coach_routes() {
     let listed = send(&get(collection, &cookie));
     assert_eq!(listed.status, 200);
     assert_eq!(body(&listed)["hook_timers"][0]["id"], id);
-    let patched = json("PATCH", &item, json!({"name": "renamed"}));
+    assert_eq!(json_with(&cookie, "PATCH", &item, json!({"name": "renamed"})).status, 401);
+    assert_eq!(json_with(&cookie, "POST", &format!("{item}/run"), json!({})).status, 401);
+    assert_eq!(send(&delete_req(&item, &cookie)).status, 401);
+    let patched = json_with(&bearer_hdr, "PATCH", &item, json!({"name": "renamed"}));
     assert_eq!(patched.status, 200);
     let detail = send(&get(&item, &cookie));
     assert_eq!(detail.status, 200);
     assert_eq!(body(&detail)["hook_timer"]["name"], "renamed");
-    let deleted = send(&delete_req(&item, &cookie));
+    let deleted = send(&delete_req(&item, &bearer_hdr));
     assert_eq!(deleted.status, 200);
     assert_eq!(body(&deleted)["id"], id);
     assert_eq!(send(&get(&item, &cookie)).status, 404);
@@ -351,19 +354,20 @@ fn dashboard_cookie_authenticates_automation_and_coach_routes() {
     std::fs::create_dir_all(scripts.default_scripts_dir()).unwrap();
     let path = scripts.default_scripts_dir().join("confirm.py");
     std::fs::write(&path, "# inert fixture").unwrap();
-    let registered = json(
-        "POST",
-        "/v1/custom-scripts",
-        json!({
-            "name": "confirm", "path": path, "invocation": "python",
-            "permissions": {"policy": "confirm", "enabled": false}
-        }),
-    );
+    let script_payload = json!({
+        "name": "confirm", "path": path, "invocation": "python",
+        "permissions": {"policy": "confirm", "enabled": false}
+    });
+    assert_eq!(json_with(&cookie, "POST", "/v1/custom-scripts", script_payload.clone()).status, 401);
+    assert_eq!(json_with(&cookie, "PUT", "/v1/custom-scripts/config", json!({})).status, 401);
+    let registered = json_with(&bearer_hdr, "POST", "/v1/custom-scripts", script_payload);
     assert_eq!(registered.status, 201);
     let script = &body(&registered)["script"];
     let script_id = script["id"].as_str().unwrap();
     let revision = script["updated_at_ms"].as_i64().unwrap();
-    let edited = json(
+    assert_eq!(json_with(&cookie, "PATCH", &format!("/v1/custom-scripts/{script_id}"), json!({"name": "edited"})).status, 401);
+    let edited = json_with(
+        &bearer_hdr,
         "PATCH",
         &format!("/v1/custom-scripts/{script_id}"),
         json!({
@@ -386,7 +390,8 @@ fn dashboard_cookie_authenticates_automation_and_coach_routes() {
     );
     let run = format!("{list}/{script_id}/run");
     for request in [json!({}), json!({"confirmed_revision": revision})] {
-        let refused = json("POST", &run, request);
+        assert_eq!(json_with(&cookie, "POST", &run, request.clone()).status, 401);
+        let refused = json_with(&bearer_hdr, "POST", &run, request);
         assert_eq!(refused.status, 403);
         assert_eq!(
             body(&refused)["error"]["code"],

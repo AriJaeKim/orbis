@@ -331,7 +331,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const url = new URL(path, location.origin);
     const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?)$/.test(url.pathname)
       || /^\/v1\/(?:media\/(?:local|probe)|preview\/html\/(?:prepare|validate)|workspace\/file|attachments)$/.test(url.pathname)
-      || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname);
+      || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname)
+      || /^\/v1\/(?:custom-scripts|hook-timers)(?:\/[^/]+(?:\/run)?)?$/.test(url.pathname);
     const panelRoute = /^\/v1\/(?:capabilities|estop|fleet\/threads|hooks\/write-scan|status)$/.test(url.pathname)
       || /^\/v1\/models\/(?:drift(?:\/(?:catalog(?:\/ack)?|config|outcome))?|probe)$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
