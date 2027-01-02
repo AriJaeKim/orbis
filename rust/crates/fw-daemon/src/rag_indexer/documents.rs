@@ -2,7 +2,7 @@
 use super::{Symbol, clean, markdown};
 use rusqlite::{Result, Transaction, params};
 
-pub(crate) const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 2;
 const CHUNK_BYTES: usize = 4096;
 pub(crate) const MAX_SECTIONS: usize = 16_384;
 const SEPARATOR: &str = " > ";
@@ -188,7 +188,13 @@ pub(super) fn index(
                 end = start + pos;
             }
             let id = chunk.insert(params![heading_id, start as i64, end as i64])?;
-            fts.execute(params![id, breadcrumb, &text[start..end]])?;
+            let chunk_body = crate::rag_sqlite::headers::prepend_context_header(
+                repo,
+                file,
+                &breadcrumb,
+                &text[start..end],
+            );
+            fts.execute(params![id, breadcrumb, chunk_body])?;
             start = end;
         }
     }

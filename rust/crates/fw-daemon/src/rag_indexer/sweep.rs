@@ -5,6 +5,10 @@ use std::collections::HashSet;
 mod fast_diff;
 use fast_diff::{CachedFileMeta, stat_unchanged, symbol_embed_digest};
 
+pub(super) fn sweep_policy_digest(policy: &purge::Policy<'_>, doc_version: i64) -> String {
+    format!("clean-v1:doc-v{doc_version}:{}", policy.digest())
+}
+
 pub(super) fn sync(
     path: &Path,
     store: &RagPolicyStore,
@@ -151,7 +155,7 @@ fn run(
             let now_ns = std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64);
-            let policy_digest = format!("clean-v1:{}", policy.digest());
+            let policy_digest = sweep_policy_digest(&policy, documents::VERSION);
             let mut current_docs = None;
             let mut process_file = |path: &Path,
                                     file: String,
