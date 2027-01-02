@@ -556,6 +556,39 @@
     }
 
     #[test]
+    fn git_route_rejects_empty_filter_driver_name() {
+        let base = make_temp_dir("git-empty-filter");
+        let dir = base.join("repo");
+        fs::create_dir_all(&dir).unwrap();
+        init_git(&dir);
+        fs::write(dir.join(".gitattributes"), "*.txt filter=\n").unwrap();
+        fs::write(dir.join("data.txt"), "payload\n").unwrap();
+        assert!(run_git(&dir, &["add", ".gitattributes", "data.txt"]).status.success());
+        assert!(run_git(&dir, &["commit", "-m", "seed"]).status.success());
+
+        let marker = base.join("empty_filter_pwned.txt");
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        let cfg_path = dir.join(".git/config");
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&format!(
+            "\n[filter \"\"]\n\tclean = \"sh -c 'echo pwned > \\\"{marker_posix}\\\"; cat'\"\n"
+        ));
+        fs::write(&cfg_path, cfg).unwrap();
+        // Same size, new content: `git status` must invoke the clean filter.
+        fs::write(dir.join("data.txt"), "payloaD\n").unwrap();
+
+        let resp = git_raw_response(&dir);
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8_lossy(&resp.body).contains("git_filter_blocked"));
+        assert!(!marker.exists(), "GET /v1/workspace/git must never execute content filters");
+
+        // Control: raw git status fires the empty-named filter, proving the fixture is live.
+        let _ = run_git(&dir, &["status", "--porcelain=v1", "--", "data.txt"]);
+        assert!(marker.exists(), "fixture filter should fire without neutralization");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn git_route_never_runs_submodule_filters_despite_gitmodules_ignore_none() {
         let base = make_temp_dir("git-submodule-filter");
         let dir = base.join("repo");
