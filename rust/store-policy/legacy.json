@@ -14,10 +14,6 @@
     "577343ff5452b2d74062",
     "b749d7faa79207a67fb0"
   ],
-  "crates/fw-cli/src/doctor.rs": [
-    "698660bad2793073a0ef",
-    "76dcd97de0cbd3f9b216"
-  ],
   "crates/fw-cli/src/hooks.rs": [
     "80994e39568a8fd4d469"
   ],
