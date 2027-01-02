@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Alert, Switch, View } from 'react-native';
 import type { Connection } from '../api/connection';
 import type { HostProfile } from '../storage/types';
+import { switchColors } from '../theme';
 import { Button, Copy, Field, ListRow, Metric, errorText, styles, usePalette } from '../ui';
 import type { HostController, HostState } from './hostController';
 import { deleteWarning, draftFrom, emptyDraft, planEdit, testTarget, type HostDraft } from './hostForm';
@@ -118,9 +119,7 @@ export function HostManager({ state, controller, test, loadSaved }: {
         <View style={styles.row}>
           <Switch accessibilityLabel="Allow private HTTP" accessibilityRole="switch"
             value={draft.allowPrivateHttp} disabled={busy}
-            trackColor={{ false: colors.line, true: colors.accent }}
-            thumbColor={draft.allowPrivateHttp ? colors.onAccent : colors.card}
-            ios_backgroundColor={colors.line}
+            {...switchColors(colors, draft.allowPrivateHttp)}
             onValueChange={allowPrivateHttp => set({ allowPrivateHttp })} />
           <Copy>Allow private HTTP</Copy>
         </View>

@@ -386,7 +386,7 @@ test('Now shows zero only for a fully loaded empty inbox with no outstanding che
   assert.equal(approvalSummary({ ...empty, secretIssue: 'owner_session_required' }, 0), null);
 });
 
-test('M-02: secret draft survives blur for Android submit/paste and wipes on submit or cancel', async () => {
+test('M-02: secret draft is kept for Android submit/paste and wipes on submit or cancel', async () => {
   const { f, controller: c, activate } = fixture();
   await activate();
   const pendingSecret = c.snapshot().secrets![0];
@@ -394,8 +394,7 @@ test('M-02: secret draft survives blur for Android submit/paste and wipes on sub
   const draft = createSecretDraft(c, () => { resets++; });
 
   draft.change('pasted-from-password-manager');
-  draft.blur();
-  assert.equal(draft.hasValue(), true, 'blur must not wipe secret before Submit onPress fires');
+  assert.equal(draft.hasValue(), true);
   assert.equal(resets, 0);
 
   f.post = async () => ok({ ok: true, request_id: pendingSecret.request_id, status: 'submitted' });
@@ -414,7 +413,6 @@ test('M-02: secret draft survives blur for Android submit/paste and wipes on sub
   await c.refresh();
   const refreshedSecret = c.snapshot().secrets![0];
   draft.change('discard-on-cancel');
-  draft.blur();
   assert.equal(draft.hasValue(), true);
   f.post = async () => ok({ ok: true, request_id: refreshedSecret.request_id, status: 'cancelled' });
   const cancelling = draft.submit(refreshedSecret, true);
@@ -426,7 +424,7 @@ test('M-02: secret draft survives blur for Android submit/paste and wipes on sub
 
   const cardSrc = readFileSync(join(__dirname, '../src/screens/InteractionCard.tsx'), 'utf8');
   assert.match(cardSrc, /createSecretDraft\(controller/);
-  assert.doesNotMatch(cardSrc, /onBlur=\{wipe\}/);
+  assert.doesNotMatch(cardSrc, /onBlur/, 'focus loss must not wipe the draft before Submit onPress fires');
   assert.doesNotMatch(cardSrc, /contextMenuHidden/);
   assert.match(cardSrc, /secureTextEntry/);
   assert.match(cardSrc, /importantForAutofill="noExcludeDescendants"/);
@@ -526,4 +524,128 @@ test('M-02: host switch and offline disconnect still wipe immediately during bac
     draft.dispose();
     lifecycle.dispose();
   }
+});
+
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function lifecycleFixture(now?: () => number) {
+  const { f, controller: c } = fixture();
+  let host: ApprovalHostSnapshot = { foreground: true, active: { key: 'host:1', connection: 'live' } };
+  const lifecycle = bindApprovalLifecycle(c, () => host, 'host:1', SECRET_BACKGROUND_TIMEOUT_MS, now);
+  const move = (foreground: boolean, connection: 'connecting' | 'live' | 'paused') => {
+    host = { foreground, active: { key: 'host:1', connection } };
+    lifecycle.sync();
+  };
+  lifecycle.sync();
+  await settle();
+  const draft = createSecretDraft(c);
+  draft.change('held-secret');
+  const posts = () => f.calls.filter(([, , o]) => o.method === 'POST').length;
+  return { f, c, lifecycle, move, draft, posts };
+}
+
+test('M-02: resume wipes a secret past the wall-clock deadline even when no timer fired', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] }); // Never ticked: the OS suspended JS timers.
+  for (const [elapsed, kept] of [
+    [SECRET_BACKGROUND_TIMEOUT_MS - 1, true],
+    [SECRET_BACKGROUND_TIMEOUT_MS, false],
+    [SECRET_BACKGROUND_TIMEOUT_MS * 10, false],
+    [-1, false], // Clock rollback.
+  ] as const) {
+    for (const connection of ['paused', 'connecting', 'live'] as const) {
+      let clock = 1_000_000;
+      const { c, lifecycle, move, draft } = await lifecycleFixture(() => clock);
+      move(false, 'live');
+      clock += elapsed / 2;
+      move(false, 'paused'); // A later background event must not restart the deadline.
+      clock = 1_000_000 + elapsed;
+      move(true, connection);
+      assert.equal(draft.hasValue(), kept, `${elapsed}ms then ${connection}`);
+      if (!kept && connection !== 'live') assert.equal(c.snapshot().secrets, undefined);
+      draft.dispose();
+      lifecycle.dispose();
+    }
+  }
+});
+
+test('M-02: paused and connecting keep the draft but block every action until a live refresh', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { f, c, lifecycle, move, draft, posts } = await lifecycleFixture();
+  const blocked = (when: string) => {
+    const held = c.snapshot().secrets![0];
+    assert.equal(c.canSecret(held, false), false, when);
+    assert.equal(c.canSecret(held, true), false, when);
+    assert.equal(draft.submit(held, false), undefined, when);
+    assert.equal(draft.submit(held, true), undefined, when);
+    assert.equal(c.canReply(c.snapshot().cards[0]), false, when);
+    assert.equal(c.respond(c.snapshot().cards[0], reply), undefined, when);
+    assert.equal(draft.hasValue(), true, when + ' keeps the draft');
+    assert.equal(posts(), 0, when);
+  };
+  for (const [foreground, connection] of [
+    [false, 'live'], [false, 'paused'], [true, 'paused'], [true, 'connecting'],
+  ] as const) {
+    move(foreground, connection);
+    const reads = f.calls.length;
+    await c.refresh(); // A tab change while disconnected must not re-read or re-enable.
+    assert.equal(f.calls.length, reads);
+    blocked(`${foreground ? 'foreground' : 'background'} ${connection}`);
+  }
+  move(true, 'live');
+  blocked('live but not yet refreshed');
+  await settle();
+  assert.equal(c.canSecret(c.snapshot().secrets![0], false), true);
+  assert.equal(c.canReply(c.snapshot().cards[0]), true);
+  assert.equal(draft.hasValue(), true);
+
+  // A reconnect without backgrounding holds too.
+  move(true, 'connecting');
+  blocked('foreground reconnect');
+  move(true, 'live');
+  await settle();
+  assert.equal(c.canSecret(c.snapshot().secrets![0], false), true);
+  draft.dispose();
+  lifecycle.dispose();
+});
+
+test('M-02: a read or send that straddles a reconnect cannot release the hold early', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { f, c, lifecycle, move, draft } = await lifecycleFixture();
+  const request = f.transport.request;
+  let gate: Promise<void> | undefined;
+  let open = () => {};
+  const close = () => { gate = new Promise(resolve => { open = resolve; }); };
+  f.transport.request = async (...args) => { const wait = gate; const result = request(...args); await wait; return result; };
+  const enabled = () => c.canSecret(c.snapshot().secrets![0], false);
+
+  close();
+  const stale = c.refresh();
+  move(true, 'connecting');
+  move(true, 'live');
+  const openStale = open;
+  close(); // The replacement read stays in flight.
+  openStale();
+  await stale;
+  await settle();
+  assert.equal(enabled(), false, 'a read from before the reconnect must not re-enable actions');
+  open();
+  await settle();
+  assert.equal(enabled(), true);
+
+  gate = undefined;
+  f.post = async () => ok(receipt);
+  close();
+  const sending = c.respond(c.snapshot().cards[0], reply);
+  move(true, 'connecting');
+  move(true, 'live');
+  assert.equal(enabled(), false);
+  const openSend = open;
+  gate = undefined;
+  openSend();
+  await sending;
+  await settle();
+  assert.equal(enabled(), true, 'the refresh deferred by an in-flight send must still run');
+  assert.equal(draft.hasValue(), true);
+  draft.dispose();
+  lifecycle.dispose();
 });

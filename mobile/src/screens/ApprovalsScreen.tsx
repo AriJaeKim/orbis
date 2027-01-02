@@ -26,7 +26,7 @@ export function ApprovalsScreen({ controller, state }: {
       {cards.map(card => <InteractionCard key={controller.key(card)} {...{ card, controller }} />)}
       {missing.map(([key, a]) => <ListRow key={key} title={a.state}>
         <Copy>{a.id}</Copy>
-        <Button label="Check status" disabled={state.loading || state.readOnly || a.state === 'sending'}
+        <Button label="Check status" disabled={state.loading || state.readOnly || state.held || a.state === 'sending'}
           onPress={() => void controller.check(key)} />
       </ListRow>)}
     </Card>}

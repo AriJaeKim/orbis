@@ -6,6 +6,7 @@ import {
   contrastRatio,
   keyboardAvoidingBehavior,
   paletteFor,
+  switchColors,
   THEME_NAMES,
 } from '../src/theme';
 
@@ -48,6 +49,33 @@ test('M-05: Alabaster and all mobile themes meet WCAG AA >= 4.5:1 link and text 
   }
 });
 
+test('M-05: Switch thumb and track meet WCAG 1.4.11 >= 3:1 in both positions in every theme', () => {
+  assert.deepEqual([...THEME_NAMES].sort(), ['dark', 'high-contrast', 'light', 'xreal-hud']);
+  // Regression canary: the old dark off-state track barely showed against the card (1.15:1).
+  assert.ok(contrastRatio('#12151A', '#1E2228') < 1.2);
+
+  for (const theme of THEME_NAMES) {
+    const p = paletteFor(theme);
+    for (const on of [false, true]) {
+      const colors = switchColors(p, on);
+      const track = colors.trackColor[on ? 'true' : 'false'];
+      for (const [name, foreground, background] of [
+        ['thumb vs track', colors.thumbColor, track],
+        ['track vs card', track, p.card],
+        ['track vs bg', track, p.bg],
+      ] as const) {
+        const ratio = contrastRatio(foreground, background);
+        assert.ok(
+          ratio >= WCAG_UI_BOUNDARY,
+          `${theme} ${on ? 'on' : 'off'} ${name}: ${foreground} on ${background} = ${ratio.toFixed(2)} (< 3:1)`,
+        );
+      }
+    }
+    assert.equal(switchColors(p, false).ios_backgroundColor, switchColors(p, false).trackColor.false);
+    assert.notEqual(p.switchOffTrack, p.accent, `${theme} off track must differ from the on track`);
+  }
+});
+
 test('M-05: Android 15+ edge-to-edge keyboard avoidance, modal safe-area insets, and accessible link wiring', () => {
   assert.equal(keyboardAvoidingBehavior('android'), 'padding');
   assert.equal(keyboardAvoidingBehavior('ios'), 'padding');
@@ -83,6 +111,7 @@ test('M-05: Android 15+ edge-to-edge keyboard avoidance, modal safe-area insets,
   assert.match(lightbox, /accessibilityLabel="Zoom in"/);
 
   const hostManager = src('components/HostManager.tsx');
-  assert.match(hostManager, /trackColor=\{\{ false: colors\.line, true: colors\.accent \}\}/);
+  assert.match(hostManager, /\{\.\.\.switchColors\(colors, draft\.allowPrivateHttp\)\}/);
+  assert.doesNotMatch(hostManager, /trackColor|thumbColor/);
   assert.doesNotMatch(hostManager, /contextMenuHidden/);
 });

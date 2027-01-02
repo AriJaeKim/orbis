@@ -8,6 +8,8 @@ export type Palette = Readonly<{
   link: string;
   muted: string;
   error: string;
+  switchOffTrack: string;
+  switchOffThumb: string;
 }>;
 
 const obsidian: Palette = {
@@ -20,6 +22,8 @@ const obsidian: Palette = {
   link: '#7DC9FC',
   muted: '#C9D0D9',
   error: '#F9A19E',
+  switchOffTrack: '#647084',
+  switchOffThumb: '#EDF0F6',
 };
 
 export const palettes = {
@@ -34,6 +38,8 @@ export const palettes = {
     link: '#0A4DA2',
     muted: '#2C3440',
     error: '#B02429',
+    switchOffTrack: '#647084',
+    switchOffThumb: '#FFFFFF',
   },
   'high-contrast': {
     ...obsidian,
@@ -50,6 +56,15 @@ export const palettes = {
 export type ThemeName = keyof typeof palettes;
 export const THEME_NAMES = Object.keys(palettes) as ThemeName[];
 export const paletteFor = (theme: ThemeName): Palette => palettes[theme];
+
+// WCAG 1.4.11: in both positions the thumb and the track stay at least 3:1 apart.
+export function switchColors(palette: Palette, on: boolean) {
+  return {
+    trackColor: { false: palette.switchOffTrack, true: palette.accent },
+    thumbColor: on ? palette.onAccent : palette.switchOffThumb,
+    ios_backgroundColor: palette.switchOffTrack,
+  };
+}
 
 export function keyboardAvoidingBehavior(os: string): 'padding' | undefined {
   return os === 'ios' || os === 'android' ? 'padding' : undefined;

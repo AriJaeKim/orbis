@@ -9,7 +9,7 @@ type Attempt = ApprovalCheckInput & {
 type Inbox = {
   pending?: PendingApproval[]; cards: ApprovalCard[]; secrets?: ApprovalSecretMetadata[];
   loading?: boolean; stopped?: boolean; truncated?: boolean; issue?: Issue; section?: Issue;
-  secretIssue?: Issue; readOnly?: boolean; epoch: number;
+  secretIssue?: Issue; readOnly?: boolean; held?: boolean; epoch: number;
 };
 const issue = (e: unknown) => e instanceof OwnerError ? e.code : 'offline';
 const sessionIssue = (code?: Issue) => code === 'owner_session_required' || code === 'needs_enrollment'
@@ -38,7 +38,6 @@ export const SECRET_BACKGROUND_TIMEOUT_MS = 60_000;
 
 export type SecretDraft = {
   change: (text: string) => void;
-  blur: () => void;
   wipe: () => void;
   submit: (card: ApprovalSecretMetadata, cancel: boolean) => Promise<void> | undefined;
   hasValue: () => boolean;
@@ -58,9 +57,6 @@ export function createSecretDraft(
   return {
     change(text: string) {
       current = text;
-    },
-    blur() {
-      // Retain draft across focus loss so keyboard dismissal or tapping Submit keeps input.
     },
     wipe,
     submit(card: ApprovalSecretMetadata, cancel: boolean) {
@@ -88,26 +84,35 @@ export type ApprovalHostSnapshot = {
 };
 
 export function bindApprovalLifecycle(
-  approvals: Pick<ApprovalController, 'activate' | 'refresh'>,
+  approvals: Pick<ApprovalController, 'activate' | 'hold' | 'release'>,
   readHost: () => ApprovalHostSnapshot,
   activeKey: string | undefined,
   timeoutMs = SECRET_BACKGROUND_TIMEOUT_MS,
+  now: () => number = Date.now,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let liveOnce = false;
-  let pausedInBackground = false;
+  let backgroundedAt: number | undefined;
 
-  const clearTimer = () => {
+  const stopClock = () => {
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
     }
+    backgroundedAt = undefined;
+  };
+
+  // The OS can suspend JS timers in the background, so the wall clock decides on resume.
+  // A clock that moved backwards cannot prove the deadline has not passed.
+  const expired = () => {
+    if (backgroundedAt === undefined) return false;
+    const elapsed = now() - backgroundedAt;
+    return elapsed < 0 || elapsed >= timeoutMs;
   };
 
   const deactivate = (offline = false) => {
-    clearTimer();
+    stopClock();
     liveOnce = false;
-    pausedInBackground = false;
     approvals.activate(false, offline);
   };
 
@@ -129,31 +134,26 @@ export function bindApprovalLifecycle(
           approvals.activate(false, false);
           return;
         }
-        pausedInBackground = true;
+        approvals.hold();
+        backgroundedAt ??= now();
         if (timer === undefined) {
           timer = setTimeout(() => {
             timer = undefined;
-            if (!readHost().foreground) {
-              liveOnce = false;
-              pausedInBackground = false;
-              approvals.activate(false, false);
-            }
+            if (!readHost().foreground) deactivate(false);
           }, timeoutMs);
         }
         return;
       }
-      clearTimer();
+      if (expired()) deactivate(false);
+      stopClock();
       if (connection === 'live') {
-        const resumed = pausedInBackground;
         liveOnce = true;
-        pausedInBackground = false;
         approvals.activate(true, false);
-        if (resumed) void approvals.refresh();
+        approvals.release();
         return;
       }
-      if (!liveOnce) {
-        approvals.activate(false, false);
-      }
+      if (liveOnce) approvals.hold();
+      else approvals.activate(false, false);
     },
     dispose() {
       deactivate(false);
@@ -178,6 +178,8 @@ export class ApprovalController {
   private busy = new Set<string>();
   private session = new AbortController();
   private enabled = false;
+  private connected = true;
+  private link = 0;
   private state: Inbox;
   constructor(readonly hostKey: string, private client: OwnerClient, private uuid: () => string,
     private attempts = new Map<string, Attempt>()) {
@@ -212,18 +214,32 @@ export class ApprovalController {
   activate(live: boolean, offline = false) {
     if (this.enabled === live && (live || offline === (this.state.issue === 'offline'))) return;
     this.enabled = live;
+    if (live) this.connected = true;
     this.wipe();
     this.update({ issue: offline ? 'offline' : this.client.unavailable });
     if (live) void this.refresh();
+  }
+  // Keeps the inbox and drafts, but blocks every action until release() and a fresh read.
+  hold() {
+    if (!this.connected) return;
+    this.connected = false;
+    this.link++;
+    this.update({ held: true });
+  }
+  release() {
+    if (this.connected) return;
+    this.connected = true;
+    void this.refresh();
   }
   private signOut(code: Issue) {
     this.wipe();
     this.update({ issue: code, readOnly: true });
   }
   refresh = async () => {
-    if (!this.enabled || this.state.loading || this.busy.size || this.client.unavailable) return;
+    if (!this.enabled || !this.connected || this.state.loading || this.busy.size || this.client.unavailable) return;
     const { epoch } = this.state;
     const { signal } = this.session;
+    const { link } = this;
     this.update({ loading: true });
     const guarded = async <T>(request: Promise<T>) => {
       try { return await request; }
@@ -238,6 +254,12 @@ export class ApprovalController {
       guarded(this.client.list(signal)), guarded(this.client.secrets(signal)), guarded(this.client.stopped(signal)),
     ]);
     if (epoch !== this.state.epoch) return;
+    // The connection dropped during this read. Discard it and read again once it is back.
+    if (link !== this.link) {
+      this.update({ loading: false });
+      void this.refresh();
+      return;
+    }
     const data = list.status === 'fulfilled' ? list.value : undefined;
     const t3 = data?.t3;
     const section = t3?.status === 'ok' ? undefined : !t3 || t3.status === 'unavailable'
@@ -247,7 +269,7 @@ export class ApprovalController {
     const stopped = errors.includes('replies_stopped') || (stop.status === 'fulfilled' && stop.value);
     if (blocked || stopped) this.wipes.forEach(fn => fn());
     this.update({
-      loading: false, pending: data?.pending,
+      loading: false, held: false, pending: data?.pending,
       cards: t3?.status === 'ok' && !blocked ? t3.items : [], truncated: !section && t3?.truncated,
       secrets: secrets.status === 'fulfilled' && !blocked ? secrets.value : undefined,
       secretIssue: secrets.status === 'rejected' ? issue(secrets.reason) : undefined,
@@ -261,11 +283,14 @@ export class ApprovalController {
   }
   attempt(card: ApprovalCard) { return this.attempts.get(this.key(card)); }
   missing() {
-    if (!this.ready()) return [];
+    // A held inbox still lists outstanding checks, so it never reads as empty.
+    if (!this.enabled || this.state.loading || this.state.readOnly) return [];
     return [...this.attempts].filter(([key, a]) => (a.state === 'unconfirmed' || a.state === 'sending')
       && !this.state.cards.some(c => this.key(c) === key));
   }
-  private ready() { return this.enabled && !this.state.loading && !this.state.readOnly; }
+  private ready() {
+    return this.enabled && !this.state.loading && !this.state.readOnly && !this.state.held;
+  }
   canReply(card: ApprovalCard) {
     return this.ready() && !this.state.stopped && this.state.cards.includes(card) &&
       card.state === 'pending' && card.body.kind !== 'secret' && !this.attempt(card);
@@ -305,6 +330,7 @@ export class ApprovalController {
       if (epoch === this.state.epoch) {
         this.busy.delete(key);
         this.update({});
+        if (this.state.held) void this.refresh();
       }
     }
   }
@@ -341,6 +367,7 @@ export class ApprovalController {
       if (epoch === this.state.epoch) {
         this.busy.delete(id);
         this.update({});
+        if (this.state.held) void this.refresh();
       }
     }
   }

@@ -111,7 +111,7 @@ export function InteractionCard({ controller, card }: Props) {
     </>}
     {status !== 'pending' && <Copy>{status.replaceAll('_', ' ')}</Copy>}
     {status === 'unconfirmed' && (controller.attempt(card)
-      ? <Button label="Check status" disabled={state.readOnly || state.loading}
+      ? <Button label="Check status" disabled={state.readOnly || state.loading || state.held}
           onPress={() => void controller.check(controller.key(card))} />
       : <Copy>Check in T3</Copy>)}
   </ListRow>;
