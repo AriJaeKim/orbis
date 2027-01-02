@@ -70,9 +70,10 @@ fn main() {
         return;
     }
     let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
-    let mode = parse_cli(args).map(|(_, mode)| mode);
-    let _deadline = mode.as_ref().and_then(|mode| arm_deadline(start, mode));
-    match mode {
+    let mut _deadline = None;
+    match parse_cli(args).map(|(_, mode)| mode).inspect(|mode| {
+        _deadline = arm_deadline(start, mode);
+    }) {
         Some(Mode::PostBuildHygiene { config, skill_dir }) => {
             fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
         }
