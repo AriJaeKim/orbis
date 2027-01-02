@@ -1,11 +1,11 @@
-//! OS-timer deadline for the one-shot hook shim (PERF-25).
+//! Deadline guard for the one-shot hook shim (PERF-25).
 //!
-//! `CreateTimerQueueTimer` on Windows and `setitimer(ITIMER_REAL)` on Unix
-//! replace a per-invocation watchdog thread. Expiry is fail-closed: an
-//! enforcing hook exits 2 and an advisory hook exits 0. Neither path joins the
-//! stalled hook, so blocked stdin, filesystem calls and locks are covered.
-
-#![allow(unsafe_code, reason = "audited FFI module: OS timer arm and disarm")]
+//! Windows uses `CreateTimerQueueTimer` to avoid a per-invocation watchdog
+//! thread. Non-Windows platforms spawn a dedicated `"hook-deadline"` thread
+//! whose `process::exit` wakes killable NFS/FUSE/9p waits that a single-threaded
+//! `SIGALRM` handler cannot interrupt. Expiry is fail-closed: an enforcing hook
+//! exits 2 and an advisory hook exits 0. Neither path joins the stalled hook,
+//! so blocked stdin, filesystem calls and locks are covered.
 
 use fw_hooks::guards::deadline::enforcing;
 use std::io::{self, Write};
@@ -37,6 +37,7 @@ fn expire() -> ! {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "audited FFI module: OS timer arm and disarm")]
 mod imp {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -71,7 +72,7 @@ mod imp {
                     WT_EXECUTEONLYONCE,
                 )
             };
-            (created != 0).then_some(Self(handle))
+            (created != 0).then(|| Self(handle))
         }
     }
 
@@ -86,60 +87,36 @@ mod imp {
     }
 }
 
-#[cfg(unix)]
+#[cfg(not(windows))]
 mod imp {
-    use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
     use std::time::Duration;
 
     #[must_use = "dropping this disarms the deadline"]
-    pub(crate) struct Timer(());
-
-    // Async-signal-safe calls only: an atomic load, `write` and `_exit`.
-    extern "C" fn on_alarm(_signal: libc::c_int) {
-        let code = super::exit_code();
-        if code != 0 {
-            let message = super::BLOCK_MESSAGE;
-            // SAFETY: a static buffer passed with its exact length.
-            unsafe { libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len()) };
-        }
-        // SAFETY: `_exit` ends the process without running non-reentrant code.
-        unsafe { libc::_exit(code) }
-    }
+    pub(crate) struct Timer(Arc<AtomicBool>);
 
     impl Timer {
         pub(super) fn start(remaining: Duration) -> Option<Self> {
-            let handler: extern "C" fn(libc::c_int) = on_alarm;
-            // SAFETY: every pointer refers to a live local that is initialised
-            // before use, and `on_alarm` is async-signal-safe.
-            let installed = unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler as *const () as libc::sighandler_t;
-                libc::sigemptyset(&mut action.sa_mask);
-                let mut alarm: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut alarm);
-                libc::sigaddset(&mut alarm, libc::SIGALRM);
-                // An inherited blocked mask would hold the signal forever.
-                libc::sigaction(libc::SIGALRM, &action, null_mut()) == 0
-                    && libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, null_mut()) == 0
-            };
-            // A zero value would disarm the timer instead of firing it.
-            (installed && set_alarm(remaining.max(Duration::from_micros(1)))).then_some(Self(()))
+            let disarmed = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::clone(&disarmed);
+            thread::Builder::new()
+                .name("hook-deadline".into())
+                .spawn(move || {
+                    thread::sleep(remaining);
+                    if !cancelled.load(Ordering::Acquire) {
+                        super::expire();
+                    }
+                })
+                .ok()?;
+            Some(Self(disarmed))
         }
     }
 
     impl Drop for Timer {
         fn drop(&mut self) {
-            set_alarm(Duration::ZERO);
-        }
-    }
-
-    fn set_alarm(after: Duration) -> bool {
-        // SAFETY: `itimerval` is plain data, and `setitimer` only reads it.
-        unsafe {
-            let mut timer: libc::itimerval = std::mem::zeroed();
-            timer.it_value.tv_sec = after.as_secs() as _;
-            timer.it_value.tv_usec = after.subsec_micros() as _;
-            libc::setitimer(libc::ITIMER_REAL, &timer, null_mut()) == 0
+            self.0.store(true, Ordering::Release);
         }
     }
 }
@@ -226,23 +203,5 @@ mod tests {
         let output = run_probe("disarm");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("probe survived"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn inherited_blocked_alarm_still_exits_two() {
-        use std::os::unix::process::CommandExt;
-        let mut command = probe_command("enforcing");
-        // SAFETY: the hook only changes the child's signal mask before exec.
-        unsafe {
-            command.pre_exec(|| {
-                let mut alarm: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut alarm);
-                libc::sigaddset(&mut alarm, libc::SIGALRM);
-                libc::sigprocmask(libc::SIG_BLOCK, &alarm, std::ptr::null_mut());
-                Ok(())
-            });
-        }
-        assert_blocked(&command.output().unwrap());
     }
 }

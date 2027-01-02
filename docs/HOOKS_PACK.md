@@ -83,7 +83,7 @@ Writes an atomic, zero-LLM Markdown checkpoint (`1,024`–`65,536` bytes, defaul
 
 ## Watchdog deadlines and exit codes
 
-`fw-hook-shim` arms a dedicated watchdog thread before reading stdin or acquiring locks:
+`fw-hook-shim` arms a one-shot deadline (`CreateTimerQueueTimer` on Windows, dedicated watchdog thread on Unix) before reading stdin or acquiring locks:
 
 | Mode family | Watchdog budget | Timeout / error behavior | Exit codes |
 | --- | --- | --- | --- |

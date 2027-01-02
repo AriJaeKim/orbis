@@ -227,18 +227,35 @@ fn matches_input(raw: &str, path: bool, values: &[&str], budget: &mut usize) -> 
         return Ok(false);
     }
     let raw = raw.trim();
-    // Plain text needs no compiled regex: a substring read gives the same answer.
+    // Plain text needs no compiled regex: a substring read gives the same answer
+    // unless a budgeted value contains `ſ` or `K` (the only characters outside
+    // ASCII that Unicode case-folding maps onto ASCII letters).
     let literal = !path
         && !raw.is_empty()
         && raw.is_ascii()
         && !raw.starts_with("re:")
-        && !raw.starts_with("glob:")
-        && !values.iter().any(|value| value.contains(FOLDS_TO_ASCII));
+        && !raw.starts_with("glob:");
     if literal {
         let needle = raw.to_ascii_lowercase();
-        return any_value(values, budget, |value| {
-            value.to_ascii_lowercase().contains(&needle)
-        });
+        let mut regex: Option<Regex> = None;
+        for value in values {
+            *budget = budget
+                .checked_sub(value.len().max(1))
+                .ok_or(Failure::ParserBudgetExceeded)?;
+            let matched = if value.contains(FOLDS_TO_ASCII) {
+                let re = match &regex {
+                    Some(re) => re,
+                    None => regex.insert(compile(&regex::escape(raw), false, true)?),
+                };
+                re.is_match(value)
+            } else {
+                value.to_ascii_lowercase().contains(&needle)
+            };
+            if matched {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     let (pattern, is_glob) = if let Some(re) = raw.strip_prefix("re:") {
         (re.to_owned(), false)
@@ -439,6 +456,15 @@ mod tests {
             matches_input("zzz", false, &["12345678", "9"], &mut budget),
             Err(Failure::ParserBudgetExceeded)
         );
+    }
+
+    #[test]
+    fn early_literal_match_does_not_scan_remaining_values_outside_budget() {
+        let tail = "x".repeat(MAX_SCAN_BYTES * 2);
+        let values = ["demo", tail.as_str(), "\u{212a}"];
+        let mut budget = 8;
+        assert_eq!(matches_input("DEMO", false, &values, &mut budget), Ok(true));
+        assert_eq!(budget, 4);
     }
 
     #[test]

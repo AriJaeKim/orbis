@@ -38,8 +38,9 @@ fn deadline(mode: &Mode) -> Option<(Duration, bool)> {
     Some((Duration::from_millis(ms), enforcing))
 }
 
-// A one-shot OS timer covers blocked stdin, filesystem calls and lock
-// acquisition. The returned guard disarms it when `main` returns.
+// A one-shot deadline (Windows timer-queue timer, Unix watchdog thread) covers
+// blocked stdin, filesystem calls and lock acquisition. The returned guard
+// disarms it when `main` returns.
 fn arm_deadline(start: Instant, mode: &Mode) -> Option<deadline_timer::Armed> {
     let (budget, enforcing) = deadline(mode)?;
     guards::deadline::set_enforcing(enforcing);
