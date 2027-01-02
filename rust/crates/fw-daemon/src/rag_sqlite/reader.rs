@@ -323,34 +323,6 @@ pub(super) fn generation(path: &Path) -> Option<u64> {
     generation_with_stamp(path).map(|(g, _)| g)
 }
 
-#[cfg(test)]
-pub(crate) fn fixture_reader_cache_kib(dir: &Path, count: usize) -> Vec<i64> {
-    struct ResetFixture(Option<Pool>);
-    impl Drop for ResetFixture {
-        fn drop(&mut self) {
-            FIXTURE_POOL.set(self.0.take());
-        }
-    }
-    let _reset = ResetFixture(FIXTURE_POOL.replace(Some(Default::default())));
-    let mut sizes = Vec::with_capacity(count);
-    for index in 0..count {
-        let path = dir.join(format!("rag-reader-{index}.sqlite3"));
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch("CREATE TABLE t(x)")
-            .unwrap();
-        let mut lease = checkout(&path, Instant::now() + Duration::from_secs(2)).unwrap();
-        let kib = -lease
-            .reader()
-            .conn
-            .pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
-            .unwrap();
-        sizes.push(kib);
-        drop(lease);
-    }
-    sizes
-}
-
 pub(crate) fn roots(
     path: &Path,
     table: &'static str,
@@ -425,8 +397,35 @@ pub(super) fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fixture_reader_cache_kib(dir: &Path, count: usize) -> Vec<i64> {
+        struct ResetFixture(Option<Pool>);
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                FIXTURE_POOL.set(self.0.take());
+            }
+        }
+        let _reset = ResetFixture(FIXTURE_POOL.replace(Some(Default::default())));
+        let mut sizes = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = dir.join(format!("rag-reader-{index}.sqlite3"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x)")
+                .unwrap();
+            let mut lease = checkout(&path, Instant::now() + Duration::from_secs(2)).unwrap();
+            let kib = -lease
+                .reader()
+                .conn
+                .pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap();
+            sizes.push(kib);
+            drop(lease);
+        }
+        sizes
+    }
 
     #[test]
     fn idle_readers_share_at_most_four_mib_of_page_cache() {

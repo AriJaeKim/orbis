@@ -362,7 +362,8 @@ mod tests {
                 open.push(conn);
             }
         }
-        let rag_sizes = crate::rag_sqlite::reader::fixture_reader_cache_kib(dir.path(), RAG_READERS);
+        let rag_sizes =
+            crate::rag_sqlite::reader::tests::fixture_reader_cache_kib(dir.path(), RAG_READERS);
         assert_eq!(rag_sizes.len(), RAG_READERS);
         let mut rag_total = 0;
         for kib in rag_sizes {
