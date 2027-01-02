@@ -93,9 +93,14 @@ impl WorkloadBalancer {
 
     pub(crate) fn drain_target(&self, group: &BTreeMap<String, PeerEndpoint>) -> Option<String> {
         match self
-            .filtered_snapshot(None, None, None, PlacementScope::Peers, &[], |name, _| {
-                group.contains_key(name)
-            })
+            .filtered_snapshot(
+                None,
+                None,
+                None,
+                (PlacementScope::Peers, crate::workload_balancer::PlacementDemand::HeavyBuild),
+                &[],
+                |name, _| group.contains_key(name),
+            )
             .ok()?
             .decision
         {

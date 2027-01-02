@@ -45,7 +45,7 @@ pub(super) fn hosts(
             None,
             None,
             None,
-            PlacementScope::Peers,
+            (PlacementScope::Peers, crate::workload_balancer::PlacementDemand::ZeroHeavyReview),
             &[format!("provider:{key}")],
             |name, r| {
                 crate::workload_balancer::linked::permitted(&policy, &route.category, name)

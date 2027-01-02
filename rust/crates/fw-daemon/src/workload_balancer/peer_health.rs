@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    BalanceDecision, BalancePolicy, LOAD_COMPONENTS, NodeCapacitySample, PERCENT_SCALE,
-    valid_weight,
+    BalanceDecision, BalancePolicy, NodeCapacitySample, PERCENT_SCALE, PlacementDemand,
+    host_limits::DEFAULT_LOCAL_DISK_USAGE, valid_weight,
 };
 use crate::live_routes::TailscalePeersBackend;
+use fw_core::drfh::rank_hosts;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -174,37 +175,66 @@ pub(super) fn ranked_nodes_with_derp<'a>(
     requirements: &[String],
     allow_scale_up: bool,
     derp_peers: &BTreeMap<String, bool>,
+    demand: PlacementDemand,
+    local_disk: (f64, f64),
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
-    let score = |node: &NodeCapacitySample| {
-        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
+    let mut by_id = BTreeMap::new();
+    let mut drfh_hosts = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let (Some(ram), Some(cpu)) = (node.ram_pct, node.cpu_pct) else { continue };
         if !node.reachable
             || !valid_weight(node.weight)
             || !requirements.iter().all(|req| node.capabilities.contains(req))
         {
-            return None;
+            continue;
         }
         let scaling = policy.node_slots(&node.node_id, Some(ram), Some(cpu), allow_scale_up, true);
-        if scaling.gated || node.active_heavy_jobs >= scaling.effective_slots {
-            return None;
+        if scaling.gated {
+            continue;
         }
-        let jobs_pct =
-            PERCENT_SCALE * node.active_heavy_jobs as f64 / scaling.effective_slots as f64;
-        let derp = derp_penalty(derp_peers.get(&node.node_id).copied().unwrap_or(false));
-        Some(
-            (ram + cpu + jobs_pct) / (LOAD_COMPONENTS * node.weight)
+        let disk = if node.node_id == "local" { local_disk } else { DEFAULT_LOCAL_DISK_USAGE };
+        if let Some(host) = policy.drfh_host(node, scaling.effective_slots, disk) {
+            by_id.insert(node.node_id.as_str(), node);
+            drfh_hosts.push(host);
+        }
+    }
+    let choices = rank_hosts(
+        &drfh_hosts,
+        &demand.demand_vec(),
+        Some(&demand.affinity_vec()),
+        None,
+    );
+    let mut scored: Vec<_> = choices
+        .into_iter()
+        .filter_map(|choice| {
+            let node = *by_id.get(choice.host_id.as_str())?;
+            let secondary = if demand.is_zero_heavy() {
+                choice.active_bottleneck
+            } else {
+                choice.pre_dominant_score
+            };
+            let base = 0.5
+                * (choice.chebyshev_score.min(1.0) + secondary)
+                * PERCENT_SCALE
+                / node.weight;
+            let derp = derp_penalty(derp_peers.get(&node.node_id).copied().unwrap_or(false));
+            let score = base
                 + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches)
-                + derp,
-        )
-    };
-    let mut selected: Vec<_> = nodes
-        .iter()
-        .filter_map(|node| score(node).map(|score| (node, score)))
+                + derp;
+            score.is_finite().then_some((node, score, choice.cosine_affinity))
+        })
         .collect();
-    selected.sort_by(|(a, a_score), (b, b_score)| {
-        a_score
-            .total_cmp(b_score)
+    scored.sort_by(|(a, a_score, a_cos), (b, b_score, b_cos)| {
+        let primary = if (a_score - b_score).abs() <= 1e-9 {
+            std::cmp::Ordering::Equal
+        } else {
+            a_score.total_cmp(b_score)
+        };
+        primary
+            .then_with(|| b_cos.total_cmp(a_cos))
             .then_with(|| a.node_id.cmp(&b.node_id))
     });
+    let mut selected: Vec<_> = scored.into_iter().map(|(n, s, _)| (n, s)).collect();
     if derp_peers.len() >= 2 && selected.len() >= 2 {
         let draw = getrandom::u64().unwrap_or_default();
         let history = LATENCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -353,8 +383,18 @@ mod tests {
         let slow = "slow-probe.test.ts.net";
         let nodes = [sample(slow, 5.0, 5.0), sample(fast, 15.0, 15.0)];
         let mesh = BTreeMap::from([(fast.to_owned(), false), (slow.to_owned(), false)]);
-        let select =
-            || ranked_nodes_with_derp(&BalancePolicy::default(), &nodes, &[], true, &mesh)[0].0;
+        let select = || {
+            ranked_nodes_with_derp(
+                &BalancePolicy::default(),
+                &nodes,
+                &[],
+                true,
+                &mesh,
+                PlacementDemand::HeavyBuild,
+                DEFAULT_LOCAL_DISK_USAGE,
+            )[0]
+            .0
+        };
         let mut tracker = PeerBackoffTracker::default();
         assert_eq!(select().node_id, slow);
         let _ = TailscalePeersBackend::is_peer_derp_relayed(fast);
@@ -478,7 +518,15 @@ mod tests {
             ("a-derp.net.ts.net".into(), true),
             ("z-lan.net.ts.net".into(), false),
         ]);
-        let ranked = ranked_nodes_with_derp(&policy, &equal, &[], true, &derp);
+        let ranked = ranked_nodes_with_derp(
+            &policy,
+            &equal,
+            &[],
+            true,
+            &derp,
+            PlacementDemand::HeavyBuild,
+            DEFAULT_LOCAL_DISK_USAGE,
+        );
         assert!(matches!(
             decision(&ranked, equal.len()),
             BalanceDecision::Selected { node_id, .. } if node_id == "z-lan.net.ts.net"
@@ -490,7 +538,15 @@ mod tests {
             sample("a-derp.net.ts.net", 10.0, 10.0),
             sample("z-lan.net.ts.net", 75.0, 75.0),
         ];
-        let ranked_spill = ranked_nodes_with_derp(&policy, &overloaded, &[], true, &derp);
+        let ranked_spill = ranked_nodes_with_derp(
+            &policy,
+            &overloaded,
+            &[],
+            true,
+            &derp,
+            PlacementDemand::HeavyBuild,
+            DEFAULT_LOCAL_DISK_USAGE,
+        );
         assert!(matches!(
             decision(&ranked_spill, overloaded.len()),
             BalanceDecision::Selected { node_id, .. } if node_id == "a-derp.net.ts.net"

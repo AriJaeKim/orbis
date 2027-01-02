@@ -1,11 +1,47 @@
 //! Per-host CPU and RAM guards applied to placement.
 use super::{BalancePolicy, DEFAULT_MAX_HEAVY_JOBS_PER_NODE};
 use fw_core::{
+    drfh::{DrfhHost, Ef1HostLimits, ResourceVec, admit_ef1_review},
     elastic_pools::LOCAL_HOST,
     host_guards::{HostGuard, HostLimits, limits_for},
     resource_scaling::ResourceScalingResult,
 };
 use std::{io, path::Path};
+
+pub(super) const REFERENCE_DISK_HEADROOM_GB: f64 = 150.0;
+pub(super) const DEFAULT_LOCAL_DISK_USAGE: (f64, f64) = (0.0, REFERENCE_DISK_HEADROOM_GB);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementDemand {
+    /// Heavy build or write workload requiring 1 heavy build slot.
+    #[default]
+    HeavyBuild,
+    /// Read-only review, audit, verification, or research requiring 0 heavy slots (EF1).
+    ZeroHeavyReview,
+}
+
+impl PlacementDemand {
+    #[must_use]
+    pub const fn is_zero_heavy(self) -> bool {
+        matches!(self, Self::ZeroHeavyReview)
+    }
+
+    #[must_use]
+    pub const fn demand_vec(self) -> ResourceVec {
+        match self {
+            Self::HeavyBuild => ResourceVec { cpu: 0.0, ram: 0.0, heavy_slots: 1.0, disk_headroom: 0.0 },
+            Self::ZeroHeavyReview => ResourceVec { cpu: 0.0, ram: 0.0, heavy_slots: 0.0, disk_headroom: 0.0 },
+        }
+    }
+
+    #[must_use]
+    pub const fn affinity_vec(self) -> ResourceVec {
+        match self {
+            Self::HeavyBuild => ResourceVec { cpu: 1.0, ram: 1.0, heavy_slots: 1.0, disk_headroom: 0.5 },
+            Self::ZeroHeavyReview => ResourceVec { cpu: 0.5, ram: 0.5, heavy_slots: 0.0, disk_headroom: 0.1 },
+        }
+    }
+}
 
 /// A delegate may start compiling after placement. Until a reliable PID
 /// association exists, both the process and the write permit occupy capacity.
@@ -28,6 +64,28 @@ impl super::WorkloadBalancer {
         if let Some(pressure) = self.pressure.get() {
             pressure.configure(policy.local_limits());
         }
+    }
+
+    pub(super) fn local_disk_usage(
+        &self,
+        live: Option<&crate::live_routes::LiveServices>,
+    ) -> (f64, f64) {
+        let Some(free_gb) = live
+            .and_then(|l| l.hardware_prober.as_ref())
+            .and_then(|p| p.probe_hardware().disk_c.free_gb)
+        else {
+            return DEFAULT_LOCAL_DISK_USAGE;
+        };
+        let floor_gb = crate::toggles::ToggleStore::new(&self.state_dir)
+            .load()
+            .ok()
+            .and_then(|s| s.engine_settings?.disk_free_gb)
+            .map_or(0.0, f64::from);
+        if !free_gb.is_finite() || free_gb < 0.0 || free_gb < floor_gb {
+            return (REFERENCE_DISK_HEADROOM_GB + 1.0, REFERENCE_DISK_HEADROOM_GB);
+        }
+        let usable_gb = free_gb - floor_gb;
+        ((REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0), REFERENCE_DISK_HEADROOM_GB)
     }
 
     /// Ranked snapshots can predate another launch. Recount under the same
@@ -82,6 +140,60 @@ impl BalancePolicy {
     pub(super) fn local_limits(&self) -> (f64, f64) {
         let (ram, cpu) = self.limits(LOCAL_HOST);
         Self::clamped(ram, cpu)
+    }
+
+    pub(super) fn effective_limits(&self, id: &str) -> (f64, f64) {
+        if id == LOCAL_HOST { self.local_limits() } else { self.limits(id) }
+    }
+
+    pub(super) fn ef1_limits(&self, id: &str) -> Option<Ef1HostLimits> {
+        let local = [LOCAL_HOST, crate::host::name()];
+        let peer = [id];
+        let names: &[&str] = if id == LOCAL_HOST { &local } else { &peer };
+        let (max_ram, max_cpu) = self.effective_limits(id);
+        Ef1HostLimits::resolve(names, &self.host_guards, max_ram, max_cpu)
+    }
+
+    pub(super) fn admits_ef1_node(
+        &self,
+        id: &str,
+        ram_pct: Option<f64>,
+        cpu_pct: Option<f64>,
+        active_heavy_jobs: usize,
+        effective_slots: usize,
+    ) -> bool {
+        let Some(ram) = ram_pct else { return false };
+        let cpu = match cpu_pct {
+            Some(c) => c,
+            None if self.guard(id).max_cpu_pct.is_some() => return false,
+            None => 0.0,
+        };
+        let (max_ram, max_cpu) = self.effective_limits(id);
+        let (Some(used), Some(cap), Some(limits)) = (
+            ResourceVec::new(cpu, ram, active_heavy_jobs as f64, 0.0),
+            ResourceVec::new(max_cpu, max_ram, effective_slots as f64, REFERENCE_DISK_HEADROOM_GB),
+            self.ef1_limits(id),
+        ) else {
+            return false;
+        };
+        admit_ef1_review(&used, &ResourceVec::default(), &cap, limits, None).is_ok()
+    }
+
+    pub(super) fn drfh_host(
+        &self,
+        node: &super::NodeCapacitySample,
+        effective_slots: usize,
+        disk_usage: (f64, f64),
+    ) -> Option<DrfhHost> {
+        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
+        let (max_ram, max_cpu) = self.effective_limits(&node.node_id);
+        Some(DrfhHost {
+            host_id: node.node_id.clone(),
+            used: ResourceVec::new(cpu, ram, node.active_heavy_jobs as f64, disk_usage.0)?,
+            capacity: ResourceVec::new(max_cpu, max_ram, effective_slots as f64, disk_usage.1)?,
+            weight: node.weight,
+            ef1_limits: self.ef1_limits(&node.node_id)?,
+        })
     }
 
     fn clamped(ram: f64, cpu: f64) -> (f64, f64) {

@@ -445,11 +445,16 @@ pub(super) fn respond_dispatch_evaluate(
             && let Some(b) = balancer.filter(|b| b.linked())
             && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
         {
-            use crate::workload_balancer::{linked, PlacementScope};
+            use crate::workload_balancer::{PlacementDemand, PlacementScope, linked};
             let provider = peers::provider_key(provider.as_str());
             let requirements = delegate_requirements(&[], provider)?;
             let scope = if local_allowed { PlacementScope::Fleet } else { PlacementScope::Peers };
-            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, scope,
+            let demand = if matches!(task.task_kind, TaskKind::Review | TaskKind::BlindReview | TaskKind::Verification | TaskKind::Research) {
+                PlacementDemand::ZeroHeavyReview
+            } else {
+                PlacementDemand::HeavyBuild
+            };
+            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, (scope, demand),
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
                     && project.as_ref().is_none_or(|p| p.allows_peer(name))
                     && report.supports(provider, model))?.decision);

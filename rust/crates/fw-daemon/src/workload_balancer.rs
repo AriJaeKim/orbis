@@ -6,6 +6,7 @@ mod host_limits;
 pub(crate) mod linked;
 mod peer_health;
 mod routes;
+pub use host_limits::PlacementDemand;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -43,7 +44,6 @@ const MIN_NODE_WEIGHT: f64 = 0.01;
 const DEFAULT_NODE_WEIGHT: f64 = 1.0;
 const MAX_NODE_WEIGHT: f64 = 100.0;
 const PERCENT_SCALE: f64 = 100.0;
-const LOAD_COMPONENTS: f64 = 3.0;
 const RECENT_DISPATCH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RECENT_DISPATCHES: usize = 256;
 const PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -127,27 +127,13 @@ pub(crate) struct BalancePolicyPatch {
 
 impl BalancePolicy {
     fn apply_patch(&mut self, patch: BalancePolicyPatch) {
-        if let Some(v) = patch.max_ram_pct {
-            self.max_ram_pct = v;
-        }
-        if let Some(v) = patch.max_cpu_pct {
-            self.max_cpu_pct = v;
-        }
-        if let Some(v) = patch.max_heavy_jobs {
-            self.max_heavy_jobs = v;
-        }
-        if let Some(v) = patch.anti_pin_spread_penalty {
-            self.anti_pin_spread_penalty = v;
-        }
-        if let Some(v) = patch.node_weights {
-            self.node_weights = v;
-        }
-        if let Some(v) = patch.local_capabilities {
-            self.local_capabilities = v;
-        }
-        if let Some(v) = patch.peers {
-            self.peers = v;
-        }
+        if let Some(v) = patch.max_ram_pct { self.max_ram_pct = v; }
+        if let Some(v) = patch.max_cpu_pct { self.max_cpu_pct = v; }
+        if let Some(v) = patch.max_heavy_jobs { self.max_heavy_jobs = v; }
+        if let Some(v) = patch.anti_pin_spread_penalty { self.anti_pin_spread_penalty = v; }
+        if let Some(v) = patch.node_weights { self.node_weights = v; }
+        if let Some(v) = patch.local_capabilities { self.local_capabilities = v; }
+        if let Some(v) = patch.peers { self.peers = v; }
     }
 
     fn valid(&self) -> bool {
@@ -208,13 +194,25 @@ pub fn select_balanced_node(
     nodes: &[NodeCapacitySample],
     requirements: &[String],
 ) -> BalanceDecision {
+    select_balanced_node_for_demand(policy, nodes, requirements, PlacementDemand::HeavyBuild)
+}
+
+pub fn select_balanced_node_for_demand(
+    policy: &BalancePolicy,
+    nodes: &[NodeCapacitySample],
+    requirements: &[String],
+    demand: PlacementDemand,
+) -> BalanceDecision {
     if !policy.valid() {
         return BalanceDecision::Saturated {
             reason: "invalid_balance_policy",
             candidates_checked: nodes.len(),
         };
     }
-    peer_health::decision(&ranked_nodes(policy, nodes, requirements, true), nodes.len())
+    peer_health::decision(
+        &ranked_nodes(policy, nodes, requirements, true, demand, host_limits::DEFAULT_LOCAL_DISK_USAGE),
+        nodes.len(),
+    )
 }
 
 fn ranked_nodes<'a>(
@@ -222,8 +220,18 @@ fn ranked_nodes<'a>(
     nodes: &'a [NodeCapacitySample],
     requirements: &[String],
     allow_scale_up: bool,
+    demand: PlacementDemand,
+    local_disk: (f64, f64),
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
-    peer_health::ranked_nodes_with_derp(policy, nodes, requirements, allow_scale_up, &BTreeMap::new())
+    peer_health::ranked_nodes_with_derp(
+        policy,
+        nodes,
+        requirements,
+        allow_scale_up,
+        &BTreeMap::new(),
+        demand,
+        local_disk,
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -372,26 +380,48 @@ impl WorkloadBalancer {
         crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(&self.state_dir)
     }
 
+    #[cfg(test)]
     pub(crate) fn implicit_local<'a>(&'a self, sessions: &SessionService,
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>,
+    ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
+        self.implicit_local_for(sessions, telemetry, admitted_ram_pct, PlacementDemand::HeavyBuild)
+    }
+
+    pub(crate) fn implicit_local_for<'a>(&'a self, sessions: &SessionService,
+        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>, demand: PlacementDemand,
     ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let (local, held) = Capacity::local(&policy, Some(sessions), telemetry);
         Ok(move |provider: &str| {
-            !held && self.local_allowed(provider, &policy, &local, admitted_ram_pct)
+            !held && self.local_allowed_for(provider, &policy, &local, admitted_ram_pct, demand)
         })
     }
 
+    #[cfg(test)]
     fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
         admitted_ram_pct: Option<f64>) -> bool {
+        self.local_allowed_for(provider, policy, local, admitted_ram_pct, PlacementDemand::HeavyBuild)
+    }
+
+    fn local_allowed_for(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
+        admitted_ram_pct: Option<f64>, demand: PlacementDemand) -> bool {
+        let ram = local.ram_pct.or(admitted_ram_pct);
         let scaling = policy.node_slots(
-            "local", local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
+            "local", ram, local.cpu_pct, self.allow_scale_up(), false,
         );
         // Transport admission supplies provider support until an allowlist is configured.
         let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
-        (providers.peek().is_none() || providers.any(|name| name == provider))
-            && !scaling.gated
-            && local.active_heavy_jobs.is_some_and(|jobs| jobs < scaling.effective_slots)
+        if (providers.peek().is_some() && !providers.any(|name| name == provider)) || scaling.gated {
+            return false;
+        }
+        let Some(jobs) = local.active_heavy_jobs else {
+            return false;
+        };
+        if demand.is_zero_heavy() {
+            policy.admits_ef1_node("local", ram, local.cpu_pct, jobs, scaling.effective_slots)
+        } else {
+            jobs < scaling.effective_slots
+        }
     }
 
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
@@ -430,10 +460,7 @@ impl WorkloadBalancer {
 
     #[cfg(test)]
     fn replace_policy_for_test(&self, policy: &BalancePolicy) -> io::Result<()> {
-        let write = self
-            .policy_write
-            .lock()
-            .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
+        let write = self.policy_write.lock().map_err(|_| io::Error::other("balance policy lock poisoned"))?;
         self.replace_policy(&write, policy)
     }
 
@@ -452,10 +479,7 @@ impl WorkloadBalancer {
 
     /// Count a dispatch for load balancing. Durable placement claims handle duplicate prevention.
     pub(crate) fn record_dispatch(&self, id: &str) {
-        let mut recent = self
-            .recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if recent.len() >= MAX_RECENT_DISPATCHES {
             recent.pop_front();
         }
@@ -470,12 +494,25 @@ impl WorkloadBalancer {
         scope: PlacementScope,
         requirements: &[String],
     ) -> Result<Placement, Response> {
-        self.filtered_snapshot(live, sessions, telemetry, scope, requirements, |_, _| true)
+        self.snapshot_for(live, sessions, telemetry, scope, requirements, PlacementDemand::HeavyBuild)
+    }
+
+    pub(crate) fn snapshot_for(
+        &self,
+        live: Option<&LiveServices>,
+        sessions: Option<&SessionService>,
+        telemetry: Option<&ResourceTelemetry>,
+        scope: PlacementScope,
+        requirements: &[String],
+        demand: PlacementDemand,
+    ) -> Result<Placement, Response> {
+        self.filtered_snapshot(live, sessions, telemetry, (scope, demand), requirements, |_, _| true)
     }
 
     pub(crate) fn filtered_snapshot(
         &self, live: Option<&LiveServices>, sessions: Option<&SessionService>,
-        telemetry: Option<&ResourceTelemetry>, scope: PlacementScope, requirements: &[String],
+        telemetry: Option<&ResourceTelemetry>, (scope, demand): (PlacementScope, PlacementDemand),
+        requirements: &[String],
         allow: impl Fn(&str, &linked::Report) -> bool,
     ) -> Result<Placement, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
@@ -617,16 +654,29 @@ impl WorkloadBalancer {
             let reachable = online && may_send && capacity.is_some();
             add(&id, reachable, capacity);
         }
+        let local_disk = self.local_disk_usage(live);
         let (mut decision, alternatives) = if scope == PlacementScope::Local {
-            let local_decision = if allow_scale_up {
-                select_balanced_node(&policy, &nodes, requirements)
+            let local_decision = if !policy.valid() {
+                BalanceDecision::Saturated {
+                    reason: "invalid_balance_policy",
+                    candidates_checked: nodes.len(),
+                }
+            } else if allow_scale_up && local_disk == host_limits::DEFAULT_LOCAL_DISK_USAGE {
+                if demand == PlacementDemand::HeavyBuild {
+                    select_balanced_node(&policy, &nodes, requirements)
+                } else {
+                    select_balanced_node_for_demand(&policy, &nodes, requirements, demand)
+                }
             } else {
-                peer_health::decision(&ranked_nodes(&policy, &nodes, requirements, false), views.len())
+                peer_health::decision(
+                    &ranked_nodes(&policy, &nodes, requirements, allow_scale_up, demand, local_disk),
+                    views.len(),
+                )
             };
             (local_decision, Vec::new())
         } else {
             let ranked = peer_health::ranked_nodes_with_derp(
-                &policy, &nodes, requirements, allow_scale_up, &derp_peers,
+                &policy, &nodes, requirements, allow_scale_up, &derp_peers, demand, local_disk,
             );
             let decision = peer_health::decision(&ranked, views.len());
             let alternatives = ranked.into_iter().skip(1)
@@ -682,10 +732,7 @@ pub(crate) fn respond(
             Err(response) => return response,
         };
         return match balancer.patch_policy(patch) {
-            Ok(policy) => json_response(
-                200,
-                &json!({"schema_version": SCHEMA_VERSION, "policy": policy}),
-            ),
+            Ok(policy) => json_response(200, &json!({"schema_version": SCHEMA_VERSION, "policy": policy})),
             Err(response) => response,
         };
     }
@@ -696,12 +743,7 @@ pub(crate) fn respond(
     };
     let scope = if local_only { PlacementScope::Local } else { PlacementScope::Fleet };
     match balancer.snapshot(live, sessions, telemetry, scope, &[]) {
-        Ok(snapshot) if local_only => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION, "capacity": snapshot.local,
-            }),
-        ),
+        Ok(snapshot) if local_only => json_response(200, &json!({"schema_version": SCHEMA_VERSION, "capacity": snapshot.local})),
         Ok(snapshot) => json_response(
             200,
             &json!({

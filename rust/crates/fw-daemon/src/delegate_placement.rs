@@ -382,6 +382,11 @@ fn place_admitted_delegate(
     let mut ranked_placement = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
+    let placement_demand = if mode == PermissionMode::ReadOnly && isolation.is_none() && input.worktree.is_none() {
+        crate::workload_balancer::PlacementDemand::ZeroHeavyReview
+    } else {
+        crate::workload_balancer::PlacementDemand::HeavyBuild
+    };
     let (provider, model, effort) = if let Some(record) = &custom {
         let model = input.model.as_ref().filter(|m| m.as_str() != "auto")
             .or(record.default_model.as_ref()).ok_or_else(|| error(400, "missing_model"))?;
@@ -407,7 +412,7 @@ fn place_admitted_delegate(
         // Compare transport choices against the same local sample and hold.
         let local_sample = std::cell::OnceCell::new();
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
-            local_sample.get_or_init(|| balancer.implicit_local(svc, balance.telemetry, ram_pct))
+            local_sample.get_or_init(|| balancer.implicit_local_for(svc, balance.telemetry, ram_pct, placement_demand))
                 .as_ref().is_ok_and(|allowed| allowed(name))
         });
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)
@@ -423,7 +428,7 @@ fn place_admitted_delegate(
                         return false;
                     };
                     let Ok(peers) = balancer.filtered_snapshot(
-                        peer_live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+                        peer_live, Some(svc), balance.telemetry, (PlacementScope::Peers, placement_demand), &requirements,
                         |node, report| supports(node, report) && (!implicit_link || report.results)
                             && report.supports(key, model),
                     ) else { return false };
@@ -446,7 +451,7 @@ fn place_admitted_delegate(
                 // so a second balance decision cannot invalidate this ranking.
                 let scope = if probe_peers && !prefer { PlacementScope::Fleet } else { PlacementScope::Local };
                 let Ok(candidate) = balancer.filtered_snapshot(
-                    peer_live, Some(svc), balance.telemetry, scope, &requirements,
+                    peer_live, Some(svc), balance.telemetry, (scope, placement_demand), &requirements,
                     |node, report| supports(node, report) && report.supports(key, model),
                 ) else { return false };
                 if !matches!(candidate.decision, BalanceDecision::Selected { .. }) {
@@ -558,7 +563,7 @@ fn place_admitted_delegate(
         let placement = match preferred_peer.or(ranked_placement.filter(|_| loopback.is_none())) {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
-                if handoff { None } else { peer_live }, Some(svc), balance.telemetry, scope, &requirements,
+                if handoff { None } else { peer_live }, Some(svc), balance.telemetry, (scope, placement_demand), &requirements,
                 |name, report| supports(name, report) && report.supports(runner_provider, &model)
                     && (!handoff || (name == target && report.results && report.projects.iter()
                         .any(|p| Some(&p.id) == input.remote_project_id.as_ref()))),
@@ -610,8 +615,8 @@ fn place_admitted_delegate(
                         }
                     }
                     if peer_first && !peers_only && svc.check_delegate_transport(runner_provider).is_ok() {
-                        pending.allow_local = balancer.snapshot(None, Some(svc), balance.telemetry,
-                            PlacementScope::Local, &requirements)
+                        pending.allow_local = balancer.snapshot_for(None, Some(svc), balance.telemetry,
+                            PlacementScope::Local, &requirements, placement_demand)
                             .is_ok_and(|p| matches!(p.decision, BalanceDecision::Selected { .. }));
                     }
                 }

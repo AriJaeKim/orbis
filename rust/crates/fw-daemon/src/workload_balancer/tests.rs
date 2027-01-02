@@ -402,3 +402,101 @@ fn w24_placement_reservation_and_implicit_admission_precede_missing_ram_fallback
     assert!(allowed());
     assert!(b.reserve_write(&svc, Some(&t)).is_ok());
 }
+
+#[test]
+fn drfh_chebyshev_avoids_single_axis_ram_and_disk_bottlenecks() {
+    let policy = BalancePolicy::default();
+    // ram-hot has lower arithmetic mean ((81 + 5 + 0)/3 = 28.7) than balanced ((46 + 46 + 0)/3 = 30.7),
+    // but Chebyshev bottleneck avoids the near-limit 81/85 RAM node.
+    let ram_hot = NodeCapacitySample { ram_pct: Some(81.0), cpu_pct: Some(5.0), ..node("a-ram-hot") };
+    let balanced = NodeCapacitySample { ram_pct: Some(46.0), cpu_pct: Some(46.0), ..node("b-balanced") };
+    assert!(matches!(
+        select_balanced_node(&policy, &[ram_hot, balanced], &[]),
+        BalanceDecision::Selected { node_id, .. } if node_id == "b-balanced"
+    ));
+
+    // Low local disk headroom (below engine_settings.disk_free_gb floor) steers placement to healthy peer.
+    let root = crate::storage::tests::TempDir::new("drfh-disk-headroom");
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 1}, "limits": {}
+    }}))
+    .unwrap();
+    crate::toggles::ToggleStore::new(root.path()).apply_patch(&patch, 1).unwrap();
+    struct LowDisk;
+    impl crate::live_routes::HardwareProbeBackend for LowDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(10.0);
+            report.disk_c.free_gb = Some(20.0);
+            report
+        }
+    }
+    let b = WorkloadBalancer::new(root.path().into());
+    let low_disk = b.simulated_peer().with_hardware_prober(Arc::new(LowDisk));
+    let t = ResourceTelemetry::with_host_sample_for_test(10.0, 10.0);
+    let snap = b.snapshot(Some(&low_disk), None, Some(&t), PlacementScope::Fleet, &[]).unwrap();
+    assert!(matches!(
+        snap.decision,
+        BalanceDecision::Selected { node_id, .. } if node_id == "first.net.ts.net"
+    ));
+}
+
+#[test]
+fn ef1_zero_heavy_reviews_admit_under_full_build_slots_and_honor_host_guards() {
+    let mut policy = BalancePolicy {
+        max_ram_pct: 90.0,
+        max_cpu_pct: 95.0,
+        host_guards: vec![
+            fw_core::host_guards::HostGuard {
+                host: "primary.net.ts.net".into(),
+                max_cpu_pct: Some(95),
+                max_ram_pct: Some(85),
+            },
+            fw_core::host_guards::HostGuard {
+                host: "secondary.net.ts.net".into(),
+                max_cpu_pct: Some(90),
+                max_ram_pct: Some(85),
+            },
+        ],
+        ..Default::default()
+    };
+    policy.peers.insert("primary.net.ts.net".into(), PeerConfig { port: 8444 });
+    policy.peers.insert("secondary.net.ts.net".into(), PeerConfig { port: 8444 });
+
+    // Both nodes have 2/2 heavy build slots full: HeavyBuild is saturated, ZeroHeavyReview succeeds via EF1.
+    let full_primary = NodeCapacitySample {
+        ram_pct: Some(70.0),
+        cpu_pct: Some(92.0),
+        active_heavy_jobs: 2,
+        ..node("primary.net.ts.net")
+    };
+    let full_secondary = NodeCapacitySample {
+        ram_pct: Some(60.0),
+        cpu_pct: Some(89.0),
+        active_heavy_jobs: 2,
+        ..node("secondary.net.ts.net")
+    };
+    let candidates = [full_primary.clone(), full_secondary.clone()];
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &candidates, &[], PlacementDemand::HeavyBuild),
+        BalanceDecision::Saturated { .. }
+    ));
+    // Secondary (89/90 CPU, 60/85 RAM) and Primary (92/95 CPU, 70/85 RAM) are both EF1-admitted;
+    // primary fails if moved to secondary's 90% CPU guard, proving 90% vs 95% host guards apply.
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[full_primary], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Selected { node_id, .. } if node_id == "primary.net.ts.net"
+    ));
+    let over_90_secondary = NodeCapacitySample { cpu_pct: Some(90.0), ..full_secondary.clone() };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[over_90_secondary], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+    let over_85_ram = NodeCapacitySample { ram_pct: Some(85.1), ..full_secondary };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[over_85_ram], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+}

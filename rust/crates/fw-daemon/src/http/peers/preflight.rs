@@ -189,8 +189,14 @@ fn placeable(input: &CreateDelegateBody, task: &PeerTask<'_>) -> Result<(), Resp
         )
         .map_err(delegate_guards::LaunchGateDenial::into_response)?,
     );
-    let placement =
-        b.snapshot(None, Some(svc), telemetry, PlacementScope::Local, &input.required_capabilities)?;
+    let placement = b.snapshot_for(
+        None,
+        Some(svc),
+        telemetry,
+        PlacementScope::Local,
+        &input.required_capabilities,
+        crate::workload_balancer::PlacementDemand::ZeroHeavyReview,
+    )?;
     match placement.decision {
         BalanceDecision::Selected { .. } => Ok(()),
         BalanceDecision::Saturated { .. } => Err(error(503, "delegation_saturated")),
