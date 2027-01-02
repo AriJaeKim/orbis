@@ -1,0 +1,353 @@
+<section class="tab-panel" id="tab-constellation" aria-label="3D Orbis Visualizer">
+<div class="orb-guide-tip-chip" id="orbGuideTipChip" role="status">
+<button class="orb-guide-tip-trigger" id="orbGuideTipOpenBtn" type="button">
+<span class="tag accent mono">?</span>
+<span>New to Orbis? Tap <strong>? Guide</strong> to see what each button does</span>
+</button>
+<button class="orb-guide-tip-dismiss" id="orbGuideTipDismiss" type="button" aria-label="Dismiss Orbis guide tip">&times;</button>
+</div>
+<div class="orb-app">
+<div class="orb-fallback-banner" id="orb-fallback-banner" role="alert">
+<div style="display:flex;align-items:center;gap:8px;min-width:0;">
+<span class="orb-fallback-badge">FALLBACK MODE</span>
+<span id="orb-fallback-msg">WebGL or Three.js CDN unavailable — displaying calibrated 2D SVG orbital fallback.</span>
+</div>
+<button type="button" class="orb-hw-btn" id="orb-btn-retry-webgl">Retry WebGL</button>
+</div>
+<div class="orb-bezel">
+<div class="orb-bezel-top">
+<div class="orb-brand">
+<div class="orb-brand-mark" aria-hidden="true">
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1" stroke-opacity="0.45"/>
+<ellipse cx="8" cy="8" rx="6.8" ry="2.6" transform="rotate(-24 8 8)" stroke="var(--orb-accent-gold)" stroke-width="1"/>
+<circle cx="8" cy="8" r="2.2" fill="var(--orb-accent)"/>
+</svg>
+</div>
+<div class="orb-brand-titles">
+<span class="orb-brand-name">Orbis</span>
+<span class="orb-brand-sub" id="orb-engine-subtitle">Live 3D/2D fleet topology</span>
+</div>
+</div>
+<div class="orb-bezel-actions">
+<button type="button" class="orb-hw-btn is-active" id="orb-btn-auto" aria-pressed="true" title="Toggle gentle 3D auto-orbit">
+<span class="orb-led is-orbit" id="orb-led-auto"></span>
+<span id="orb-lbl-auto">ORBIS</span>
+</button>
+<button type="button" class="orb-hw-btn" id="orb-btn-pause" aria-pressed="false" title="Pause or resume orbital motion">
+<span class="orb-led" id="orb-led-motion"></span>
+<span id="orb-lbl-pause">LIVE</span>
+</button>
+</div>
+</div>
+<div class="orb-bezel-controls" hidden aria-hidden="true" style="display:none;">
+<div class="orb-mode-bar" role="tablist" aria-label="Visualizer visual mode">
+<button type="button" class="orb-mode-btn is-active" id="orb-mode-3d" data-orb-mode="3d" role="tab" aria-selected="true">
+<span class="orb-mode-pip"></span>
+<span>Orbit 3D</span>
+</button>
+<button type="button" class="orb-mode-btn" id="orb-mode-flashy" data-orb-mode="flashy" role="tab" aria-selected="false">
+<span class="orb-mode-pip"></span>
+<span>Orbit 3D Flashy</span>
+</button>
+<button type="button" class="orb-mode-btn" id="orb-mode-2d" data-orb-mode="2d" role="tab" aria-selected="false">
+<span class="orb-mode-pip"></span>
+<span>Orbit 2D</span>
+</button>
+</div>
+</div>
+</div>
+<details class="fw-declutter-details fw-orb-collapse" id="fwOrbPrompterDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Orbis Prompter</span>
+<span class="tag mono">Synced</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="orbit-prompter" id="orbitPrompterBar" data-min-id="orbit-prompter" aria-label="Orbis Prompt Composer synced with Overview">
+<div class="orbit-prompter-top">
+<span class="orbit-prompter-title"><span class="led accent"></span><span>Orbis Prompter · Synced</span><span class="preview-pill">Live · UI Cmds</span></span>
+<div class="fw-head-right">
+<button class="fw-min-btn" type="button" data-min-target="orbit-prompter" aria-expanded="true" aria-label="Minimize Orbis Prompter" title="Minimize / Expand">&minus;</button>
+</div>
+<div class="orbit-prompter-controls">
+<div class="composer-auto-pill new-only" id="orbitAutoPill" aria-label="Automatic model selection">
+<span class="led"></span>
+<span>Auto (Fleet Watch chooses best model)</span>
+</div>
+<select class="tool-select hide-in-new" id="orbitEnv" data-target-role="computer" aria-label="Orbis target computer">
+<option value="Local Host" selected>● Local Host (Local)</option>
+</select>
+<button type="button" class="tool-select hide-in-new" id="orbitModelSheetBtn" aria-haspopup="dialog" aria-expanded="false" title="Choose Model &amp; Effort"
+style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+<span id="orbitModelSheetLabel">Auto</span>
+<span aria-hidden="true" style="opacity:.7;">▾</span>
+</button>
+<select class="tool-select hide-in-new" id="orbitFamily" data-target-role="provider" aria-label="Orbis Provider" hidden aria-hidden="true" style="display:none;">
+<option value="Auto" selected>Provider: Auto</option>
+<option value="Claude">Claude</option>
+<option value="Codex">Codex</option>
+<option value="Codex API Key">Codex API Key</option>
+<option value="Antigravity">Gemini</option>
+<option value="Bonsai (Local)">Bonsai (Local)</option>
+<option value="OpenCode">OpenCode</option>
+<option value="Kiro">Kiro</option>
+<option value="Ollama">Ollama</option>
+</select>
+<select class="tool-select hide-in-new" id="orbitModel" data-target-role="model" aria-label="Orbis Model" hidden aria-hidden="true" style="display:none;">
+<option value="Auto" selected>Model: Auto</option>
+</select>
+<select class="tool-select hide-in-new" id="orbitEffort" data-target-role="effort" aria-label="Orbis Reasoning effort" hidden aria-hidden="true" style="display:none;">
+<option value="Auto" selected>Effort: Auto</option>
+<option value="Low">Effort: Low</option>
+<option value="Medium">Effort: Medium</option>
+<option value="High">Effort: High</option>
+<option value="XHigh">Effort: XHigh</option>
+<option value="Max">Effort: Max</option>
+</select>
+</div>
+</div>
+<div class="orbit-prompter-input-row">
+<input class="orbit-prompter-input" id="orbitPromptInput" type="text"
+placeholder="Send a goal or Fleet Watch command directly from Orbis (e.g. Run RAG audit and verify tests pass)…" aria-label="Orbis prompt input">
+<button class="send-btn" id="orbitPromptSendBtn" type="button">
+<span>Send</span>
+<span class="mono" style="font-size:10px;">↵</span>
+</button>
+</div>
+<div class="orbit-prompter-receipt" id="orbitPromptReceipt" role="status" aria-live="polite">
+<span id="orbitPromptReceiptText"></span>
+<button class="mini-btn" id="orbitPromptReceiptClose" type="button">Hide</button>
+</div>
+</div>
+</div>
+</details>
+<div class="orb-workspace">
+<div class="orb-stage-shell" id="orbStageShell" data-min-id="orbit-stage" aria-label="Interactive Three.js WebGL 3D Fleet Visualizer viewport">
+<div class="orb-stage-header-bar" id="orb-title-bar">
+<div class="orb-stage-header-left">
+<span class="led accent"></span>
+<span class="orb-stage-header-title" data-plain-label="Orbis · Live Map" data-tech-label="Visualizer">Orbis · Live Map</span>
+<button class="fw-help-btn" type="button" data-fw-tip="orbis" aria-label="What is Orbis?">?</button>
+<span class="fw-min-summary">26 Nodes · Interactive 3D/2D Map</span>
+</div>
+<div class="orb-stage-header-actions">
+<div class="orb-view-switch" id="orbViewSwitch" role="tablist" aria-label="Orbis view">
+<button type="button" class="orb-bar-btn is-active" id="orb-view-orbit" role="tab" data-orb-view="orbit" aria-selected="true"
+aria-controls="orb-stage-wrap" title="Show the live 3D orbit of your fleet">3D Orbit</button>
+<button type="button" class="orb-bar-btn" id="orb-view-tokecon" role="tab" data-orb-view="tokecon" aria-selected="false" aria-controls="orbTokEconMount"
+tabindex="-1" title="Show live Token Economics graphs">Token Economics</button>
+</div>
+<button type="button" class="orb-density-pill is-calm" id="orb-btn-density" aria-pressed="true" title="Switch Orbis between Calm (at-a-glance) and Detailed density">
+<span class="orb-density-dot" aria-hidden="true"></span>
+<span id="orb-density-label">Calm</span>
+</button>
+<select class="orb-bar-select" id="orb-type-select" aria-label="Orbis view type" title="Orbis view type" hidden tabindex="-1" aria-hidden="true">
+<option value="constellation" selected>Visualizer</option>
+</select>
+<select class="orb-bar-select" id="orb-dim-select" aria-label="Visualizer mode" title="Visualizer mode">
+<option value="3d" selected>Orbit 3D</option>
+<option value="flashy">Orbit 3D Flashy</option>
+<option value="2d">Orbit 2D</option>
+</select>
+<select class="orb-bar-select" id="orb-style-select" aria-label="Orbis style" hidden tabindex="-1" aria-hidden="true">
+<option value="3d" selected>Orbit 3D</option>
+<option value="flashy">Orbit 3D Flashy</option>
+<option value="2d">Orbit 2D</option>
+</select>
+<button type="button" class="orb-bar-btn" id="orb-btn-legend" aria-expanded="false" aria-controls="orbStageLegend" title="Show or hide Orbis Legend">Legend</button>
+<button type="button" class="orb-bar-btn is-active" id="orb-btn-projects" aria-pressed="true" title="Toggle Projects orbital ring"><span class="orb-led"
+id="orb-led-projects"></span><span>Projects</span></button>
+<button type="button" class="orb-bar-btn is-active" id="orb-btn-ring-motion" aria-pressed="true"
+title="Toggle independent rotation for each orbital ring"><span class="orb-led" id="orb-led-ring-motion"></span><span>Ring Motion</span></button>
+<button type="button" class="orb-bar-btn" id="orb-btn-live-feed" aria-expanded="false" aria-controls="orbLiveFeedCard"
+title="Show or hide Live Telemetry Feed and ring filters"><span class="orb-led"></span><span>Live Feed</span></button>
+<span class="orb-real-live-badge" id="orb-real-live-badge" role="status"
+title="Orbit traffic comes only from real /v1/live and /v1/prompt/trace activity. Zero simulated traffic.">&#9679; REAL LIVE</span>
+<button type="button" class="orb-guide-btn" id="orb-btn-guide" aria-haspopup="dialog" aria-controls="orbGuideBackdrop" title="Open Visualizer Controls Guide">? Guide</button>
+</div>
+</div>
+<div class="orb-sim-group orb-feed-drawer is-feed-hidden" id="orbLiveFeedCard" data-min-id="orbit-live-feed" aria-label="Live telemetry feed and ring filters" hidden>
+<div class="orb-sim-head">
+<div class="orb-sim-head-left">
+<span class="orb-live-badge" aria-label="Live Telemetry">LIVE TELEMETRY</span>
+<span class="orb-demo-sim-note" id="orbLiveFeedNote">Idle — waiting for real activity</span>
+<span class="fw-min-summary" id="orbLiveFeedSummary">All Live</span>
+</div>
+<div class="fw-head-right">
+<button class="fw-min-btn" type="button" data-min-target="orbit-live-feed" aria-expanded="true" aria-label="Minimize Live Telemetry Feed" title="Minimize / Expand">&minus;</button>
+<button class="orb-guide-tip-dismiss" type="button" id="orbLiveFeedCloseBtn" aria-label="Close Live Telemetry Feed" title="Close Live Telemetry Feed">&times;</button>
+</div>
+</div>
+<div class="orb-scenario-row" role="group" aria-label="Live orbit focus filters">
+<button type="button" class="orb-scenario-pill is-active" id="orb-sc-normal" data-orb-scenario="normal">
+<span class="orb-scenario-dot"></span><span>All Live</span>
+</button>
+<button type="button" class="orb-scenario-pill" id="orb-sc-catchup" data-orb-scenario="catchup">
+<span class="orb-scenario-dot"></span><span>Providers</span>
+</button>
+<button type="button" class="orb-scenario-pill" id="orb-sc-rag" data-orb-scenario="rag">
+<span class="orb-scenario-dot"></span><span>CORE Gate &amp; PRs</span>
+</button>
+<button type="button" class="orb-scenario-pill" id="orb-sc-hookblock" data-orb-scenario="hookblock">
+<span class="orb-scenario-dot"></span><span>Hooks &amp; Safety</span>
+</button>
+<button type="button" class="orb-scenario-pill" id="orb-sc-unknown" data-orb-scenario="unknown">
+<span class="orb-scenario-dot"></span><span>Unknown &ne; 0%</span>
+</button>
+</div>
+<div class="orb-live-feed-stream" id="orbLiveTelemetryList" role="log" aria-live="polite" aria-label="Real-time telemetry events">
+<div class="orb-live-feed-idle">Idle — waiting for real activity</div>
+</div>
+</div>
+<div class="orb-stage-canvas-wrap" id="orb-stage-wrap">
+<div id="orbFlowchartMount" class="orb-flowchart-mount" hidden></div>
+<div id="orbTokEconMount" class="orb-tokecon-mount" role="tabpanel" aria-label="Token Economics graphs" hidden></div>
+<div class="orb-stage-grid-bg" aria-hidden="true"></div>
+<span class="orb-reticle tl" aria-hidden="true"></span>
+<span class="orb-reticle tr" aria-hidden="true"></span>
+<span class="orb-reticle bl" aria-hidden="true"></span>
+<span class="orb-reticle br" aria-hidden="true"></span>
+<div class="orb-stage-hud-top">
+<div class="orb-calm-summary-pill" id="orbCalmSummaryPill" role="status" aria-live="polite">
+<span class="led" aria-hidden="true"></span>
+<span id="orbCalmSummaryText">Connecting to live telemetry…</span>
+</div>
+<div class="orb-hud-stack">
+<div class="orb-hud-tag">
+<span>CAM</span>
+<strong id="orb-hud-cam">AZ +32&deg; &middot; EL +24&deg; &middot; 1.00&times;</strong>
+</div>
+<div class="orb-hud-tag">
+<span>WEBGL</span>
+<strong id="orb-hud-renderer">3D ORBIS</strong>
+</div>
+</div>
+<div class="orb-hud-alert" id="orb-hud-scenario-badge">LIVE &middot; CONNECTING</div>
+</div>
+<canvas id="constellation-canvas" aria-label="Interactive Three.js 3D Fleet Watch node visualizer"></canvas>
+<div id="orb-svg-fallback-stage" aria-label="2D fallback Fleet Watch orbital diagram"></div>
+<div id="orb-label-layer" data-label-mode="compact" aria-hidden="true"></div>
+<div class="orb-stage-hud-bottom">
+<div class="orb-stage-hint" id="orb-hud-hint">DRAG ORBIS &middot; PINCH ZOOM &middot; TAP NODE</div>
+<div class="orb-cam-controls">
+<button type="button" class="orb-cam-btn" id="orb-btn-labels" title="Cycle node label style (Compact, Full, Off)">Labels: Compact</button>
+<button type="button" class="orb-cam-btn" id="orb-btn-zoom-out" aria-label="Zoom out">&minus;</button>
+<button type="button" class="orb-cam-btn" id="orb-btn-zoom-in" aria-label="Zoom in">+</button>
+<button type="button" class="orb-cam-btn" id="orb-btn-reset-cam" title="Reset Orbis view to center">Reset View</button>
+</div>
+</div>
+</div>
+<div class="orb-stage-footer is-legend-hidden" id="orbStageLegend" aria-label="Orbis legend" hidden>
+<div class="orb-stage-footer-row">
+<div class="orb-legend-items" id="orbLegendRings" aria-label="Orbis rings from center outward">
+<span class="orb-legend-item" title="Your Hub (this computer / local Fleet Watch core)"><span class="orb-lg-dot"
+style="background: var(--orb-accent-gold);"></span><strong>Core</strong> &mdash; Your Hub</span>
+<span class="orb-legend-item" title="Devices &amp; Tools (Your Phone, Other Computers, Storage, Skills)"><span class="orb-lg-dot"
+style="background: var(--orb-text-muted);"></span><strong>Inner Ring</strong> &mdash; Devices &amp; Tools</span>
+<span class="orb-legend-item" title="Control &amp; Safety (Usage Daemon, Safety Hooks, Test Gate, PRs)"><span class="orb-lg-dot"
+style="background: var(--orb-ok);"></span><strong>Mid Ring</strong> &mdash; Control &amp; Safety</span>
+<span class="orb-legend-item" title="AI Providers (Claude, Codex, Gemini, Local AI)"><span class="orb-lg-dot"
+style="background: var(--orb-info);"></span><strong>Outer Ring</strong> &mdash; AI Providers</span>
+</div>
+<span id="orb-hud-fps">IDLE</span>
+</div>
+<div class="orb-legend-items is-status-row" id="orbLegendStatus" aria-label="Orbis status colors and line styles">
+<span class="orb-legend-item"><span class="orb-lg-line is-solid"></span>Solid glow = Active / Healthy</span>
+<span class="orb-legend-item"><span class="orb-lg-dot" style="background: var(--orb-warn);"></span>Amber = Slowing / Caution</span>
+<span class="orb-legend-item"><span class="orb-lg-dot" style="background: var(--orb-crit);"></span>Red = Cap Reached / Attention</span>
+<span class="orb-legend-item"><span class="orb-lg-dash"></span>Dashed = Unknown (never assumed 0%)</span>
+<span class="orb-legend-item"><span class="orb-lg-dot" style="background: var(--orb-text-dim); opacity: 0.65;"></span>Dim = Offline / Standby</span>
+</div>
+</div>
+</div>
+<aside class="orb-console" aria-label="Live stats and node inspector">
+<div class="orb-kpi-grid">
+<div class="orb-kpi-cell">
+<span class="orb-kpi-label">Online</span>
+<span class="orb-kpi-val is-ok" id="orb-kpi-online">—</span>
+</div>
+<div class="orb-kpi-cell">
+<span class="orb-kpi-label">Claude / Codex</span>
+<span class="orb-kpi-val" id="orb-kpi-quota">—</span>
+</div>
+<div class="orb-kpi-cell">
+<span class="orb-kpi-label">CORE Gate</span>
+<span class="orb-kpi-val" id="orb-kpi-hook">—</span>
+</div>
+<div class="orb-kpi-cell">
+<span class="orb-kpi-label">RAM / CPU</span>
+<span class="orb-kpi-val" id="orb-kpi-flow">—</span>
+</div>
+</div>
+<section class="orb-panel" id="orbInspectorPanel" data-min-id="orbit-inspector" aria-label="Selected node inspector">
+<div class="orb-panel-head">
+<div class="orb-panel-title-wrap">
+<span class="orb-panel-kicker" id="orb-insp-shell">CORE &middot; SHELL 00</span>
+<span class="orb-panel-title" id="orb-insp-name">fw-daemon</span>
+</div>
+<div class="fw-head-right">
+<button type="button" class="orb-power-toggle is-on" id="orb-btn-node-toggle" aria-pressed="true">
+<span class="orb-power-switch-track"><span class="orb-power-switch-knob"></span></span>
+<span id="orb-lbl-node-toggle">ON</span>
+</button>
+<button class="fw-min-btn" type="button" data-min-target="orbit-inspector" aria-expanded="true" aria-controls="orbInspectorBody"
+aria-label="Toggle selected shell inspector" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="orb-panel-body" id="orbInspectorBody">
+<p class="orb-insp-desc" id="orb-insp-desc">Central local orchestrator bus coordinating provider routing, ledger writes, and local reading health.</p>
+<div class="orb-insp-grid">
+<div class="orb-insp-stat">
+<span class="orb-insp-stat-label">Load / Quota</span>
+<span class="orb-insp-stat-val" id="orb-insp-load">&mdash;</span>
+</div>
+<div class="orb-insp-stat">
+<span class="orb-insp-stat-label">Latency</span>
+<span class="orb-insp-stat-val" id="orb-insp-latency">&mdash;</span>
+</div>
+<div class="orb-insp-stat">
+<span class="orb-insp-stat-label">Status</span>
+<span class="orb-insp-stat-val" id="orb-insp-status">&mdash;</span>
+</div>
+<div class="orb-insp-stat">
+<span class="orb-insp-stat-label">Active Links</span>
+<span class="orb-insp-stat-val" id="orb-insp-links">&mdash;</span>
+</div>
+</div>
+<div>
+<div class="orb-insp-neighbors-label">Connected Topology</div>
+<div class="orb-chip-row" id="orb-insp-neighbors"></div>
+</div>
+</div>
+</section>
+<details class="fw-declutter-details fw-orb-collapse" id="fwOrbDirectoryDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Fleet Nodes Directory</span>
+<span class="tag mono" id="fwOrbDirCountPill">26 nodes</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<section id="orbDirectoryPanel" aria-label="Fleet topology directory">
+<span class="orb-panel-title" hidden>Fleet Nodes</span>
+<div class="orb-shell-tabs" role="tablist" aria-label="Filter by orbital shell">
+<button type="button" class="orb-shell-tab is-active" id="orb-tab-all" data-orb-shell="all" role="tab" aria-selected="true">All</button>
+<button type="button" class="orb-shell-tab" id="orb-tab-core" data-orb-shell="core" role="tab" aria-selected="false">Core</button>
+<button type="button" class="orb-shell-tab" id="orb-tab-inner" data-orb-shell="inner" role="tab" aria-selected="false">Inner</button>
+<button type="button" class="orb-shell-tab" id="orb-tab-mid" data-orb-shell="mid" role="tab" aria-selected="false">Mid</button>
+<button type="button" class="orb-shell-tab" id="orb-tab-outer" data-orb-shell="outer" role="tab" aria-selected="false">Outer</button>
+</div>
+<div class="orb-node-list" id="orb-node-list"></div>
+</section>
+</div>
+</details>
+</aside>
+</div>
+</div>
+</section>

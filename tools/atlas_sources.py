@@ -21,6 +21,7 @@ SCRIPT_SRC_RE: Final = re.compile(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w
 LAZY_SCRIPT_RE: Final = re.compile(r'<link\b[^>]*rel="lazy-script" href="/(assets/(?:[\w-]+/)*[\w.-]+\.js)"')
 DYNAMIC_IMPORT_RE: Final = re.compile(r'import\(\s*["\']/(assets/(?:[\w-]+/)*[\w.-]+\.js)["\']\s*\)')
 PART_DIRECTIVE_RE: Final = re.compile(r"(?m)^//#part ([\w./-]+)$")
+HTML_PART_RE: Final = re.compile(r"(?m)^<!--#part (partials/[\w.-]+\.html)-->\r?\n")
 EXPORT_RE: Final = re.compile(r"window\.(__fw\w+)\s*=(?!=)")
 SETTING_HEADING_RE: Final = re.compile(r"[\w &+()/,-]{1,80}")
 SETTING_HTML_RE: Final = re.compile(r'class="setting-group-label"[^>]*>([^<]+)<')
@@ -39,6 +40,18 @@ TextReader = Callable[[Path], str]
 
 def _default_read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def expand_html_parts(web_root: Path, page: str, reader: TextReader | None = None) -> str:
+    """Replace each ``<!--#part partials/*.html-->`` line with its file, as the daemon serves it."""
+    read = _default_read if reader is None else reader
+    return HTML_PART_RE.sub(lambda match: read(Path(web_root) / match[1]), page)
+
+
+def read_stitched_index(root: Path) -> str:
+    """The whole dashboard page of the repository at ``root``."""
+    web_root = Path(root) / "web"
+    return expand_html_parts(web_root, _default_read(web_root / "index.html"))
 
 
 def _codes(items: list[str] | tuple[str, ...]) -> str:
@@ -274,7 +287,8 @@ class WebAssetReader:
     ) -> tuple[dict[str, int], dict[str, int], list[list[str]], list[str]]:
         """Collect ``(tabs, settings, scripts, contracts)`` reading each physical file once."""
         if page is None:
-            page = self._reader(self.web_root / "index.html")
+            shell = self._reader(self.web_root / "index.html")
+            page = expand_html_parts(self.web_root, shell, self._reader)
         lines = page.splitlines()
         scripts: list[list[str]] = []
         settings: dict[str, int] = {}

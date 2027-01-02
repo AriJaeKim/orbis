@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const nav = fs.readFileSync(path.join(__dirname, "../web/assets/collapsible_bottom_nav.js"), "utf8");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const markup = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8")
+const markup = require("./support/web_page.cjs").rawPage()
   .match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
 
 function fixture(t) {

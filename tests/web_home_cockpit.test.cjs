@@ -9,7 +9,7 @@ const vm = require("node:vm");
 const ROOT = path.join(__dirname, "..");
 const readLf = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
-const HTML = readLf("web/index.html");
+const HTML = require("./support/web_page.cjs").rawPage().replace(/\r\n/g, "\n");
 const dashboard = require("./support/web_page.cjs").bundle("dashboard.js").replace(/\r\n/g, "\n");
 const PART_16 = dashboard.slice(dashboard.indexOf("  function revealWorkTarget"), dashboard.indexOf("  function renderOverviewStatus("));
 const PART_17 = dashboard.slice(dashboard.indexOf("  const HOME_ACTIVE_DELEGATE_STATES"), dashboard.indexOf("  function renderPipeline("));

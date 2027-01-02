@@ -1,0 +1,307 @@
+<button class="mini-btn" type="button" data-system-route="fleet">Back to System</button>
+<div id="systemProvidersSlot" data-overview-block="providerBlocks">
+<div class="panel overview-providers-panel" id="overviewProvidersSection" data-min-id="overview-providers">
+<div class="panel-head" style="margin-bottom:0;">
+<div class="panel-title">
+<span class="led accent"></span>
+<span data-plain-label="Providers" data-tech-label="Providers">Providers</span>
+<button class="fw-help-btn" type="button" data-fw-tip="liveQuota" aria-label="How to use Providers">?</button>
+<span class="tag mono" id="overviewProvidersCount">Connecting</span>
+</div>
+<div class="overview-providers-head-right fw-head-right">
+<button class="mini-btn is-accent" id="overviewCustomizeProvidersBtn" type="button" aria-label="Customize Overview provider blocks">Customize</button>
+<button class="fw-min-btn" type="button" data-min-target="overview-providers" aria-expanded="true" aria-label="Minimize Your AI Windows" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<section class="overview-prov-card local-llm-control" id="localLlmControl" aria-labelledby="localLlmTitle">
+<div class="overview-prov-top">
+<div class="local-llm-title">
+<strong id="localLlmTitle">Local LLM</strong>
+<span class="tag mono warn" id="localLlmStatus" role="status">Unknown</span>
+</div>
+<button class="keycap-btn is-accent" id="localLlmToggle" aria-describedby="localLlmExternalHelp" type="button" disabled>Start</button>
+</div>
+<p class="section-sub local-llm-message" id="localLlmExternalHelp" hidden></p>
+<p class="mono local-llm-message" id="localLlmSummary" hidden></p>
+<details>
+<summary>Configuration</summary>
+<form class="local-llm-form" id="localLlmForm">
+<span class="section-sub local-llm-wide">Custom settings use llama.cpp. Reset to defaults clears all overrides, including DFlash2, and restores automatic selection.</span>
+<label class="local-llm-wide">Binary path
+<input class="settings-input mono" name="binary_path" placeholder="Auto-discover llama-server">
+</label>
+<label class="local-llm-wide">Model path
+<input class="settings-input mono" name="model_path" placeholder="Auto-discover GGUF model">
+</label>
+<label>Host
+<select class="settings-input mono" name="host">
+<option value="127.0.0.1">127.0.0.1</option>
+<option value="localhost">localhost</option>
+<option value="::1">::1</option>
+</select>
+</label>
+<label>Port
+<input class="settings-input mono" name="port" type="number" min="1" max="65535" required>
+</label>
+<label class="local-llm-wide">Model alias
+<input class="settings-input mono" name="alias">
+</label>
+<label class="local-llm-wide">Tuning arguments, one argument per line
+<textarea class="settings-input mono" name="extra_args" rows="4" placeholder="-ngl&#10;99&#10;-c&#10;8192"></textarea>
+</label>
+<div class="local-llm-wide">
+<button class="mini-btn" type="submit" disabled>Save configuration</button>
+<button class="mini-btn" type="button" id="localLlmReset" disabled>Reset to defaults</button>
+</div>
+</form>
+</details>
+<p class="local-llm-message" id="localLlmFeedback" role="status" hidden></p>
+</section>
+<div class="overview-providers-grid" id="overviewProvidersGrid"></div>
+</div>
+</div>
+<div id="systemMaxTokenSlot">
+<div class="panel maxtoken-ov-card" id="overviewMaxTokenSection" data-min-id="overview-max-token">
+<div class="panel-head maxtoken-head" style="margin-bottom:0;">
+<div class="maxtoken-head-row1">
+<div class="panel-title maxtoken-title">
+<span class="led amber" id="ovMaxTokenLed"></span>
+<span class="maxtoken-title-text">Maximize Usage Mode</span>
+</div>
+<button class="fw-min-btn maxtoken-min-btn" type="button" data-min-target="overview-max-token" aria-expanded="true"
+aria-label="Minimize Maximize Usage Mode" title="Minimize / Expand">&minus;</button>
+</div>
+<div class="maxtoken-head-row2 fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="token_mode">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="token_mode" title="View Token Mode JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" type="button" data-custom-config-add="pace" title="Create a custom Pace / Token Mode profile">+ New Custom Pace Profile</button>
+<span class="tag amber mono" id="ovMaxTokenStateTag">UNKNOWN</span>
+<button class="hw-toggle" id="ovMaxTokenToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
+<button class="mini-btn" id="ovMaxTokenOpenTimelineBtn" type="button" title="Open Usage limits">Levers</button>
+</div>
+</div>
+<div class="maxtoken-ov-sub" id="ovMaxTokenSub">Loading per-provider live token states…</div>
+<div class="maxtoken-prov-grid" id="ovMaxTokenProvidersGrid" aria-label="Per-provider Maximize Token Mode status"></div>
+<div class="fw-custom-cfg-section" data-custom-config-list="pace"></div>
+<div class="maxtoken-ov-foot">
+<span id="ovMaxTokenFootLeft">Toggle applies to known live providers only</span>
+<span class="mono" id="ovMaxTokenFootRight">Unknown ≠ 0% fail-closed</span>
+</div>
+</div>
+</div>
+<div class="stack" id="overviewUsageMovedStack" style="margin-top:4px;">
+<details class="timeline-quota-details" id="timelineQuotaDetails">
+<summary class="timeline-quota-summary">
+<div class="timeline-quota-summary-left">
+<div class="timeline-quota-summary-title">
+<span>Limits &amp; Maximize Token Mode</span>
+<span class="tag amber mono" id="timelineMaxUsageBadge">Maximize Token: Unknown</span>
+<span class="tag mono" id="timelineQuotaSummaryPill">Loading live quotas…</span>
+</div>
+<div class="timeline-quota-summary-sub" id="timelineQuotaSummarySub">Live provider meters, Team Gate pools &amp; Maximize Token Mode</div>
+</div>
+<span class="timeline-quota-chevron" aria-hidden="true">▾</span>
+</summary>
+<div class="timeline-quota-body">
+<div class="maxu-wrap" id="maximizeUsageWrap" style="margin-top:0;">
+<button class="new-advanced-toggle-btn new-only" id="newAdvancedQuotasToggle" type="button" aria-expanded="true" aria-controls="maximizeUsageCard">
+<span class="new-advanced-summary-left">
+<span>Maximize Token Mode</span>
+<span class="new-advanced-hint" id="newAdvancedQuotasHint">Maximize Token settings</span>
+</span>
+<span class="new-advanced-chevron" aria-hidden="true">▾</span>
+</button>
+<div class="maxu-card" id="maximizeUsageCard">
+<div class="maxu-head">
+<div class="maxu-head-copy">
+<div class="maxu-title-row">
+<span class="led" id="maxuMasterLed"></span>
+<h2 class="maxu-title">Maximize Token Mode</h2>
+<span class="tag" id="maxuMasterTag">Unknown</span>
+</div>
+<p class="maxu-desc">Adjust pacing for providers with measured usage.</p>
+</div>
+<button class="hw-toggle" id="maxuMasterToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
+</div>
+<div class="maxu-live-pill" id="maxuLiveStatusPill" role="status" aria-live="polite">
+<span class="led" id="maxuLivePillLed"></span>
+<span id="maxuLivePillText">Loading provider windows…</span>
+</div>
+<div class="maxtoken-prov-grid maxtoken-inline-grid" id="maxuProviderChips" aria-label="Live per-provider Maximize Token Mode status"></div>
+<div class="maxu-readout" id="maxuReadout">
+<div class="maxu-readout-top">
+<span class="maxu-readout-kicker">Provider usage</span>
+<span class="tag amber" id="maxuStatusBadge">Awaiting Live Telemetry</span>
+</div>
+<div class="maxu-readout-val-row">
+<span class="maxu-big-val is-unknown" id="maxuProjectedVal">Unknown</span>
+<span class="tag mono" id="maxuDeltaBadge">No live reading</span>
+</div>
+<div class="maxu-track" aria-label="Subscription utilization meter">
+<div class="maxu-fill is-unknown" id="maxuProgressFill" style="width:0%"></div>
+</div>
+<div class="maxu-readout-foot">
+<span id="maxuReadoutSummary">Awaiting live provider telemetry · Unknown ≠ 0% fail-closed per provider</span>
+</div>
+</div>
+<div class="maxu-modules" id="maxuModulesList" role="group" aria-label="Maximize Token Mode modular levers">
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head">
+<span class="maxu-mod-name">1. 5h Window Kickoff</span>
+</div>
+<div class="maxu-mod-desc">Start rolling 5h clock early for 3 windows/day</div>
+</div>
+<button class="hw-toggle" id="maxuSwitch-kickoff" type="button" role="switch" aria-checked="false"
+data-maxu-mod="kickoff" aria-label="Toggle 5h Window Kickoff"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head">
+<span class="maxu-mod-name">2. Weekly Glide Path</span>
+</div>
+<div class="maxu-mod-desc">Auto-escalate tier/effort when under pace, step down when ahead</div>
+</div>
+<button class="hw-toggle" id="maxuSwitch-glidePath" type="button" role="switch" aria-checked="false"
+data-maxu-mod="glidePath" aria-label="Toggle Weekly Glide Path"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head">
+<span class="maxu-mod-name">3. End-of-Window Burn</span>
+</div>
+<div class="maxu-mod-desc">Drain queued tests/docs/audits before reset</div>
+</div>
+<button class="hw-toggle" id="maxuSwitch-endBurn" type="button" role="switch" aria-checked="false"
+data-maxu-mod="endBurn" aria-label="Toggle End-of-Window Burn"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head">
+<span class="maxu-mod-name">4. Cache-Warmth Batching</span>
+</div>
+<div class="maxu-mod-desc">Group same-repo work inside 5-min prompt-cache TTL</div>
+</div>
+<button class="hw-toggle" id="maxuSwitch-cacheBatch" type="button" role="switch" aria-checked="false"
+data-maxu-mod="cacheBatch" aria-label="Toggle Cache-Warmth Batching"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head">
+<span class="maxu-mod-name">5. Cross-Provider Spillover</span>
+</div>
+<div class="maxu-mod-desc">Route overflow to secondary sub or local Bonsai at 85% of 5h window</div>
+</div>
+<button class="hw-toggle" id="maxuSwitch-spillover" type="button" role="switch" aria-checked="false"
+data-maxu-mod="spillover" aria-label="Toggle Cross-Provider Spillover"></button>
+</div>
+</div>
+<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line-subtle);">
+<div class="panel-head" style="margin-bottom:8px;">
+<div class="panel-title"><span class="led"></span><span>What Usage Mode Is Doing</span></div>
+<span class="tag mono" id="usageEffActiveTag">Unknown</span>
+</div>
+<div class="maxu-modules" id="usageEffLeversList" role="group" aria-label="Individual Usage Mode efficiency levers">
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Local Symbol RAG (FTS5)</span></div>
+<div class="maxu-mod-desc">Read exact symbol slices instead of whole files to cut prompt tokens</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="symbol_rag" aria-label="Toggle Local Symbol RAG"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Local BGE-Small Embeddings</span></div>
+<div class="maxu-mod-desc">Semantic retrieval on local CPU vectors (0 cloud embedding tokens)</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="local_embeddings" aria-label="Toggle Local BGE-Small Embeddings"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Compact Review Packets</span></div>
+<div class="maxu-mod-desc">Send focused diffs &amp; caller slices to reviewers instead of full repo scans</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="review_packets" aria-label="Toggle Compact Review Packets"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Bonsai &amp; Colab Pre-Audits</span></div>
+<div class="maxu-mod-desc">Offload security/ReDoS pre-checks &amp; specs to local Bonsai / Colab GPU (enable_thinking: off)</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="local_offload" aria-label="Toggle Bonsai and Colab Pre-Audits"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Step-Down Quota Pacing</span></div>
+<div class="maxu-mod-desc">Cap cloud providers to 1 stream when ahead of weekly pace so quotas never hit walls</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="step_down_pacing" aria-label="Toggle Step-Down Quota Pacing"></button>
+</div>
+<div class="maxu-mod-row">
+<div class="maxu-mod-copy">
+<div class="maxu-mod-head"><span class="maxu-mod-name">Bounded CORE Workers (4)</span></div>
+<div class="maxu-mod-desc">Keep local verification under 80% committed RAM to avoid OOM retries</div>
+</div>
+<button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="bounded_workers" aria-label="Toggle Bounded CORE Workers"></button>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="simple-only simple-quota-list">
+<div>
+<h1 class="display-head">Providers</h1>
+<p class="section-sub">How much room you have left on each assistant right now.</p>
+</div>
+<div id="simpleQuotasMount" class="stack"></div>
+</div>
+<div class="pro-only stack">
+<div class="panel-head" style="margin-bottom:2px;">
+<div>
+<h1 class="display-head">Pace Controls &amp; Optimal Goal</h1>
+<p class="section-sub">Compare routes by task, then adjust provider limits below.</p>
+</div>
+<div class="fw-head-right">
+<span class="fw-backing-file-info mono" data-backing-subsystem="pace">path unavailable</span>
+<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="pace" title="View Pace Controls JSON">JSON</button>
+<button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomPaceBtn" type="button" data-custom-config-add="pace"
+title="Create a custom Pace / Token Mode profile">+ New Custom Pace Profile</button>
+<button class="keycap-btn" id="resetAllPaceBtn" type="button">Reset Auto</button>
+</div>
+</div>
+<form class="panel stack" id="paceGoal">
+<h2 class="display-head fw4-h2">Optimal Goal</h2>
+<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+<label>Goal <select class="tool-select" name="profile"></select></label>
+<label>Monthly API budget ($) <input class="tool-select" type="number" min="0" step="any" placeholder="Unset" name="budget"></label>
+<label>Million tokens/month <input class="tool-select" type="number" min="0" step="any" placeholder="Unknown" name="volume"></label>
+<label>Cost weight <output name="percent"></output><input type="range" name="weight" min="0" max="100"></label>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+<button class="mini-btn is-accent" type="submit">Save changes</button>
+<input class="tool-select" name="custom" aria-label="New goal name" placeholder="New goal name" maxlength="80">
+<button class="mini-btn" type="submit" value="copy">Save as new goal</button>
+<span role="status"></span>
+</div>
+<strong>Cost-Aware Optimal Recommendation</strong>
+<div class="stack" data-recommendations></div>
+<p class="section-sub">Advisory only. Optimal and Max Quality favor measured routes first. Cost weight trades pass rate against relative API cost. Light
+tasks can use Bonsai, Qwen4 or Ollama for $0 in local API fees. Standard uses mid-tier models and Complex / Security requires flagship models. Flat plans favor spare
+quota near reset. API estimates use complete historical costs at your projected volume. Confirm API access separately. Budget filters estimates, it does not enforce
+spending.</p>
+</form>
+<div class="fw-custom-cfg-section" data-custom-config-list="pace"></div>
+</div>
+</div>
+</details>
+<section class="timeline-quota-details" id="tokenEconomicsDetails" style="margin-top:10px;padding:12px">
+<label class="timeline-quota-summary-title">
+<input type="checkbox" role="switch" id="tokEconEnabled">
+Token &amp; Cache Economics
+</label>
+<div class="timeline-quota-summary-sub" id="tokEconSub">Show the local token summary here. This switch only controls the display.</div>
+<button class="mini-btn" type="button" id="tokEconRefresh" hidden>Refresh</button>
+<div role="status" id="tokEconStatus"></div>
+<div id="tokenEconomicsBody"></div>
+</section>
+</div>

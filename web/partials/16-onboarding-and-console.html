@@ -1,0 +1,375 @@
+<div class="onboarding-backdrop" id="onboardingBackdrop" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle">
+<div class="onboarding-modal">
+<div class="onboarding-head">
+<div>
+<div class="onboarding-eyebrow">
+<span class="tag mono" id="onboardingStepPill">Step 1 of 3</span>
+<span class="tag mono">30s Tour · Private Live</span>
+</div>
+<h2 class="onboarding-title" id="onboardingTitle">Pick how you work</h2>
+<div class="onboarding-sub" id="onboardingSub">Choose a calm starting view. You can switch modes anytime from the top bar.</div>
+</div>
+<button class="ob-close-x" id="onboardingCloseXBtn" type="button" aria-label="Skip and close onboarding">&times;</button>
+</div>
+<div class="onboarding-body">
+<div class="ob-pane is-active" id="onboardingStep1" role="radiogroup" aria-label="Pick how you work">
+<div class="ob-mode-grid">
+<button class="ob-mode-card is-selected" type="button" role="radio" aria-checked="true" data-ob-mode="default">
+<div class="ob-mode-card-top">
+<span class="ob-mode-title-group">
+<span class="ob-mode-title">Default</span>
+<span class="tag">Guided</span>
+</span>
+<span class="ob-mode-radio" aria-hidden="true"></span>
+</div>
+<ul class="ob-mode-bullets">
+<li><strong>Shows:</strong> Live Quota, Quick Prompt &amp; Calm Orbis</li>
+<li><strong>Calm Orbis:</strong> Clean live map with zero dev jargon</li>
+<li><strong>Hides:</strong> Raw PRs, Gate Queue, Backlog &amp; pace math</li>
+</ul>
+</button>
+<button class="ob-mode-card" type="button" role="radio" aria-checked="false" data-ob-mode="vibe">
+<div class="ob-mode-card-top">
+<span class="ob-mode-title-group">
+<span class="ob-mode-title">Vibe</span>
+<span class="tag">Creative</span>
+</span>
+<span class="ob-mode-radio" aria-hidden="true"></span>
+</div>
+<ul class="ob-mode-bullets">
+<li><strong>Shows:</strong> Prompt-first + Live Console, Themes, Wallpapers &amp; Companion</li>
+<li><strong>Calm Orbis:</strong> Minimal chrome with Safe/Fast build tempo</li>
+<li><strong>Hides:</strong> Heavy engineering tables &amp; raw logs</li>
+</ul>
+</button>
+<button class="ob-mode-card" type="button" role="radio" aria-checked="false" data-ob-mode="engineer">
+<div class="ob-mode-card-top">
+<span class="ob-mode-title-group">
+<span class="ob-mode-title">Engineer</span>
+<span class="tag accent">Build &amp; Review</span>
+</span>
+<span class="ob-mode-radio" aria-hidden="true"></span>
+</div>
+<ul class="ob-mode-bullets">
+<li><strong>Adds:</strong> Code Reviews, Open PRs, Diffs &amp; Quality Checks (Gate)</li>
+<li><strong>Detailed Orbis:</strong> Full node labels &amp; live telemetry HUD</li>
+<li><strong>Clean layout:</strong> Bright-box cards &amp; swimlane timelines</li>
+</ul>
+</button>
+<button class="ob-mode-card" type="button" role="radio" aria-checked="false" data-ob-mode="complex">
+<div class="ob-mode-card-top">
+<span class="ob-mode-title-group">
+<span class="ob-mode-title">Complex</span>
+<span class="tag amber">Full Fleet</span>
+</span>
+<span class="ob-mode-radio" aria-hidden="true"></span>
+</div>
+<ul class="ob-mode-bullets">
+<li><strong>Adds:</strong> Parallel Task Waves (Wave Matrix), Gate Queue &amp; Backlog</li>
+<li><strong>Detailed Orbis:</strong> Full 26-node telemetry, hooks &amp; raw pace math</li>
+<li><strong>Full control:</strong> Custom core, encryption &amp; parallel streams</li>
+</ul>
+</button>
+</div>
+</div>
+<div class="ob-pane" id="onboardingStep2">
+<div class="ob-pillars-grid">
+<div class="ob-pillar-card">
+<div class="ob-pillar-top">
+<span>Multiple Devices</span>
+<span class="tag mono" id="obPillarDevicesTag">Live</span>
+</div>
+<div class="ob-pillar-desc">Watch your desktop, tailnet peers, and mobile companion together in one calm dashboard — no jumping between windows.</div>
+</div>
+<div class="ob-pillar-card">
+<div class="ob-pillar-top">
+<span>Active AI Sessions</span>
+<span class="tag accent mono" id="obPillarAgentsTag">Live</span>
+</div>
+<div class="ob-pillar-desc">See which AI services, runners, and worktrees are active across your machines, with live thinking and event logs when you want them.</div>
+</div>
+<div class="ob-pillar-card">
+<div class="ob-pillar-top">
+<span>Pending Reviews</span>
+<span class="tag amber mono" id="obPillarReviewsTag">Live</span>
+</div>
+<div class="ob-pillar-desc">Inspect finished PRs and automatic Quality Checks in one place without digging through branches or terminals.</div>
+</div>
+<div class="ob-pillar-card">
+<div class="ob-pillar-top">
+<span>Live Quota &amp; Orbis Map</span>
+<span class="tag mono">Calm view</span>
+</div>
+<div class="ob-pillar-desc">Check remaining AI capacity at a glance and explore your live setup on the Calm Orbis map — tap any <strong>?</strong> icon
+anytime for plain-English help.</div>
+</div>
+</div>
+</div>
+<div class="ob-pane" id="onboardingStep3">
+<div class="ob-sample-card">
+<div>
+<div class="ob-section-title" style="margin-bottom:4px;">See Fleet Watch in action</div>
+<div class="ob-option-sub">Tap <strong>Run Safe Console Check</strong> below to open the <strong>Live Execution Console</strong> on Overview with a
+read-only telemetry trace — zero mutations to any PR or repository.</div>
+</div>
+<div class="ob-sample-prompt-box" id="onboardingSamplePromptText">
+&ldquo;Check my connected devices, summarize pending reviews, and inspect live quota headroom.&rdquo;
+</div>
+<div class="ob-sample-badges">
+<span class="tag">Read-only live check</span>
+<span class="tag accent">Thinking trace</span>
+<span class="tag">Zero repo mutations</span>
+</div>
+</div>
+</div>
+</div>
+<div class="onboarding-foot">
+<button class="keycap-btn" id="onboardingSkipBtn" type="button">Skip</button>
+<div class="onboarding-foot-right">
+<button class="keycap-btn" id="onboardingBackBtn" type="button" style="display:none;">← Back</button>
+<button class="keycap-btn" id="onboardingFinishOnlyBtn" type="button" style="display:none;">Just Explore</button>
+<button class="keycap-btn is-accent" id="onboardingPrimaryBtn" type="button">Continue →</button>
+</div>
+</div>
+</div>
+</div>
+<div class="fw-tip-popover" id="fwTipPopover" role="region" aria-labelledby="fwTipTitle" aria-hidden="true">
+<div class="fw-tip-head">
+<span class="fw-tip-title" id="fwTipTitle">Info</span>
+<button class="fw-tip-close" id="fwTipCloseBtn" type="button" aria-label="Close explanation">&times;</button>
+</div>
+<div class="fw-tip-body" id="fwTipBody"></div>
+<div class="fw-tip-foot" style="display:flex;gap:8px;justify-content:space-between;align-items:center;">
+<button class="mini-btn" id="fwTipOpenGlossaryBtn" type="button">Full Guide</button>
+<button class="mini-btn" id="fwTipHideAllBtn" type="button" style="color:var(--ink-3);">Hide all ?</button>
+</div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<dialog id="orchPageOverlay" aria-labelledby="orchPageTitle" data-orchestrator-page="live">
+<section id="orchPage" class="orch-page">
+<span id="orchDecisionAnnouncement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+<header class="orch-top">
+<div class="orch-top-left">
+<button class="orch-back-icon" id="orchBack" type="button" autofocus aria-label="Close Main Chat">→</button>
+<div class="orch-title-stack">
+<h2 id="orchPageTitle">Main Console</h2>
+<span class="tag" id="orchHost" style="align-self:flex-start" hidden></span>
+<span class="orch-subtitle" id="orchStatus" role="status">Workspace · Local Host</span>
+</div>
+</div>
+<button type="button" class="orch-top-icon-btn" id="orchReplySettings" hidden aria-haspopup="dialog" aria-label="Notifications &amp; Bubbles" title="Notifications &amp; Bubbles">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>
+</svg>
+</button>
+<button type="button" class="mini-btn" id="orchMessageBubble" hidden aria-label="Open chat in an Android bubble">Bubble</button>
+<button type="button" class="reply-toggle" id="orchToggleAll" aria-controls="orchStream" hidden>Collapse all</button>
+<div class="orch-top-actions">
+<button type="button" class="mini-btn orch-devices-btn" id="orchDevicesBtn" aria-label="Open Devices monitor" title="Monitor Devices">
+<svg width="15" height="15" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<rect x="1.8" y="3.2" width="9.2" height="7.4" rx="1.4"/>
+<path d="M4.6 13.8h3.6M6.4 10.6v3.2"/>
+<rect x="12.2" y="6.8" width="4.2" height="8" rx="1.1"/>
+</svg>
+<span>Devices</span>
+</button>
+<button type="button" class="mini-btn" id="orchExpand" aria-pressed="false">Expand</button>
+<button class="orch-top-icon-btn fw-right-drawer-btn" id="orchRightDrawerBtn" type="button" aria-haspopup="dialog" aria-controls="inboxBackdrop"
+aria-expanded="false" aria-label="Open right drawer (Inbox, Files &amp; Git)" title="Right drawer (Inbox · Files · Git)">
+<svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<rect x="2.2" y="3" width="13.6" height="12" rx="2.4"/>
+<path d="M11.4 3.2v11.6"/>
+</svg>
+</button>
+<button class="orch-top-icon-btn" id="orchOpenInspectorBtn" type="button" title="Inspect threads &amp; subagents" aria-label="Inspect threads and subagents"
+hidden style="display:none !important;">
+<svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+<circle cx="5.5" cy="4.5" r="2" stroke="currentColor" stroke-width="1.4"/>
+<circle cx="12.5" cy="13.5" r="2" stroke="currentColor" stroke-width="1.4"/>
+<circle cx="5.5" cy="13.5" r="2" stroke="currentColor" stroke-width="1.4"/>
+<path d="M5.5 6.5v5M7.5 4.5h2.5a2.5 2.5 0 0 1 2.5 2.5v4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>
+</button>
+<button class="orch-top-icon-btn" id="orchCustomizeBtn" type="button" title="Customize Fleet Watch" aria-label="Customize Fleet Watch" hidden style="display:none !important;">
+<svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+<rect x="2.5" y="3.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/>
+<path d="M6 7.5 8.5 9.5 6 11.5M10 11.5h2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+</button>
+</div>
+</header>
+<div id="threadContextActions" role="group" aria-label="Thread context" hidden>
+<button type="button" class="mini-btn" id="threadClearRestore" title="Save the latest reply as a handoff and start a fresh context">Clear &amp; Restore</button>
+<button type="button" class="mini-btn" id="threadClearContext" title="Start fresh without a handoff">Clear Context</button>
+<span id="threadContextStatus" role="status" aria-live="polite"></span>
+</div>
+<div class="orch-stream-wrap">
+<aside id="sideChat" aria-label="Side Chat" hidden>
+<header><strong>Side Chat</strong><button type="button" aria-label="Close Side Chat">×</button></header>
+<small>Notes stay on this device until you queue or steer them.</small>
+<div id="sideNotes" role="log" aria-label="Side messages"></div>
+<form id="sideCompose">
+<textarea rows="2" required aria-label="Side message" placeholder="Question or follow-up…"></textarea>
+<footer><label><input type="checkbox"> Auto-Queue</label><button>Add note</button></footer>
+</form>
+<small role="alert"></small>
+</aside>
+<div class="orch-stream" id="orchStream" role="log" aria-label="Conversation" tabindex="0"></div>
+<div class="orch-threads-block" id="orchThreadsBlock" hidden>
+<div class="orch-threads-head">
+<span class="orch-threads-title">
+<span class="orch-sub-dot is-working" aria-hidden="true"></span>
+<span>Working Threads</span>
+<span class="tag mono" id="orchThreadsCount">0</span>
+</span>
+<button class="orch-threads-min-btn" id="orchThreadsMinBtn" type="button" aria-expanded="true" aria-controls="orchThreadsBlock"
+aria-label="Minimize working threads" title="Minimize into pill">&minus;</button>
+</div>
+<div class="orch-subagent-strip" id="orchSubagentStrip" aria-label="Live and recent subagents"></div>
+</div>
+<button class="orch-button orch-new" id="orchNew" type="button" hidden>↓ New</button>
+<button class="fw-scroll-bottom-btn" id="fwSubsScrollTopBtn" type="button" aria-label="Scroll to top of Subs" title="Scroll to top of Subs" hidden>&uarr;</button>
+<button class="fw-scroll-bottom-btn" id="fwScrollBottomBtn" type="button" aria-label="Scroll to bottom" title="Scroll to bottom" hidden>
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+</button>
+</div>
+<form class="orch-compose" id="orchCompose">
+<div class="orch-starters" id="orchStarters" role="group" aria-label="Prompt suggestions" hidden>
+<button class="orch-starter-chip" type="button" data-orch-starter="idea">Give me an idea</button>
+<button class="orch-starter-chip" type="button" data-orch-starter="brainstorm">Brainstorm ideas</button>
+<button class="orch-starter-chip" type="button" data-orch-starter="status">Summarize status</button>
+</div>
+<div class="orch-t3-quick-bar" id="orchToolsMenu" hidden>
+<button class="orch-starter-chip" id="orchSuggestBtn" type="button" aria-expanded="false" aria-controls="orchStarters">Suggest</button>
+<button class="orch-starter-chip" id="orchClarify" type="button" role="switch" aria-checked="false">Clarify: OFF</button>
+<label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
+<label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm
+aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option>
+<option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
+<button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
+</div>
+<section class="orch-pipeline-card" id="orchPipelineCard" hidden aria-label="Live Pipeline Tracker">
+<div class="orch-pipeline-head">
+<span class="orch-pipeline-title">
+<span class="fw-gem-dot is-idle" id="orchPipelineCardDot" aria-hidden="true"></span>
+<span>Live Pipeline</span>
+</span>
+<span class="orch-pipeline-meta mono" id="orchPipelineCardMeta">Loading…</span>
+<button class="orch-pipeline-close" id="orchPipelineCloseBtn" type="button" aria-label="Close Live Pipeline" title="Close">&times;</button>
+</div>
+<div class="orch-pipeline-stages" id="orchPipelineStages" role="list"></div>
+</section>
+<div class="orch-floating-bar">
+<button type="button" id="sideToggle" class="orch-floating-pill" aria-controls="sideChat"
+aria-expanded="false" aria-label="Toggle ad-hoc side chat" title="Toggle ad-hoc side chat">ad-hoc</button>
+<button class="orch-floating-pill" id="orchFloatingPill" type="button" title="Inspect active and recent subagents">
+<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path
+d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+<span id="orchFloatingAgents">Subagents</span>
+<span id="orchFloatingBadge" class="orch-floating-badge"></span>
+<span id="orchFloatingQueue"></span>
+</button>
+<button class="orch-floating-pill orch-pipeline-pill" id="orchPipelineTogglePill" type="button" aria-expanded="false" aria-controls="orchPipelineCard"
+title="Toggle 5-stage live pipeline tracker">
+<span class="fw-gem-dot is-idle" id="orchPipelinePillDot" aria-hidden="true"></span>
+<span id="orchPipelinePillLabel">Pipeline · Idle</span>
+<span class="orch-pipeline-chev" aria-hidden="true">▾</span>
+</button>
+<button class="orch-floating-pill orch-threads-pill" id="orchThreadsMinPill" type="button" hidden aria-expanded="false" aria-controls="orchThreadsBlock" title="Expand working agent threads">
+<span class="orch-sub-dot is-working" aria-hidden="true"></span>
+<span id="orchThreadsPillLabel">Threads · 0</span>
+</button>
+<button class="orch-floating-pill orch-compose-min-btn" id="orchComposeMinBtn" type="button"
+aria-expanded="true" aria-controls="orchComposeCard" aria-label="Collapse console into pill" title="Collapse console into pill">⌄</button>
+</div>
+<div class="orch-compose-card" id="orchComposeCard">
+<div class="orch-attach-chips" id="orchAttachChips" aria-label="Attached files"></div>
+<button class="orch-pill-icon" id="orchAttachBtn" type="button" aria-label="Attach files" title="Attach files">
+<svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+</svg>
+</button>
+<button class="orch-tools-pill" id="orchToolsPillBtn" type="button" aria-label="Prompt tools"
+aria-haspopup="menu" aria-expanded="false" aria-controls="orchToolsMenu" title="Prompt tools (Project Create, Clarify, Auto Delegate, Suggest)">
+<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+<path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+<circle cx="5.5" cy="4" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>
+<circle cx="10.5" cy="8" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>
+<circle cx="6.5" cy="12" r="1.5" fill="var(--bg-card, #16101e)" stroke="currentColor" stroke-width="1.3"/>
+</svg>
+</button>
+<textarea id="orchDraft" rows="1" placeholder="What's your goal?" aria-label="Prompt"></textarea>
+<button class="orch-pill-target" id="orchTargetBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="orchTargetSheet"
+title="Choose device, provider, model, effort, and access">
+<span class="composer-target-icon" id="orchTargetIcon" aria-hidden="true"></span>
+<span id="orchTargetLabel">Auto</span>
+<span class="orch-target-effort" id="orchTargetEffort" style="display:none;">Auto</span>
+<span aria-hidden="true" style="opacity:.6;">⌄</span>
+</button>
+<button class="orch-pill-icon" id="orchVoiceBtn" type="button" aria-pressed="false" aria-label="Voice input" title="Voice input">
+<svg width="15" height="15" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+<rect x="4.8" y="1.5" width="4.4" height="7" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
+<path d="M2.8 6.8a4.2 4.2 0 0 0 8.4 0M7 11v2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>
+</button>
+<button class="orch-stop-inline" id="orchStopInlineBtn" type="button" hidden aria-label="Stop active prompt" title="Stop active prompt">■ Stop</button>
+<button class="orch-send-circle" id="orchSend" type="submit" disabled aria-label="Send prompt">↑</button>
+</div>
+<button class="orch-floating-pill orch-compose-pill" id="orchComposePill" type="button" hidden
+aria-expanded="false" aria-controls="orchComposeCard" aria-label="Expand console">Console ⌃</button>
+</form>
+<section class="orch-delegate-sheet" id="orchTargetSheet" aria-labelledby="orchTargetSheetTitle" hidden>
+<header>
+<strong id="orchTargetSheetTitle">Run Target</strong>
+<button class="orch-button" id="orchTargetDone" type="button">Done</button>
+</header>
+<label>Device
+<select id="orchTargetEnv"></select>
+</label>
+<label>Provider
+<select id="orchTargetFamily"></select>
+</label>
+<label>Model
+<select id="orchTargetModel"></select>
+</label>
+<label>Effort
+<select id="orchTargetEffortSel"></select>
+</label>
+<label>Access
+<select id="orchTargetAccess"></select>
+</label>
+</section>
+<section class="orch-delegate-sheet" id="orchDelegateSheet" aria-labelledby="orchDelegateTitle" hidden>
+<header>
+<strong id="orchDelegateTitle">Auto-Delegate</strong>
+<button class="orch-button" id="orchDelegateDone" type="button">Done</button>
+</header>
+<label class="mono" data-core-label="delegate">Core <select class="tool-select" data-user-core="delegate" aria-label="delegate Core"><option value="">Automatic</option></select></label>
+<label>Mode
+<select id="orchDelegateMode">
+<option value="off">Off</option>
+<option value="smart">Smart</option>
+<option value="full">Full Fleet</option>
+</select>
+</label>
+<label>Max streams
+<input id="orchDelegateStreams" type="number" min="1" max="64" step="1" inputmode="numeric" list="orchStreamPresets" placeholder="∞">
+<datalist id="orchStreamPresets">
+<option value="1"><option value="2"><option value="4"><option value="8">
+</datalist>
+</label>
+<div class="num-preset-chips" role="group" aria-label="Max streams presets">
+<button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+<button class="stream-btn" type="button" data-del-streams="unlimited">Unlimited</button>
+</div>
+<label>Agent count
+<input id="orchDelegateAgents" type="text" list="orchAgentPresets" maxlength="9">
+<datalist id="orchAgentPresets">
+<option value="2"><option value="4"><option value="8"><option value="16"><option value="auto"><option value="unlimited">
+</datalist>
+</label>
+</section>
+</section>
+</dialog>

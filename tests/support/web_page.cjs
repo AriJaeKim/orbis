@@ -19,8 +19,13 @@ function bundle(name, read = readWeb) {
   return parts.length ? parts.join("") : text;
 }
 
-/** web/index.html exactly as it is on disk. */
-const rawPage = () => readWeb("index.html");
+const PART_HTML = /^<!--#part (partials\/[\w.-]+\.html)-->\r?\n/gm;
+
+/** web/index.html alone: the shell that lists the page partials. */
+const rawShell = (read = readWeb) => read("index.html");
+
+/** The page as the daemon serves it before bundles: the shell with its partials joined. */
+const rawPage = (read = readWeb) => rawShell(read).replace(PART_HTML, (_, part) => read(part));
 
 // Follow the same local cascade as the browser. Imports precede each entry's rules.
 function stylesheetImports(path, read = readWeb) {
@@ -29,7 +34,7 @@ function stylesheetImports(path, read = readWeb) {
 
 /** Text of one stylesheet the page loads, by its path under web/. Throws if the page does not load it. */
 function pageStylesheet(path, read = readWeb) {
-  const loaded = [...read("index.html").matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/[^"]+)"[^>]*>/g)]
+  const loaded = [...rawPage(read).matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/[^"]+)"[^>]*>/g)]
     .flatMap(([, entry]) => [...(entry.startsWith("assets/styles/") ? stylesheetImports(entry, read) : []), entry]);
   if (!loaded.includes(path)) throw new Error("the page does not load " + path);
   return path.startsWith("assets/bundles/") ? bundle(path.slice("assets/bundles/".length), read) : read(path);
@@ -42,7 +47,7 @@ function dashboardPage(read = readWeb) {
   const id = attrs => attrs.match(/ id="[^"]+"/)?.[0] ?? "";
   // Model the activated dashboard. Its boot script uses the same cockpit parts
   // in a separate scope, so keep that deferred entry external in this view.
-  return read("index.html")
+  return rawPage(read)
     .replace(/<template data-fw-runtime>([\s\S]*?)<\/template>/g, "$1")
     .replace(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/styles\/[^"]+)"[^>]*>/g,
       (link, path) => stylesheetImports(path, read).map(dep => dep.startsWith("assets/bundles/")
@@ -73,4 +78,4 @@ function scriptBlocks(html) {
   return blocks;
 }
 
-module.exports = { stylesheetImports, bundle, pageStylesheet, dashboardPage, rawPage, scriptBlocks };
+module.exports = { stylesheetImports, bundle, pageStylesheet, dashboardPage, rawPage, rawShell, scriptBlocks };

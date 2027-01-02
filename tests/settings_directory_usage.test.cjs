@@ -7,7 +7,7 @@ const sections = require("../web/assets/settings_sections.js");
 const bridge = require("../web/assets/settings_persistence_bridge.js");
 const read = path => fs.readFileSync(require.resolve("../" + path), "utf8");
 const dashboard = file => read("web/assets/bundles/dashboard/" + file + ".js");
-const page = () => new JSDOM(read("web/index.html"), { url: "https://localhost/" }).window.document;
+const page = () => new JSDOM(require("./support/web_page.cjs").rawPage(), { url: "https://localhost/" }).window.document;
 
 test("four groups cover every catalog group once and navigate to real editors", () => {
   const doc = page();

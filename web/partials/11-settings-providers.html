@@ -1,0 +1,429 @@
+<div class="settings-page" id="settingsPageProviders" role="tabpanel" aria-labelledby="settingsTabProviders" data-settings-page-panel="providers">
+<div class="fw-settings-tier-head">Everyday</div>
+<div class="setting-group" id="settingsProvidersGroup" data-settings-open
+data-settings-subtitle="Which providers are on and their limits.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
+<span style="display:inline-flex;align-items:center;gap:6px;">
+<span class="tag mono" id="settingsProvidersCountTag">Unknown</span>
+<button class="mini-btn is-accent" id="settingsProvidersAddUniversalBtn" type="button">+ Add Provider</button>
+</span>
+</div>
+<div class="setting-desc">Show or hide built-in providers in Composer &amp; Orbis Prompter (Auto stays first).
+Add API, CLI or local providers in Universal Providers above; the daemon saves them.</div>
+<div class="prov-toggle-grid" id="settingsBuiltinProvidersList" role="group" aria-label="Built-in providers"></div>
+<div class="custom-prov-list" id="settingsCustomProvidersList" aria-label="Device-only custom providers"></div>
+<details class="settings-fold" id="settingsCustomHarnessFold" style="margin-top:10px;">
+<summary>Custom CLI Harnesses</summary>
+<div class="settings-fold-body">
+<section id="customHarnessPanel" style="display:grid;gap:10px;margin:4px 0">
+<div class="setting-row">
+<div class="setting-group-label">Custom Harnesses</div>
+<button type="button" class="mini-btn is-accent" id="harnessAdd" disabled>+ Add Harness</button>
+</div>
+<div class="setting-desc">Only add commands you trust. They run locally with your permissions. Arguments are saved in plain text. Keep secrets out of them.</div>
+<div class="setting-row">
+<input id="harnessBearer" type="password" autocomplete="off" aria-label="Private daemon bearer" placeholder="Private daemon bearer">
+<button class="mini-btn" type="button" id="harnessConnect">Connect for this tab</button>
+</div>
+<div id="harnessStatus" class="setting-desc" role="status"></div>
+<div id="harnessList"></div>
+<form id="harnessForm" hidden>
+<div style="display:grid;gap:8px">
+<label>ID <input name="slug" required placeholder="my-aider" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64"></label>
+<label>Display name <input name="titleText" required></label>
+<label>Executable <input name="program" required placeholder="PATH name or absolute path"></label>
+<label>Arguments, one per line <textarea name="argv" rows="4" placeholder="--model&#10;{model}"></textarea></label>
+<label>Default model <input name="modelId" placeholder="Optional"></label>
+<label>Prompt delivery <select name="delivery">
+<option value="stdin">Standard input</option>
+<option value="arg">Argument (include {prompt} once, visible to other processes)</option>
+</select></label>
+<label><input name="active" type="checkbox" checked> Enabled</label>
+<label><input name="tools" type="checkbox"> Supports tools</label>
+<div><button class="mini-btn is-accent" type="submit">Save Harness</button>
+<button class="mini-btn" type="button" id="harnessCancel">Cancel</button></div>
+</div>
+</form>
+</section>
+</div>
+</details>
+<details class="settings-fold" id="settingsMcpServersFold" style="margin-top:8px;">
+<summary>MCP Servers</summary>
+<div class="settings-fold-body">
+<section id="mcpServersPanel" style="display:grid;gap:10px;margin:4px 0">
+<div class="setting-row">
+<div class="setting-group-label">MCP Servers</div>
+<span style="display:inline-flex;gap:6px;">
+<button type="button" class="mini-btn" id="mcpLoad">Load</button>
+<button type="button" class="mini-btn is-accent" id="mcpAdd" disabled>+ Add MCP Server</button>
+</span>
+</div>
+<div class="setting-desc">Register your own stdio, HTTP, or SSE MCP servers into local CLI configs (Claude, Codex, Antigravity). Secrets are stored locally and masked in responses.</div>
+<div class="setting-row">
+<input id="mcpBearer" type="password" autocomplete="off" aria-label="Private daemon bearer for MCP servers" placeholder="Private daemon bearer">
+<button class="mini-btn" type="button" id="mcpConnect">Connect &amp; load</button>
+</div>
+<div id="mcpStatus" class="setting-desc" role="status"></div>
+<div id="mcpList" style="display:grid;gap:6px"></div>
+<form id="mcpForm" hidden>
+<div style="display:grid;gap:8px">
+<div id="mcpEditNotice" class="setting-desc" hidden></div>
+<label>Server name <input name="serverName" required placeholder="my-mcp-server" pattern="[A-Za-z0-9._-]{1,64}" maxlength="64"></label>
+<label>Transport <select name="transport">
+<option value="stdio">stdio (local command)</option>
+<option value="http">http (Streamable HTTP URL)</option>
+<option value="sse">sse (Server-Sent Events URL)</option>
+</select></label>
+<div id="mcpStdioFields" style="display:grid;gap:8px">
+<label>Executable <input name="command" placeholder="npx, node, python, or absolute path"></label>
+<label>Arguments, one per line <textarea name="args" rows="3" placeholder="-y&#10;@example/mcp-server"></textarea></label>
+</div>
+<div id="mcpRemoteFields" style="display:grid;gap:8px" hidden>
+<label>Endpoint URL <input name="url" placeholder="https://mcp.example.com/v1 or http://127.0.0.1:8787/sse"></label>
+<label>Headers (Header: value, one per line; keep *** to preserve secret) <textarea name="headers" rows="3" placeholder="Authorization: Bearer ..."></textarea></label>
+</div>
+<label>Environment variables (KEY=value, one per line; keep *** to preserve secret) <textarea name="env" rows="3" placeholder="API_KEY=..."></textarea></label>
+<fieldset style="border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:10px">
+<legend class="setting-desc">Target CLI configs</legend>
+<label><input type="checkbox" name="mcpTarget" value="claude" checked> Claude</label>
+<label><input type="checkbox" name="mcpTarget" value="claude-settings"> Claude Settings</label>
+<label><input type="checkbox" name="mcpTarget" value="codex" checked> Codex</label>
+<label><input type="checkbox" name="mcpTarget" value="antigravity" checked> Antigravity</label>
+</fieldset>
+<label><input name="enabled" type="checkbox" checked> Enabled</label>
+<div><button class="mini-btn is-accent" type="submit">Save MCP Server</button>
+<button class="mini-btn" type="button" id="mcpCancel">Cancel</button></div>
+</div>
+</form>
+</section>
+</div>
+</details>
+<details class="settings-fold" id="settingsPolymathPacksFold" style="margin-top:8px;">
+<summary>Polymath Packs</summary>
+<div class="settings-fold-body">
+<section id="packPanel" style="display:grid;gap:10px;margin:4px 0">
+<div class="setting-row">
+<div class="setting-group-label">Polymath Packs</div>
+<button type="button" class="mini-btn" id="packLoad">Load packs</button>
+<button type="button" class="mini-btn is-accent" id="packNew">+ New / Import</button>
+</div>
+<div class="setting-desc">Connect with the private daemon bearer above. Bindings are saved as plain text and never run here. Keep secrets out of packs.</div>
+<div id="packList" style="display:grid;gap:6px"></div>
+<div id="packRemovals"></div>
+<div id="packEditor" hidden>
+<label for="packJson" id="packTitle"></label>
+<div class="setting-desc">Paste JSON to import. Use a unique lowercase ID, a version like 1.0.0 and built_in false for new packs.
+Asset kinds include template, prompt and reference. Connector kinds include app, desktop_command, mcp and uri.</div>
+<textarea id="packJson" rows="16" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:monospace;color:inherit;background:transparent"></textarea>
+<button type="button" class="mini-btn is-accent" id="packSave">Save pack</button>
+<button type="button" class="mini-btn" id="packCancel">Cancel</button>
+</div>
+<div id="packStatus" class="setting-desc" role="status"></div>
+</section>
+</div>
+</details>
+<details class="settings-fold" id="settingsReviewProcessFold" style="margin-top:8px;">
+<summary>Review Process &amp; Blind Receipts</summary>
+<div class="settings-fold-body">
+<section id="reviewProcessPanel" style="display:grid;gap:10px;margin:4px 0">
+<div class="setting-row">
+<div class="setting-group-label">FW Review Process</div>
+<label><input type="checkbox" id="rpEnabled" role="switch" aria-checked="false" disabled> Enable advisory profile selection</label>
+<button type="button" class="mini-btn" id="rpLoad">Load</button>
+<button type="button" class="mini-btn is-accent" id="rpNew" disabled>+ New custom profile</button>
+</div>
+<div class="setting-desc">Advisory only. These profiles do not
+launch reviewers or gate runs. Review receipts are separate.
+Connect with the private daemon bearer above, then Load.
+Built-in profiles can be edited or reset; custom profiles can be created and deleted.
+Saved to review-process.json in the daemon state folder; the raw JSON below is exactly what is stored.</div>
+<label>Default profile <select id="rpDefault" disabled></select></label>
+<div id="rpScopes" style="display:grid;gap:6px" aria-label="Per-scope overrides"></div>
+<label>Profile <select id="rpProfile" disabled></select></label>
+<div id="rpEditor" hidden></div>
+<details><summary>Raw JSON</summary><pre id="rpJson" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto"></pre></details>
+<div id="rpStatus" class="setting-desc" role="status"></div>
+<details id="rpReceipts" hidden>
+<summary>Blind review receipts</summary>
+<p class="setting-desc">Save your private code and verdict until all reviewers have committed. Revealing publishes both to the daemon. A receipt does not authorize a merge.</p>
+<div class="setting-row">
+<label>Review ID <input id="rpReviewId" maxlength="64" placeholder="review-1"></label>
+<button type="button" class="mini-btn" id="rpLookup">Look up receipt</button>
+</div>
+<div class="setting-row">
+<label>Pull request or head SHA <input id="rpTarget" placeholder="#123"></label>
+<label>Author family <select id="rpAuthor"></select></label>
+<label>Reviewer family <select id="rpReviewer"></select></label>
+</div>
+<div class="setting-row">
+<label>Verdict <select id="rpVerdict"><option value="">Choose</option><option>ACCEPT</option><option>REVISE</option></select></label>
+<button type="button" class="mini-btn" id="rpCommit">Commit verdict</button>
+<label>Private code <input id="rpNonce" autocomplete="off" spellcheck="false" placeholder="Generated on commit"></label>
+<button type="button" class="mini-btn" id="rpReveal">Reveal verdict</button>
+</div>
+<pre id="rpReceipt" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+</details>
+</section>
+</div>
+</details>
+</div>
+<div class="setting-group"
+data-settings-subtitle="What the main console shows.">
+<div class="setting-group-label">Main Console</div>
+<div class="setting-row">
+<div>
+<label class="setting-name" for="mainConsoleRoute">Main Console Send Routing</label>
+<div class="setting-desc" id="mainConsoleRouteHelp">Auto routing creates a new thread if no match is found. Side Chat saves a draft note.</div>
+</div>
+<select class="tool-select setting-control" id="mainConsoleRoute" aria-describedby="mainConsoleRouteHelp">
+<option value="new_thread">Create new thread</option>
+<option value="auto_thread">Auto route to thread</option>
+<option value="auto_side_chat">Auto route to side chat in thread</option>
+</select>
+</div>
+<div class="setting-row">
+<div>
+<label class="setting-name" for="orchDecision">Decision engine for Auto</label>
+<div class="setting-desc" id="orchDecisionHelp">Let Orbis choose a provider for Auto, or route directly to one provider.</div>
+<output class="setting-desc" id="orchDecisionResult" aria-live="polite"></output>
+</div>
+<select class="tool-select setting-control" id="orchDecision" aria-describedby="orchDecisionHelp"><option value="">On</option></select>
+</div>
+<div class="setting-row">
+<div>
+<div class="setting-name" id="stayInConsoleLabel">Stay in the console</div>
+<div class="setting-desc" id="stayInConsoleHelp">Keep Main Console open after sending a message instead of switching into the new or routed thread.</div>
+</div>
+<button class="hw-toggle" id="stayInConsoleToggle" type="button" role="switch" aria-checked="false" aria-labelledby="stayInConsoleLabel" aria-describedby="stayInConsoleHelp"></button>
+</div>
+</div>
+<div class="setting-group" id="modelCatalogPanel"></div>
+<details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
+<details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
+<details class="setting-group fw-monitor" id="promptBudgetPanel"><summary class="setting-group-label">Prompt Budget</summary></details>
+<details class="setting-group fw-monitor" id="blueprintsPanel"><summary class="setting-group-label">Automation Blueprints</summary></details>
+<details class="setting-group fw-monitor" id="scheduleIncidentsPanel"><summary class="setting-group-label">Schedule Incidents</summary></details>
+<details class="setting-group fw-monitor" id="xWatchPanel"><summary class="setting-group-label">Account Watch</summary></details>
+<details class="setting-group fw-monitor" id="writeScanPanel"><summary class="setting-group-label">Write Scan Waivers</summary></details>
+<details class="setting-group fw-monitor" id="turnEventsPanel"><summary class="setting-group-label">Turn Events</summary></details>
+<details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
+<details class="setting-group fw-monitor" id="threadMailboxPanel"><summary class="setting-group-label">Thread Mailbox</summary></details>
+<div class="setting-group"
+data-settings-subtitle="A model name saved in this browser.">
+<div class="setting-group-label">Saved Model Preference</div>
+<div class="setting-row">
+<div>
+<div class="setting-name">Preferred model</div>
+<div class="setting-desc">
+Saved in this browser only.
+It does not change routing, fallbacks or which model answers.
+</div>
+</div>
+<div class="setting-control-stack">
+<select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Preferred model"></select>
+<form id="settingsCustomModelForm" hidden>
+<input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
+<button type="submit" class="tool-btn">Save model</button>
+</form>
+</div>
+</div>
+</div>
+<div class="fw-settings-tier-head">Custom Providers &amp; Overview Cards</div>
+<div class="setting-group fw-wave-card" id="fwWaveAProvidersCard"
+data-settings-subtitle="Per-provider routing details.">
+<div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
+<div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+<div class="setting-group-label" style="margin:0;">Universal Providers (+ Add Any Provider)</div>
+<span class="tag mono" id="fwWaCountTag">—</span>
+</div>
+<div style="display:inline-flex;align-items:center;gap:6px;">
+<button class="mini-btn" id="fwWaProvRefreshBtn" type="button" title="Reload custom providers from /v1/providers/custom">↻ Sync</button>
+<button class="mini-btn is-accent" id="fwWaToggleFormBtn" type="button" aria-expanded="true">+ Add Provider</button>
+</div>
+</div>
+<div class="setting-desc">Connect any OpenAI/Anthropic-compatible endpoint, OpenRouter, Ollama, llama.cpp, vLLM, Groq, DeepSeek, Custom HTTP, or Custom CLI
+provider. API keys are referenced by environment variable name only — raw secrets are never stored in browser localStorage.</div>
+<details class="settings-fold" id="settingsUniversalProviderFold" style="margin-top:8px;">
+<summary>Add or Configure a Custom Provider</summary>
+<div class="settings-fold-body">
+<form class="fw-wa-form" id="fwWaProviderForm" novalidate>
+<div class="fw-wa-grid">
+<div class="customize-field">
+<label for="fwWaProvName">Provider Name</label>
+<input class="settings-input" id="fwWaProvName" type="text" maxlength="64" placeholder="e.g. OpenRouter, Local vLLM" required>
+</div>
+<div class="customize-field">
+<label for="fwWaProvId">Provider ID (optional)</label>
+<input class="settings-input mono" id="fwWaProvId" type="text" maxlength="64" placeholder="auto-generated slug">
+</div>
+<div class="customize-field">
+<label for="fwWaProvPreset">Preset</label>
+<select class="tool-select" id="fwWaProvPreset" aria-label="Provider Preset">
+<option value="openai-compatible">OpenAI-compatible</option>
+<option value="anthropic-compatible">Anthropic-compatible</option>
+<option value="openrouter">OpenRouter</option>
+<option value="ollama">Ollama</option>
+<option value="llama.cpp">llama.cpp</option>
+<option value="vllm">vLLM</option>
+<option value="groq">Groq</option>
+<option value="deepseek">DeepSeek</option>
+<option value="custom-http">Custom HTTP</option>
+<option value="custom-cli">Custom CLI</option>
+</select>
+</div>
+<div class="customize-field">
+<label for="fwWaProvModel">Default Model</label>
+<input class="settings-input mono" id="fwWaProvModel" type="text" maxlength="128" placeholder="e.g. gpt-4.1, llama3.3:70b, deepseek-r1">
+</div>
+<div class="customize-field is-full">
+<label id="fwWaProvEndpointLabel" for="fwWaProvEndpoint">Base URL</label>
+<input class="settings-input mono" id="fwWaProvEndpoint" type="text" maxlength="256" placeholder="https://api.openai.com/v1">
+</div>
+<div class="customize-field is-full">
+<label for="fwWaProvApiKeyEnv">Optional Env Var for API Key <span style="opacity:.7;">(name only, never paste raw secret)</span></label>
+<input class="settings-input mono" id="fwWaProvApiKeyEnv" type="text" maxlength="96" placeholder="e.g. OPENROUTER_API_KEY (leave blank for local Ollama / llama.cpp)">
+</div>
+</div>
+<label class="fw-wa-check-row" for="fwWaProvRunIngest">
+<input id="fwWaProvRunIngest" type="checkbox">
+<span><strong>Run Model Capability Ingestion (optional)</strong> — probes live TTFT, tok/s speed, tools/JSON/vision/thinking support, context length, and
+effort levels via <code class="mono">/v1/providers/ingest</code></span>
+</label>
+<div class="fw-wave-action-row">
+<button class="keycap-btn is-accent" id="fwWaProvSaveBtn" type="submit">+ Save Provider</button>
+<button class="mini-btn" id="fwWaProvIngestBtn" type="button">Run Model Capability Ingestion</button>
+</div>
+</form>
+<div class="fw-wave-status mono" id="fwWaStatus" role="status" aria-live="polite" style="margin-top:8px;">Ready · persisted via /v1/providers/custom</div>
+<div class="fw-wa-ingest-card" id="fwWaIngestResult" hidden>
+<div class="fw-wa-ingest-head">
+<span class="setting-name" id="fwWaIngestTitle">Model Capability Ingestion</span>
+<span class="tag mono" id="fwWaIngestModelTag">—</span>
+</div>
+<div class="fw-wa-metrics-row">
+<div class="fw-wa-metric">
+<span class="fw-wa-metric-lbl">TTFT</span>
+<span class="fw-wa-metric-val mono" id="fwWaIngestTtft">—</span>
+</div>
+<div class="fw-wa-metric">
+<span class="fw-wa-metric-lbl">Speed</span>
+<span class="fw-wa-metric-val mono" id="fwWaIngestSpeed">—</span>
+</div>
+<div class="fw-wa-metric">
+<span class="fw-wa-metric-lbl">Context</span>
+<span class="fw-wa-metric-val mono" id="fwWaIngestCtx">—</span>
+</div>
+</div>
+<div class="fw-wa-chip-group">
+<span class="fw-wa-chip-lbl">Capabilities</span>
+<div class="fw-wa-chips" id="fwWaIngestCaps"></div>
+</div>
+<div class="fw-wa-chip-group">
+<span class="fw-wa-chip-lbl">Effort Levels</span>
+<div class="fw-wa-chips" id="fwWaIngestEffort"></div>
+</div>
+</div>
+<div class="fw-wa-list" id="fwWaCustomProvidersList" aria-label="Persisted universal custom providers"></div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="settingsOverviewProvidersGroup"
+data-settings-subtitle="Provider rows in Usage &amp; Pacing.">
+<details class="settings-fold" id="settingsOverviewProvidersFold">
+<summary>Overview Compute &amp; Provider Cards</summary>
+<div class="settings-fold-body">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-desc" style="margin:0;">Customize provider cards.</div>
+<button class="mini-btn is-accent" id="settingsAddProviderToggleBtn" type="button">+ Add Provider</button>
+</div>
+<div class="setting-desc">Show, reorder or add providers and compute blocks in Usage &amp; Pacing.</div>
+<form class="customize-add-form" id="settingsAddProviderForm">
+<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;" role="tablist" aria-label="Add Provider Mode">
+<button class="mini-btn is-accent" id="settingsAddProvModeBasic" type="button" role="tab" aria-selected="true" style="flex:1;">Basic (Prompt / Script)</button>
+<button class="mini-btn" id="settingsAddProvModeAdv" type="button" role="tab" aria-selected="false" style="flex:1;">Advanced (Host / API Key)</button>
+</div>
+<div class="customize-form-grid">
+<div class="customize-field is-full">
+<label for="settingsAddProvName">Provider / Source Name</label>
+<input class="settings-input" id="settingsAddProvName" type="text" maxlength="40" placeholder="e.g. DeepSeek API, Ollama Local, OpenRouter, Cursor" required>
+</div>
+<div class="customize-field">
+<label for="settingsAddProvType">Category</label>
+<select class="tool-select" id="settingsAddProvType">
+<option value="Cloud">Cloud Provider</option>
+<option value="Local">Local Model</option>
+<option value="Compute">Remote Compute</option>
+<option value="Harness">Agent Harness</option>
+</select>
+</div>
+<div class="customize-field">
+<label for="settingsAddProvColor">Accent</label>
+<select class="tool-select" id="settingsAddProvColor">
+<option value="ok">Emerald (Healthy)</option>
+<option value="accent">Sky (Active)</option>
+<option value="amber">Amber (Compute)</option>
+<option value="violet">Violet (Harness)</option>
+</select>
+</div>
+</div>
+<div class="setting-group-label">Provider &amp; Compute Blocks</div>
+<div id="settingsAddProvBasicPane" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;padding:10px;
+                border-radius:12px;border:1px solid var(--line,rgba(255,255,255,0.1));background:rgba(255,255,255,0.02);">
+<div style="font-size:11px;color:var(--ink-2);">Quick setup: copy the capability prompt into your provider's chat, or copy the setup script to auto-register it.</div>
+<div style="display:flex;gap:6px;flex-wrap:wrap;">
+<button class="mini-btn is-accent" id="settingsAddProvCopyPromptBtn" type="button" style="flex:1;">📋 Copy Discovery Prompt</button>
+<button class="mini-btn" id="settingsAddProvCopyScriptBtn" type="button" style="flex:1;">⚡ Copy Setup Script</button>
+</div>
+<div class="customize-field is-full" style="margin:0;">
+<label for="settingsAddProvJson">Paste Capability JSON (optional — auto-fills Advanced)</label>
+<textarea class="settings-input mono" id="settingsAddProvJson" rows="2" placeholder='{"schema_version":1,"provider":{"provider_id":"..."}}'
+style="width:100%;font-size:11px;resize:vertical;"></textarea>
+</div>
+</div>
+<div id="settingsAddProvAdvPane" hidden style="margin-top:8px;">
+<div class="customize-form-grid">
+<div class="customize-field is-full">
+<label for="settingsAddProvHosts">Host(s) / Base URL</label>
+<input class="settings-input mono" id="settingsAddProvHosts" type="text" maxlength="200" placeholder="https://api.example.com/v1 or http://127.0.0.1:11434/v1">
+</div>
+<div class="customize-field is-full">
+<label for="settingsAddProvApiKey">API Key or Env Var</label>
+<input class="settings-input mono" id="settingsAddProvApiKey" type="password" autocomplete="off" maxlength="160" placeholder="ORBIS_CUSTOM_PROVIDER_KEY_* / FW_CUSTOM_KEY_*">
+</div>
+<div class="customize-field">
+<label for="settingsAddProvModel">Default Model</label>
+<input class="settings-input mono" id="settingsAddProvModel" type="text" maxlength="80" placeholder="e.g. gpt-5.4, qwen4-35b">
+</div>
+<div class="customize-field">
+<label for="settingsAddProvSlots">Max Concurrent Slots</label>
+<input class="settings-input mono" id="settingsAddProvSlots" type="number" min="1" max="32" value="1">
+</div>
+<div class="customize-field">
+<label for="settingsAddProvShort">Metric / Window</label>
+<input class="settings-input" id="settingsAddProvShort" type="text" maxlength="28" placeholder="e.g. Daily cap, VRAM Load">
+</div>
+<div class="customize-field">
+<label for="settingsAddProvPct">Current Load (%)</label>
+<input class="settings-input mono" id="settingsAddProvPct" type="number"
+min="0" max="100" placeholder="Blank = unknown">
+</div>
+<div class="customize-field is-full">
+<label for="settingsAddProvRemaining">Health Endpoint / Status Note</label>
+<input class="settings-input" id="settingsAddProvRemaining" type="text" maxlength="64" placeholder="e.g. /v1/models · Ready">
+</div>
+</div>
+</div>
+<div style="display:flex; justify-content:flex-end; gap:6px; padding-top:8px;">
+<button class="keycap-btn" id="settingsCancelAddProviderBtn" type="button">Cancel</button>
+<button class="keycap-btn is-accent" type="submit">Add Provider</button>
+</div>
+</form>
+<template data-fw-runtime>
+<script src="/assets/bundles/add-provider-mode.js"></script>
+</template>
+<div class="customize-prov-list" id="settingsOverviewProvidersList"></div>
+</div>
+</details>
+</div>
+</div>

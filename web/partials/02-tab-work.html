@@ -1,0 +1,454 @@
+<section class="tab-panel" id="tab-quotas" aria-label="Work">
+<div class="timeline-stack">
+<div class="fw-proj-pills" role="group" aria-label="Work">
+<label>Project <select class="settings-input" id="workProjectScope"><option value="">All projects</option></select></label>
+<button class="mini-btn" type="button" data-work-section="schedules">Schedules</button>
+<button class="mini-btn" type="button" data-work-section="loops">Loops</button>
+<button class="mini-btn" type="button" data-work-section="pipeline">Worktrees &amp; activity</button>
+</div>
+<details class="panel" id="fwApprovalInbox">
+<summary class="panel-head">Runtime Approval Inbox <span class="tag mono" id="fwApprovalCount" title="Open requests" hidden></span></summary>
+<div class="panel-body">
+<button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
+<span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
+<div id="fwApprovalRequests" style="overflow-wrap:anywhere"></div>
+</div>
+</details>
+<div class="fw-proj-shell" id="fwProjectsRoot">
+<div id="fwProjectsHub" class="fw-proj-shell">
+<div class="panel">
+<div class="fw-proj-header">
+<div>
+<h1 class="display-head" style="margin:0;">Projects</h1>
+<p class="section-sub" style="margin:2px 0 0;">Initiatives, queues, milestones, and design docs.</p>
+</div>
+<div class="fw-head-right">
+<button class="mini-btn" id="fwRestorePinnedQuickJumpBtn" type="button" hidden>Show Pinned</button>
+<button class="keycap-btn is-accent" id="fwNewProjectToggleBtn" type="button"
+style="min-height:42px;padding:10px 18px;font-size:14px;font-weight:700;border-radius:12px;">+ New Project</button>
+</div>
+</div>
+<div id="fwNewProjectForm" class="fw-proj-hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:10px;">
+<div class="fw-proj-inline-form">
+<input class="fw-proj-input" id="fwNewProjName" type="text" placeholder="Project name (e.g., My App Launch)" style="min-height:40px;font-size:14px;padding:8px 12px;" />
+<select class="fw-proj-select" id="fwNewProjPrio" aria-label="Priority" style="min-height:40px;font-size:13.5px;padding:8px 10px;">
+<option value="1">Top Priority</option>
+<option value="2">High</option>
+<option value="3" selected>Normal</option>
+<option value="4">Low</option>
+<option value="5">Later</option>
+</select>
+<select class="fw-proj-select" id="fwNewProjStatus" aria-label="Status" style="min-height:40px;font-size:13.5px;padding:8px 10px;">
+<option value="active" selected>Active</option>
+<option value="goal">Goal</option>
+<option value="paused">Paused</option>
+</select>
+<button class="mini-btn" type="button" id="fwNewProjOrch">Orchestrator · Match prompt</button>
+<select class="fw-proj-select" id="fwNewProjWorkspace" aria-label="Workspace"><option value="">No workspace</option></select>
+</div>
+<input class="fw-proj-input" id="fwNewProjGoal" type="text" placeholder="Goal: what is this project trying to achieve?" style="min-height:40px;font-size:14px;padding:8px 12px;" />
+<div class="fw-proj-inline-form" style="justify-content:flex-end;">
+<button class="mini-btn" id="fwNewProjCancelBtn" type="button" style="min-height:38px;padding:8px 14px;font-size:13px;">Cancel</button>
+<button class="mini-btn is-accent" id="fwNewProjSaveBtn" type="button" style="min-height:38px;padding:8px 16px;font-size:13.5px;font-weight:700;">Create Project</button>
+</div>
+</div>
+<div class="fw-proj-toolbar" style="margin-top:12px;">
+<div class="fw-proj-pills" id="fwProjFilterPills" role="group" aria-label="Filter projects">
+<button class="fw-proj-pill is-active" type="button" data-proj-filter="all">All</button>
+<button class="fw-proj-pill" type="button" data-proj-filter="pinned">Pinned</button>
+<button class="fw-proj-pill" type="button" data-proj-filter="active">Active</button>
+<button class="fw-proj-pill" type="button" data-proj-filter="goal">Goals</button>
+<button class="fw-proj-pill" type="button" data-proj-filter="archived" id="fwProjFilterArchivedBtn">Archived</button>
+</div>
+<div style="display:flex;align-items:center;gap:6px;">
+<span class="mono" style="font-size:11px;color:var(--ink-3);">Sort:</span>
+<select class="fw-proj-select" id="fwProjSortSelect" aria-label="Sort projects" style="padding:4px 8px;font-size:11.5px;">
+<option value="pinned_prio" selected>Pinned + Priority</option>
+<option value="prio">Priority (High → Low)</option>
+<option value="name">Name (A→Z)</option>
+</select>
+</div>
+</div>
+</div>
+<details class="fw-declutter-details" id="fwProjPinnedDetails" open>
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Pinned Projects Quick-Jump</span>
+<span class="tag mono" id="ovPinnedProjectsCount">0 pinned</span>
+</span>
+<span class="fw-proj-quickjump-actions">
+<button class="mini-btn fw-quickjump-dismiss-btn" id="fwPinnedQuickJumpDismissBtn" type="button" aria-label="Dismiss Pinned Projects Quick-Jump"
+title="Dismiss Pinned Projects Quick-Jump">&times;</button>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="fw-head-right" style="justify-content:flex-end;margin-bottom:8px;">
+<button class="mini-btn" id="ovOpenProjectsTabBtn" type="button">All Projects &rarr;</button>
+</div>
+<div class="fw-ov-pins-grid" id="overviewPinnedProjectsGrid"></div>
+</div>
+</details>
+<details class="fw-declutter-details" id="fwProjDirectoryDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led accent"></span>
+<span>Projects Directory</span>
+<span class="tag mono" id="fwProjDirectoryCountPill">Browse</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div id="fwProjectsPinnedWrap" class="fw-proj-shell">
+<div style="display:flex;align-items:center;justify-content:space-between;padding:0 4px;">
+<span class="mono" style="font-size:11px;font-weight:700;letter-spacing:0.06em;color:var(--ink-3);text-transform:uppercase;">Pinned on Project Page</span>
+<span class="mono" id="fwProjectsPinnedCount" style="font-size:11px;color:var(--ink-3);"></span>
+</div>
+<div class="fw-proj-grid" id="fwProjectsPinnedGrid"></div>
+</div>
+<div class="fw-proj-shell">
+<div style="display:flex;align-items:center;justify-content:space-between;padding:0 4px;">
+<span class="mono" style="font-size:11px;font-weight:700;letter-spacing:0.06em;color:var(--ink-3);text-transform:uppercase;">All Projects</span>
+<span class="mono" id="fwProjectsAllCount" style="font-size:11px;color:var(--ink-3);"></span>
+</div>
+<div class="fw-proj-grid" id="fwProjectsGrid"></div>
+</div>
+</div>
+</details>
+</div>
+<div id="fwProjectDetailView" class="fw-proj-shell fw-proj-hidden">
+<div class="fw-proj-detail-top">
+<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+<button class="mini-btn" id="fwProjBackBtn" type="button">← All Projects</button>
+<span id="fwProjDetPrioBadge"></span>
+<div>
+<div class="fw-proj-name" id="fwProjDetTitle" style="font-size:17px;">Project</div>
+<div class="mono" id="fwProjDetRepoTag" style="font-size:11px;color:var(--ink-3);"></div>
+</div>
+</div>
+<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+<button class="fw-pin-btn" id="fwProjDetPinProjBtn" type="button"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/>
+<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg><span>Pin Project</span></button>
+<button class="fw-pin-btn" id="fwProjDetPinOvBtn" type="button"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon
+points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg><span>Pin Overview</span></button>
+<button class="fw-pin-btn" id="fwProjDetArchiveBtn" type="button">Archive</button>
+</div>
+</div>
+<div id="fwProjectReplySettings"></div>
+<div class="fw-proj-pills" id="fwProjDetailSectionPills" role="group" aria-label="Project sections">
+<button class="fw-proj-pill is-active" type="button" data-proj-sec="all">All Sections</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="queue">Queue</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="goal">Goal &amp; Timeline</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="milestones">Milestones</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="docs">Design Docs</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="rules">Rules</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="memory">Memory</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="prompter">Prompter</button>
+<button class="fw-proj-pill" type="button" data-proj-sec="threads">Threads &amp; Visualizer</button>
+</div>
+<div class="fw-proj-detail-grid">
+<div class="fw-proj-detail-card" data-proj-card="goal">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led"></span><span>Orchestrator &amp; Goal</span></div>
+<span class="fw-proj-chip is-orch">Never Held by Pacing</span>
+</div>
+<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+<span class="mono" style="font-size:11.5px;color:var(--ink-3);">Project Orchestrator:</span>
+<button class="mini-btn" type="button" id="fwProjDetOrchSel">Automatic</button>
+<button class="mini-btn" type="button" id="fwProjContinue">Open Orchestrator</button>
+</div>
+<label class="mono" style="font-size:11px;color:var(--ink-3);">Goal (what this project is trying to achieve)</label>
+<textarea class="fw-proj-textarea" id="fwProjDetGoalInput" placeholder="Describe the project's end goal..."></textarea>
+<div style="display:flex;justify-content:flex-end;">
+<button class="mini-btn is-accent" id="fwProjDetSaveGoalBtn" type="button">Save Goal</button>
+</div>
+</div>
+<div class="fw-proj-detail-card" data-proj-card="milestones" id="fwProjMilestonesCard">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led accent"></span><span>Milestones</span></div>
+<span class="tag mono" id="fwProjMsProgressTag">0/0 Done</span>
+</div>
+<div style="height:6px;border-radius:999px;background:var(--line-subtle);overflow:hidden;margin:4px 0 8px;">
+<div id="fwProjMsProgressBar" style="height:100%;width:0%;background:var(--accent);transition:none;"></div>
+</div>
+<div id="fwProjMsList" class="stack" style="gap:6px;"></div>
+<div class="fw-proj-inline-form" style="margin-top:8px;">
+<input class="fw-proj-input" id="fwProjMsNewInput" type="text" placeholder="Add milestone (e.g., Ship v1.0 release)..." style="flex:1;" />
+<button class="mini-btn is-accent" id="fwProjMsAddBtn" type="button">+ Add</button>
+</div>
+</div>
+<div class="fw-proj-detail-card" data-proj-card="threads">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led accent"></span><span>Project Visualizer</span></div>
+<button class="mini-btn" id="fwProjOpenOrbisBtn" type="button">Open 3D Orbis →</button>
+</div>
+<div class="fw-proj-orbis-stage" id="fwProjOrbisStage">
+<div class="orb-stage-grid-bg" aria-hidden="true"></div>
+<span class="orb-reticle tl" aria-hidden="true"></span>
+<span class="orb-reticle tr" aria-hidden="true"></span>
+<span class="orb-reticle bl" aria-hidden="true"></span>
+<span class="orb-reticle br" aria-hidden="true"></span>
+<div class="fw-proj-orbis-hud" id="fwProjOrbisHud">ORBIS · LIVE</div>
+<canvas class="fw-proj-orbis-canvas" id="fwProjVisualizerCanvas" role="img" aria-label="Project orbital visualizer"></canvas>
+<div class="fw-proj-orbis-hint">Drag to orbit · Tap node</div>
+<div class="fw-proj-orbis-tooltip" id="fwProjOrbisTooltip" aria-hidden="true"></div>
+</div>
+<div class="mono" id="fwProjVizCaption" style="font-size:11px;color:var(--ink-3);">Orchestrator at core · associated threads &amp; queue orbiting</div>
+</div>
+<div class="fw-proj-detail-card is-wide" data-proj-card="queue">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led accent"></span><span>Project Queue</span><span class="tag mono" id="fwProjQueueCount">0 items</span></div>
+</div>
+<details>
+<summary>Holistic Coverage Summary <span id="fwQueueCoverage" class="fw-proj-inline-form"></span></summary>
+<p class="fw-proj-row-sub">Counts include every status. Gaps mark pillars without tasks. General tasks are uncategorized.</p>
+</details>
+<details>
+<summary>Live Linked Activity</summary>
+<div id="fwQueueActivity" class="fw-proj-list"></div>
+</details>
+<div id="fwQueueFilters" class="fw-proj-inline-form"></div>
+<div class="fw-proj-list" id="fwProjQueueList"></div>
+<form class="fw-proj-inline-form" id="fwQueueCreate"></form>
+</div>
+<!-- 4. PROJECT TIMELINE -->
+<div class="fw-proj-detail-card" data-proj-card="goal">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led"></span><span>Project Timeline</span><span class="tag mono" id="fwProjTimelinePct">0%</span></div>
+</div>
+<div class="fw-proj-list" id="fwProjTimelineList"></div>
+<div class="fw-proj-inline-form">
+<input class="fw-proj-input" id="fwProjMileTitle" type="text" placeholder="Add milestone..." />
+<input class="fw-proj-input" id="fwProjMileDate" type="text" placeholder="Target (e.g. Dec 12)" style="max-width:130px;" />
+<button class="mini-btn is-accent" id="fwProjMileAddBtn" type="button">+ Milestone</button>
+</div>
+</div>
+<div class="fw-proj-detail-card" data-proj-card="docs">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led accent"></span><span>Design Documents</span><span class="tag mono" id="fwProjDocsCount">0 docs</span></div>
+</div>
+<div class="fw-proj-list" id="fwProjDocsList"></div>
+<div class="fw-proj-inline-form">
+<input class="fw-proj-input" id="fwProjDocTitle" type="text" placeholder="Doc title (e.g. Architecture Spec)" />
+<input class="fw-proj-input" id="fwProjDocRef" type="text" placeholder="Path or notes..." />
+<button class="mini-btn is-accent" id="fwProjDocAddBtn" type="button">+ Add Doc</button>
+</div>
+</div>
+<div class="fw-proj-detail-card" data-proj-card="rules">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led warn"></span><span>Project Rules</span><span class="fw-proj-chip is-override">Additive · Cannot Relax Safety</span></div>
+</div>
+<div class="fw-proj-list" id="fwProjRulesList"></div>
+<div class="fw-proj-inline-form">
+<input class="fw-proj-input" id="fwProjRuleText" type="text" placeholder="Add rule override (e.g. Skip GUI gate; merge staging auto)..." />
+<select class="fw-proj-select" id="fwProjRuleScope">
+<option value="Priority">Priority</option>
+<option value="Pacing">Pacing</option>
+<option value="Merge">Merge</option>
+<option value="Review">Review</option>
+<option value="Safety">Safety</option>
+</select>
+<button class="mini-btn is-accent" id="fwProjRuleAddBtn" type="button">+ Override</button>
+</div>
+</div>
+<section class="fw-proj-detail-card is-wide" data-proj-card="memory" id="fwProjectMemory"></section>
+<div class="fw-proj-detail-card" data-proj-card="threads">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led accent"></span><span>Associated Threads</span><span class="tag mono" id="fwProjThreadsCount">0 threads</span></div>
+</div>
+<div class="fw-proj-list" id="fwProjThreadsList"></div>
+<div class="fw-proj-inline-form">
+<input class="fw-proj-input" id="fwProjThreadTitle" type="text" placeholder="Thread title or ID..." />
+<input class="fw-proj-input" id="fwProjThreadRole" type="text" placeholder="Role (e.g. Worker, Review)" style="max-width:150px;" />
+<button class="mini-btn is-accent" id="fwProjThreadAddBtn" type="button">+ Link Thread</button>
+</div>
+</div>
+<div class="fw-proj-detail-card is-wide" data-proj-card="prompter">
+<div class="fw-proj-sec-head">
+<div class="fw-proj-sec-title"><span class="led"></span><span>Project Prompter</span><span class="mono" id="fwProjPrompterTarget"
+style="font-size:11px;color:var(--ink-3);"></span></div>
+</div>
+<div class="fw-proj-pills" id="fwProjPrompterChips">
+<button class="fw-proj-pill" type="button" data-proj-prompt="Summarize this project's queue, blockers, and next milestone.">Summarize status</button>
+<button class="fw-proj-pill" type="button" data-proj-prompt="Propose the highest-leverage next slice for this project's goal.">Next slice idea</button>
+<button class="fw-proj-pill" type="button" data-proj-prompt="Review active rule overrides and check for conflicts with global rules.">Audit rule overrides</button>
+</div>
+<label class="mono" data-core-label="project">Core <select class="tool-select" data-user-core="project" aria-label="project Core"><option value="">Automatic</option></select></label>
+<textarea class="fw-proj-textarea" id="fwProjPrompterInput" placeholder="Prompt this project's orchestrator with full project context &amp; rule overrides..."></textarea>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+<span class="mono" id="fwProjPrompterStatus" style="font-size:11px;color:var(--ink-3);">Scoped to project goal, queue, docs &amp; overrides</span>
+<button class="keycap-btn" id="fwProjPrompterSendBtn" type="button">Send to Project Orchestrator</button>
+</div>
+<div class="fw-proj-list" id="fwProjPrompterLog"></div>
+</div>
+</div>
+</div>
+</div>
+<div class="stack overview-live-work-stack" id="overviewLiveWorkStack">
+<template id="peerPairingTemplate"><div class="setting-group-label">Peer Nodes</div>
+<p>Share only with a trusted sender. Each code works once for five minutes and replaces the previous code.</p>
+<button class="mini-btn" type="button">Generate pairing code</button>
+<output class="mono" style="overflow-wrap:anywhere"></output></template>
+<template id="peerNodesTemplate">
+<summary class="panel-title">Peer computers</summary>
+<p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
+Encrypted links survive restarts until sign-out, unlink or expiry. Only share work with trusted computers.</p>
+<form class="stack" autocomplete="off">
+<label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
+<label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>
+<label>Orbis username <input name="username" autocomplete="off"></label>
+<label>Orbis password <input name="password" type="password" autocomplete="new-password"></label>
+<div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
+</form>
+<p role="status"></p>
+<div class="stack" data-config-sync></div>
+<div class="stack" data-linked></div>
+<details><summary>Allow incoming read-only work</summary>
+<p>Choose the providers this computer offers. Full Fleet with mesh preference can send portable read-only tasks automatically.</p>
+<form class="stack" data-share>
+<label><input type="checkbox" value="codex"> Codex</label>
+<label><input type="checkbox" value="claude"> Claude</label>
+<label><input type="checkbox" value="agy"> Gemini</label>
+<button class="mini-btn" type="submit" disabled>Save providers</button>
+</form>
+<form class="stack" data-projects>
+<p>Share selected project names and repository tags with signed-in peers. They can send read-only tasks to these projects.</p>
+<div data-options></div>
+<button class="mini-btn" type="submit" disabled>Save shared projects</button>
+</form>
+</details>
+<pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></template>
+<template data-fw-runtime>
+<script defer src="/assets/peer_nodes.js"></script>
+<script defer src="/assets/project_pools.js"></script>
+</template>
+<div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led" id="parallelLanesLed"></span>
+<span>Parallel Work Lanes</span>
+<span class="fw-min-summary mono" id="parallelLanesSummary">Loading…</span>
+</div>
+<div class="fw-head-right">
+<span class="tag mono" id="parallelLanesWtTag">Worktrees: —</span>
+<button class="mini-btn is-accent" id="parallelLanesRefreshBtn" type="button">Refresh</button>
+<button class="fw-min-btn" type="button" data-min-target="overview-parallel-lanes" aria-expanded="true" aria-label="Minimize Parallel Work Lanes"
+title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="lanes-headroom mono" id="parallelLanesHeadroom"></div>
+<div class="lanes-list" id="parallelLanesList"><div class="lanes-empty">Reading live daemon lanes…</div></div>
+</div>
+<div class="fw-proj-primary-grid">
+<div class="panel rag-panel" id="overviewOpenPrsPanel" data-overview-block="openPrs" data-min-id="overview-open-prs">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led" id="openPrsLed"></span>
+<span data-plain-label="Pending Reviews" data-tech-label="Open PRs">Open PRs</span>
+<button class="fw-help-btn" type="button" data-fw-tip="reviews" aria-label="What are Reviews and Open PRs?">?</button>
+<span class="fw-min-summary" id="openPrsMinSummary">Loading…</span>
+</div>
+<div class="fw-head-right">
+<span class="tag" id="ragLatencyTag">Unknown</span>
+<button class="mini-btn is-accent" id="ragRunTraceBtn" type="button">Refresh Live</button>
+<button class="fw-min-btn" type="button" data-min-target="overview-open-prs" aria-expanded="true" aria-label="Minimize Open PRs" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="rag-query-bar">
+<span class="rag-query-text" id="ragQueryText">Fetching open PRs from connected repository…</span>
+</div>
+<div class="rag-stages" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+<div class="rag-stage is-hot" id="ragStage1">
+<div class="rag-stage-name">1. Open PRs</div>
+<div class="rag-stage-stat" id="ragStage1Stat">—</div>
+</div>
+<div class="rag-stage" id="ragStage2">
+<div class="rag-stage-name">2. Conflicts</div>
+<div class="rag-stage-stat" id="ragStage2Stat">—</div>
+</div>
+</div>
+<div class="stack" id="workOpenPrsList"></div>
+</div>
+<div class="panel rag-panel" id="workCoreQueuePanel" data-overview-block="gateQueue" data-min-id="overview-gate-queue">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led accent" id="gateQueueLed"></span>
+<span data-plain-label="Quality Checks (Auto-Tests)" data-tech-label="CORE Queue &amp; ETA">CORE Queue &amp; ETA</span>
+<button class="fw-help-btn" type="button" data-fw-tip="gate" aria-label="What is Quality Checks / Gate?">?</button>
+<span class="fw-min-summary" id="gateQueueMinSummary">Unknown</span>
+</div>
+<div class="fw-head-right">
+<button class="keycap-btn is-accent" id="runGateBtn" type="button">Refresh Queue</button>
+<span class="tag mono" id="overviewQueueTag">Unknown</span>
+<button class="fw-min-btn" type="button" data-min-target="overview-gate-queue" aria-expanded="true" aria-label="Minimize CORE Gate Queue" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="swimlane-eta-summary mono" id="swimlaneEtaSummaryChip" aria-live="polite">Loading calibrated ETAs…</div>
+<div class="stack" id="workCoreQueueList"></div>
+<div class="rag-budget-wrap">
+<div class="budget-bar" aria-label="Live host RAM utilization">
+<div class="budget-seg-rag" id="ragBarSeg" style="width:0%"></div>
+</div>
+<div class="budget-foot">
+<span id="ragTokenSummary">Loading RAM &amp; Disk telemetry…</span>
+<span>Live Host</span>
+</div>
+</div>
+</div>
+</div>
+<div class="panel rag-panel hide-in-new" id="backlogPanel" data-overview-block="backlog" data-min-id="overview-backlog">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led amber" id="backlogLed"></span>
+<span>Backlog</span>
+<span class="fw-min-summary" id="backlogMinSummary">Loading…</span>
+</div>
+<div class="fw-head-right">
+<span class="tag mono" id="backlogCountTag">Loading…</span>
+<button class="fw-min-btn" type="button" data-min-target="overview-backlog" aria-expanded="true" aria-label="Minimize Backlog" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="rag-query-bar">
+<span class="rag-query-text" id="backlogSummaryText">Loading staged local branches &amp; queued To-Do items…</span>
+</div>
+<div class="backlog-section-label" id="backlogBranchesLabel">Staged Local Branches (Unknown)</div>
+<div class="backlog-list" id="backlogBranchesList"></div>
+<div class="backlog-section-label" id="backlogQueueLabel" style="margin-top:8px;">Queued To-Do Items (Unknown)</div>
+<div class="backlog-list" id="backlogQueueList"></div>
+</div>
+<details class="fw-declutter-details" id="fwProjRegressionDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led"></span>
+<span>Regression Gate Receipts</span>
+<span class="tag mono" id="fwProjRegMirrorPill">Receipts</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="panel rag-panel" id="overviewRegressionReceiptsPanel" data-min-id="overview-regression-receipts">
+<div class="panel-head">
+<div class="panel-title">
+<span class="led" id="regressionReceiptsLed"></span>
+<span>Regression Gate Receipts</span>
+<span class="fw-min-summary" id="regressionReceiptsMinSummary">Loading…</span>
+</div>
+<div class="fw-head-right">
+<span class="tag mono" id="regressionReceiptsSummaryTag">Loading…</span>
+<button class="fw-min-btn" type="button" data-min-target="overview-regression-receipts" aria-expanded="true"
+aria-label="Minimize Regression Gate Receipts" title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="rag-query-bar">
+<span class="rag-query-text" id="regressionReceiptsMeta">Fetching live gate receipts from /v1/regression/summary…</span>
+</div>
+<div id="regressionReceiptsPills" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
+</div>
+</div>
+</details>
+</div>
+</div>
+</section>

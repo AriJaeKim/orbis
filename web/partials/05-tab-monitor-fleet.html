@@ -1,0 +1,214 @@
+<div class="simple-only simple-shell">
+<div class="simple-status-card" id="simpleStatusCard" data-overview-block="statusBanner" data-min-id="overview-simple-status">
+<div class="simple-status-eyebrow">
+<span class="simple-status-eyebrow-left">
+<span class="led" id="simpleStatusLed"></span>
+<span id="simpleStatusBadge">Unknown</span>
+<span class="fw-min-summary" id="simpleStatusMinSummary">Connecting to /v1/live…</span>
+</span>
+<button class="fw-min-btn" type="button" data-min-target="overview-simple-status" aria-expanded="true" aria-label="Minimize status summary" title="Minimize / Expand">&minus;</button>
+</div>
+<p class="simple-status-sentence" id="simpleStatusSentence">Loading live telemetry from your private tailnet host…</p>
+</div>
+<span id="fleetHubSlotSimple" hidden></span>
+<div class="panel dfh-panel" id="defaultFleetHubPanel" data-min-id="overview-default-hub">
+<div class="panel-head" style="margin-bottom:0;">
+<div class="panel-title">
+<span class="led" id="dfhStatusLed"></span>
+<span>Devices, Agents &amp; Reviews</span>
+<button class="fw-help-btn" type="button" data-fw-tip="devices" aria-label="What is Devices, Agents and Reviews?">?</button>
+<span class="fw-min-summary" id="dfhMinSummary">Connecting to live telemetry…</span>
+</div>
+<div class="fw-head-right">
+<span class="tag mono" id="dfhSummaryTag">Syncing live…</span>
+</div>
+</div>
+<div class="dfh-grid">
+<div class="dfh-col">
+<div class="dfh-col-head">
+<span>Connected Devices</span>
+<span class="tag mono" id="dfhDevicesCountTag">— online</span>
+</div>
+<div class="dfh-list" id="dfhDevicesList">
+<div class="live-empty-note">Loading live tailnet devices…</div>
+</div>
+<button type="button" class="mini-btn" id="dfhDevicesToggle" aria-controls="dfhDevicesList" aria-expanded="false" hidden>Show all devices</button>
+</div>
+<div class="dfh-col">
+<div class="dfh-col-head">
+<span>Active Agents &amp; Sessions <button class="fw-help-btn" type="button" data-fw-tip="agentBrain" aria-label="What is Agent Brain?">?</button></span>
+<span style="display:inline-flex;align-items:center;gap:6px;">
+<button class="mini-btn" id="openThreadInspectorBtn" type="button" title="Inspect ephemeral threads and all subagents">Inspect</button>
+<span class="tag accent mono" id="dfhAgentsCountTag">— active</span>
+</span>
+</div>
+<div class="dfh-list" id="dfhAgentsList">
+<div class="live-empty-note">Loading live agents &amp; runners…</div>
+</div>
+</div>
+<div class="dfh-col">
+<div class="dfh-col-head">
+<span>Pending Reviews <button class="fw-help-btn" type="button" data-fw-tip="reviews" aria-label="What are Reviews?">?</button></span>
+<span class="tag amber mono" id="dfhPendingCountTag">— open</span>
+</div>
+<button class="mini-btn" type="button" data-system-route="work" aria-controls="workOpenPrsList">Open PRs in Work</button>
+</div>
+<section class="dfh-col" id="dfhT3" aria-label="T3 Code">
+<div>
+<div class="dfh-col-head">
+<span>T3 Code</span>
+<button type="button" class="mini-btn" id="t3Refresh" aria-label="Refresh T3 Code">Refresh</button>
+</div>
+<span id="t3Bridge" role="status">Checking bridge...</span>
+</div>
+<div>
+<b>Active threads &amp; subagents</b>
+<ul id="t3Activity"></ul>
+</div>
+<div>
+<b>Projects</b>
+<ul id="t3ProjectList"></ul>
+</div>
+</section>
+</div>
+</div>
+<!-- Maximize Usage Mode omitted from Overview -->
+<div class="fleet-head-row">
+<div class="fleet-head-copy">
+<h1 class="display-head">Your Devices &amp; Memory</h1>
+<p class="section-sub">Swipe any device card to inspect system info. Everything runs locally unless you switch it on.</p>
+</div>
+</div>
+<div id="simpleFleetMachines" class="stack"></div>
+</div>
+<div class="pro-only stack">
+<div class="fleet-head-row">
+<div class="fleet-head-copy">
+<h1 class="display-head">Usage, Queues &amp; Devices</h1>
+<p class="section-sub">Live provider quotas, Colab &amp; local compute, connected devices, and CORE gate queues.</p>
+</div>
+</div>
+<div class="sub-tabs" role="tablist" aria-label="Monitor sections">
+<button class="sub-tab is-active" type="button" data-monitor-sub="compute">Usage &amp; Compute</button>
+<button class="sub-tab" type="button" data-monitor-sub="machines">Devices</button>
+<button class="sub-tab" type="button" data-monitor-sub="pipeline">Queues &amp; Pipeline</button>
+</div>
+<div class="fleet-subpanel is-active" id="fleet-compute">
+<div class="stack">
+<span id="fleetHubSlotPro" hidden></span>
+<details class="fw-declutter-details" id="fwMonGuidanceDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led"></span>
+<span>Guidance &amp; Pace Summary</span>
+<span class="tag mono" id="fwMonGuideMirrorPill">LIVE</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="guidance-strip" id="proGuidanceCard" data-overview-block="statusBanner" data-min-id="overview-guide">
+<div class="guidance-head">
+<div class="guidance-head-left">
+<span class="guidance-kicker">Guide</span>
+<span class="guidance-pill" id="proGuidePill">LIVE</span>
+<span class="guidance-countdown mono is-empty" id="proGuideCountdown"></span>
+<span class="guidance-min-summary" id="proGuideMinSummary">Connecting to live /v1/live telemetry…</span>
+</div>
+<div class="guidance-actions">
+<button class="fw-min-btn" type="button" data-min-target="overview-guide" aria-expanded="true" aria-label="Minimize Guide banner" title="Minimize / Expand">&minus;</button>
+<button class="fw-dismiss-btn" id="dismissProGuideBtn" type="button" aria-label="Dismiss Guide banner" title="Dismiss Guide banner (restore in Customize Fleet Watch)">&times;</button>
+</div>
+</div>
+<div class="guidance-body" id="proGuideBody">
+<div class="guidance-headline" id="proGuidanceText">Connecting to live /v1/live telemetry…</div>
+<p class="guidance-sub" id="proGuideSub">Waiting for live /v1/live provider snapshot.</p>
+<div class="guidance-chips" id="proGuideChips"></div>
+<details class="guidance-raw" id="proGuideRawDetails">
+<summary class="guidance-raw-summary">
+<span class="guidance-raw-chev" aria-hidden="true">&#9656;</span>
+<span>Raw pace line</span>
+</summary>
+<pre class="guidance-raw-pre mono" id="proGuideRawText">Waiting for raw pace line…</pre>
+</details>
+</div>
+</div>
+</div>
+</details>
+<div class="kpi-box" id="proKpiCard" data-overview-block="kpiStrip" data-min-id="overview-kpi-strip">
+<div class="kpi-box-head">
+<div class="kpi-box-head-left">
+<span class="led"></span>
+<span class="kpi-box-title">LIVE TELEMETRY</span>
+<span class="fw-min-summary" id="kpiMinSummary">Loading live telemetry…</span>
+</div>
+<button class="fw-min-btn" type="button" data-min-target="overview-kpi-strip" aria-expanded="true" aria-label="Minimize Live Telemetry" title="Minimize / Expand">&minus;</button>
+</div>
+<div class="kpi-strip" id="proKpiStrip">
+<div class="kpi-cell">
+<div class="kpi-label"><span id="kpiClaudeLabel">Claude 5h/7d</span><span class="led" id="kpiClaudeLed"></span></div>
+<div class="kpi-val" id="kpiClaudeVal">—</div>
+<div class="kpi-sub" id="kpiClaudeSub">Loading…</div>
+</div>
+<div class="kpi-cell">
+<div class="kpi-label"><span id="kpiCodexLabel">Codex 7d</span><span class="led" id="kpiCodexLed"></span></div>
+<div class="kpi-val" id="kpiCodexVal">—</div>
+<div class="kpi-sub" id="kpiCodexSub">Loading…</div>
+</div>
+<div class="kpi-cell">
+<div class="kpi-label"><span>RAM / Commit</span><span class="led" id="kpiRamLed"></span></div>
+<div class="kpi-val" id="kpiRamVal">—</div>
+<div class="kpi-sub" id="kpiRamSub">Loading…</div>
+</div>
+<div class="kpi-cell">
+<div class="kpi-label"><span>CORE Gate</span><span class="led accent" id="kpiStreamsLed"></span></div>
+<div class="kpi-val" id="kpiStreamsVal">—</div>
+<div class="kpi-sub" id="kpiStreamsSub">Loading…</div>
+</div>
+<div class="kpi-cell">
+<div class="kpi-label"><span>Open FW PRs</span><span class="led" id="kpiPrsLed"></span></div>
+<div class="kpi-val" id="kpiPrsVal">—</div>
+<div class="kpi-sub" id="kpiPrsSub">Loading…</div>
+</div>
+<div class="kpi-cell">
+<div class="kpi-label"><span>Local Services</span><span class="led" id="kpiRagLed"></span></div>
+<div class="kpi-val" id="kpiRagVal">—</div>
+<div class="kpi-sub" id="kpiRagSub">Loading…</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="fleet-subpanel" id="fleet-machines"></div>
+<div class="fleet-subpanel" id="fleet-pipeline">
+<div class="pipeline-head">
+<div class="pipeline-head-copy">
+<h2 class="display-head" style="font-size:16px;">Worktrees &amp; activity</h2>
+</div>
+<button class="keycap-btn" type="button" data-system-route="work" aria-controls="workCoreQueueList">CORE queue &amp; PRs in Work</button>
+</div>
+<details class="fw-declutter-details" id="fwMonWorktreesDetails">
+<summary class="fw-declutter-summary">
+<span class="fw-declutter-summary-left">
+<span class="led amber"></span>
+<span>Active Worktrees &amp; Recent Collab</span>
+<span class="tag mono" id="fwMonWtMirrorPill">—</span>
+</span>
+<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+</summary>
+<div class="fw-declutter-body">
+<div class="panel" id="fleetPatchPanel" data-min-id="fleet-pipeline-patch">
+<div class="panel-head">
+<div class="panel-title"><span class="led amber"></span><span>Active Worktrees &amp; Recent Collab</span></div>
+<div class="fw-head-right">
+<span class="tag mono" id="pipelineWtCountTag">—</span>
+<button class="fw-min-btn" type="button" data-min-target="fleet-pipeline-patch" aria-expanded="true" aria-label="Minimize Worktrees and Collab"
+title="Minimize / Expand">&minus;</button>
+</div>
+</div>
+<div class="stack" id="fleetWorktreesList" style="margin-bottom:10px;"></div>
+<div class="stack" id="fleetCollabList"></div>
+</div>
+</div>
+</details>
+</div>
+</div>

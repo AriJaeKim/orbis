@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { JSDOM } = require("../desktop/node_modules/jsdom");
 const read = name => readFileSync(join(__dirname, "../web", name), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").rawPage();
 const dashboard = name => read("assets/bundles/dashboard/" + name + ".js");
 const navigation = dashboard("16-render-companion-widget");
 const buttons = dashboard("47-handle-overview-block-toggle-click");

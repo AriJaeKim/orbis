@@ -1,0 +1,34 @@
+<dialog id="fwCustomConfigDialog" aria-labelledby="fwCfgDlgTitle">
+<header class="fw-cfg-head">
+<div class="fw-cfg-title-wrap">
+<span class="led accent" id="fwCfgDlgLed"></span>
+<span class="fw-cfg-title" id="fwCfgDlgTitle">New Custom Entry</span>
+<span class="tag mono" id="fwCfgDlgDomainTag">—</span>
+</div>
+<button class="mini-btn fw-cfg-btn" id="fwCfgDlgCloseBtn" type="button" aria-label="Close Custom Config Editor">Close</button>
+</header>
+<form class="fw-cfg-form" id="fwCfgDlgForm" method="dialog" novalidate>
+<div class="fw-cfg-body">
+<div class="fw-cfg-fields" id="fwCfgDlgFields"></div>
+<div class="fw-cfg-status-row">
+<div class="fw-cfg-status-copy">
+<span class="fw-cfg-label">Enabled</span>
+<span class="fw-cfg-meta mono" id="fwCfgDlgEnabledSub">Active — included in Fleet config &amp; JSON inspector</span>
+</div>
+<button class="hw-toggle" id="fwCfgDlgEnabledToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle custom entry enabled"></button>
+</div>
+<div class="fw-wave-status mono fw-cfg-feedback" id="fwCfgDlgFeedback" role="status" aria-live="polite"></div>
+</div>
+<footer class="fw-cfg-foot">
+<div class="fw-cfg-foot-left">
+<button class="mini-btn fw-cfg-btn" id="fwCfgDlgJsonBtn" type="button" title="Inspect subsystem JSON including custom entries">{ } View JSON</button>
+<button class="mini-btn fw-danger-btn fw-cfg-btn" id="fwCfgDlgDeleteBtn" type="button" hidden>Delete</button>
+</div>
+<div class="fw-cfg-foot-right">
+<label class="mono" data-core-label="schedule">Core <select class="tool-select" data-user-core="schedule" aria-label="schedule Core"><option value="">Automatic</option></select></label>
+<button class="keycap-btn fw-cfg-btn" id="fwCfgDlgCancelBtn" type="button">Cancel</button>
+<button class="keycap-btn is-accent fw-cfg-btn" id="fwCfgDlgSaveBtn" type="submit">Save Entry</button>
+</div>
+</footer>
+</form>
+</dialog>

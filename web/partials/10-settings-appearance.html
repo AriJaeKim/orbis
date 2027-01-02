@@ -1,0 +1,368 @@
+<div class="settings-page" id="settingsPageAppearance" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="appearance">
+<div class="fw-settings-tier-head">Everyday</div>
+<div class="setting-group" id="settingsDesignThemeGroup" data-settings-open
+data-settings-subtitle="Overall interface style.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Interface Style</div>
+<span class="tag mono" id="settingsDesignThemeBadge">Glass</span>
+</div>
+<div class="setting-desc">
+Switch between Gallery Monochrome, Precision Instrument,
+Calm Frosted Glass, and Material 3 Expressive styling.
+</div>
+<div class="theme-gallery-grid" id="designThemeSeg" role="group" aria-label="Interface design style">
+<button class="theme-card" type="button" data-design-theme-pick="gallery" aria-pressed="false">
+<div class="theme-card-top"><span class="theme-card-name">Gallery</span><span class="theme-card-badge">Monochrome</span></div>
+<div class="theme-swatches"><span class="theme-swatch" style="background:#0A0A0A"></span><span class="theme-swatch"
+style="background:#141414"></span><span class="theme-swatch" style="background:#FFFFFF"></span><span class="theme-swatch" style="background:#A1A1AA"></span></div>
+</button>
+<button class="theme-card" type="button" data-design-theme-pick="instrument" aria-pressed="false">
+<div class="theme-card-top"><span class="theme-card-name">Instrument</span><span class="theme-card-badge">Precision</span></div>
+<div class="theme-swatches"><span class="theme-swatch" style="background:#0B0D12"></span><span class="theme-swatch"
+style="background:#171B26"></span><span class="theme-swatch" style="background:#5E6AD2"></span><span class="theme-swatch" style="background:#F59E0B"></span></div>
+</button>
+<button class="theme-card is-active" type="button" data-design-theme-pick="glass" aria-pressed="true">
+<div class="theme-card-top"><span class="theme-card-name">Glass</span><span class="theme-card-badge">Frosted</span></div>
+<div class="theme-swatches"><span class="theme-swatch" style="background:#0B0E16"></span><span class="theme-swatch"
+style="background:#1D253B"></span><span class="theme-swatch" style="background:#60A5FA"></span><span class="theme-swatch" style="background:#A78BFA"></span></div>
+</button>
+<button class="theme-card" type="button" data-design-theme-pick="material" aria-pressed="false">
+<div class="theme-card-top">
+<span class="theme-card-name">Material 3</span>
+<span class="theme-card-badge">Expressive</span>
+</div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#141218"></span>
+<span class="theme-swatch" style="background:#2B2930"></span>
+<span class="theme-swatch" style="background:#D0BCFF"></span>
+<span class="theme-swatch" style="background:#EFB8C8"></span>
+</div>
+</button>
+</div>
+</div>
+<div class="setting-group" id="settingsThemeGalleryGroup"
+data-settings-open
+data-settings-subtitle="Color theme for this device.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Theme Presets</div>
+<span class="tag mono" id="settingsActiveThemeBadge">Obsidian</span>
+</div>
+<div class="setting-desc">7 WCAG AA contrast-checked themes updating surfaces, inks, accents &amp; Orbis rings live.</div>
+<div class="theme-gallery-grid" id="settingsThemeGallery" role="group" aria-label="Curated theme presets">
+<button class="theme-card is-active" id="themeDarkBtn" type="button" data-set-theme="obsidian">
+<div class="theme-card-top"><span class="theme-card-name">Obsidian</span><span class="theme-card-badge">Default</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#07080A"></span><span class="theme-swatch" style="background:#14161A"></span>
+<span class="theme-swatch" style="background:#5A8DEE"></span><span class="theme-swatch" style="background:#FF7A1A"></span>
+</div>
+</button>
+<button class="theme-card" id="themeLightBtn" type="button" data-set-theme="alabaster">
+<div class="theme-card-top"><span class="theme-card-name">Alabaster</span><span class="theme-card-badge">Light</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#ECECE7"></span><span class="theme-swatch" style="background:#FFFFFF"></span>
+<span class="theme-swatch" style="background:#225CE0"></span><span class="theme-swatch" style="background:#D94E00"></span>
+</div>
+</button>
+<button class="theme-card" type="button" data-set-theme="midnight-neon">
+<div class="theme-card-top"><span class="theme-card-name">Midnight Neon</span><span class="theme-card-badge">Cyber</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#060714"></span><span class="theme-swatch" style="background:#11142D"></span>
+<span class="theme-swatch" style="background:#38BDF8"></span><span class="theme-swatch" style="background:#FF4FD8"></span>
+</div>
+</button>
+<button class="theme-card" type="button" data-set-theme="forest-calm">
+<div class="theme-card-top"><span class="theme-card-name">Forest Calm</span><span class="theme-card-badge">Matcha</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#08110D"></span><span class="theme-swatch" style="background:#14231C"></span>
+<span class="theme-swatch" style="background:#4ADE80"></span><span class="theme-swatch" style="background:#A3E635"></span>
+</div>
+</button>
+<button class="theme-card" type="button" data-set-theme="amber-terminal">
+<div class="theme-card-top"><span class="theme-card-name">Amber Terminal</span><span class="theme-card-badge">CRT</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#0E0A05"></span><span class="theme-swatch" style="background:#1E160B"></span>
+<span class="theme-swatch" style="background:#F59E0B"></span><span class="theme-swatch" style="background:#FFD166"></span>
+</div>
+</button>
+<button class="theme-card" type="button" data-set-theme="sakura-anime">
+<div class="theme-card-top"><span class="theme-card-name">Sakura Studio</span><span class="theme-card-badge">Anime</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#130B14"></span><span class="theme-swatch" style="background:#241627"></span>
+<span class="theme-swatch" style="background:#FF85B3"></span><span class="theme-swatch" style="background:#C084FC"></span>
+</div>
+</button>
+<button class="theme-card" id="themeHcBtn" type="button" data-set-theme="high-contrast">
+<div class="theme-card-top"><span class="theme-card-name">High Contrast</span><span class="theme-card-badge">AAA</span></div>
+<div class="theme-swatches">
+<span class="theme-swatch" style="background:#000000"></span><span class="theme-swatch" style="background:#0D0F14"></span>
+<span class="theme-swatch" style="background:#74B9FF"></span><span class="theme-swatch" style="background:#FFD000"></span>
+</div>
+</button>
+</div>
+<div class="theme-sakura-nudge" id="sakuraCompanionNudge" role="region" aria-label="Optional companion suggestion">
+<span>Sakura Studio pairs with the optional Overview Companion widget.</span>
+<button class="mini-btn is-accent" id="sakuraEnableCompanionBtn" type="button">Enable Companion</button>
+</div>
+</div>
+<div class="setting-group fw-scale-group" id="settingsFontSizeGroup"
+data-settings-subtitle="Text size on this device." data-fw-scale="font">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;" id="settingsFontSizeGroupLabel">Font Size</div>
+<span class="tag mono" data-fw-scale-badge>100%</span>
+</div>
+<div class="setting-desc">Scales text and cards on every page, plus Settings and the Inbox. Saved on this device.</div>
+<div class="segmented is-full fw-scale-seg" role="group" aria-labelledby="settingsFontSizeGroupLabel" data-fw-scale-presets></div>
+<div class="fw-scale-slider">
+<div class="bg-slider-head"><label for="settingsFontSizeGroupRange">Fine-tune (90–140%)</label><output class="mono" for="settingsFontSizeGroupRange" data-fw-scale-val>100%</output></div>
+<input id="settingsFontSizeGroupRange" type="range" min="90" max="140" step="1" value="100" data-fw-scale-range>
+</div>
+<div class="fw-scale-foot"><button class="mini-btn" type="button" data-fw-scale-reset>Reset to 100%</button></div>
+</div>
+<div class="setting-group fw-scale-group" id="settingsMenuSizeGroup"
+data-settings-subtitle="Menu and control size on this device."
+data-fw-scale="menu">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;" id="settingsMenuSizeGroupLabel">Menu Size</div>
+<span class="tag mono" data-fw-scale-badge>100%</span>
+</div>
+<div class="setting-desc">Scales the top bar, nav tabs, header buttons and the mobile tab bar, including their tap targets.</div>
+<div class="segmented is-full fw-scale-seg" role="group" aria-labelledby="settingsMenuSizeGroupLabel" data-fw-scale-presets></div>
+<div class="fw-scale-slider">
+<div class="bg-slider-head"><label for="settingsMenuSizeGroupRange">Fine-tune (90–130%)</label><output class="mono" for="settingsMenuSizeGroupRange" data-fw-scale-val>100%</output></div>
+<input id="settingsMenuSizeGroupRange" type="range" min="90" max="130" step="1" value="100" data-fw-scale-range>
+</div>
+<div class="fw-scale-foot"><button class="mini-btn" type="button" data-fw-scale-reset>Reset to 100%</button></div>
+</div>
+<div class="setting-group" id="settingsBackgroundsGroup"
+data-settings-subtitle="Background image and effects.">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Backgrounds &amp; Local Wallpaper</div>
+<span class="tag mono" id="settingsBgStyleTag">Solid</span>
+</div>
+<div class="bg-style-grid" id="settingsBgStyleGrid" role="group" aria-label="Background style">
+<button class="bg-style-btn is-active" type="button" data-set-bg="solid">Solid</button>
+<button class="bg-style-btn" type="button" data-set-bg="aurora">Aurora</button>
+<button class="bg-style-btn" type="button" data-set-bg="grid">Grid</button>
+<button class="bg-style-btn" type="button" data-set-bg="starfield">Starfield</button>
+<button class="bg-style-btn" type="button" data-set-bg="wallpaper">Wallpaper</button>
+</div>
+<div class="bg-wallpaper-bar" id="settingsWallpaperBar">
+<div class="bg-wallpaper-meta" id="settingsWallpaperStatus">100% local-only image (&le; 2 MiB, never uploaded)</div>
+<div style="display:flex; gap:6px; align-items:center;">
+<label class="mini-btn is-accent" for="settingsWallpaperInput" style="cursor:pointer;">Choose Image</label>
+<input id="settingsWallpaperInput" type="file" accept="image/*" style="display:none;" aria-label="Choose local wallpaper image">
+<label>Fit <select class="tool-select" id="studioFit">
+<option value="cover">Cover</option><option value="contain">Contain</option><option value="100% 100%">Stretch</option>
+</select></label>
+<button class="mini-btn" id="settingsClearWallpaperBtn" type="button" style="display:none;">Clear</button>
+</div>
+</div>
+<div class="bg-sliders-grid">
+<div class="bg-slider-block">
+<div class="bg-slider-head"><span>Blur</span><span class="mono" id="settingsBgBlurVal">6px</span></div>
+<input id="settingsBgBlurInput" type="range" min="0" max="20" step="1" value="6" aria-label="Background blur in pixels">
+</div>
+<div class="bg-slider-block">
+<div class="bg-slider-head"><span>Dim</span><span class="mono" id="settingsBgDimVal">45%</span></div>
+<input id="settingsBgDimInput" type="range" min="0" max="85" step="1" value="45" aria-label="Background dim percentage">
+</div>
+</div>
+</div>
+<div class="setting-group" id="settingsCompanionGroup"
+data-settings-subtitle="On-screen companion options.">
+<div class="setting-row">
+<div>
+<div class="setting-name">Opt-In Companion Widget</div>
+<div class="setting-desc">Compact Overview co-pilot with live /v1/live mood &amp; local chat (default OFF)</div>
+</div>
+<button class="hw-toggle" id="settingsCompanionToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Opt-In Companion Widget"></button>
+</div>
+<div class="setting-stack" id="settingsCompanionConfig">
+<div class="setting-group-label" style="margin-top:2px;">Built-in SVG Avatars (Zero External URLs)</div>
+<div class="companion-avatar-grid" id="settingsCompanionAvatarGrid" role="group" aria-label="Companion avatar style">
+<button class="companion-avatar-opt is-active" type="button" data-companion-avatar="sakura">
+<span class="companion-avatar-thumb" data-avatar-preview="sakura"></span><span>Sakura Anime</span>
+</button>
+<button class="companion-avatar-opt" type="button" data-companion-avatar="neon"><span class="companion-avatar-thumb" data-avatar-preview="neon"></span><span>Neon Cyber</span></button>
+<button class="companion-avatar-opt" type="button" data-companion-avatar="catdev">
+<span class="companion-avatar-thumb" data-avatar-preview="catdev"></span><span>Cozy Cat-Ear Dev</span>
+</button>
+<button class="companion-avatar-opt" type="button" data-companion-avatar="zenorb"><span class="companion-avatar-thumb" data-avatar-preview="zenorb"></span><span>Zen Orb</span></button>
+</div>
+<div class="bg-wallpaper-bar">
+<div class="bg-wallpaper-meta" id="settingsCompanionAvatarFileStatus">Optional local custom avatar (&le; 512 KiB)</div>
+<div style="display:flex; gap:6px; align-items:center;">
+<label class="mini-btn" for="settingsCompanionAvatarFile" style="cursor:pointer;">Custom Image</label>
+<input id="settingsCompanionAvatarFile" type="file" accept="image/*" style="display:none;" aria-label="Upload custom local companion avatar">
+<button class="mini-btn" id="settingsClearCompanionAvatarBtn" type="button" style="display:none;">Clear</button>
+</div>
+</div>
+<div class="custom-prov-form-row">
+<input class="settings-input" id="settingsCompanionNameInput" type="text" maxlength="24" value="Mika" placeholder="Companion name" aria-label="Companion name">
+<input class="settings-input" id="settingsCompanionPersonaInput" type="text" maxlength="80"
+value="Calm co-pilot · cheers wins, flags quota holds" placeholder="Companion persona" aria-label="Companion persona">
+</div>
+</div>
+</div>
+<div class="fw-settings-tier-head">Advanced &amp; Custom Themes</div>
+<section class="setting-group is-fold-card" id="themeStudio"
+data-settings-subtitle="Build a custom palette color by color.">
+<details class="settings-fold" id="settingsThemeStudioFold">
+<summary><span class="setting-group-label">Theme Studio</span>
+</summary>
+<div class="settings-fold-body">
+<div class="studio-row">
+<label>Harmony <select class="tool-select" id="studioHarmony"></select></label>
+<button type="button" class="mini-btn" id="studioGenerate">Generate Theme</button>
+</div>
+<div class="studio-row">
+<label>Base <select class="tool-select" id="studioBase"><option value="dark">Dark</option><option value="light">Light</option></select></label>
+<label>Accent <input type="color" id="studioAccent"></label>
+<label>Secondary glow <input type="color" id="studioGlow"></label>
+<label>Contrast <input type="range" id="studioContrast" min="0" max="100"></label>
+<label>Saturation <input type="range" id="studioSaturation" min="0" max="100"></label>
+</div>
+<div id="studioSample"><strong>Preview</strong> ? Your workspace <span>? Working</span></div>
+<div class="studio-row">
+<input class="settings-input" id="studioName" aria-label="Custom theme name" placeholder="Theme name" maxlength="48">
+<button type="button" class="mini-btn is-accent" id="studioSave">Save as Custom Theme</button>
+</div>
+<div class="studio-row">
+<select class="tool-select" aria-label="Saved themes" id="studioLibrary"></select>
+<button type="button" class="mini-btn" id="studioApply">Apply</button>
+<button type="button" class="mini-btn" id="studioEdit">Edit</button>
+<button type="button" class="mini-btn" id="studioDelete">Delete</button>
+</div>
+</div>
+</details>
+</section>
+<div class="setting-group is-fold-card" id="settingsVibeThemeGroup"
+data-settings-subtitle="Describe a palette in words; checked for contrast.">
+<details class="settings-fold" id="settingsVibeThemeFold">
+<summary><span class="setting-group-label">Vibe a Theme</span>
+<span class="tag mono" id="vibeContrastBadge">WCAG AA</span>
+</summary>
+<div class="settings-fold-body">
+<div class="setting-desc">Describe any aesthetic — synthesizes a contrast-guarded palette, matching background &amp; Orbis rings locally.</div>
+<div class="settings-prompt-row">
+<input class="settings-input" id="vibeThemeInput" type="text" maxlength="100" placeholder="e.g. cyberpunk tokyo rain, cozy autumn library, dieter rams"
+aria-label="Describe your desired theme vibe">
+<button class="keycap-btn is-accent" id="vibeThemeGenBtn" type="button">Generate Theme</button>
+</div>
+<div class="quick-chips">
+<button class="chip-btn" type="button" data-vibe-prompt="anime sakura">anime sakura</button>
+<button class="chip-btn" type="button" data-vibe-prompt="cyberpunk tokyo rain">cyberpunk tokyo rain</button>
+<button class="chip-btn" type="button" data-vibe-prompt="cozy autumn library">cozy autumn library</button>
+<button class="chip-btn" type="button" data-vibe-prompt="dieter rams">dieter rams</button>
+<button class="chip-btn" type="button" data-vibe-prompt="forest matcha">forest matcha</button>
+<button class="chip-btn" type="button" data-vibe-prompt="ocean midnight">ocean midnight</button>
+</div>
+<div class="vibe-theme-preview" id="vibeThemePreview">
+<span id="vibeThemeStatus">Type any vibe or tap a preset above for instant live preview.</span>
+<span class="vibe-theme-preview-swatches" id="vibeThemeSwatches"></span>
+</div>
+<div class="vibe-theme-actions">
+<button class="mini-btn" id="vibeThemeUndoBtn" type="button" disabled>Undo</button>
+<button class="mini-btn" id="vibeThemeResetBtn" type="button">Reset to Obsidian</button>
+</div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="settingsCustomColorsGroup"
+data-settings-subtitle="Pick individual colors; saved themes.">
+<details class="settings-fold" id="settingsCustomColorsFold">
+<summary>Custom Colors, Flashy Visuals &amp; Saved Themes</summary>
+<div class="settings-fold-body">
+<div class="setting-group-label" style="margin:0 0 4px;">Custom Color Pickers</div>
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-desc" style="margin:0;">Fine-tune surface colors, enable Flashy Mode, or save presets.</div>
+<button class="mini-btn" id="settingsResetColorsBtn" type="button">Reset Colors</button>
+</div>
+<div class="color-picker-grid">
+<label class="color-picker-item"><span>Accent</span><input id="settingsColorAccent" type="color" value="#5A8DEE" aria-label="Custom accent color"></label>
+<label class="color-picker-item"><span>Background</span><input id="settingsColorBg" type="color" value="#07080A" aria-label="Custom background color"></label>
+<label class="color-picker-item"><span>Card</span><input id="settingsColorCard" type="color" value="#14161A" aria-label="Custom card surface color"></label>
+<label class="color-picker-item"><span>Ink</span><input id="settingsColorInk" type="color" value="#EDEFF2" aria-label="Custom text ink color"></label>
+<label class="color-picker-item"><span>Orbis Ring</span><input id="settingsColorOrb" type="color" value="#FF7A1A" aria-label="Custom Orbis ring color"></label>
+</div>
+<div class="setting-row" style="padding-top:4px; border-top:1px solid var(--line);">
+<div>
+<div class="setting-name">Flashy Mode</div>
+<div class="setting-desc">Luminous multi-hop beams &amp; RAG retrieval arcs</div>
+</div>
+<button class="hw-toggle is-amber" id="settingsFlashyToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Flashy Mode"></button>
+</div>
+<div class="setting-stack" style="padding-top:8px; border-top:1px solid var(--line);" id="settingsSavedThemesBlock">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-group-label" style="margin:0;">Saved Themes</div>
+<span class="tag mono" id="settingsSavedThemesCount">0 saved</span>
+</div>
+<div style="display:flex; gap:6px; align-items:center;">
+<input class="tool-select" id="settingsSaveThemeName" type="text" maxlength="32"
+placeholder="Name current theme (e.g. Midnight Berry)" aria-label="Theme name" style="flex:1 1 0; min-width:0;">
+<button class="mini-btn is-accent" id="settingsSaveThemeBtn" type="button" style="flex-shrink:0;">Save Theme</button>
+</div>
+<div class="theme-gallery-grid" id="settingsSavedThemesGrid" role="group" aria-label="Saved custom themes"></div>
+</div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="settingsLiveWallpaperGroup"
+data-settings-subtitle="Animated background or video wallpaper.">
+<details class="settings-fold" id="settingsLiveWallpaperFold">
+<summary><span class="setting-group-label">Live Background &amp; Wallpaper</span>
+<span class="tag mono" id="fwLiveBgBadge">Off</span>
+</summary>
+<div class="settings-fold-body">
+<div class="setting-desc">Subtle animated meshes, low-CPU bokeh particles, or your own MP4, WebM, GIF, WebP, PNG, or JPG stored locally in IndexedDB.</div>
+<label class="studio-row">Motion speed <input id="studioSpeed" type="range" min="25" max="200" step="5"><output for="studioSpeed"></output></label>
+<div class="fw-live-bg-presets" id="fwLiveBgPresetGroup" role="group" aria-label="Live background preset">
+<button class="mini-btn fw-live-bg-pill is-active is-accent" type="button" data-live-bg-preset="off" aria-pressed="true">Off</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="aurora" aria-pressed="false">Aurora Drift</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="particles" aria-pressed="false">Ambient Particles</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="waves" aria-pressed="false">Wave Mesh</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="stars" aria-pressed="false">Starfield</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="calm" aria-pressed="false">Calm Gradient</button>
+<button class="mini-btn fw-live-bg-pill" type="button" data-live-bg-preset="custom" aria-pressed="false">Custom</button>
+</div>
+<div class="bg-sliders-grid">
+<div class="bg-slider-block">
+<div class="bg-slider-head"><label for="fwLiveBgOpacityInput">Intensity</label><output class="mono" id="fwLiveBgOpacityVal" for="fwLiveBgOpacityInput">30%</output></div>
+<input id="fwLiveBgOpacityInput" type="range" min="5" max="80" step="1" value="30" aria-label="Live background opacity percentage">
+</div>
+<div class="bg-slider-block">
+<div class="bg-slider-head"><label for="fwLiveBgBlurInput">Blur</label><output class="mono" id="fwLiveBgBlurVal" for="fwLiveBgBlurInput">2px</output></div>
+<input id="fwLiveBgBlurInput" type="range" min="0" max="20" step="1" value="2" aria-label="Live background blur in pixels">
+</div>
+</div>
+<div class="setting-row">
+<div style="min-width:0; flex:1 1 160px;">
+<div class="setting-name">Motion Playback</div>
+<div class="setting-desc" id="fwLiveBgMotionDesc">Pauses automatically when hidden or when reduced motion is enabled.</div>
+</div>
+<button class="mini-btn" id="fwLiveBgMotionBtn" type="button" aria-pressed="false">Pause Motion</button>
+</div>
+<div class="bg-wallpaper-bar" id="fwLiveBgUploadBar">
+<div class="bg-wallpaper-meta" id="fwLiveBgFileMeta">No custom wallpaper saved (MP4, WebM, GIF, WebP, PNG, JPG)</div>
+<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+<button class="mini-btn is-accent" id="fwLiveBgUploadBtn" type="button">Choose Wallpaper</button>
+<input id="fwLiveBgFileInput" type="file" accept="video/mp4,video/webm,image/gif,image/webp,image/png,image/jpeg,.mp4,.webm,.gif,.webp,.png,.jpg,.jpeg"
+style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" aria-label="Choose custom live wallpaper file">
+<button class="mini-btn" id="fwLiveBgClearBtn" type="button" disabled>Clear custom wallpaper</button>
+</div>
+</div>
+</div>
+</details>
+</div>
+<div class="setting-group is-fold-card" id="t3DisplaySettings"
+data-settings-subtitle="How T3 Code threads display.">
+<details class="settings-fold" id="settingsT3DisplayFold">
+<summary><span class="setting-group-label">T3 Code</span></summary>
+<div class="settings-fold-body">
+<label class="setting-row">Output T3 threads to Main Console <input type="checkbox" id="t3Console"></label>
+<div class="setting-desc">Show recent threads with their latest message preview and status. Select a thread to open it.</div>
+<label class="setting-row">Show T3 threads under Running <input type="checkbox" id="t3Running"></label>
+</div>
+</details>
+</div>
+</div>

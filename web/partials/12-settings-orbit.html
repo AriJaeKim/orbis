@@ -1,0 +1,93 @@
+<div class="settings-page" id="settingsPageOrbit" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="orbit">
+<div class="setting-group" id="settingsOrbitBehaviorGroup"
+data-settings-open
+data-settings-subtitle="How the Orbis view behaves.">
+<div class="setting-group-label">Orbis Display &amp; Nodes</div>
+<div class="setting-stack" style="margin-bottom:8px;">
+<div>
+<div class="setting-name">Orbis Density</div>
+<div class="setting-desc" id="settingsOrbitDensityDesc">Calm hides noisy idle labels for an at-a-glance map; Detailed shows full telemetry labels &amp; HUD</div>
+</div>
+<div class="segmented is-full is-two" role="group" aria-label="Orbis density mode">
+<button class="seg-btn is-active" id="settingsOrbitDensityCalmBtn" type="button" data-set-orbit-density="calm" aria-pressed="true">Calm (At-a-Glance)</button>
+<button class="seg-btn" id="settingsOrbitDensityDetailedBtn" type="button" data-set-orbit-density="detailed" aria-pressed="false">Detailed (Full Telemetry)</button>
+</div>
+</div>
+<div class="setting-row" id="settingsOrbitThreadsRow">
+<div>
+<div class="setting-name">Show Active Threads in Orbis</div>
+<div class="setting-desc">Display live gate runs &amp; worktrees orbiting their hub nodes in 2D/3D Orbis</div>
+</div>
+<button class="hw-toggle" id="settingsOrbitThreadsToggle" type="button" role="switch" aria-checked="false" aria-label="Show Active Threads in Orbis"></button>
+</div>
+<div class="setting-row" id="settingsMuteOfflineOrbitRow">
+<div>
+<div class="setting-name">Mute offline Orbis nodes</div>
+<div class="setting-desc">Dim offline, stopped, disabled, or paused nodes with zero glow in 2D/3D Orbis</div>
+</div>
+<button class="hw-toggle" id="settingsMuteOfflineOrbitToggle" type="button" role="switch" aria-checked="false" aria-label="Mute offline Orbis nodes"></button>
+</div>
+</div>
+<div class="fw-settings-tier-head">Advanced</div>
+<div class="setting-group is-fold-card" id="settingsOrbitRingOrderGroup"
+data-settings-subtitle="Order of the inner, mid and outer rings.">
+<details class="settings-fold" id="settingsOrbitRingOrderFold">
+<summary><span class="setting-group-label">Orbis Ring Order</span>
+</summary>
+<div class="settings-fold-body">
+<div class="setting-row" style="padding-bottom:2px;">
+<div class="setting-desc" style="margin:0;">Reorder Inner, Mid, and Outer ring groups in 2D/3D Orbis.</div>
+<button class="mini-btn" id="settingsOrbitRingResetBtn" type="button" aria-label="Reset Orbis Ring Order to default">Reset Default</button>
+</div>
+<div class="setting-desc">Assign groups to Inner, Mid, and Outer rings (center-outward in 2D/3D Orbis &amp; Legend).</div>
+<div class="orbit-ring-order-list" id="settingsOrbitRingOrderList" role="group" aria-label="Orbis ring ordering">
+<div class="orbit-ring-order-row" data-ring-row="0">
+<div class="orbit-ring-slot-meta">
+<span class="orbit-ring-slot-dot" id="settingsOrbitRingDot0" style="background: var(--orb-text-muted);"></span>
+<span class="orbit-ring-slot-label">Inner Ring</span>
+</div>
+<div class="orbit-ring-slot-controls">
+<select class="tool-select orbit-ring-select" id="settingsOrbitRingSlot0" data-ring-slot="0" aria-label="Inner Ring group">
+<option value="devices" selected>Devices &amp; Tools</option>
+<option value="control">Control &amp; Safety</option>
+<option value="providers">AI Providers</option>
+</select>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="0" data-ring-move="-1" aria-label="Move Inner Ring up" title="Move up" disabled>&#9650;</button>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="0" data-ring-move="1" aria-label="Move Inner Ring down" title="Move down">&#9660;</button>
+</div>
+</div>
+<div class="orbit-ring-order-row" data-ring-row="1">
+<div class="orbit-ring-slot-meta">
+<span class="orbit-ring-slot-dot" id="settingsOrbitRingDot1" style="background: var(--orb-ok);"></span>
+<span class="orbit-ring-slot-label">Mid Ring</span>
+</div>
+<div class="orbit-ring-slot-controls">
+<select class="tool-select orbit-ring-select" id="settingsOrbitRingSlot1" data-ring-slot="1" aria-label="Mid Ring group">
+<option value="devices">Devices &amp; Tools</option>
+<option value="control" selected>Control &amp; Safety</option>
+<option value="providers">AI Providers</option>
+</select>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="1" data-ring-move="-1" aria-label="Move Mid Ring up" title="Move up">&#9650;</button>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="1" data-ring-move="1" aria-label="Move Mid Ring down" title="Move down">&#9660;</button>
+</div>
+</div>
+<div class="orbit-ring-order-row" data-ring-row="2">
+<div class="orbit-ring-slot-meta">
+<span class="orbit-ring-slot-dot" id="settingsOrbitRingDot2" style="background: var(--orb-info);"></span>
+<span class="orbit-ring-slot-label">Outer Ring</span>
+</div>
+<div class="orbit-ring-slot-controls">
+<select class="tool-select orbit-ring-select" id="settingsOrbitRingSlot2" data-ring-slot="2" aria-label="Outer Ring group">
+<option value="devices">Devices &amp; Tools</option>
+<option value="control">Control &amp; Safety</option>
+<option value="providers" selected>AI Providers</option>
+</select>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="2" data-ring-move="-1" aria-label="Move Outer Ring up" title="Move up">&#9650;</button>
+<button class="orbit-ring-step-btn" type="button" data-ring-slot="2" data-ring-move="1" aria-label="Move Outer Ring down" title="Move down" disabled>&#9660;</button>
+</div>
+</div>
+</div>
+</div>
+</details>
+</div>
+</div>

@@ -150,7 +150,7 @@ test("panel observers share one scoped observer and a hidden operator has no run
 });
 
 test("the shipped page mounts each consolidated panel once and keeps the header and stylesheet budgets", t => {
-  const { win } = panel(t, readFileSync("web/index.html", "utf8"));
+  const { win } = panel(t, require("./support/web_page.cjs").rawPage());
   const doc = win.document;
   const ids = [...doc.querySelectorAll("[id]")].map(el => el.id);
   assert.equal(new Set(ids).size, ids.length);
@@ -181,7 +181,7 @@ test("the shipped page mounts each consolidated panel once and keeps the header 
 });
 
 test("inspectors share one drawer, signal closure on tab change and return to Inbox on dismissal", t => {
-  const { win, run, $ } = panel(t, readFileSync("web/index.html", "utf8"));
+  const { win, run, $ } = panel(t, require("./support/web_page.cjs").rawPage());
   const sidebar = asset("bundles/composer-extras/01-sidebar.js");
   const drawer = asset("bundles/composer-extras/02-set-inbox-open.js");
   const adapter = asset("bundles/thread-inspector/01-body.js");

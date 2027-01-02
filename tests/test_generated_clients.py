@@ -177,12 +177,16 @@ def inventory(root=ROOT):
             path = file.relative_to(root).as_posix()
             if path in (*CLIENTS, WEB):
                 continue
-            if path != "web/index.html" and file.suffix.lower() not in {
+            if path != "web/index.html" and not path.startswith("web/partials/") and file.suffix.lower() not in {
                 ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
             }:
                 continue
             source = file.read_text(encoding="utf-8")
             matches = list(LITERAL.finditer(source))
+            if path.startswith("web/partials/"):
+                # The page partials keep the page's own baseline.
+                page.update(m["route"] for m in matches)
+                continue
             if path.startswith("web/assets/bundles/"):
                 # Code moved out of the page keeps the page's own baseline.
                 page.update(m["route"] for m in LITERAL.finditer(rejoin_wrapped(source)))

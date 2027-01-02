@@ -30,7 +30,9 @@ WEBHOOK_PREFIXES = {"V1_HOOKS_PREFIX"}
 
 
 def read(path):
-    return path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    # The daemon serves the page with its partials joined, so every consumer reads that.
+    return atlas_sources.expand_html_parts(path.parent, text) if path.suffix == ".html" else text
 
 
 def codes(items):
@@ -270,7 +272,9 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
         "04-cli-mcp.md": f"## CLI & MCP Surface\n\n{commands()}\n\n{tools()}\n",
         "05-web-ui.md": f"""## Web UI Architecture
 
-Search `web/index.html` by script ID or setting label.
+Search `web/index.html` and `web/partials/` by script ID or setting label.
+`web/index.html` holds the page shell and script tags. Its `<!--#part partials/...-->` lines name the markup files, which the
+daemon joins in place (`web_host_routes/web_ui/index_variants.rs`). Keep them and `web_ui/embedded_partials.rs` in step.
 Large scripts and styles are bundles under `web/assets/bundles/`. A bundle either holds its code or lists `#part` files.
 The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). Parts are fragments that share one scope, so
 they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.

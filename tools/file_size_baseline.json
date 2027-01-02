@@ -533,12 +533,6 @@
       "initial_lines": 811,
       "lineage_id": "rust/crates/fw-meters/src/process.rs",
       "mode": "advisory"
-    },
-    "web/index.html": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 99572,
-      "lineage_id": "web/index.html",
-      "mode": "advisory"
     }
   },
   "retired_lineages": {
@@ -627,6 +621,7 @@
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py",
     "tools/gate_receipt.py": "tools/gate_receipt.py",
     "tools/release.py": "tools/release.py",
-    "tools/rust_live_doctor.py": "tools/rust_live_doctor.py"
+    "tools/rust_live_doctor.py": "tools/rust_live_doctor.py",
+    "web/index.html": "web/index.html"
   }
 }

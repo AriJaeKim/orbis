@@ -1,0 +1,389 @@
+<section class="tab-panel" id="tab-overview" aria-label="Chat">
+<div class="fw-chats-shell" id="fwChatsShell">
+<div class="fw-chats-backdrop" id="fwChatsBackdrop" hidden></div>
+<aside class="fw-chats-sidebar" id="fwChatsSidebar" aria-label="Chat threads">
+<div class="fw-chats-sb-head">
+<span class="fw-chats-sb-title" style="display:inline-flex;align-items:center;gap:7px;">
+<img class="fw-sb-brand-logo" id="fwSidebarBrandLogo" alt="" width="20" height="20" aria-hidden="true">
+<span>Chats</span>
+</span>
+<div style="display:flex;align-items:center;gap:6px;">
+<button class="mini-btn is-accent" id="chatsNewThreadBtn" type="button" title="Start a new chat">+ New</button>
+<button class="mini-btn fw-chats-sb-close" id="chatsCloseSidebarBtn" type="button"
+aria-label="Close threads drawer"
+style="display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-strong, rgba(255,255,255,0.18));">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
+</div>
+</div>
+<div class="fw-chats-sb-tabs" id="fwSidebarMainTabs" role="tablist" aria-label="Sidebar views">
+<button class="fw-chats-sb-tab is-active" type="button" role="tab" aria-selected="true" data-sb-tab="threads">Threads</button>
+<button class="fw-chats-sb-tab" type="button" role="tab" aria-selected="false" data-sb-tab="workers">
+<span>Workers<span class="worker-suffix"> / Subagents</span></span>
+<span class="fw-chats-sb-badge mono" id="fwSidebarWorkersBadge">0</span>
+</button>
+</div>
+<div class="fw-chats-sb-search" id="fwChatsSearchWrap">
+<input class="fw-chats-search-input" id="chatsRagSearchInput" type="search"
+placeholder="Search threads (RAG)…" autocomplete="off"
+aria-label="Search all threads and conversations via RAG">
+</div>
+<div class="fw-chats-sb-filters" id="chatsFilterChips" role="group" aria-label="Filter threads">
+<button class="fw-chats-chip is-active" type="button" data-chat-filter="all">All</button>
+<button class="fw-chats-chip" type="button" data-chat-filter="t3">T3</button>
+<button class="fw-chats-chip" type="button" data-chat-filter="running">Running</button>
+<button class="fw-chats-chip" type="button" data-chat-filter="completed">Completed</button>
+<button class="fw-chats-chip" type="button" data-chat-filter="scheduled">Scheduled</button>
+<button class="fw-chats-chip" type="button" data-chat-filter="archived">Archived</button>
+</div>
+<div class="fw-chats-main-console">
+<button class="fw-chats-thread-item" type="button" id="chatsMainConsoleBtn" data-chat-tid="main-console" aria-haspopup="dialog">
+<span class="fw-chats-thread-row1">
+<span class="fw-chats-thread-title">Main Console</span>
+<span class="tag" hidden>Starred</span>
+</span>
+</button>
+</div>
+<div class="fw-chats-sched-sort" id="chatsScheduledSortBar" hidden>
+<label class="fw-chats-sched-sort-label" for="chatsScheduledSortSelect">Sort</label>
+<select class="fw-chats-sched-sort-select" id="chatsScheduledSortSelect" aria-label="Sort scheduled tasks">
+<option value="next_run">Next run (soonest)</option>
+<option value="last_run">Last run (newest)</option>
+<option value="status">Status</option>
+<option value="name_asc">Name (A-Z)</option>
+<option value="runs_desc">Most runs</option>
+</select>
+</div>
+<div id="chatsThreadError" class="live-empty-note" role="status" hidden>
+Couldn’t load threads. <button type="button" class="mini-btn">Retry</button>
+</div>
+<div class="fw-chats-thread-list" id="chatsThreadList" role="list">
+<div class="live-empty-note" style="padding:12px;">Loading threads…</div>
+</div>
+<div class="fw-sb-workers-pane" id="fwSidebarWorkersPane" role="tabpanel" aria-label="Workers and subagents" hidden>
+<div class="fw-sb-workers-bar">
+<div class="fw-sb-workers-filters" id="fwSidebarWorkersFilters" role="group" aria-label="Filter workers">
+<button class="fw-chats-chip is-active" type="button" data-worker-filter="all">All</button>
+<button class="fw-chats-chip" type="button" data-worker-filter="running">Running</button>
+<button class="fw-chats-chip" type="button" data-worker-filter="recent">Recent</button>
+</div>
+<div class="fw-sb-workers-actions">
+<button class="mini-btn fw-sb-workers-icon-btn" id="fwSidebarWorkersRefreshBtn" type="button" title="Refresh workers and subagents" aria-label="Refresh workers and subagents">
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/>
+<path d="M13.5 2.5v3.2h-3.2"/>
+</svg>
+</button>
+<button class="mini-btn" id="fwSidebarWorkersInspectorBtn" type="button" title="Open full subagent inspector">Full</button>
+</div>
+</div>
+<div class="fw-sb-workers-list" id="fwSidebarWorkersList" role="list">
+<div class="live-empty-note" style="padding:12px;">Loading workers and subagents…</div>
+</div>
+<div class="fw-sb-worker-detail" id="fwSidebarWorkerDetail" hidden></div>
+</div>
+</aside>
+<div class="fw-chats-main">
+<template data-fw-runtime>
+<script id="chatContextScript" src="/assets/bundles/chat-context.js"></script>
+</template>
+<div class="fw-chats-header">
+<div class="fw-chats-header-left">
+<button class="mini-btn fw-chats-sb-toggle" id="chatsToggleSidebarBtn" type="button" aria-label="Open threads sidebar"><svg width="14" height="14"
+viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" style="margin-right:5px;vertical-align:-2px;"><path
+d="M3 4.5h12M3 9h12M3 13.5h12"/></svg><span>Threads</span></button>
+<span class="led" id="chatsHeaderLed"></span>
+<span class="fw-chats-active-title" id="chatsActiveTitle">New Chat</span>
+<span class="tag mono" id="chatsActiveSourceTag">Native</span>
+<button type="button" class="mono" id="chatContext" aria-label="Context Window">Ctx —</button>
+</div>
+<div class="fw-chats-header-right">
+<button class="mini-btn" id="chatNew" type="button">New Chat</button>
+<button class="mini-btn" id="t3Handoff" type="button">Hand off to T3</button>
+<button class="mini-btn" id="chatsOpenInspectorBtn" type="button" title="Inspect all ephemeral threads &amp; subagents" hidden style="display:none !important;">Subagents</button>
+<button class="mini-btn" id="chatsClearBtn" type="button" title="Start fresh chat" hidden style="display:none !important;">New +</button>
+</div>
+</div>
+<div class="fw-chats-stream" id="chatsMessageStream" role="log" aria-live="polite">
+<div class="fw-chats-empty" id="chatsEmptyState">
+<div class="fw-chats-empty-title">What are we building?</div>
+<div class="fw-chats-empty-sub">Ask anything — Fleet Watch routes across your connected providers, local RAG, and subagents automatically.</div>
+</div>
+</div>
+<div class="fw-chats-floating-wrap">
+<button class="fw-chats-floating-pill is-hidden" id="chatsFloatingPill" type="button" title="Inspect active agents and CORE queue">
+<span class="led accent"></span>
+<span class="mono" id="chatsFloatingPillText">0 agents · 0 queue</span>
+</button>
+</div>
+<div class="fw-chats-composer-dock">
+<div class="simple-only">
+<div id="composerSlotSimple" data-overview-block="composer"></div>
+</div>
+<div class="pro-only">
+<div id="composerSlotPro" data-overview-block="composer"></div>
+</div>
+<div id="composerHost" style="display:none;">
+<div class="composer" id="promptComposer">
+<div class="composer-head">
+<label class="composer-title" for="composerTextarea" id="composerHeading">What's your goal?</label>
+<div class="fw-head-right">
+<button class="orch-button orch-open" id="orchOpen" type="button" aria-haspopup="dialog" aria-controls="orchPageOverlay" aria-expanded="false"
+title="Prompter" hidden>Open Full Chat</button>
+<span class="tag mono hide-in-new" id="composerModeHint">Live · Prompter Ready</span>
+</div>
+</div>
+<div class="goal-starters" id="goalStarters" role="group" aria-label="Prompt ideas" hidden>
+<button class="goal-chip" type="button" data-goal-starter="idea">Give me an idea</button>
+<button class="goal-chip" type="button" data-goal-starter="brainstorm">Brainstorm ideas</button>
+<button class="goal-chip" type="button" data-goal-starter="status">Summarize status</button>
+</div>
+<div class="composer-chips" id="composerChips" aria-label="Attached files"></div>
+<div class="composer-input-wrap">
+<textarea class="composer-textarea" id="composerTextarea" rows="2" placeholder="What does 'done' look like? e.g. Fix the checkout crash and verify tests pass"></textarea>
+<div class="goal-clarity" id="goalClarity" role="status" aria-live="polite" data-clarity="idle">
+<span class="goal-clarity-dot" aria-hidden="true"></span>
+<span class="goal-clarity-text" id="goalClarityText"></span>
+</div>
+</div>
+<div class="clarify-helper-note" id="composerClarifyNote" role="status" aria-live="polite">
+<span class="clarify-helper-dot" aria-hidden="true"></span>
+<span>Will ask 2–3 quick questions before editing</span>
+</div>
+<div class="composer-toolbar fw-inline-toolbar" id="composerTogglesBar">
+<div class="composer-inline-scroll" role="group" aria-label="Prompt controls">
+<button class="tool-btn fw-icon-btn" id="composerAttachBtn" type="button" aria-label="Attach files" title="Attach files">
+<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+<path d="M7 2.5v9M2.5 7h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+</svg>
+</button>
+<button class="tool-btn fw-icon-btn" id="composerVoiceBtn" type="button" aria-pressed="false" aria-label="Voice input" title="Voice input">
+<svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+<rect x="4.8" y="1.5" width="4.4" height="7" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
+<path d="M2.8 6.8a4.2 4.2 0 0 0 8.4 0M7 11v2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>
+<span id="voiceBtnLabel" class="sr-only">Voice</span>
+</button>
+<div class="composer-target-wrap hide-in-new" id="composerTargetWrap">
+<button class="composer-target-pill" id="composerTargetPill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="composerTargetMenu"
+title="Choose device, provider, model, effort, and access">
+<span class="composer-target-icon" id="composerTargetIcon" aria-hidden="true"></span>
+<span class="composer-target-label" id="composerTargetLabel">Auto</span>
+<span class="composer-target-effort" id="composerTargetEffort">Auto</span>
+<span class="composer-target-caret" aria-hidden="true">▾</span>
+</button>
+<div class="composer-target-menu" id="composerTargetMenu" role="dialog" aria-label="Target device, model, effort, and access">
+<div class="composer-target-menu-head">
+<span class="fw-menu-label" style="padding:0;">Run Target</span>
+<button class="composer-target-done" id="composerTargetDone" type="button">Done</button>
+</div>
+<div class="composer-target-field">
+<label for="composerEnv">Device</label>
+<select class="tool-select sel-env" id="composerEnv" data-target-role="computer" aria-label="Target device">
+<option value="Local Host" selected>● Local Host (Local)</option>
+</select>
+</div>
+<div class="composer-target-field">
+<label for="composerFamily">Provider</label>
+<select class="tool-select sel-family" id="composerFamily" data-target-role="provider" aria-label="Provider">
+<option value="Auto" selected>Auto</option>
+<option value="Claude">Claude</option>
+<option value="Codex">Codex</option>
+<option value="Codex API Key">Codex API Key</option>
+<option value="Antigravity">Gemini</option>
+<option value="Bonsai (Local)">Bonsai (Local)</option>
+<option value="OpenCode">OpenCode</option>
+<option value="Kiro">Kiro</option>
+<option value="Ollama">Ollama</option>
+</select>
+</div>
+<div class="composer-target-field">
+<label for="composerModel">Model</label>
+<select class="tool-select sel-model" id="composerModel" data-target-role="model" aria-label="Model">
+<option value="Auto" selected>Auto</option>
+</select>
+</div>
+<div class="composer-target-field">
+<label for="composerEffort">Effort</label>
+<select class="tool-select sel-effort" id="composerEffort" data-target-role="effort" aria-label="Reasoning effort">
+<option value="Auto" selected>Auto</option>
+<option value="Low">Low</option>
+<option value="Medium">Medium</option>
+<option value="High">High</option>
+<option value="XHigh">XHigh</option>
+<option value="Max">Max</option>
+</select>
+</div>
+<div class="composer-target-field">
+<label for="composerAccess">Access</label>
+<select class="tool-select sel-access" id="composerAccess" data-target-role="access" aria-label="Access level">
+<option value="Default" selected>Default (Workspace)</option>
+<option value="Full Access">Full Access</option>
+<option value="Ask First">Supervised (Ask First)</option>
+<option value="Read-Only">Read-Only</option>
+</select>
+</div>
+</div>
+</div>
+<button class="clarify-pill" id="composerSuggestBtn" type="button" aria-expanded="false" aria-controls="goalStarters">Suggest</button>
+<button class="clarify-pill" id="composerClarifyToggle" type="button" role="switch" aria-checked="false" aria-describedby="composerClarifyNote">
+<span class="clarify-pill-track" aria-hidden="true"></span>
+<span>Clarify</span>
+<span class="clarify-pill-state" id="composerClarifyState">OFF</span>
+</button>
+<label class="clarify-pill complex-only" id="composerTechSpecWrap" title="In Complex mode, ask the model to draft a concise technical spec before implementing">
+<input type="checkbox" id="composerTechSpecToggle" aria-label="Create technical spec first" />
+<span>Create technical spec first</span>
+</label>
+<label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
+<label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm
+aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option>
+<option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
+<div class="delegate-quick-wrap pro-only" id="composerDelegateWrap">
+<button class="delegate-pill is-smart" id="composerDelegatePill" type="button" aria-expanded="false" aria-controls="composerDelegateMenu">
+<span class="led accent" id="composerDelegateLed"></span>
+<span id="composerDelegateLabel">Auto-Delegate: Smart · 4x</span>
+<span aria-hidden="true">▾</span>
+</button>
+<div class="delegate-menu" id="composerDelegateMenu" role="menu" aria-label="Auto Task Delegation quick switch">
+<div class="delegate-menu-head">
+<span class="fw-menu-label" style="padding:0;">Auto Task Delegation</span>
+<button class="hw-toggle" id="composerDelegateMasterToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Auto-Delegate"></button>
+</div>
+<button class="fw-menu-item" type="button" data-del-mode="off"><span>Off · Single agent</span><span class="fw-menu-hint">1x</span></button>
+<button class="fw-menu-item" type="button" data-del-mode="smart"><span>Smart · Auto-split</span><span class="fw-menu-hint">Auto</span></button>
+<button class="fw-menu-item" type="button" data-del-mode="full"><span>Full Fleet · Parallel + review</span><span class="fw-menu-hint">Blind</span></button>
+<div class="fw-menu-div"></div>
+<div class="fw-menu-label" style="padding:2px 4px;">Max Parallel Streams</div>
+<div class="num-preset-row" id="composerStreamsGrid">
+<input class="num-stepper-input mono" id="composerStreamsInput" type="number" min="1" max="64" step="1"
+inputmode="numeric" value="" placeholder="∞" aria-label="Max parallel workstreams (empty = ∞ Unlimited)">
+<div class="num-preset-chips" role="group" aria-label="Parallel workstream presets">
+<button class="stream-btn" type="button" data-del-streams="1">1</button>
+<button class="stream-btn" type="button" data-del-streams="2">2</button>
+<button class="stream-btn" type="button" data-del-streams="4">4</button>
+<button class="stream-btn" type="button" data-del-streams="8">8</button>
+<button class="stream-btn" type="button" data-del-streams="auto">Auto</button>
+<button class="stream-btn is-active" type="button" data-del-streams="unlimited" title="Unlimited">∞</button>
+</div>
+</div>
+<div class="fw-menu-div"></div>
+<div class="fw-menu-label" style="padding:2px 4px;">Agent Count</div>
+<div class="num-preset-row" id="composerAgentsGrid">
+<input class="num-stepper-input mono" id="composerAgentCountInput" type="number" min="1" max="64" value="" placeholder="Auto" aria-label="Agent count">
+<div class="num-preset-chips" role="group" aria-label="Agent count presets">
+<button class="stream-btn" type="button" data-del-agents="2">2</button>
+<button class="stream-btn" type="button" data-del-agents="4">4</button>
+<button class="stream-btn" type="button" data-del-agents="8">8</button>
+<button class="stream-btn" type="button" data-del-agents="16">16</button>
+<button class="stream-btn is-active" type="button" data-del-agents="auto">Auto</button>
+<button class="stream-btn" type="button" data-del-agents="unlimited">Unlimited</button>
+</div>
+</div>
+<div class="agent-count-status mono" id="composerAgentCountStatus">Auto — scales to quota &amp; RAM</div>
+</div>
+</div>
+<button class="tool-btn is-fw hide-in-new" id="customizeFwBtn" type="button" aria-haspopup="dialog" aria-controls="customizeFwBackdrop" hidden style="display:none !important;">
+<svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+<path d="M2 3.5h10M2 7h10M2 10.5h10" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+<circle cx="5" cy="3.5" r="1.4" fill="var(--bg-card)" stroke="currentColor" stroke-width="1.2"/>
+<circle cx="9.5" cy="7" r="1.4" fill="var(--bg-card)" stroke="currentColor" stroke-width="1.2"/>
+<circle cx="6.2" cy="10.5" r="1.4" fill="var(--bg-card)" stroke="currentColor" stroke-width="1.2"/>
+</svg>
+<span>Customize FW</span>
+</button>
+</div>
+<div class="composer-actions-right">
+<div class="fw-auto-wrap new-only" id="composerAutoWrap">
+<button class="composer-auto-pill fw-auto-compact" id="composerAutoPill" type="button" aria-expanded="false" aria-describedby="composerAutoTip"
+title="Auto: Fleet Watch picks the best model &amp; effort for your goal using live quotas and speed.">
+<span class="led"></span>
+<span>Auto</span>
+</button>
+<div class="fw-auto-tip" id="composerAutoTip" role="tooltip">
+<strong>Auto (Default):</strong> Fleet Watch automatically picks the best available model and effort for your goal based on live quotas, speed, and task complexity.
+</div>
+</div>
+<button class="send-btn" id="composerSendBtn" type="button">
+<span>Send</span>
+<span class="mono" style="font-size:10px;">↵</span>
+</button>
+</div>
+</div>
+</div>
+<div class="composer-output" id="composerOutput">
+<div class="output-head">
+<span id="composerOutputMeta">Auto · Local Host (Local)</span>
+<button class="mini-btn" id="composerOutputClose" type="button">Hide</button>
+</div>
+<div class="output-body" id="composerOutputBody"></div>
+</div>
+<div class="panel prompt-console-panel is-idle is-minimized" id="promptConsolePanel" data-min-id="overview-prompt-console" role="region" aria-label="Live Execution Console">
+<div class="panel-head pc-head">
+<div class="panel-title">
+<span class="led accent" id="pcStatusLed"></span>
+<span data-plain-label="Live Console" data-tech-label="Live Execution Console">Live Console</span>
+<button class="fw-help-btn" type="button" data-fw-tip="liveConsole" aria-label="What is Live Console?">?</button>
+<span class="tag mono pc-view-badge" id="pcViewBadge" title="Default mode shows thinking and status only; Vibe, Engineer and Complex show the full tool and shell log">Thinking</span>
+<span class="fw-min-summary" id="pcMinSummary">Ready</span>
+</div>
+<div class="pc-section-toggles" id="pcSectionToggles" role="group" aria-label="Toggle Live Execution Console sections">
+<button class="pc-sec-toggle is-on" type="button" data-pc-sec="live" aria-pressed="true">[LIVE]</button>
+<button class="pc-sec-toggle is-on" type="button" data-pc-sec="subagents" aria-pressed="true">Subagents</button>
+<button class="pc-sec-toggle is-on" type="button" data-pc-sec="thinking" aria-pressed="true">Thinking</button>
+<button class="pc-sec-toggle is-on" type="button" data-pc-sec="events" aria-pressed="true">Events</button>
+</div>
+<div class="fw-head-right pc-head-actions">
+<button class="mini-btn" id="pcCopyBtn" type="button" aria-label="Copy console log">Copy</button>
+<button class="fw-dismiss-btn" id="pcDismissBtn" type="button" aria-label="Dismiss Live Execution Console" title="Dismiss">&times;</button>
+</div>
+</div>
+<div class="pc-body" id="promptConsoleBody">
+<div class="pc-status-bar">
+<span class="pc-phase-badge mono is-ready" id="pcPhaseBadge">READY</span>
+<span class="pc-elapsed mono" id="pcElapsed">0.0s</span>
+<span class="pc-prompt-snippet" id="pcPromptSnippet">Waiting for prompt…</span>
+</div>
+<div class="pc-sec-block" id="pcSecLive" data-pc-section="live">
+<div class="pc-section-label">[LIVE] Telemetry Stream</div>
+<div class="pc-live-feed mono" id="promptConsoleLiveFeed" role="log" aria-live="polite" aria-label="Live telemetry feed">
+<div class="pc-trace-empty">Waiting for live telemetry sync…</div>
+</div>
+</div>
+<div class="pc-sec-block" id="pcSecSubagents" data-pc-section="subagents">
+<div class="pc-section-label">Subagents &amp; Live Runners</div>
+<div class="pc-subagents" id="promptConsoleSubagents"></div>
+</div>
+<div class="pc-sec-block" id="pcSecThinking" data-pc-section="thinking">
+<details class="pc-thinking" id="promptConsoleThinking" open>
+<summary class="pc-thinking-summary">
+<span class="pc-thinking-left">
+<span class="pc-thinking-chev" aria-hidden="true">&#9656;</span>
+<span class="fw-gem-dot is-working" aria-hidden="true"></span><span>Thinking</span>
+</span>
+<span class="pc-thinking-meta mono" id="pcThinkingMeta">Live agent traces</span>
+</summary>
+<div class="pc-thinking-body" id="promptConsoleThinkingBody">
+<div class="pc-trace-empty">No active thinking traces</div>
+</div>
+</details>
+</div>
+<div class="pc-sec-block" id="pcSecEvents" data-pc-section="events">
+<div class="pc-log-bar">
+<div class="pc-filter-chips" id="pcFilterChips" role="group" aria-label="Filter console stream">
+<button class="pc-filter-chip is-active" type="button" data-pc-filter="all" aria-pressed="true">All</button>
+<button class="pc-filter-chip" type="button" data-pc-filter="subagents" aria-pressed="false">Subagents</button>
+<button class="pc-filter-chip" type="button" data-pc-filter="thinking" aria-pressed="false">Thinking</button>
+<button class="pc-filter-chip" type="button" data-pc-filter="events" aria-pressed="false">Events</button>
+</div>
+<span class="pc-log-count mono" id="pcLogCount">0 lines</span>
+</div>
+<div class="pc-log mono" id="promptConsoleLog" role="log" aria-live="polite" aria-label="Execution console stream"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
