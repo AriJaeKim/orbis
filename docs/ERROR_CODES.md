@@ -113,21 +113,22 @@ in `fw-daemon` and `fw-http-proto`. Dynamically selected codes are outside this 
 | 401 | `peer_login_required`, `unauthorized` |
 | 403 | `bearer_required`, `blocked_file`, `blocked_path`, `cors_origin_not_paired` |
 | 403 | `demo_read_only`, `device_key_required`, `device_scope`, `file_policy_blocked` |
-| 403 | `forbidden_path`, `force_requires_main`, `harness_disabled`, `hermes_disabled` |
-| 403 | `local_bearer_required`, `local_session_required`, `loopback_only`, `managed_setting_locked` |
-| 403 | `managed_updates_disabled`, `media_denied`, `metadata_disabled`, `operator_required` |
-| 403 | `origin_mismatch`, `owner_enrollment_required`, `owner_session_required`, `pairing_origin_mismatch` |
-| 403 | `pairing_scope`, `peer_estop_denied`, `peer_handoff_not_permitted`, `peer_identity_missing` |
-| 403 | `peer_launch_denied`, `peer_login_denied`, `peer_model_not_allowed`, `peer_project_not_shared` |
-| 403 | `peer_projects_disabled`, `peer_provider_not_allowed`, `peer_relay_denied`, `peer_result_forbidden` |
-| 403 | `peer_sender_mismatch`, `peer_session_required`, `peer_signature_missing`, `peer_task_not_permitted` |
-| 403 | `peer_thread_denied`, `poll_forbidden`, `project_provider_not_assigned`, `runtime_mode_ceiling` |
-| 403 | `runtime_mode_ceiling_exceeded`, `schedule_sharing_disabled`, `secret_claim_denied`, `secret_request_denied` |
-| 403 | `self_verification_forbidden`, `send_forbidden`, `sender_spoofing_forbidden`, `service_sharing_disabled` |
-| 403 | `symlink_blocked`, `t3_runtime_restricted`, `tool_output_forbidden`, `unknown_sender_identity` |
-| 403 | `unlinked_peer`, `unreadable_file`, `unsupported_sync_command`, `untrusted_connection` |
-| 403 | `unverified_peer_source`, `uploads_forbidden`, `verified_link_required`, `web_ui_asset_forbidden` |
-| 403 | `web_ui_forbidden`, `webhook_verification_failed`, `workspace_denied`, `write_not_negotiated` |
+| 403 | `forbidden_path`, `force_requires_main`, `git_filter_blocked`, `harness_disabled` |
+| 403 | `hermes_disabled`, `local_bearer_required`, `local_session_required`, `loopback_only` |
+| 403 | `managed_setting_locked`, `managed_updates_disabled`, `media_denied`, `metadata_disabled` |
+| 403 | `operator_required`, `origin_mismatch`, `owner_enrollment_required`, `owner_session_required` |
+| 403 | `pairing_origin_mismatch`, `pairing_scope`, `peer_estop_denied`, `peer_handoff_not_permitted` |
+| 403 | `peer_identity_missing`, `peer_launch_denied`, `peer_login_denied`, `peer_model_not_allowed` |
+| 403 | `peer_project_not_shared`, `peer_projects_disabled`, `peer_provider_not_allowed`, `peer_relay_denied` |
+| 403 | `peer_result_forbidden`, `peer_sender_mismatch`, `peer_session_required`, `peer_signature_missing` |
+| 403 | `peer_task_not_permitted`, `peer_thread_denied`, `poll_forbidden`, `project_provider_not_assigned` |
+| 403 | `runtime_mode_ceiling`, `runtime_mode_ceiling_exceeded`, `schedule_sharing_disabled`, `secret_claim_denied` |
+| 403 | `secret_request_denied`, `self_verification_forbidden`, `send_forbidden`, `sender_spoofing_forbidden` |
+| 403 | `service_sharing_disabled`, `symlink_blocked`, `t3_runtime_restricted`, `tool_output_forbidden` |
+| 403 | `unknown_sender_identity`, `unlinked_peer`, `unreadable_file`, `unsupported_sync_command` |
+| 403 | `untrusted_connection`, `unverified_peer_source`, `uploads_forbidden`, `verified_link_required` |
+| 403 | `web_ui_asset_forbidden`, `web_ui_forbidden`, `webhook_verification_failed`, `workspace_denied` |
+| 403 | `write_not_negotiated` |
 | 404 | `agent_rules_missing`, `apk_manifest_not_found`, `apk_not_found`, `approval_not_found` |
 | 404 | `attachment_not_found`, `backlog_not_found`, `backup_not_found`, `connector_not_found` |
 | 404 | `core_not_found`, `delivery_not_found`, `dependency_not_found`, `document_not_found` |
