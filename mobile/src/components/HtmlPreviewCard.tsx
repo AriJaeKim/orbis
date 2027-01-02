@@ -95,6 +95,7 @@ export function HtmlPreviewCard({ item, client, threadId }: {
     <View style={[localStyles.card, { borderColor: colors.line, backgroundColor: colors.bg }]}>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={`${prepared?.title || item.title}, ${statusLine}`}
         accessibilityState={{ expanded }}
         onPress={() => setExpanded(prev => !prev)}
         style={localStyles.header}
@@ -128,7 +129,7 @@ export function HtmlPreviewCard({ item, client, threadId }: {
           {!!openError && <Copy tone="error">{openError}</Copy>}
 
           <View style={localStyles.actions}>
-            <Button label="Open in Orbis Web" selected onPress={() => void openSandboxedWeb()} />
+            <Button label="Open in Orbis Web" role="link" selected onPress={() => void openSandboxedWeb()} />
             {!!displaySource && (
               <Button label={showSource ? 'Hide source' : 'View source'}
                 onPress={() => setShowSource(prev => !prev)} />

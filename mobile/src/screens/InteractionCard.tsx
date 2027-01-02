@@ -4,7 +4,12 @@ import type {
   ApprovalAnswer, ApprovalCard, ApprovalChoice, ApprovalQuestion, ApprovalSecretMetadata,
 } from '../generated/v1-approvals';
 import { Button, Copy, Field, ListRow, Metric } from '../ui';
-import { ApprovalController, validReply } from '../api/approvalController';
+import {
+  ApprovalController,
+  createSecretDraft,
+  type SecretDraft,
+  validReply,
+} from '../api/approvalController';
 
 type Props = { controller: ApprovalController; card: ApprovalCard | ApprovalSecretMetadata };
 const labels = { accept: 'Accept once', decline: 'Decline', cancel: 'Cancel' };
@@ -36,21 +41,19 @@ function Question({ question: q, answer, set }: {
 }
 
 function Secret({ controller, card }: { controller: ApprovalController; card: ApprovalSecretMetadata }) {
-  const value = useRef('');
   const [version, reset] = useState(0);
-  function wipe() {
-    value.current = '';
-    reset(n => n + 1);
-  }
+  const draftRef = useRef<SecretDraft | null>(null);
   useLayoutEffect(() => {
-    const remove = controller.onWipe(wipe);
-    return () => { remove(); value.current = ''; };
+    const draft = createSecretDraft(controller, () => reset(n => n + 1));
+    draftRef.current = draft;
+    return () => {
+      draft.dispose();
+      if (draftRef.current === draft) draftRef.current = null;
+    };
   }, [controller]);
   const enabled = controller.canSecret(card, false);
   function submit(cancel: boolean) {
-    const input = value.current;
-    wipe();
-    if (cancel || input) void controller.secret(card, cancel ? undefined : input);
+    void draftRef.current?.submit(card, cancel);
   }
   return <ListRow title={card.label}>
     <Copy>{card.hint}</Copy>
@@ -58,8 +61,8 @@ function Secret({ controller, card }: { controller: ApprovalController; card: Ap
     <Metric label="Expires" value={card.expires_at} />
     {!controller.snapshot().stopped && <Field key={version} label="Secret" editable={!!enabled}
       secureTextEntry autoComplete="off" autoCorrect={false}
-      textContentType="none" importantForAutofill="noExcludeDescendants" contextMenuHidden
-      onChangeText={text => { value.current = text; }} onBlur={wipe}
+      textContentType="none" importantForAutofill="noExcludeDescendants"
+      onChangeText={text => draftRef.current?.change(text)}
       submitBehavior="submit" onSubmitEditing={() => submit(false)} />}
     <Button label="Submit secret" disabled={!enabled} onPress={() => submit(false)} />
     <Button label="Cancel request" disabled={!controller.canSecret(card, true)} onPress={() => submit(true)} />
@@ -108,7 +111,7 @@ export function InteractionCard({ controller, card }: Props) {
     </>}
     {status !== 'pending' && <Copy>{status.replaceAll('_', ' ')}</Copy>}
     {status === 'unconfirmed' && (controller.attempt(card)
-      ? <Button label="Check status" disabled={state.readOnly || state.loading}
+      ? <Button label="Check status" disabled={state.readOnly || state.loading || state.held}
           onPress={() => void controller.check(controller.key(card))} />
       : <Copy>Check in T3</Copy>)}
   </ListRow>;

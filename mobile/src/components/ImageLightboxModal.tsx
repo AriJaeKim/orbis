@@ -3,7 +3,7 @@ import {
   Image, Modal, PanResponder, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View,
   type LayoutChangeEvent,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { UNKNOWN } from '../api/formatters';
 import { LOCAL_MEDIA_PREFIX, mediaBasename } from '../api/threadImages';
 import { formatByteSize, type MediaProbeResult } from '../api/threadMedia';
@@ -170,56 +170,67 @@ export function ImageLightboxModal({
   );
 
   return (
-    <Modal visible={visible} animationType="fade" presentationStyle="fullScreen" onRequestClose={onClose}>
-      <SafeAreaView style={[localStyles.backdrop, { backgroundColor: colors.bg }]}>
-        <View style={[localStyles.bar, { borderColor: colors.line, backgroundColor: colors.card }]}>
-          <View style={localStyles.titleWrap}>
-            <Text numberOfLines={1} style={[localStyles.title, { color: colors.text }]}>
-              {mediaBasename(current.label)}
-            </Text>
-            {metaParts.length > 0 && (
-              <Text numberOfLines={1} style={[localStyles.meta, { color: colors.muted }]}>
-                {metaParts.join(' · ')}
+    <Modal visible={visible} animationType="fade" presentationStyle="fullScreen"
+      statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
+      <SafeAreaProvider>
+        <SafeAreaView edges={['top', 'right', 'bottom', 'left']}
+          style={[localStyles.backdrop, { backgroundColor: colors.bg }]}>
+          <View style={[localStyles.bar, { borderColor: colors.line, backgroundColor: colors.card }]}>
+            <View style={localStyles.titleWrap}>
+              <Text numberOfLines={1} style={[localStyles.title, { color: colors.text }]}>
+                {mediaBasename(current.label)}
               </Text>
+              {metaParts.length > 0 && (
+                <Text numberOfLines={1} style={[localStyles.meta, { color: colors.muted }]}>
+                  {metaParts.join(' · ')}
+                </Text>
+              )}
+            </View>
+            <Button label="Share" accessibilityLabel="Share image details"
+              onPress={() => void handleShare()} />
+            <Button label="Close" accessibilityLabel="Close image viewer" onPress={onClose} />
+          </View>
+          {!!shareError && (
+            <View style={[localStyles.noticeBar, { backgroundColor: colors.card, borderColor: colors.line }]}>
+              <Copy tone="error">{shareError}</Copy>
+            </View>
+          )}
+
+          <View style={localStyles.stage} onLayout={onStageLayout} {...panResponder.panHandlers}>
+            {Platform.OS === 'ios' && scale === 1 && current.uri ? (
+              <ScrollView
+                style={localStyles.fill}
+                contentContainerStyle={localStyles.iosScrollContent}
+                maximumZoomScale={4}
+                minimumZoomScale={1}
+                centerContent
+                showsHorizontalScrollIndicator={false}
+                showsVerticalScrollIndicator={false}
+              >
+                {imageView}
+              </ScrollView>
+            ) : imageView}
+          </View>
+
+          <View style={[localStyles.controls, { borderColor: colors.line, backgroundColor: colors.card }]}>
+            {items.length > 1 && (
+              <Button label="Prev" accessibilityLabel="Previous image"
+                disabled={safeIndex <= 0} onPress={() => onIndexChange(safeIndex - 1)} />
+            )}
+            <Button label="−" accessibilityLabel="Zoom out"
+              disabled={scale <= ZOOM_STEPS[0]} onPress={() => stepZoom(-1)} />
+            <Button label={`${Math.round(scale * 100)}%`}
+              accessibilityLabel={`Reset zoom (${Math.round(scale * 100)}%)`}
+              selected={scale > 1} onPress={() => applyScale(1)} />
+            <Button label="+" accessibilityLabel="Zoom in"
+              disabled={scale >= ZOOM_STEPS[ZOOM_STEPS.length - 1]} onPress={() => stepZoom(1)} />
+            {items.length > 1 && (
+              <Button label="Next" accessibilityLabel="Next image"
+                disabled={safeIndex >= items.length - 1} onPress={() => onIndexChange(safeIndex + 1)} />
             )}
           </View>
-          <Button label="Share" onPress={() => void handleShare()} />
-          <Button label="Close" onPress={onClose} />
-        </View>
-        {!!shareError && (
-          <View style={[localStyles.noticeBar, { backgroundColor: colors.card, borderColor: colors.line }]}>
-            <Copy tone="error">{shareError}</Copy>
-          </View>
-        )}
-
-        <View style={localStyles.stage} onLayout={onStageLayout} {...panResponder.panHandlers}>
-          {Platform.OS === 'ios' && scale === 1 && current.uri ? (
-            <ScrollView
-              style={localStyles.fill}
-              contentContainerStyle={localStyles.iosScrollContent}
-              maximumZoomScale={4}
-              minimumZoomScale={1}
-              centerContent
-              showsHorizontalScrollIndicator={false}
-              showsVerticalScrollIndicator={false}
-            >
-              {imageView}
-            </ScrollView>
-          ) : imageView}
-        </View>
-
-        <View style={[localStyles.controls, { borderColor: colors.line, backgroundColor: colors.card }]}>
-          {items.length > 1 && (
-            <Button label="Prev" disabled={safeIndex <= 0} onPress={() => onIndexChange(safeIndex - 1)} />
-          )}
-          <Button label="−" disabled={scale <= ZOOM_STEPS[0]} onPress={() => stepZoom(-1)} />
-          <Button label={`${Math.round(scale * 100)}%`} selected={scale > 1} onPress={() => applyScale(1)} />
-          <Button label="+" disabled={scale >= ZOOM_STEPS[ZOOM_STEPS.length - 1]} onPress={() => stepZoom(1)} />
-          {items.length > 1 && (
-            <Button label="Next" disabled={safeIndex >= items.length - 1} onPress={() => onIndexChange(safeIndex + 1)} />
-          )}
-        </View>
-      </SafeAreaView>
+        </SafeAreaView>
+      </SafeAreaProvider>
     </Modal>
   );
 }

@@ -32,9 +32,9 @@ const SCHEDULER_LABELS: Record<string, string> = {
   unavailable: 'Unavailable',
 };
 
-export function ConsoleScreen({ view, controller, active, refreshing, approvals }: {
+export function ConsoleScreen({ view, controller, active, shown, refreshing, approvals }: {
   approvals?: ApprovalController;
-  view: HostView; controller: HostController; active: boolean; refreshing: boolean;
+  view: HostView; controller: HostController; active: boolean; shown: boolean; refreshing: boolean;
 }) {
   const { client, snapshot, connection, threadId, boxes } = view;
   const live = connection === 'live';
@@ -90,6 +90,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
         onPress={() => void controller.select(thread.id)} />)}
     </Card>}
     {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
+      shown={shown}
       approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
       previews={previews} refreshThread={refreshThread} outbox={outbox}
       resolveThread={resolveThread} onSelectThread={selectResolvedThread} />}
@@ -187,7 +188,9 @@ function MessageLinks({ externalLinks, threadLinks, resolveThread, onSelectThrea
             void Share.share({ message: link.url }).catch(() => setLinkError('Could not open share sheet.'));
           }}
           style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
-          <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>
+          <Text numberOfLines={1} style={{
+            color: colors.link, fontWeight: '600', maxWidth: 220, textDecorationLine: 'underline',
+          }}>
             {formatExternalLinkLabel(link.url, link.label)}
           </Text>
         </Pressable>
@@ -209,10 +212,12 @@ function ThreadApprovals({ controller, thread }: { controller: ApprovalControlle
   </>;
 }
 
-function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, resolveThread, onSelectThread }: {
+function Conversation({ client, thread, active, shown, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, resolveThread, onSelectThread }: {
   approvals?: ApprovalController;
   shiftScroll: (delta: number) => void;
   active: boolean; live: boolean; tail: ThreadPage | null;
+  // The tab is selected, even while the app is in the background. Unmounting cards there loses typed drafts.
+  shown: boolean;
   previews: ThreadPreviews;
   client: DaemonClient; thread: ThreadSummary; refreshThread: React.RefObject<(() => void) | undefined>;
   outbox: ThreadOutbox; resolveThread: (link: ThreadLinkRef) => string | null;
@@ -299,7 +304,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
       {item.error && <Button label="Restore draft" disabled={!!draft || !!uploadIds?.length} onPress={() => outbox.copyToDraft(item.id)} />}
       <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />
     </View>)}
-    {active && approvals && thread.id.startsWith('t3:') && <ThreadApprovals controller={approvals} thread={thread.id} />}
+    {shown && approvals && thread.id.startsWith('t3:') && <ThreadApprovals controller={approvals} thread={thread.id} />}
     {draftError && <Copy tone="error">Draft changes could not be saved on this device.</Copy>}
     {!!uploadIds?.length && <Button label={'Remove attached files (' + uploadIds.length + ')'}
       onPress={() => outbox.edit(draft, [])} />}
