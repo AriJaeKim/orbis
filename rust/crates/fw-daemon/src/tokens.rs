@@ -24,12 +24,6 @@ use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(windows)]
-use std::time::Instant;
-
-/// Maximum age of a cached `VerifiedDir::strict` stamp when `DirChangeWatch` reports clean.
-#[cfg(windows)]
-pub(crate) const VERIFIED_DIR_RECHECK_INTERVAL_SECS: u64 = 5;
 
 /// The Claude Code transcripts folder: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
 pub(crate) fn transcripts_root() -> Option<PathBuf> {
@@ -104,20 +98,11 @@ pub(crate) fn file_identity(_file: &File, _meta: &fs::Metadata) -> Option<FileId
 pub(crate) type Events = Arc<[(f64, f64)]>;
 
 #[cfg(windows)]
-struct VerifiedStamp {
-    root_id: (u64, u64),
-    chain_ids: Vec<(u64, u64)>,
-    verified_at: Instant,
-}
-
-#[cfg(windows)]
 #[derive(Debug)]
 struct WatchState {
     watcher: fw_core::windows_host::DirChangeWatch,
     root_id: (u64, u64),
     chain_ids: Vec<(u64, u64)>,
-    verified_at: Instant,
-    verified_path: PathBuf,
 }
 
 /// Incremental reader of every transcript under one projects folder.
@@ -139,8 +124,6 @@ pub(crate) struct Scanner {
     fail_next_watch_poll: bool,
     #[cfg(all(test, windows))]
     fail_next_root_check: bool,
-    #[cfg(all(test, windows))]
-    verified_dir_walks: usize,
 }
 
 impl Scanner {
@@ -162,31 +145,7 @@ impl Scanner {
             fail_next_watch_poll: false,
             #[cfg(all(test, windows))]
             fail_next_root_check: false,
-            #[cfg(all(test, windows))]
-            verified_dir_walks: 0,
         }
-    }
-
-    #[cfg(windows)]
-    fn verify_root_stamp(&mut self) -> Result<VerifiedStamp, String> {
-        #[cfg(test)]
-        {
-            self.verified_dir_walks += 1;
-        }
-        fw_core::storage::VerifiedDir::strict(&self.root)
-            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
-            .map(|(root_id, chain_ids)| VerifiedStamp {
-                root_id,
-                chain_ids,
-                verified_at: Instant::now(),
-            })
-            .map_err(|e| {
-                self.watch = None;
-                self.events = None;
-                self.index = None;
-                self.files.clear();
-                format!("transcripts unavailable: {e}")
-            })
     }
 
     fn clear_cache(&mut self) {
@@ -258,48 +217,30 @@ impl Scanner {
         // The closure releases `VerifiedDir`'s non-delete-sharing handles before a directory
         // change watch is armed, so `FindFirstChangeNotificationW` never hits a sharing violation.
         #[cfg(windows)]
-        let mut verified: Option<VerifiedStamp> = None;
+        let (root_id, chain_ids) = fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
+            .map_err(|e| {
+                self.clear_cache();
+                self.files.clear();
+                format!("transcripts unavailable: {e}")
+            })?;
         #[cfg(windows)]
         {
-            let recheck_interval = Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
-            let mut action = None;
             if let Some(ref mut ws) = self.watch {
-                if ws.verified_path != self.root {
-                    action = Some(Err(()));
+                let identity_matches = ws.root_id == root_id && ws.chain_ids == chain_ids;
+                #[cfg(test)]
+                let injected = std::mem::take(&mut self.fail_next_watch_poll);
+                #[cfg(not(test))]
+                let injected = false;
+                let poll = if !identity_matches {
+                    None
+                } else if injected {
+                    Some(Err(io::Error::other("injected watch poll failure")))
                 } else {
-                    #[cfg(test)]
-                    let injected = std::mem::take(&mut self.fail_next_watch_poll);
-                    #[cfg(not(test))]
-                    let injected = false;
-                    let poll = if injected {
-                        Err(io::Error::other("injected watch poll failure"))
-                    } else {
-                        ws.watcher.poll_changed()
-                    };
-                    let fresh = ws.verified_at.elapsed() < recheck_interval;
-                    action = Some(poll.map(|changed| (changed, fresh)).map_err(|_| ()));
-                }
-            }
-            match action {
-                Some(Ok((false, true))) => {
-                    if let Some((since_cached, ref events)) = self.events
-                        && since_cached <= cutoff
-                    {
-                        let events = Arc::clone(events);
-                        if let Some(reused) = self.reuse_cached(cutoff, since, events) {
-                            return Ok(reused);
-                        }
-                    }
-                }
-                Some(Ok((false, false))) => {
-                    let stamp = self.verify_root_stamp()?;
-                    let matches = self.watch.as_ref().is_some_and(|ws| {
-                        ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids
-                    });
-                    if matches {
-                        if let Some(ws) = self.watch.as_mut() {
-                            ws.verified_at = stamp.verified_at;
-                        }
+                    Some(ws.watcher.poll_changed())
+                };
+                match poll {
+                    Some(Ok(false)) => {
                         if let Some((since_cached, ref events)) = self.events
                             && since_cached <= cutoff
                         {
@@ -308,50 +249,14 @@ impl Scanner {
                                 return Ok(reused);
                             }
                         }
-                    } else {
+                    }
+                    Some(Ok(true)) => {}
+                    None | Some(Err(_)) => {
                         self.watch = None;
                     }
-                    verified = Some(stamp);
                 }
-                Some(Ok((true, _))) => {
-                    let stamp = self.verify_root_stamp()?;
-                    let matches = self.watch.as_ref().is_some_and(|ws| {
-                        ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids
-                    });
-                    if matches {
-                        if let Some(ws) = self.watch.as_mut() {
-                            ws.verified_at = stamp.verified_at;
-                        }
-                    } else {
-                        self.watch = None;
-                    }
-                    verified = Some(stamp);
-                }
-                Some(Err(())) => {
-                    self.watch = None;
-                }
-                None => {}
             }
         }
-        #[cfg(windows)]
-        let VerifiedStamp {
-            root_id,
-            chain_ids,
-            verified_at,
-        } = match verified {
-            Some(stamp) => stamp,
-            None => {
-                let stamp = self.verify_root_stamp()?;
-                if let Some(ws) = self.watch.as_mut() {
-                    if ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids {
-                        ws.verified_at = stamp.verified_at;
-                    } else {
-                        self.watch = None;
-                    }
-                }
-                stamp
-            }
-        };
         #[cfg(test)]
         {
             self.full_scans += 1;
@@ -367,8 +272,6 @@ impl Scanner {
                     watcher,
                     root_id,
                     chain_ids: chain_ids.clone(),
-                    verified_at,
-                    verified_path: self.root.clone(),
                 })
         };
         let mut paths = Vec::new();
@@ -414,15 +317,9 @@ impl Scanner {
             self.files.insert(path, state);
         }
         #[cfg(windows)]
-        let root_unchanged = {
-            #[cfg(test)]
-            {
-                self.verified_dir_walks += 1;
-            }
-            fw_core::storage::VerifiedDir::strict(&self.root)
-                .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
-                .unwrap_or(false)
-        };
+        let root_unchanged = fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
+            .unwrap_or(false);
         #[cfg(all(test, windows))]
         let root_unchanged = root_unchanged && !std::mem::take(&mut self.fail_next_root_check);
         #[cfg(windows)]

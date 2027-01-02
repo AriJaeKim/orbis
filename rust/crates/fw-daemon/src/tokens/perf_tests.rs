@@ -1,5 +1,4 @@
-//! Unit tests for PERF-11 (typed skipping deserializer & incremental dedup index)
-//! and PERF-20 (bounded `VerifiedDir::strict` re-walk cadence).
+//! Unit tests for PERF-11 (typed skipping deserializer & incremental dedup index).
 use super::*;
 use crate::storage::tests::temp_root;
 use chrono::DateTime;
@@ -201,6 +200,29 @@ fn typed_skipping_parser_matches_dom_reference_across_edge_cases() {
         br#"{"type":"assistant","timestamp":1e400,"message":{"id":"ts-big","usage":{"input_tokens":1}}}"#,
         br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"u-flt","usage":1.5}}"#,
         br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"u-big","usage":1e400}}"#,
+        // Arbitrary-precision sentinel forgery (`$serde_json::private::Number` with non-JSON numbers).
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"+1"}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"01"}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"1."}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":".5"}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"inf"}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"NaN"}}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":" 1 "}}}}"#,
+        br#"{"type":"assistant","timestamp":{"$serde_json::private::Number":"+1"},"message":{"id":"m","usage":{"input_tokens":1}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","requestId":{"$serde_json::private::Number":"+1"},"message":{"usage":{"input_tokens":1}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"$serde_json::private::Number":"+1"}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","extra":{"$serde_json::private::Number":"+1"},"message":{"id":"m","usage":{"input_tokens":1}}}"#,
+        // Array-form `message` (`#[derive(Deserialize)]` `visit_seq` parity: `[id, model, usage]`).
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","k":"usage","message":["m","haiku",{"input_tokens":10}]}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","k":"usage","message":["m-seq-short","sonnet"]}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","k":"usage","message":["m-seq-extra","haiku",{"input_tokens":10},"extra"]}"#,
+        // Malformed UTF-16 lone surrogates: rejected inside `Value` fields (`usage`), tolerated on
+        // ignored outer struct fields (`message.content`, `extra`) just like `#[derive(Deserialize)]`.
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":1,"extra":"\uD800"}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","content":"\uD800","usage":{"input_tokens":1}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","extra":["\uDFFF"],"message":{"id":"m","usage":{"input_tokens":1}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"\uD800":1,"input_tokens":1}}}"#,
+        br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":1,"nested":{"bad":{"$serde_json::private::Number":"+1"}}}}}"#,
         br#"["assistant","usage"]"#,
         b"",
     ];
@@ -424,92 +446,33 @@ fn incremental_index_handles_invalid_rows_and_caps_memory() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(windows)]
 #[test]
-fn verified_dir_rewalk_is_bounded_on_clean_polls_and_rechecks_on_change_error_or_expiry() {
-    use crate::storage::tests::RedirectGuard;
+fn typed_skipping_parser_validates_arbitrary_precision_seq_message_and_surrogates() {
+    // 1. Forged `$serde_json::private::Number` with non-JSON "+1" is rejected identically to `serde_json::Value`.
+    let forged_arb = br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":{"$serde_json::private::Number":"+1"}}}}"#;
+    assert!(reference_parse_line(forged_arb).is_none());
+    assert!(parse_line(forged_arb).is_none());
 
-    let base = temp_root("fw-tokens-vdir-cadence");
-    let ancestor = base.join("claude");
-    let root = ancestor.join("projects");
-    let moved_ancestor = base.join("claude-moved");
-    fs::create_dir_all(root.join("proj-a")).unwrap();
-    let file = root.join("proj-a").join("s1.jsonl");
-    fs::write(&file, row("m1", "2026-12-04T22:00:01Z", "claude-opus-5-5", 10)).unwrap();
+    // Valid arbitrary-precision JSON number remains accepted with exact parity.
+    let valid_arb = br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":12.5}}}"#;
+    let got_arb = parse_line(valid_arb).expect("valid float");
+    let want_arb = reference_parse_line(valid_arb).expect("reference valid float");
+    assert_eq!(got_arb.id, want_arb.id);
+    assert_eq!(got_arb.at.to_bits(), want_arb.at.to_bits());
+    assert_eq!(got_arb.weighted.to_bits(), want_arb.weighted.to_bits());
 
-    let mut scan = Scanner::new(root);
-    assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
-    // Allow at most one trailing NTFS flush notification right after initial create.
-    assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
-    let walks_steady = scan.verified_dir_walks;
-    let scans_steady = scan.full_scans;
+    // 2. Positional array-form `message: [id, model, usage]` matches `#[derive(Deserialize)]`.
+    let seq_msg = br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","extra":"usage","message":["m","haiku",{"input_tokens":10}]}"#;
+    let got_seq = parse_line(seq_msg).expect("seq message accepted");
+    let want_seq = reference_parse_line(seq_msg).expect("reference seq message accepted");
+    assert_eq!(got_seq.id, Some(id_key("m")));
+    assert_eq!(got_seq.id, want_seq.id);
+    assert_eq!(got_seq.at.to_bits(), want_seq.at.to_bits());
+    assert_eq!(got_seq.weighted.to_bits(), want_seq.weighted.to_bits());
+    assert!((got_seq.weighted - 2.0).abs() < 1e-12);
 
-    // 1. Clean polls inside the TTL skip redundant VerifiedDir::strict re-walks.
-    for _ in 0..5 {
-        assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
-    }
-    assert_eq!(scan.verified_dir_walks, walks_steady);
-    assert_eq!(scan.full_scans, scans_steady);
-
-    // 2. TTL expiry triggers exactly one VerifiedDir::strict re-walk without a full scan.
-    scan.watch.as_mut().unwrap().verified_at =
-        Instant::now() - Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
-    assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 10.0)]);
-    assert_eq!(scan.verified_dir_walks, walks_steady + 1);
-    assert_eq!(scan.full_scans, scans_steady);
-
-    // 3. A DirChangeWatch notification triggers immediate re-walk even while TTL is fresh.
-    append_bytes(
-        &file,
-        &row("m2", "2026-12-04T22:00:02Z", "claude-opus-5-5", 20),
-    );
-    assert_eq!(
-        scan.load(T0).unwrap().as_ref(),
-        [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]
-    );
-    assert!(scan.verified_dir_walks > walks_steady + 1);
-    let walks_after_change = scan.verified_dir_walks;
-
-    // 4. Watch error/overflow triggers immediate re-walk and recovery.
-    scan.fail_next_watch_poll = true;
-    assert_eq!(
-        scan.load(T0).unwrap().as_ref(),
-        [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]
-    );
-    assert!(scan.verified_dir_walks > walks_after_change);
-    let walks_after_err = scan.verified_dir_walks;
-
-    // 5. Path change triggers immediate re-walk even while TTL is fresh.
-    scan.watch.as_mut().unwrap().verified_path = base.join("other-projects");
-    assert_eq!(
-        scan.load(T0).unwrap().as_ref(),
-        [(T0 + 1.0, 10.0), (T0 + 2.0, 20.0)]
-    );
-    assert!(scan.verified_dir_walks > walks_after_err);
-
-    // 6. TTL expiry fails closed when an ancestor is replaced with a junction/reparse point.
-    if fs::rename(&ancestor, &moved_ancestor).is_err() {
-        scan.watch = None;
-        fs::rename(&ancestor, &moved_ancestor).unwrap();
-    } else {
-        scan.watch.as_mut().unwrap().verified_at =
-            Instant::now() - Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
-    }
-    let _redirect = RedirectGuard::new(ancestor.clone(), &moved_ancestor);
-    assert!(scan.load(T0).is_err(), "redirected ancestor must fail closed");
-    assert!(scan.watch.is_none() && scan.events.is_none() && scan.index.is_none());
-    drop(_redirect);
-
-    // 7. Redirected path on fresh change/path-switch fails closed immediately.
-    fs::rename(&moved_ancestor, &ancestor).unwrap();
-    assert_eq!(scan.load(T0).unwrap().len(), 2);
-    let junction_root = base.join("junction-root");
-    let _redirect2 = RedirectGuard::new(junction_root.clone(), &ancestor);
-    scan.root = junction_root.join("projects");
-    assert!(scan.load(T0).is_err(), "path switch to redirect must fail closed");
-    assert!(scan.watch.is_none() && scan.events.is_none() && scan.index.is_none());
-    drop(_redirect2);
-
-    drop(scan);
-    let _ = fs::remove_dir_all(&base);
+    // 3. Lone UTF-16 surrogates in unknown `usage` or skipped fields fail closed like `Value`.
+    let bad_surrogate = br#"{"type":"assistant","timestamp":"2026-12-04T22:00:01Z","message":{"id":"m","usage":{"input_tokens":10,"unknown":"\uD800"}}}"#;
+    assert!(reference_parse_line(bad_surrogate).is_none());
+    assert!(parse_line(bad_surrogate).is_none());
 }

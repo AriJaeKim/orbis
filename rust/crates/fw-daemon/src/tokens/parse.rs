@@ -1,11 +1,14 @@
 //! Zero-DOM streaming JSONL line parser for Claude Code assistant usage rows.
 //!
-//! Unused fields (including large `message.content` arrays and tool outputs) are
-//! consumed via `serde::de::IgnoredAny` so syntax validation stays identical to
-//! `serde_json::Value` without allocating a DOM tree.
+//! Unknown fields on the outer `Line` and `Message` structs are skipped via
+//! `serde::de::IgnoredAny` (matching `#[derive(Deserialize)]` on `struct`), while
+//! values inside `type`, `timestamp`, `requestId`, `uuid`, `id`, `model`, and
+//! `usage` (including unknown `usage` entries) validate strings, surrogate escapes,
+//! `$serde_json::private::Number` sentinels, and nesting identically to `serde_json::Value`
+//! with zero DOM heap allocation.
 use chrono::DateTime;
 use memchr::memmem::Finder;
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 use std::{fmt, num::NonZeroU128, sync::LazyLock};
@@ -29,7 +32,50 @@ const CACHE_READ_FACTOR: f64 = 0.1;
 // arrive in `deserialize_any` as a single-entry map under this sentinel key.
 const ARBITRARY_NUMBER_KEY: &str = "$serde_json::private::Number";
 
+fn is_valid_json_number(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(&b'0') => i += 1,
+        Some(c) if c.is_ascii_digit() => {
+            i += 1;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(&b'e' | &b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(&b'+' | &b'-')) {
+            i += 1;
+        }
+        if !b.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i == b.len()
+}
+
 fn parse_arb_number(raw: &str) -> Option<f64> {
+    if !is_valid_json_number(raw) {
+        return None;
+    }
     let n = raw.parse::<f64>().ok()?;
     n.is_finite().then_some(n)
 }
@@ -127,37 +173,48 @@ struct ParsedMessage {
     usage: UsageField,
 }
 
-enum LineKey {
-    Type,
-    Message,
-    Timestamp,
-    RequestId,
-    Uuid,
-    Other,
-}
-
-impl<'de> Deserialize<'de> for LineKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyVisitor;
-        impl Visitor<'_> for KeyVisitor {
-            type Value = LineKey;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object key")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<LineKey, E> {
-                Ok(match value {
-                    "type" => LineKey::Type,
-                    "message" => LineKey::Message,
-                    "timestamp" => LineKey::Timestamp,
-                    "requestId" => LineKey::RequestId,
-                    "uuid" => LineKey::Uuid,
-                    _ => LineKey::Other,
-                })
+macro_rules! json_key_enum {
+    ($name:ident { $($variant:ident => $pat:pat),+ $(,)? }) => {
+        enum $name { $($variant,)+ Other }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a JSON object key")
+                    }
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<$name, E> {
+                        Ok(match value { $($pat => $name::$variant,)+ _ => $name::Other })
+                    }
+                }
+                deserializer.deserialize_identifier(V)
             }
         }
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
+    };
 }
+
+json_key_enum!(LineKey {
+    Type => "type",
+    Message => "message",
+    Timestamp => "timestamp",
+    RequestId => "requestId",
+    Uuid => "uuid",
+});
+
+json_key_enum!(MessageKey {
+    Id => "id",
+    Model => "model",
+    Usage => "usage",
+});
+
+json_key_enum!(UsageKey {
+    Input => "input_tokens",
+    Output => "output_tokens",
+    CacheCreate => "cache_creation_input_tokens",
+    CacheRead => "cache_read_input_tokens",
+    ArbitraryNumber => ARBITRARY_NUMBER_KEY,
+});
 
 impl<'de> Deserialize<'de> for ParsedLine {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -229,41 +286,26 @@ impl<'de> Deserialize<'de> for ParsedLine {
     }
 }
 
-enum MessageKey {
-    Id,
-    Model,
-    Usage,
-    Other,
-}
-
-impl<'de> Deserialize<'de> for MessageKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyVisitor;
-        impl Visitor<'_> for KeyVisitor {
-            type Value = MessageKey;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a message JSON object key")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<MessageKey, E> {
-                Ok(match value {
-                    "id" => MessageKey::Id,
-                    "model" => MessageKey::Model,
-                    "usage" => MessageKey::Usage,
-                    _ => MessageKey::Other,
-                })
-            }
-        }
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
-}
-
 impl<'de> Deserialize<'de> for ParsedMessage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct MessageVisitor;
         impl<'de> Visitor<'de> for MessageVisitor {
             type Value = ParsedMessage;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a transcript message object")
+                f.write_str("struct ParsedMessage")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ParsedMessage, A::Error> {
+                let id = seq.next_element::<IdField>()?.and_then(|field| field.0);
+                let weight = seq
+                    .next_element::<ModelWeightField>()?
+                    .map_or(1.0, |field| field.0);
+                let usage = seq
+                    .next_element::<UsageField>()?
+                    .unwrap_or(UsageField::Falsy);
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(4, &self));
+                }
+                Ok(ParsedMessage { id, weight, usage })
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedMessage, A::Error> {
                 let mut id = None;
@@ -301,91 +343,60 @@ impl<'de> Deserialize<'de> for ParsedMessage {
                 })
             }
         }
-        deserializer.deserialize_map(MessageVisitor)
+        const FIELDS: &[&str] = &["id", "model", "usage"];
+        deserializer.deserialize_struct("ParsedMessage", FIELDS, MessageVisitor)
     }
 }
 
 struct IsAssistant(bool);
 
-impl<'de> Deserialize<'de> for IsAssistant {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KindVisitor;
-        impl<'de> Visitor<'de> for KindVisitor {
-            type Value = IsAssistant;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(v == "assistant"))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(false))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(false))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(false))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(false))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<IsAssistant, E> {
-                Ok(IsAssistant(false))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<IsAssistant, A::Error> {
-                skip_seq(seq)?;
-                Ok(IsAssistant(false))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<IsAssistant, A::Error> {
-                skip_map(map)?;
-                Ok(IsAssistant(false))
+macro_rules! impl_str_or_default_field {
+    ($ty:ident, $default:expr, |$v:ident| $on_str:expr) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_str<E: de::Error>(self, $v: &str) -> Result<$ty, E> {
+                        Ok($ty($on_str))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> {
+                        Ok($ty($default))
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> {
+                        Ok($ty($default))
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> {
+                        Ok($ty($default))
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> {
+                        Ok($ty($default))
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<$ty, E> {
+                        Ok($ty($default))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<$ty, A::Error> {
+                        skip_seq(seq)?;
+                        Ok($ty($default))
+                    }
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$ty, A::Error> {
+                        let _ = skip_value_map(map)?;
+                        Ok($ty($default))
+                    }
+                }
+                deserializer.deserialize_any(V)
             }
         }
-        deserializer.deserialize_any(KindVisitor)
-    }
+    };
 }
 
 struct ModelWeightField(f64);
 
-impl<'de> Deserialize<'de> for ModelWeightField {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ModelVisitor;
-        impl<'de> Visitor<'de> for ModelVisitor {
-            type Value = ModelWeightField;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(model_weight(Some(v))))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<ModelWeightField, E> {
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ModelWeightField, A::Error> {
-                skip_seq(seq)?;
-                Ok(ModelWeightField(1.0))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ModelWeightField, A::Error> {
-                skip_map(map)?;
-                Ok(ModelWeightField(1.0))
-            }
-        }
-        deserializer.deserialize_any(ModelVisitor)
-    }
-}
+impl_str_or_default_field!(IsAssistant, false, |v| v == "assistant");
+impl_str_or_default_field!(ModelWeightField, 1.0, |v| model_weight(Some(v)));
 
 struct TimestampField(Option<f64>);
 
@@ -429,14 +440,10 @@ impl<'de> Deserialize<'de> for TimestampField {
                     return Ok(TimestampField(None));
                 };
                 if first_key == ARBITRARY_NUMBER_KEY {
-                    let raw = map.next_value::<String>()?;
-                    if map.next_key::<IgnoredAny>()?.is_some() {
-                        return Err(de::Error::custom("unexpected trailing field in number"));
-                    }
-                    let truthy = parse_arb_number(&raw).is_some_and(|x| x != 0.0);
+                    let truthy = read_arb_number(&mut map)?.is_some_and(|x| x != 0.0);
                     return Ok(TimestampField(truthy.then_some(f64::NAN)));
                 }
-                let _ = map.next_value::<IgnoredAny>()?;
+                let _ = map.next_value::<SkipJson>()?;
                 let _ = skip_map(map)?;
                 Ok(TimestampField(Some(f64::NAN)))
             }
@@ -494,12 +501,8 @@ impl<'de> Deserialize<'de> for IdField {
                     return Ok(IdField(None));
                 };
                 if first_key == ARBITRARY_NUMBER_KEY {
-                    let raw = map.next_value::<String>()?;
-                    if map.next_key::<IgnoredAny>()?.is_some() {
-                        return Err(de::Error::custom("unexpected trailing field in number"));
-                    }
-                    let truthy = parse_arb_number(&raw).is_some_and(|x| x != 0.0);
-                    return Ok(IdField(truthy.then(|| id_key(&raw))));
+                    let (raw, num) = read_arb_number_raw(&mut map)?;
+                    return Ok(IdField(num.is_some_and(|x| x != 0.0).then(|| id_key(&raw))));
                 }
                 let first_val = map.next_value::<Value>()?;
                 let mut entries = Map::new();
@@ -520,38 +523,6 @@ enum UsageField {
     Valid(f64),
 }
 
-enum UsageKey {
-    Input,
-    Output,
-    CacheCreate,
-    CacheRead,
-    ArbitraryNumber,
-    Other,
-}
-
-impl<'de> Deserialize<'de> for UsageKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KeyVisitor;
-        impl Visitor<'_> for KeyVisitor {
-            type Value = UsageKey;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a usage JSON object key")
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<UsageKey, E> {
-                Ok(match value {
-                    "input_tokens" => UsageKey::Input,
-                    "output_tokens" => UsageKey::Output,
-                    "cache_creation_input_tokens" => UsageKey::CacheCreate,
-                    "cache_read_input_tokens" => UsageKey::CacheRead,
-                    ARBITRARY_NUMBER_KEY => UsageKey::ArbitraryNumber,
-                    _ => UsageKey::Other,
-                })
-            }
-        }
-        deserializer.deserialize_identifier(KeyVisitor)
-    }
-}
-
 #[derive(Clone, Copy)]
 enum TokenSlot {
     AbsentOrNull,
@@ -567,33 +538,17 @@ impl<'de> Deserialize<'de> for TokenSlot {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("any JSON value")
             }
-            fn visit_unit<E: de::Error>(self) -> Result<TokenSlot, E> {
-                Ok(TokenSlot::AbsentOrNull)
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<TokenSlot, E> {
-                Ok(TokenSlot::Number(v as f64))
-            }
+            fn visit_unit<E: de::Error>(self) -> Result<TokenSlot, E> { Ok(TokenSlot::AbsentOrNull) }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<TokenSlot, E> { Ok(TokenSlot::Number(v as f64)) }
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<TokenSlot, E> {
                 let f = v as f64;
-                Ok(if f >= 0.0 {
-                    TokenSlot::Number(f)
-                } else {
-                    TokenSlot::Invalid
-                })
+                Ok(if f >= 0.0 { TokenSlot::Number(f) } else { TokenSlot::Invalid })
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<TokenSlot, E> {
-                Ok(if v.is_finite() && v >= 0.0 {
-                    TokenSlot::Number(v)
-                } else {
-                    TokenSlot::Invalid
-                })
+                Ok(if v.is_finite() && v >= 0.0 { TokenSlot::Number(v) } else { TokenSlot::Invalid })
             }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<TokenSlot, E> {
-                Ok(TokenSlot::Invalid)
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<TokenSlot, E> {
-                Ok(TokenSlot::Invalid)
-            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<TokenSlot, E> { Ok(TokenSlot::Invalid) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<TokenSlot, E> { Ok(TokenSlot::Invalid) }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<TokenSlot, A::Error> {
                 skip_seq(seq)?;
                 Ok(TokenSlot::Invalid)
@@ -603,16 +558,12 @@ impl<'de> Deserialize<'de> for TokenSlot {
                     return Ok(TokenSlot::Invalid);
                 };
                 if first_key == ARBITRARY_NUMBER_KEY {
-                    let raw = map.next_value::<String>()?;
-                    if map.next_key::<IgnoredAny>()?.is_some() {
-                        return Err(de::Error::custom("unexpected trailing field in number"));
-                    }
-                    return Ok(match parse_arb_number(&raw) {
+                    return Ok(match read_arb_number(&mut map)? {
                         Some(f) if f >= 0.0 => TokenSlot::Number(f),
                         _ => TokenSlot::Invalid,
                     });
                 }
-                let _ = map.next_value::<IgnoredAny>()?;
+                let _ = map.next_value::<SkipJson>()?;
                 let _ = skip_map(map)?;
                 Ok(TokenSlot::Invalid)
             }
@@ -629,61 +580,31 @@ impl<'de> Deserialize<'de> for UsageField {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("any JSON value")
             }
-            fn visit_unit<E: de::Error>(self) -> Result<UsageField, E> {
-                Ok(UsageField::Falsy)
-            }
+            fn visit_unit<E: de::Error>(self) -> Result<UsageField, E> { Ok(UsageField::Falsy) }
             fn visit_bool<E: de::Error>(self, v: bool) -> Result<UsageField, E> {
-                Ok(if v {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if v { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<UsageField, E> {
-                Ok(if v != 0 {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if v != 0 { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<UsageField, E> {
-                Ok(if v != 0 {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if v != 0 { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<UsageField, E> {
-                Ok(if v != 0.0 {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if v != 0.0 { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<UsageField, E> {
-                Ok(if !v.is_empty() {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if !v.is_empty() { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<UsageField, A::Error> {
-                Ok(if skip_seq(seq)? {
-                    UsageField::InvalidTruthy
-                } else {
-                    UsageField::Falsy
-                })
+                Ok(if skip_seq(seq)? { UsageField::InvalidTruthy } else { UsageField::Falsy })
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UsageField, A::Error> {
                 let mut non_empty = false;
                 let mut slots = [TokenSlot::AbsentOrNull; 4];
                 while let Some(key) = map.next_key::<UsageKey>()? {
                     if !non_empty && matches!(key, UsageKey::ArbitraryNumber) {
-                        let raw = map.next_value::<String>()?;
-                        if map.next_key::<IgnoredAny>()?.is_some() {
-                            return Err(de::Error::custom("unexpected trailing field in number"));
-                        }
-                        return Ok(if parse_arb_number(&raw).is_some_and(|x| x != 0.0) {
+                        return Ok(if read_arb_number(&mut map)?.is_some_and(|x| x != 0.0) {
                             UsageField::InvalidTruthy
                         } else {
                             UsageField::Falsy
@@ -697,7 +618,7 @@ impl<'de> Deserialize<'de> for UsageField {
                         UsageKey::CacheCreate => slots[2] = map.next_value::<TokenSlot>()?,
                         UsageKey::CacheRead => slots[3] = map.next_value::<TokenSlot>()?,
                         UsageKey::ArbitraryNumber | UsageKey::Other => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<SkipJson>()?;
                         }
                     }
                 }
@@ -733,9 +654,27 @@ impl<'de> Deserialize<'de> for UsageField {
     }
 }
 
+fn read_arb_number_raw<'de, A: MapAccess<'de>>(
+    map: &mut A,
+) -> Result<(String, Option<f64>), A::Error> {
+    let raw = map.next_value::<String>()?;
+    if !is_valid_json_number(&raw) {
+        return Err(de::Error::custom("invalid JSON number"));
+    }
+    if map.next_key::<SkipKey>()?.is_some() {
+        return Err(de::Error::custom("unexpected trailing field in number"));
+    }
+    let num = parse_arb_number(&raw);
+    Ok((raw, num))
+}
+
+fn read_arb_number<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<f64>, A::Error> {
+    Ok(read_arb_number_raw(map)?.1)
+}
+
 fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<bool, A::Error> {
     let mut non_empty = false;
-    while seq.next_element_seed(IgnoredSeed)?.is_some() {
+    while seq.next_element::<SkipJson>()?.is_some() {
         non_empty = true;
     }
     Ok(non_empty)
@@ -743,18 +682,93 @@ fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<bool, A::Error> {
 
 fn skip_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<bool, A::Error> {
     let mut non_empty = false;
-    while map.next_key_seed(IgnoredSeed)?.is_some() {
-        let _ = map.next_value_seed(IgnoredSeed)?;
+    while map.next_key::<SkipKey>()?.is_some() {
+        let _ = map.next_value::<SkipJson>()?;
         non_empty = true;
     }
     Ok(non_empty)
 }
 
-struct IgnoredSeed;
+fn skip_value_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<bool, A::Error> {
+    let Some(SkipKey(is_arb)) = map.next_key::<SkipKey>()? else {
+        return Ok(false);
+    };
+    if is_arb {
+        let _ = map.next_value::<ArbNumberStr>()?;
+        if map.next_key::<SkipKey>()?.is_some() {
+            return Err(de::Error::custom("unexpected trailing field in number"));
+        }
+    } else {
+        let _ = map.next_value::<SkipJson>()?;
+        let _ = skip_map(map)?;
+    }
+    Ok(true)
+}
 
-impl<'de> DeserializeSeed<'de> for IgnoredSeed {
-    type Value = IgnoredAny;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<IgnoredAny, D::Error> {
-        deserializer.deserialize_ignored_any(IgnoredAny)
+/// Validates a JSON map key string without allocating, flagging `ARBITRARY_NUMBER_KEY`.
+struct SkipKey(bool);
+
+impl<'de> Deserialize<'de> for SkipKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = SkipKey;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON string key")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<SkipKey, E> {
+                Ok(SkipKey(v == ARBITRARY_NUMBER_KEY))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+struct ArbNumberStr;
+
+impl<'de> Deserialize<'de> for ArbNumberStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = ArbNumberStr;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON number string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<ArbNumberStr, E> {
+                is_valid_json_number(v)
+                    .then_some(ArbNumberStr)
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Validates JSON value syntax (including `\uXXXX` surrogate escapes, `$serde_json::private::Number`
+/// sentinels, and container nesting) with zero heap allocation.
+struct SkipJson;
+
+impl<'de> Deserialize<'de> for SkipJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SkipJson;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_unit<E: de::Error>(self) -> Result<SkipJson, E> { Ok(SkipJson) }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<SkipJson, A::Error> {
+                skip_seq(seq).map(|_| SkipJson)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SkipJson, A::Error> {
+                skip_value_map(map).map(|_| SkipJson)
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }

@@ -129,9 +129,7 @@ fn root_replacement_invalidates_watch_and_forces_full_rescan() {
     } else {
         #[cfg(windows)]
         {
-            let ws = scan.watch.as_mut().unwrap();
-            ws.root_id.1 ^= 1;
-            ws.verified_at = Instant::now() - Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
+            scan.watch.as_mut().unwrap().root_id.1 ^= 1;
             assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
             assert_eq!(scan.full_scans, 2);
         }
@@ -167,7 +165,6 @@ fn ancestor_replacement_with_redirect_or_new_dir_fails_closed_or_rescans() {
         {
             let parent_idx = ws.chain_ids.len() - 2;
             ws.chain_ids[parent_idx].1 ^= 1;
-            ws.verified_at = Instant::now() - Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
         }
         assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
         assert_eq!(scan.full_scans, 2);
@@ -180,10 +177,6 @@ fn ancestor_replacement_with_redirect_or_new_dir_fails_closed_or_rescans() {
             scan.watch = None;
         }
         fs::rename(&ancestor, &moved_ancestor).unwrap();
-    }
-    #[cfg(windows)]
-    if let Some(ws) = scan.watch.as_mut() {
-        ws.verified_at = Instant::now() - Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
     }
     let _redirect = RedirectGuard::new(ancestor, &moved_ancestor);
     assert!(scan.load(T0).is_err(), "redirected ancestor must fail closed");
