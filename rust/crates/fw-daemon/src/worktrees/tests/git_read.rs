@@ -671,4 +671,106 @@ fn fallback_triggers_cleanly_on_submodule_conflict_filter_symlink_and_autocrlf()
         assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
         assert!(actual.status.contains("conflict.txt"));
     }
+
+    // 8. Custom diff config keys fall back to git.exe.
+    for (key, value) in [
+        ("diff.orderFile", "order.txt"),
+        ("diff.srcPrefix", "src/"),
+        ("diff.dstPrefix", "dst/"),
+        ("diff.statGraphWidth", "20"),
+        ("diff.statNameWidth", "30"),
+    ] {
+        let f = TempGitFixture::new("gix-fb-cfg");
+        if key == "diff.orderFile" {
+            fs::write(f.repo.join(value), "README.md\n").unwrap();
+        }
+        git(&f.repo, &["config", key, value]);
+        fs::write(f.repo.join("README.md"), "hello world\ncfg fb\n").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(
+            super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0,
+            "{key}={value} must fall back to git.exe"
+        );
+        assert!(actual.diff.contains("+cfg fb"));
+    }
+}
+
+#[test]
+fn differential_stat_and_header_edge_cases_match_git_oracle() {
+    let make_lines = |prefix: &str, count: usize| {
+        (0..count).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write;
+            let _ = writeln!(acc, "{prefix}{i}");
+            acc
+        })
+    };
+    let assert_matches = |f: &TempGitFixture, label: &str| {
+        let (exp_status, exp_stat, exp_patch) = oracle_diff(&f.repo);
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert_eq!(
+            super::super::GIT_SPAWNS.with(std::cell::Cell::get),
+            0,
+            "{label}: expected 0 git spawns"
+        );
+        assert_eq!(actual.status, exp_status, "{label}: status mismatch");
+        assert_eq!(actual.diff_stat, exp_stat, "{label}: stat mismatch");
+        assert_eq!(actual.diff, exp_patch, "{label}: patch mismatch");
+    };
+
+    // (a) Path >50 chars (slash boundary abbreviation + long non-slash fallback).
+    {
+        let f = TempGitFixture::new("gix-stat-long");
+        let long_path = "a_very_long_directory_name/another_segment/file_with_long_name_123456.txt";
+        let long_flat = "x".repeat(75);
+        fs::create_dir_all(f.repo.join("a_very_long_directory_name/another_segment")).unwrap();
+        fs::write(f.repo.join(long_path), "old\n").unwrap();
+        fs::write(f.repo.join(&long_flat), "old\n").unwrap();
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "seed long"]);
+        fs::write(f.repo.join(long_path), "new\n").unwrap();
+        fs::write(f.repo.join(&long_flat), "new\n").unwrap();
+        assert_matches(&f, "long path");
+    }
+
+    // (b) >80 changed lines with mixed add/delete + trailing ASCII whitespace in func context.
+    {
+        let f = TempGitFixture::new("gix-stat-mixed");
+        let old_big = format!("{}{}", make_lines("d", 60), make_lines("c", 10));
+        let new_big = format!("{}{}", make_lines("i", 40), make_lines("c", 10));
+        fs::write(f.repo.join("mixed.txt"), &old_big).unwrap();
+        fs::write(f.repo.join("other.txt"), make_lines("m", 100)).unwrap();
+        fs::write(f.repo.join("fn_ws.rs"), format!("fn alpha() {{   \t  \n{}", "    a\n".repeat(8))).unwrap();
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "seed mixed"]);
+        fs::write(f.repo.join("mixed.txt"), &new_big).unwrap();
+        fs::write(f.repo.join("other.txt"), make_lines("n", 100)).unwrap();
+        fs::write(f.repo.join("fn_ws.rs"), format!("fn alpha() {{   \t  \n{}    b\n", "    a\n".repeat(7))).unwrap();
+        assert_matches(&f, "mixed >80 lines and func ws");
+    }
+
+    // (c) Binary + >=1000-line file (right-aligned Bin with 4-digit count width).
+    {
+        let f = TempGitFixture::new("gix-stat-bin1000");
+        fs::write(f.repo.join("thousand.txt"), make_lines("a", 1050)).unwrap();
+        fs::write(f.repo.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "seed bin1000"]);
+        fs::write(f.repo.join("thousand.txt"), make_lines("b", 1050)).unwrap();
+        fs::write(f.repo.join("blob.bin"), [0u8, 9, 8, 7, 6]).unwrap();
+        assert_matches(&f, "binary + >=1000 lines");
+    }
+
+    // (d) Filename containing spaces (modified and deleted trailing \t headers).
+    {
+        let f = TempGitFixture::new("gix-stat-spaces");
+        fs::write(f.repo.join("file with space.txt"), "one\n").unwrap();
+        fs::write(f.repo.join("del with space.txt"), "bye\n").unwrap();
+        git(&f.repo, &["add", "."]);
+        git(&f.repo, &["commit", "-m", "seed spaces"]);
+        fs::write(f.repo.join("file with space.txt"), "two\n").unwrap();
+        fs::remove_file(f.repo.join("del with space.txt")).unwrap();
+        assert_matches(&f, "filenames with spaces");
+    }
 }

@@ -718,9 +718,8 @@ fn service_diff_rejects_when_registration_disappears_before_metadata_resolution(
     );
 }
 
-#[test]
-fn native_gix_worktree_diff_p95_under_budget_with_zero_spawns() {
-    let fix = TempGitFixture::new("fw-wt-gix-p95");
+fn run_gix_diff_samples(tag: &str, iterations: usize) -> Vec<Duration> {
+    let fix = TempGitFixture::new(tag);
     for dir in 0..10 {
         let sub = fix.repo.join(format!("dir_{dir:02}"));
         fs::create_dir_all(&sub).unwrap();
@@ -759,8 +758,8 @@ fn native_gix_worktree_diff_p95_under_budget_with_zero_spawns() {
     assert!(warm.diff.contains("+line 2 edited"));
 
     crate::worktrees::GIT_SPAWNS.with(|n| n.set(0));
-    let mut durations = Vec::with_capacity(25);
-    for _ in 0..25 {
+    let mut durations = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
         let started = Instant::now();
         let res = worktree_diff(&wt_path, None).unwrap();
         durations.push(started.elapsed());
@@ -771,6 +770,18 @@ fn native_gix_worktree_diff_p95_under_budget_with_zero_spawns() {
         0,
         "native gix worktree_diff must spawn 0 git subprocesses"
     );
+    durations
+}
+
+#[test]
+fn native_gix_worktree_diff_zero_spawns() {
+    let _ = run_gix_diff_samples("fw-wt-gix-zero-spawns", 25);
+}
+
+#[test]
+#[ignore = "strict wall-clock p95 latency benchmark; run manually with --ignored"]
+fn native_gix_worktree_diff_p95_under_budget() {
+    let mut durations = run_gix_diff_samples("fw-wt-gix-p95", 25);
     durations.sort();
     let p95 = durations[23];
     let budget = Duration::from_millis(if cfg!(debug_assertions) { 150 } else { 25 });

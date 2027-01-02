@@ -465,6 +465,17 @@ fn can_diff_in_process(repo: &gix::Repository, has_includes: bool) -> bool {
     {
         return false;
     }
+    for key in [
+        "diff.orderFile",
+        "diff.srcPrefix",
+        "diff.dstPrefix",
+        "diff.statGraphWidth",
+        "diff.statNameWidth",
+    ] {
+        if config.string(key).is_some() {
+            return false;
+        }
+    }
     if let Some(autocrlf) = config.string("core.autocrlf")
         && (autocrlf.eq_ignore_ascii_case(b"true") || autocrlf.eq_ignore_ascii_case(b"input"))
     {
