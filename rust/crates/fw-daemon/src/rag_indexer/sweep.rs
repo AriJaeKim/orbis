@@ -75,6 +75,10 @@ fn run(
             tx.execute_batch("ALTER TABLE symbols ADD COLUMN embed_digest TEXT")?;
         }
         tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS symbols_missing_embed \
+             ON symbols(repo,file) WHERE coalesce(embed_digest,'')=''",
+        )?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS rag_pending_vector_purge(
              project TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project,digest))",
         )?;
@@ -298,11 +302,19 @@ fn run(
             };
 
             if let Some(delta) = git_delta {
+                let mut deleted_pairs = Vec::new();
                 for file in delta.deleted {
                     if old.remove(&file).is_some() {
-                        remove(tx, repo, &file, edges)?;
-                        progress.files_pruned += 1;
+                        deleted_pairs.push((repo.as_str(), file));
                     }
+                }
+                if !deleted_pairs.is_empty() {
+                    let refs: Vec<(&str, &str)> = deleted_pairs
+                        .iter()
+                        .map(|(r, f)| (*r, f.as_str()))
+                        .collect();
+                    purge::remove_many(tx, &refs, edges)?;
+                    progress.files_pruned += refs.len();
                 }
                 for file in delta.changed_or_added {
                     entries += 1;
@@ -423,6 +435,7 @@ fn run(
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 // Only prune after successfully enumerating this entire repository.
+                let mut pruned_pairs = Vec::new();
                 for file in old.keys() {
                     let target = root.join(file);
                     // A failed probe aborts enumeration above. Remaining supported
@@ -435,9 +448,12 @@ fn run(
                             && storage::verify_parent_no_reparse(&target).is_ok()
                             && !storage::regular_exists_no_follow(&target).map_err(io_error)?)
                     {
-                        remove(tx, repo, file, edges)?;
-                        progress.files_pruned += 1;
+                        pruned_pairs.push((repo.as_str(), file.as_str()));
                     }
+                }
+                if !pruned_pairs.is_empty() {
+                    purge::remove_many(tx, &pruned_pairs, edges)?;
+                    progress.files_pruned += pruned_pairs.len();
                 }
             }
 

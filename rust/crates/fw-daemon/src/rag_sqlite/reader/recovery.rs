@@ -102,6 +102,7 @@ fn initialize(path: &Path) -> rusqlite::Result<()> {
              name_words TEXT NOT NULL, alias_words TEXT NOT NULL DEFAULT '', embed_digest TEXT);
          CREATE INDEX symbols_file ON symbols(repo,file);
          CREATE INDEX symbols_name ON symbols(repo,name);
+         CREATE INDEX IF NOT EXISTS symbols_missing_embed ON symbols(repo,file) WHERE coalesce(embed_digest,'')='';
          CREATE VIRTUAL TABLE symbols_fts USING fts5(name,signature,doc_summary,path);
          COMMIT;
          PRAGMA wal_checkpoint(TRUNCATE);",

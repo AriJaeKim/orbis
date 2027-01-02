@@ -10,6 +10,7 @@ fn pragmas_strict_without_rowid_and_quick_check_hold() {
     assert_eq!(conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
     assert_eq!(conn.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -1024);
+    assert_eq!(conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0)).unwrap(), 1000);
     assert!(![PRAGMAS_RW, PRAGMAS_RO].iter().any(|sql| sql.contains("soft_heap_limit")));
     assert_eq!(conn.query_row("PRAGMA mmap_size", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert!(conn.execute("INSERT INTO rollup_watermark VALUES ('5m','bad')", []).is_err());
@@ -276,4 +277,184 @@ fn persistent_writer_reuses_connection_and_reopens_on_error() {
         })
         .unwrap();
     assert_eq!(samples, Some(3));
+}
+
+#[test]
+fn dim_cache_and_batched_sketch_merges_minimize_sql_and_stay_exact() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let dir = TempDir::new("analytics-perf17-batch");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut writer = WriterState {
+        conn: Some(store.open_rw().unwrap()),
+        dims: DimCache::default(),
+    };
+    let traced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&traced);
+    writer
+        .conn
+        .as_mut()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |ev: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = ev {
+                    sink.lock().unwrap().push(sql.to_owned());
+                }
+            }),
+        )
+        .unwrap();
+
+    let base_ms = day_range_to_utc_ms(20261220, 20261220).unwrap().0 + 60_000;
+    let make_op = |dur, failed, priced| {
+        Box::new(AnalyticsEvent::OpMetric(OpMetricFact {
+            ci_run: None,
+            ts_ms: base_ms,
+            op_kind: OpKind::ModelCall,
+            provider: "anthropic".into(),
+            model: "claude-opus-5-6".into(),
+            repo: "orbis".into(),
+            task_class: "rust".into(),
+            node: "node_1".into(),
+            duration_ms: dur,
+            failed,
+            tokens_in: 10,
+            tokens_cached: 5,
+            tokens_write: 2,
+            tokens_out: 3,
+            cost_micro_usd: 100,
+            cache_save_micro_usd: 40,
+            priced_complete: priced,
+        }))
+    };
+
+    // First batch populates dim_dict and writer.dims, and merges 5 facts into 1 bucket write.
+    let batch1 = vec![
+        make_op(10, false, true),
+        make_op(20, true, true),
+        make_op(30, false, false),
+        make_op(40, false, true),
+        make_op(500, false, true),
+    ];
+    store.apply_batch_on(&mut writer, &batch1).unwrap();
+    {
+        let sqls = traced.lock().unwrap();
+        let select_5m = sqls.iter().filter(|s| s.contains("SELECT hist_blob FROM rollup_5m")).count();
+        let insert_5m = sqls.iter().filter(|s| s.contains("INSERT INTO rollup_5m")).count();
+        let select_1h = sqls.iter().filter(|s| s.contains("SELECT hist_blob FROM rollup_1h")).count();
+        let insert_1h = sqls.iter().filter(|s| s.contains("INSERT INTO rollup_1h")).count();
+        assert_eq!((select_5m, insert_5m, select_1h, insert_1h), (1, 1, 1, 1));
+    }
+    traced.lock().unwrap().clear();
+
+    // Second batch hits writer.dims for all 5 dimensions (zero dim_dict queries).
+    let batch2 = vec![
+        make_op(15, false, true),
+        Box::new(AnalyticsEvent::HostSample(HostSampleFact {
+            ts_ms: base_ms,
+            node: "node_1".into(),
+            ram_pct: 50.0,
+            cpu_pct: 25.0,
+            weight_bp: 100,
+            heavy_jobs_cnt: 1,
+            guard_breached: true,
+            peer_idle: Some(true),
+        })),
+        Box::new(AnalyticsEvent::HostSample(HostSampleFact {
+            ts_ms: base_ms + 5_000,
+            node: "node_1".into(),
+            ram_pct: 70.0,
+            cpu_pct: 35.0,
+            weight_bp: 200,
+            heavy_jobs_cnt: 2,
+            guard_breached: false,
+            peer_idle: None,
+        })),
+        // Invalid sibling must be skipped without aborting valid facts.
+        Box::new(AnalyticsEvent::HostSample(HostSampleFact {
+            ts_ms: -1,
+            node: "bad".into(),
+            ram_pct: 10.0,
+            cpu_pct: 10.0,
+            weight_bp: 1,
+            heavy_jobs_cnt: 0,
+            guard_breached: false,
+            peer_idle: None,
+        })),
+    ];
+    store.apply_batch_on(&mut writer, &batch2).unwrap();
+    {
+        let sqls = traced.lock().unwrap();
+        let dim_queries = sqls.iter().filter(|s| s.contains("dim_dict")).count();
+        assert_eq!(dim_queries, 0, "expected 0 dim_dict queries on warm cache, got {sqls:?}");
+    }
+
+    let (sample_count, error_count, sum_ms, max_ms, priced, blob): (i64, i64, i64, i64, i64, Vec<u8>) =
+        writer
+            .conn
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT sample_count,error_count,sum_ms,max_ms,priced_complete,hist_blob FROM rollup_5m",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+    assert_eq!((sample_count, error_count, sum_ms, max_ms, priced), (6, 1, 615, 500, 0));
+    let mut expected_sk = QuantileSketch::with_scale(SketchScale::WideLatencyMs);
+    for d in [10, 20, 30, 40, 500, 15] {
+        expected_sk.observe(d);
+    }
+    assert_eq!(blob, expected_sk.to_bytes());
+    let sk = QuantileSketch::from_bytes(&blob).unwrap();
+    assert!(sk.p95().unwrap() >= 40);
+
+    let (host_samples, ram_sum, weight, breach, idle, idle_samples): (i64, i64, i64, i64, i64, i64) =
+        writer
+            .conn
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT samples,sum_ram_bp,weight_bp,guard_breach_s,peer_idle_s,peer_idle_samples FROM host_balance_1h",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+    assert_eq!((host_samples, ram_sum, weight, breach, idle, idle_samples), (2, 12_000, 200, 5, 5, 1));
+}
+
+#[test]
+fn dim_cache_clears_on_error_and_stays_bounded() {
+    let mut cache = DimCache::default();
+    for i in 0..(MAX_DIM_CACHE_ENTRIES + 10) {
+        cache.insert(DimKind::Model, format!("m-{i}"), i as i64);
+    }
+    assert!(cache.len <= MAX_DIM_CACHE_ENTRIES);
+
+    let dir = TempDir::new("analytics-perf17-rollback");
+    let store = AnalyticsStore::for_state_dir(dir.path());
+    let mut writer = WriterState::default();
+    let sample = |ts_ms, node: &str| {
+        vec![Box::new(AnalyticsEvent::HostSample(HostSampleFact {
+            ts_ms,
+            node: node.into(),
+            ram_pct: 20.0,
+            cpu_pct: 10.0,
+            weight_bp: 100,
+            heavy_jobs_cnt: 0,
+            guard_breached: false,
+            peer_idle: Some(false),
+        }))]
+    };
+    store.apply_batch_on(&mut writer, &sample(1_000, "n1")).unwrap();
+    assert_eq!(writer.dims.get(DimKind::Node, "n1"), Some(1));
+    writer
+        .conn
+        .as_ref()
+        .unwrap()
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(store.apply_batch_on(&mut writer, &sample(2_000, "n2")).is_err());
+    assert!(writer.conn.is_none());
+    assert_eq!(writer.dims.len, 0);
 }

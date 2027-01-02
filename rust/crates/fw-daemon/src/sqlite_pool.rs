@@ -3,8 +3,8 @@
 //! Stores that open per call use [`configure`] and [`enable_wal`]. A store with
 //! concurrent readers uses [`DbPool`].
 //!
-//! The 16 MiB configured-slot budget excludes `rag_sqlite/reader.rs` until W3
-//! Lane C brings it under the unified budget. It is not a process memory cap.
+//! The 20 MiB configured-slot budget includes `rag_sqlite/reader.rs`
+//! (4 idle readers at up to 1 MiB each). It is not a process memory cap.
 //! A blocked WAL switch fails closed with SQLITE_BUSY for file-backed stores
 //! except legacy vector shards. In-memory databases cannot enable WAL.
 //! W3b/W9 will wire the hot_backup and restore_verified APIs to CLI/HTTP callers.
@@ -33,9 +33,18 @@ const READER_KIB: i64 = 192;
 // Budget an owner connection and a maintenance connection for each.
 pub(crate) const SNAPSHOT_KIB: i64 = 256;
 const SNAPSHOT_STORES: i64 = 5;
+/// Maximum idle read-only connections retained by `rag_sqlite/reader.rs`.
+pub(crate) const RAG_READERS: usize = 4;
+/// Per-reader SQLite page cache ceiling (KiB) for `rag_sqlite/reader.rs`.
+pub(crate) const RAG_READER_KIB: i64 = 1024;
+/// Unified configured-slot SQLite page cache budget (KiB), including `rag_sqlite/reader.rs`.
+pub(crate) const TOTAL_BUDGET_KIB: i64 = 20 * 1024;
 const _: () = assert!(
     2 * (CACHE_KIB + READERS as i64 * READER_KIB)
-        + 5 * 2 * CACHE_KIB + SNAPSHOT_STORES * 2 * SNAPSHOT_KIB <= 16 * 1024
+        + 5 * 2 * CACHE_KIB
+        + SNAPSHOT_STORES * 2 * SNAPSHOT_KIB
+        + RAG_READERS as i64 * RAG_READER_KIB
+        <= TOTAL_BUDGET_KIB
 );
 
 /// What a power loss may cost.
@@ -353,7 +362,16 @@ mod tests {
                 open.push(conn);
             }
         }
-        assert!(total <= 16 * 1024, "{total} KiB");
+        let rag_sizes = crate::rag_sqlite::reader::fixture_reader_cache_kib(dir.path(), RAG_READERS);
+        assert_eq!(rag_sizes.len(), RAG_READERS);
+        let mut rag_total = 0;
+        for kib in rag_sizes {
+            assert!((1..=RAG_READER_KIB).contains(&kib));
+            rag_total += kib;
+        }
+        assert!(rag_total <= RAG_READERS as i64 * RAG_READER_KIB);
+        total += rag_total;
+        assert!(total <= TOTAL_BUDGET_KIB, "{total} KiB > {TOTAL_BUDGET_KIB} KiB");
     }
 
     #[test]
