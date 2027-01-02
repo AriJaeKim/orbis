@@ -1,7 +1,7 @@
 // Polls the daemon for the dashboard, providers and pacing, and owns retry and wake handling.
 
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
-import { api, isLiveTauri, OFFLINE } from "../api";
+import { api, isLiveTauri, isOfflineError, OFFLINE } from "../api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "../browserDaemonTransport";
 import { CACHED_SNAPSHOT_REASON, loadCachedSnapshot, saveCachedSnapshot } from "../cachedSnapshot";
 import {
@@ -42,7 +42,10 @@ export function useDaemonConnection(browserDaemonSeen: MutableRefObject<boolean>
   const [source, setSource] = useState<DataSource | null>(() =>
     initialCachedRef.current ? { kind: "snapshot", reason: CACHED_SNAPSHOT_REASON } : null,
   );
+  const [liveStatus, setLiveStatus] = useState<Record<string, unknown> | null>(null);
+  const [initialCycleSettled, setInitialCycleSettled] = useState(false);
   const inFlight = useRef(false);
+  const pendingManual = useRef(false);
   const mounted = useRef(false);
   const earlyWakeUsed = useRef(false);
   const pacingRevision = useRef(0);
@@ -52,7 +55,10 @@ export function useDaemonConnection(browserDaemonSeen: MutableRefObject<boolean>
   const [conn, setConn] = useState<ConnectionSnapshot | null>(null);
 
   const runCycle = useCallback(async (trigger: WakeTrigger) => {
-    if (inFlight.current) return;
+    if (inFlight.current) {
+      if (trigger === "manual") pendingManual.current = true;
+      return;
+    }
     const tauri = isLiveTauri();
     const browser = !tauri && isBrowserHostedOrigin();
     const tracked = tauri || browser;
@@ -105,13 +111,21 @@ export function useDaemonConnection(browserDaemonSeen: MutableRefObject<boolean>
     const completedAtMs = Date.now();
     // Only a live poll advances the cached receipt time or overwrites the saved snapshot.
     if (sourcedRes.status === "fulfilled") {
-      const { snapshot, source, receivedAtMs } = sourcedRes.value;
+      const { snapshot, source, receivedAtMs, liveStatus: nextStatus } = sourcedRes.value;
       if (snapshot.demo) {
         setCachedSnapshotAtMs(null);
-      } else if (source.kind === "live" && typeof receivedAtMs === "number") {
-        setCachedSnapshotAtMs(receivedAtMs);
-        saveCachedSnapshot(snapshot, receivedAtMs, getBrowserStorage());
+        setLiveStatus(null);
+      } else if (source.kind === "live") {
+        setLiveStatus(nextStatus ?? null);
+        if (typeof receivedAtMs === "number") {
+          setCachedSnapshotAtMs(receivedAtMs);
+          saveCachedSnapshot(snapshot, receivedAtMs, getBrowserStorage());
+        }
+      } else {
+        setLiveStatus(null);
       }
+    } else if (offlineEnv && isOfflineError(sourcedRes.reason)) {
+      setLiveStatus(null);
     }
     setSnap((prev) => applyLoadResult(dashRes, prev, () => demoSnapshot(), offlineEnv));
     setSource((prev) => shareSnapshot(prev, sourceFromResult(sourcedRes, prev, offlineEnv)));
@@ -123,8 +137,13 @@ export function useDaemonConnection(browserDaemonSeen: MutableRefObject<boolean>
       setPacingError(null);
     }
     setNow(completedAtMs);
+    setInitialCycleSettled(true);
     setBusy(false);
     inFlight.current = false;
+    if (pendingManual.current && mounted.current && !isPageHidden()) {
+      pendingManual.current = false;
+      void runCycle("manual");
+    }
   }, []);
 
   /// Keep exactly one retry timer, armed from the runtime's pending retry (if any). Touches refs only.
@@ -183,7 +202,7 @@ export function useDaemonConnection(browserDaemonSeen: MutableRefObject<boolean>
   const connStatus = conn === null ? null : connectionStatus(conn, now, connection.current.config);
 
   return {
-    mounted, snap, source, providers, pacing, pacingError, pendingId, busy, now, setNow,
-    cachedSnapshotAtMs, connStatus, refresh, setPacingMode,
+    mounted, snap, source, liveStatus, initialCycleSettled, providers, pacing, pacingError,
+    pendingId, busy, now, setNow, cachedSnapshotAtMs, connStatus, refresh, setPacingMode,
   };
 }

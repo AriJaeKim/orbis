@@ -1,3 +1,4 @@
+import { isPageHidden } from "../useIdlePreload";
 import { readView, writeView } from "../viewCache";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
@@ -46,16 +47,39 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
-  // eslint-disable-next-line no-restricted-syntax -- external sync: fetch the daemon feed and drop a stale reply.
+  // eslint-disable-next-line no-restricted-syntax -- external sync: fetch the daemon feed, pause polling while hidden, and drop stale replies.
   useEffect(() => {
     let alive = true;
+    let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let isManualRefresh = attempt > 0;
     if (prevLoadRef.current !== load) {
       prevLoadRef.current = load;
       lastJsonRef.current = serializeReading(readView<T>(load));
     }
+    const clearPollTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const scheduleNext = () => {
+      clearPollTimer();
+      if (alive && pollMs && !isPageHidden()) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          void refresh();
+        }, pollMs);
+      }
+    };
     async function refresh() {
+      if (!alive || inFlight) return;
+      if (pollMs && !isManualRefresh && isPageHidden()) {
+        clearPollTimer();
+        return;
+      }
+      inFlight = true;
+      clearPollTimer();
       try {
         const data = await load();
         if (alive) {
@@ -84,12 +108,31 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
             return { kind: "error", revision: revisionRef.current, refreshRevision: refreshRevRef.current };
           });
         }
+      } finally {
+        inFlight = false;
       }
-      if (alive && pollMs) timer = setTimeout(refresh, pollMs);
+      scheduleNext();
     }
+    const onVisibilityChange = () => {
+      if (!alive || !pollMs) return;
+      if (isPageHidden()) {
+        clearPollTimer();
+      } else if (!inFlight) {
+        void refresh();
+      }
+    };
     if (!pollMs) setState(lastReading(load, revisionRef.current, refreshRevRef.current));
+    if (pollMs && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     void refresh();
-    return () => { alive = false; clearTimeout(timer); };
+    return () => {
+      alive = false;
+      clearPollTimer();
+      if (pollMs && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
   }, [load, attempt, pollMs]);
 
   return (

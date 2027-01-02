@@ -85,6 +85,8 @@ export interface SourcedSnapshot {
   source: DataSource;
   /** Clock used to interpret the live response's age, before other panel requests settle. */
   receivedAtMs?: number;
+  /** Raw `/v1/status` object from a live daemon view so release/flowchart panels avoid a second fetch. */
+  liveStatus?: Record<string, unknown> | null;
 }
 
 /** Badge text per source. */
@@ -328,7 +330,12 @@ export async function fetchSourcedDashboard(
   }
   if (view.source === "live") {
     const receivedAtMs = Date.now();
-    return { snapshot: liveViewToSnapshot(view, receivedAtMs), source: { kind: "live", reason: null }, receivedAtMs };
+    return {
+      snapshot: liveViewToSnapshot(view, receivedAtMs),
+      source: { kind: "live", reason: null },
+      receivedAtMs,
+      liveStatus: view.status,
+    };
   }
   const reason = liveSourceText(view);
   return { snapshot: view.snapshot ?? (await fetchSnapshot()), source: { kind: "snapshot", reason } };

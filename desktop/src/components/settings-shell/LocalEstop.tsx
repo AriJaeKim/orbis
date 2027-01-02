@@ -6,9 +6,15 @@ import { V1_ROUTES } from "../../generated/v1-client";
 type Stop = { active: boolean; corrupt?: boolean; reason?: string | null; activated_at?: string; activated_by?: string };
 type StopListener = (status: Stop) => void;
 const stopListeners = new Set<StopListener>();
+const stopRefreshListeners = new Set<() => void>();
 
 function notifyStopListeners(status: Stop) {
   for (const listener of stopListeners) listener(status);
+}
+
+/** Trigger an immediate `/v1/estop` re-read across mounted ESTOP banners and controls. */
+export function refreshLocalEstop(): void {
+  for (const listener of stopRefreshListeners) listener();
 }
 
 // Never fall back to a browser origin. The native bridge only targets this computer.
@@ -55,6 +61,7 @@ export function useLocalEstopMessage(connected: boolean) {
       setStatus(next);
     };
     stopListeners.add(onStopUpdate);
+    stopRefreshListeners.add(poll);
     const onFocus = () => poll();
     const onVisibility = () => {
       if (typeof document !== "undefined" && !document.hidden) poll();
@@ -64,6 +71,7 @@ export function useLocalEstopMessage(connected: boolean) {
     return () => {
       active = false;
       stopListeners.delete(onStopUpdate);
+      stopRefreshListeners.delete(poll);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -171,9 +179,22 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
     onlineRef.current = online;
     confirm(null);
     setStatus(null);
-    if (online) void check();
-    else if (pending.current) setError("Change unconfirmed. Reconnect to check emergency stop.");
-    return () => { connection.current++; onlineRef.current = false; };
+    const onRefresh = () => {
+      if (!onlineRef.current) return;
+      if (pending.current) recheck.current = true;
+      else void check();
+    };
+    if (online) {
+      stopRefreshListeners.add(onRefresh);
+      void check();
+    } else if (pending.current) {
+      setError("Change unconfirmed. Reconnect to check emergency stop.");
+    }
+    return () => {
+      stopRefreshListeners.delete(onRefresh);
+      connection.current++;
+      onlineRef.current = false;
+    };
   }, [online]);
   const wasVisible = useRef(visible);
   // PanelWorkbench stays mounted outside KeepAlive. Its visible prop tracks Settings.

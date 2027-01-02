@@ -49,8 +49,25 @@ export function withPersistedModes(view: ProvidersPacingView, modes: Record<stri
   };
 }
 
+let statusModesInFlight: Promise<Record<string, unknown>> | null = null;
+
+function fetchStatusModes(): Promise<Record<string, unknown>> {
+  if (statusModesInFlight !== null) return statusModesInFlight;
+  const run = browserDaemonFetchJson({
+    method: "GET",
+    path: ROUTE_STATUS,
+    requireSchemaVersion: true,
+  }).finally(() => {
+    if (statusModesInFlight === run) statusModesInFlight = null;
+  });
+  statusModesInFlight = run;
+  return run;
+}
+
 export async function browserPersistedModes(requiredProvider?: string): Promise<Record<string, PacingMode>> {
-  const reply = await browserDaemonFetchJson({ method: "GET", path: ROUTE_STATUS, requireSchemaVersion: true });
+  const reply = requiredProvider
+    ? await browserDaemonFetchJson({ method: "GET", path: ROUTE_STATUS, requireSchemaVersion: true })
+    : await fetchStatusModes();
   const modes = parsePacingModes(isObj(reply.status) ? reply.status.provider_pacing_modes : undefined);
   // A registry default may match the request even when status has no evidence of the write.
   if (requiredProvider && !persistedMode(modes, requiredProvider)) throw PACING_UNCONFIRMED;
@@ -59,6 +76,7 @@ export async function browserPersistedModes(requiredProvider?: string): Promise<
 
 /** Resolves only once the daemon has written the mode; rejects with the daemon's real reason otherwise. */
 export async function browserSetPacingMode(providerId: string, mode: PacingMode): Promise<void> {
+  statusModesInFlight = null;
   const reply = await browserDaemonFetchJson({
     method: "POST",
     path: ROUTE_PACING_MODE,

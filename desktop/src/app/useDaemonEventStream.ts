@@ -22,9 +22,17 @@ import type { WorkspaceModel } from "./useWorkspaceHistory";
 type EventStreamHandlers = Omit<Parameters<typeof startDaemonEventChannelStream>[0], "lastEventId">;
 export type OpenEventStream = (handlers: EventStreamHandlers) => ReturnType<typeof startDaemonEventChannelStream>;
 
+export type LocalReadingUpdatedHandler = (
+  event: Extract<ParsedSseEvent["event"], { type: "local_reading_updated" }>,
+) => void;
+
 /// `openStream` is read when the effect runs, so it does not need a stable identity.
 export function useDaemonEventStream(
-  model: WorkspaceModel, pages: ThreadPages, live: boolean, openStream: OpenEventStream,
+  model: WorkspaceModel,
+  pages: ThreadPages,
+  live: boolean,
+  openStream: OpenEventStream,
+  onLocalReadingUpdated?: LocalReadingUpdatedHandler,
 ) {
   const { workspace, setWorkspace, deltas, workspaceRef, navigationIntentRef, lastEventIdRef, delegateSeqRef } = model;
   const { editsDuringScan, requestLatest, setSnapshotRevision } = pages;
@@ -32,6 +40,8 @@ export function useDaemonEventStream(
   const retrySummaries = useRef<(() => Promise<void>) | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [delegateError, setDelegateError] = useState<string | null>(null);
+  const onReadingRef = useRef(onLocalReadingUpdated);
+  onReadingRef.current = onLocalReadingUpdated;
 
   // A hidden page holds no event stream; the stream resumes from the last event id when it is shown. It stays
   // open while a reply is still arriving: a local send in flight (follow-ups queue only behind one) or the
@@ -83,6 +93,9 @@ export function useDaemonEventStream(
       onDelegate: (d, atSeq) => setWorkspace((prev) => applyAuthoritativeDelegate(prev, d, atSeq)),
     });
     const handle = openStream({
+      onCursor: (next) => {
+        lastEventIdRef.current = next;
+      },
       onEvent: (parsed: ParsedSseEvent) => {
         if (parsed.event.type === "thread_message_delta" && !parsed.event.done) {
           deltas.push(parsed);
@@ -99,6 +112,9 @@ export function useDaemonEventStream(
         setWorkspace((prev) => applyWorkspaceEvent(prev, parsed));
         if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
           lastEventIdRef.current = parsed.id;
+        }
+        if (parsed.event.type === "local_reading_updated") {
+          onReadingRef.current?.(parsed.event);
         }
         if (parsed.event.type === "thread_message_delta" && parsed.event.done) {
           const threadId = parsed.event.thread_id;

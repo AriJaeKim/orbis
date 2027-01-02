@@ -34,11 +34,25 @@ const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklo
 const stamped = (route: string) =>
   !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
-export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
+let statusGetInFlight: Promise<Json> | null = null;
+
+function dispatchApiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
     return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
   }
   return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
+}
+
+export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
+  if (method === "GET" && route === V1_ROUTES.getStatus && body === undefined) {
+    if (statusGetInFlight !== null) return statusGetInFlight;
+    const run = dispatchApiJson(method, route).finally(() => {
+      if (statusGetInFlight === run) statusGetInFlight = null;
+    });
+    statusGetInFlight = run;
+    return run;
+  }
+  return dispatchApiJson(method, route, body);
 }
 
 export const loadRagFeed = async () => mapRagContents(await apiJson("GET", V1_ROUTES.getRagContents));
