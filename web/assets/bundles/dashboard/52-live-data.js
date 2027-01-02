@@ -369,6 +369,31 @@
     const claude = provs.claude || {};
     const codex = provs.codex || {};
     const gemini = provs.gemini || {};
+    const readPct = (raw) => {
+      if (raw == null || raw === "" || typeof raw === "boolean") return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+    };
+    const SENSOR_BADGES = { fresh: "FRESH", stale: "STALE", uncertain: "UNCERTAIN", unknown: "UNKNOWN" };
+    const readSensor = (env, fallbackRaw) => {
+      if (env && typeof env === "object") {
+        const rawSt = typeof env.state === "string" ? env.state.trim().toLowerCase() : "";
+        const st = Object.prototype.hasOwnProperty.call(SENSOR_BADGES, rawSt) ? rawSt : "uncertain";
+        const obs = Number.isFinite(env.observed_at_ms) ? env.observed_at_ms : null;
+        const age = Number.isFinite(env.age_ms) ? env.age_ms : null;
+        if (st === "unknown" || st === "uncertain") return { state: st, value: null, chartValue: NaN, badge: SENSOR_BADGES[st], observed_at_ms: obs, age_ms: age };
+        const val = readPct(env.value);
+        if (val === null) {
+          const missSt = st === "stale" && env.value == null ? "stale" : "uncertain";
+          return { state: missSt, value: null, chartValue: NaN, badge: SENSOR_BADGES[missSt], observed_at_ms: obs, age_ms: age };
+        }
+        return { state: st, value: val, chartValue: val, badge: SENSOR_BADGES[st], observed_at_ms: obs, age_ms: age };
+      }
+      if (fallbackRaw == null) return { state: "unknown", value: null, chartValue: NaN, badge: "UNKNOWN", observed_at_ms: null, age_ms: null };
+      const val = readPct(fallbackRaw);
+      if (val === null) return { state: "uncertain", value: null, chartValue: NaN, badge: "UNCERTAIN", observed_at_ms: null, age_ms: null };
+      return { state: "fresh", value: val, chartValue: val, badge: "FRESH", observed_at_ms: null, age_ms: null };
+    };
 
     // "Last good 5h 12% · 7d 40% at Dec 23 10:15", or "" when nothing good was read.
     const lastGoodText = (last) => {
@@ -392,9 +417,9 @@
 
     const cUnknown = !claude.ok || (claude.session_pct == null && claude.weekly_pct == null);
     const cNoOpen5h = !cUnknown && claude.session_pct == null && /no open window/i.test(String(provs.pace_line || ""));
-    const c5 = (!cUnknown && claude.session_pct != null) ? Number(claude.session_pct) : null;
+    const c5 = (!cUnknown && claude.session_pct != null) ? readPct(claude.session_pct) : null;
     const c5Exp = claude.session_elapsed_pct != null ? Number(claude.session_elapsed_pct) : null;
-    const c7 = (!cUnknown && claude.weekly_pct != null) ? Number(claude.weekly_pct) : null;
+    const c7 = (!cUnknown && claude.weekly_pct != null) ? readPct(claude.weekly_pct) : null;
     const c7Exp = claude.weekly_elapsed_pct != null ? Number(claude.weekly_elapsed_pct) : null;
     const cLevel = String(claude.level || provs.level || "unknown").toUpperCase();
     const cColor = cUnknown ? "muted" : (cLevel === "STOP" || (c5 != null && c5 >= 95) || (c7 != null && c7 >= 95) ? "danger" : ((c5 != null && c5 >= 80) || (c7 != null &&
@@ -402,28 +427,49 @@
 
     const xWeeklyOnly = codex.five_hour_applicable === false;
     const xUnknown = !codex.ok || (codex.session_pct == null && codex.weekly_pct == null);
-    const x5 = (!xUnknown && !xWeeklyOnly && codex.session_pct != null) ? Number(codex.session_pct) : null;
+    const x5 = (!xUnknown && !xWeeklyOnly && codex.session_pct != null) ? readPct(codex.session_pct) : null;
     const x5Exp = (!xUnknown && !xWeeklyOnly && codex.session_elapsed_pct != null) ? Number(codex.session_elapsed_pct) : null;
-    const x7 = (!xUnknown && codex.weekly_pct != null) ? Number(codex.weekly_pct) : null;
+    const x7 = (!xUnknown && codex.weekly_pct != null) ? readPct(codex.weekly_pct) : null;
     const x7Exp = codex.weekly_elapsed_pct != null ? Number(codex.weekly_elapsed_pct) : null;
     const xColor = xUnknown ? "muted" : ((x5 != null && x5 >= 90) || (x7 != null && x7 >= 90) ? "danger" : ((x5 != null && x5 >= 75) || (x7 != null && x7 >= 75) ? "amber" : "accent"));
 
     const gUnknown = !gemini.ok || (gemini.session_pct == null && gemini.weekly_pct == null);
-    const g5 = (!gUnknown && gemini.session_pct != null) ? Number(gemini.session_pct) : null;
-    const g7 = (!gUnknown && gemini.weekly_pct != null) ? Number(gemini.weekly_pct) : null;
+    const g5 = (!gUnknown && gemini.session_pct != null) ? readPct(gemini.session_pct) : null;
+    const g7 = (!gUnknown && gemini.weekly_pct != null) ? readPct(gemini.weekly_pct) : null;
     const g5Exp = gemini.session_elapsed_pct != null ? Number(gemini.session_elapsed_pct) : null;
     const g7Exp = gemini.weekly_elapsed_pct != null ? Number(gemini.weekly_elapsed_pct) : null;
     const gColor = gUnknown ? "muted" : ((g5 != null && g5 >= 90) || (g7 != null && g7 >= 90) ? "danger" : ((g5 != null && g5 >= 75) || (g7 != null && g7 >= 75) ? "amber" : "ok"));
 
+    const rawSensors = (data && data.sensors && typeof data.sensors === "object") ? data.sensors : {};
+    const waveInhibit = Boolean((data && data.wave_inhibit === true) || rawSensors.wave_inhibit === true);
+    const sensorEnvelopes = {
+      ram: readSensor(rawSensors.ram, hw.ram && hw.ram.used_pct),
+      commit: readSensor(rawSensors.commit, hw.ram && hw.ram.commit_pct),
+      cpu: readSensor(rawSensors.cpu, hw.cpu_pct),
+      disk: readSensor(rawSensors.disk, hw.disk_c && hw.disk_c.used_pct),
+      gpu: readSensor(rawSensors.gpu, hw.gpu && hw.gpu.used_pct),
+      wave_inhibit: waveInhibit,
+    };
+    if (data && typeof data === "object") { data.sensor_envelopes = sensorEnvelopes; data.wave_inhibit = waveInhibit; }
+    const sensorEl = typeof document !== "undefined" && document.getElementById ? document.getElementById("fwSensorStatus") : null;
+    if (sensorEl) {
+      const entries = [["CPU", sensorEnvelopes.cpu], ["RAM", sensorEnvelopes.ram], ["DISK", sensorEnvelopes.disk], ["GPU", sensorEnvelopes.gpu]];
+      const worst = entries.some(([, e]) => e.state === "uncertain") ? "uncertain"
+        : entries.some(([, e]) => e.state === "unknown") ? "unknown"
+        : entries.some(([, e]) => e.state === "stale") ? "stale" : "fresh";
+      const parts = waveInhibit ? ["WAVE INHIBIT"] : [];
+      entries.forEach(([k, e]) => parts.push(k + " " + (e.value != null ? e.value + "% " : "") + e.badge));
+      sensorEl.textContent = parts.join(" · ");
+      if (sensorEl.dataset) { sensorEl.dataset.sensorState = worst; sensorEl.dataset.waveInhibit = waveInhibit ? "true" : "false"; }
+    }
     const bonsaiUp = !!(svcs.bonsai && svcs.bonsai.up);
     const bonsaiLat = svcs.bonsai && svcs.bonsai.latency_ms != null ? svcs.bonsai.latency_ms + "ms" : "OFFLINE";
-    const ramPct = hw.ram && hw.ram.used_pct != null ? Number(hw.ram.used_pct) : null;
-    const commitPct = hw.ram && hw.ram.commit_pct != null ? Number(hw.ram.commit_pct) : null;
-
+    const ramPct = sensorEnvelopes.ram.value;
+    const commitPct = sensorEnvelopes.commit.value;
     const t3Up = !!(svcs.t3_code && svcs.t3_code.up);
     const t3Lat = svcs.t3_code && svcs.t3_code.latency_ms != null ? svcs.t3_code.latency_ms + "ms" : "OFFLINE";
-    const cpuPct = hw.cpu_pct != null ? Number(hw.cpu_pct) : null;
-    const diskPct = hw.disk_c && hw.disk_c.used_pct != null ? Number(hw.disk_c.used_pct) : null;
+    const cpuPct = sensorEnvelopes.cpu.value;
+    const diskPct = sensorEnvelopes.disk.value;
 
     const ollamaUp = !!(svcs.ollama && svcs.ollama.up);
 

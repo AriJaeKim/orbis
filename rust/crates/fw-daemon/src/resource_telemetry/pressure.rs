@@ -1,5 +1,8 @@
 //! Local samples and their admission decisions are published under one lock.
-use super::{DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT, HostLoad, MAX_HOST_SAMPLE_AGE};
+use super::{
+    DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT, HostLoad, MAX_HOST_SAMPLE_AGE,
+    envelope::{CPU_RAM_TTL_SECS, DISK_TTL_SECS, GPU_TTL_SECS, HostSensorEnvelopes, from_pct_age},
+};
 use std::{
     sync::{
         Arc, RwLock,
@@ -27,6 +30,20 @@ impl HostLoad {
             self.ram_pct.zip(self.ram_sampled_at).filter(valid),
             self.cpu_pct.zip(self.cpu_sampled_at).filter(valid),
         )
+    }
+
+    fn envelopes(&self, now: Instant, wave_inhibit: bool) -> HostSensorEnvelopes {
+        let ram_age = self.ram_sampled_at.map(|at| now.saturating_duration_since(at));
+        let cpu_age = self.cpu_sampled_at.map(|at| now.saturating_duration_since(at));
+        let disk_age = self.disk_sampled_at.map(|at| now.saturating_duration_since(at));
+        let gpu_age = self.gpu_sampled_at.map(|at| now.saturating_duration_since(at));
+        HostSensorEnvelopes {
+            cpu: from_pct_age(self.cpu_pct, cpu_age, self.cpu_observed_at_ms, CPU_RAM_TTL_SECS, self.cpu_error),
+            ram: from_pct_age(self.ram_pct, ram_age, self.ram_observed_at_ms, CPU_RAM_TTL_SECS, self.ram_error),
+            disk: from_pct_age(self.disk_pct, disk_age, self.disk_observed_at_ms, DISK_TTL_SECS, self.disk_error),
+            gpu: from_pct_age(self.gpu_pct, gpu_age, self.gpu_observed_at_ms, GPU_TTL_SECS, self.gpu_error),
+            wave_inhibit,
+        }
     }
 }
 
@@ -81,6 +98,7 @@ struct State {
     live: Option<Arc<dyn LiveTrim>>,
     schedule_ram: Option<f64>,
     cadence: Hold,
+    wave_inhibit: bool,
 }
 
 impl State {
@@ -193,6 +211,20 @@ impl Pressure {
         let state = self.0.read().unwrap_or_else(|e| e.into_inner());
         let (ram, cpu) = state.load.fresh(now);
         (ram.map(|v| v.0), cpu.map(|v| v.0))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired by upcoming gate-wave orchestrator callers"))]
+    pub(crate) fn set_wave_inhibit(&self, active: bool) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).wave_inhibit = active;
+    }
+
+    pub(crate) fn wave_inhibit(&self) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).wave_inhibit
+    }
+
+    pub(super) fn envelopes(&self, now: Instant) -> HostSensorEnvelopes {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        state.load.envelopes(now, state.wave_inhibit)
     }
 
     #[cfg(test)]
@@ -310,6 +342,23 @@ mod tests {
         t.sample_at_for_test(Some(10.), Some(10.), Instant::now() - MAX_HOST_SAMPLE_AGE);
         let _one = budget.acquire().unwrap();
         assert!(other.acquire().is_none());
+    }
+
+    #[test]
+    fn wave_inhibit_flag_preserves_raw_telemetry_envelopes() {
+        use super::super::envelope::SensorEnvelope;
+        let t = ResourceTelemetry::with_host_sample_for_test(88.0, 72.0);
+        assert!(!t.pressure.wave_inhibit());
+        t.set_wave_inhibit(true);
+        assert!(t.pressure.wave_inhibit());
+        let env = t.sensor_envelopes_at(Instant::now());
+        assert!(env.wave_inhibit);
+        assert_eq!(env.ram.value, Some(88.0));
+        assert_eq!(env.cpu.value, Some(72.0));
+        assert_eq!(env.disk, SensorEnvelope::unknown(DISK_TTL_SECS));
+        assert_eq!(env.gpu, SensorEnvelope::unknown(GPU_TTL_SECS));
+        t.set_wave_inhibit(false);
+        assert!(!t.sensor_envelopes_at(Instant::now()).wave_inhibit);
     }
 
     #[test]

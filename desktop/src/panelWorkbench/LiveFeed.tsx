@@ -13,6 +13,121 @@ type FeedState<T> =
   | { kind: "ready" | "stale" | "cached"; data: T; revision: number; refreshRevision: number }
   | { kind: "error"; revision: number; refreshRevision: number };
 
+export type SensorState = "fresh" | "stale" | "uncertain" | "unknown";
+
+export interface SensorEnvelope<T = number> {
+  state: SensorState;
+  value: T | null;
+  observed_at_ms: number | null;
+  age_ms: number | null;
+  ttl_ms: number;
+}
+
+export interface TelemetryEnvelopeSnapshot {
+  wave_inhibit?: boolean;
+  sensors?: Partial<Record<"cpu" | "ram" | "disk" | "gpu", unknown>>;
+}
+
+const SENSOR_KEYS = ["cpu", "ram", "disk", "gpu"] as const;
+type SensorKey = (typeof SENSOR_KEYS)[number];
+const SENSOR_LABELS: Record<SensorKey, string> = {
+  cpu: "CPU",
+  ram: "RAM",
+  disk: "DISK",
+  gpu: "GPU",
+};
+const SENSOR_BADGES: Record<SensorState, "FRESH" | "STALE" | "UNCERTAIN" | "UNKNOWN"> = {
+  fresh: "FRESH",
+  stale: "STALE",
+  uncertain: "UNCERTAIN",
+  unknown: "UNKNOWN",
+};
+
+function validPct(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 100) return null;
+  return raw;
+}
+
+function finiteOrNull(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+/// Normalizes an untrusted sensor envelope payload without fabricating `0` for missing or invalid probes.
+export function normalizeSensorEnvelope(raw: unknown): SensorEnvelope<number> {
+  if (!raw || typeof raw !== "object") {
+    return { state: "unknown", value: null, observed_at_ms: null, age_ms: null, ttl_ms: 0 };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawState = typeof obj.state === "string" ? obj.state.trim().toLowerCase() : "";
+  const state: SensorState = Object.prototype.hasOwnProperty.call(SENSOR_BADGES, rawState)
+    ? (rawState as SensorState)
+    : "uncertain";
+  const observed_at_ms = finiteOrNull(obj.observed_at_ms);
+  const age_ms = finiteOrNull(obj.age_ms);
+  const ttl_ms = finiteOrNull(obj.ttl_ms) ?? 0;
+  if (state === "unknown" || state === "uncertain") {
+    return { state, value: null, observed_at_ms, age_ms, ttl_ms };
+  }
+  const value = validPct(obj.value);
+  if (value === null) {
+    const nextState: SensorState = state === "stale" && obj.value == null ? "stale" : "uncertain";
+    return { state: nextState, value: null, observed_at_ms, age_ms, ttl_ms };
+  }
+  return { state, value, observed_at_ms, age_ms, ttl_ms };
+}
+
+/// Returns a finite reading for charts, or `NaN` so charts draw an explicit gap instead of flatlining at `0`.
+export function sensorChartValue(envelope: SensorEnvelope<number> | null | undefined): number {
+  if (!envelope || envelope.state === "unknown" || envelope.state === "uncertain") return Number.NaN;
+  return validPct(envelope.value) ?? Number.NaN;
+}
+
+/// Formats a sensor reading for dark-cockpit status badges; never displays missing or invalid probes as `0%`.
+export function formatSensorReading(envelope: SensorEnvelope<number> | null | undefined): string {
+  if (!envelope || envelope.state === "unknown") return "UNKNOWN";
+  if (envelope.state === "uncertain") return "UNCERTAIN";
+  const v = sensorChartValue(envelope);
+  if (Number.isNaN(v)) return envelope.state === "stale" ? "STALE" : "UNCERTAIN";
+  return `${v}% ${SENSOR_BADGES[envelope.state]}`;
+}
+
+function worstSensorState(states: SensorState[]): SensorState {
+  if (states.includes("uncertain")) return "uncertain";
+  if (states.includes("unknown")) return "unknown";
+  if (states.includes("stale")) return "stale";
+  return "fresh";
+}
+
+function inspectTelemetrySnapshot<T>(
+  state: FeedState<T>,
+): { waveInhibit: boolean; entries: Array<[SensorKey, SensorEnvelope<number>]>; sensorState: SensorState } {
+  const fallback: SensorState =
+    state.kind === "ready" ? "fresh" : state.kind === "stale" || state.kind === "cached" ? "stale" : "unknown";
+  if (!("data" in state) || !state.data || typeof state.data !== "object") {
+    return { waveInhibit: false, entries: [], sensorState: fallback };
+  }
+  const snap = state.data as TelemetryEnvelopeSnapshot;
+  const waveInhibit = snap.wave_inhibit === true;
+  if (!snap.sensors || typeof snap.sensors !== "object") {
+    return { waveInhibit, entries: [], sensorState: fallback };
+  }
+  const entries: Array<[SensorKey, SensorEnvelope<number>]> = [];
+  for (const key of SENSOR_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(snap.sensors, key)) continue;
+    const normalized = normalizeSensorEnvelope(snap.sensors[key]);
+    const downgraded: SensorEnvelope<number> =
+      (state.kind === "stale" || state.kind === "cached") && normalized.state === "fresh"
+        ? { ...normalized, state: "stale" }
+        : normalized;
+    entries.push([key, downgraded]);
+  }
+  return {
+    waveInhibit,
+    entries,
+    sensorState: entries.length > 0 ? worstSensorState(entries.map(([, env]) => env.state)) : fallback,
+  };
+}
+
 export interface LiveFeedProps<T> {
   /// Short name of the daemon source, shown in status text ("RAG index", "Provider sign-in status").
   source: string;
@@ -149,8 +264,16 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     };
   }, [load, attempt, pollMs]);
 
+  const telemetry = inspectTelemetrySnapshot(state);
+
   return (
-    <div className="live-feed" data-testid="live-feed" data-feed-state={state.kind}>
+    <div
+      className="live-feed"
+      data-testid="live-feed"
+      data-feed-state={state.kind}
+      data-sensor-state={telemetry.sensorState}
+      data-wave-inhibit={telemetry.waveInhibit ? "true" : "false"}
+    >
       {state.kind === "loading" && <p className="muted small" role="status">Reading {source} from the daemon…</p>}
       {state.kind === "cached" && <p className="muted small" role="status">Showing the last reading while {source} refreshes.</p>}
       {state.kind === "stale" && (
@@ -168,6 +291,25 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
         <p className="muted small" role="status">
           Live from the daemon. <button type="button" onClick={retry}>Refresh</button>
         </p>
+      )}
+      {(telemetry.waveInhibit || telemetry.entries.length > 0) && (
+        <div className="muted small" data-testid="live-feed-sensors" role="status">
+          {telemetry.waveInhibit && (
+            <span className="tag" data-testid="wave-inhibit-badge" data-wave-inhibit="true">
+              WAVE INHIBIT
+            </span>
+          )}
+          {telemetry.entries.map(([key, env]) => (
+            <span
+              key={key}
+              className="tag"
+              data-testid={`sensor-badge-${key}`}
+              data-sensor-state={env.state}
+            >
+              {SENSOR_LABELS[key]} {formatSensorReading(env)}
+            </span>
+          ))}
+        </div>
       )}
       {render("data" in state ? state.data : null, retry, state.revision, state.refreshRevision)}
     </div>
