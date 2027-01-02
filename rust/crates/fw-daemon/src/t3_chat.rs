@@ -97,7 +97,7 @@ mod connection {
 
     /// No open transaction, so waiting between queries never holds back T3's WAL.
     pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
-        crate::t3_integration::open_state_db(&dir.join("statev2.sqlite"))
+        crate::t3_state_db::open_state_db(&dir.join("statev2.sqlite"))
     }
 }
 /// One snapshot for several queries. T3 cannot reset its WAL until it is dropped, so

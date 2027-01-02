@@ -217,6 +217,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("token_cost_ledger", "token-cost-ledger.jsonl", LockOrLog, "token_economics::cost_ledger", None),
     store!("token_cost_ledger_lock", "token-cost-ledger.lock", LockOrLog, "token_economics::cost_ledger", None),
     store!("config", "config.json", BootstrapOnly, "runtime::config", None),
+    // T3 Code's database. Orbis never creates or writes it.
+    store!("t3_state_db", "<t3>/userdata/statev2.sqlite", ProjectionReadOnly, "t3_state_db", None),
 ];
 
 pub fn active_stores() -> impl Iterator<Item = &'static StoreSpec> {

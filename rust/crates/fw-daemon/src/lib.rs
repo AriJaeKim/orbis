@@ -182,6 +182,7 @@ pub mod subprocess_runner;
 mod t3_integration;
 mod t3_pending;
 mod t3_provider;
+mod t3_state_db;
 #[cfg(test)]
 mod test_owner;
 pub mod t3_quota;

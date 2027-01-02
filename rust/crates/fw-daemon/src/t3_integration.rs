@@ -1,8 +1,8 @@
 //! Read-only bridge evidence. Repository commands are inspected, never executed.
 use crate::{
     live_routes::{LiveServices, LocalServiceProber},
-    storage::{regular_exists_no_follow, verify_parent_no_reparse},
     t3_quota::{T3QuotaConfig, project_quota},
+    t3_state_db::open_state_db,
     workspace_lease::GLOBAL_COORDINATOR,
     workspace_routes::WorkspaceRoots,
     worktrees::WorktreeService,
@@ -18,7 +18,7 @@ use fw_core::{
         UsageSourceStatus, merge_usage,
     },
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -43,25 +43,6 @@ fn installed_state_db(path: PathBuf) -> Option<PathBuf> {
     let absent =
         matches!(path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
     (!absent).then_some(path)
-}
-
-/// Open T3's state database read-only. SQLite ignores `NOFOLLOW` on Windows, so
-/// first refuse a redirected parent, database or sidecar.
-pub(crate) fn open_state_db(db: &Path) -> rusqlite::Result<Connection> {
-    let refused = |_| rusqlite::Error::InvalidPath(db.to_path_buf());
-    verify_parent_no_reparse(db).map_err(refused)?;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut file = db.as_os_str().to_owned();
-        file.push(suffix);
-        regular_exists_no_follow(Path::new(&file)).map_err(refused)?;
-    }
-    let conn = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "trusted_schema", false)?;
-    Ok(conn)
 }
 
 const UNKNOWN: &str = "active checkout state unavailable";

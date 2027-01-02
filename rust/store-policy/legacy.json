@@ -798,14 +798,10 @@
     "f590b11b328f840f8274",
     "7566540b54c7d542f105"
   ],
-  "crates/fw-daemon/src/t3_chat.rs": [
-    "25f20af27022dd63d013"
-  ],
   "crates/fw-daemon/src/t3_chat/http_tests.rs": [
     "21d6cc1e5425c32c5140"
   ],
   "crates/fw-daemon/src/t3_integration.rs": [
-    "bfb3643bcd0da3abc641",
     "6303fc028485bb23a402",
     "8050166ffb4c6d34b3d3",
     "2e6f123b89b68c3aade9",
