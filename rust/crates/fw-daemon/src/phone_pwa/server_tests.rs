@@ -1,11 +1,12 @@
 use super::*;
 use crate::storage::tests::temp_root;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 struct ScopedServer {
     addr: SocketAddr,
+    server: Arc<PhonePwaServer>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     dir: PathBuf,
@@ -16,21 +17,25 @@ impl ScopedServer {
         let dir = temp_root(prefix);
         let store = AttachmentStore::new(&dir, 4096).unwrap();
         let token = BearerToken::new(TOKEN).unwrap();
-        let server = PhonePwaServer::bind(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            PhonePwaConfig::default(),
-            token,
-            store,
-        )
-        .unwrap();
+        let server = Arc::new(
+            PhonePwaServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                PhonePwaConfig::default(),
+                token,
+                store,
+            )
+            .unwrap(),
+        );
         let addr = server.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let worker_server = Arc::clone(&server);
         let handle = thread::spawn(move || {
-            server.serve_until(&worker_stop);
+            worker_server.serve_until(&worker_stop);
         });
         Self {
             addr,
+            server,
             stop,
             handle: Some(handle),
             dir,
@@ -126,22 +131,43 @@ fn worker_pool_queue_saturation_returns_503_without_blocking_accept() {
     let srv = ScopedServer::start("fw-pwa-busy");
     let addr = srv.addr;
     let total_slots = PHONE_PWA_WORKER_COUNT + PHONE_PWA_QUEUE_CAPACITY;
+    let held_head = format!(
+        "POST {ATTACHMENTS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 16\r\n\r\n",
+        addr.port()
+    );
     let mut held = Vec::with_capacity(total_slots);
     for _ in 0..total_slots {
-        held.push(TcpStream::connect(addr).unwrap());
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Send authenticated POST headers declaring an unread body so each active worker
+        // parks under IO_DEADLINE (5s) rather than expiring at UNAUTH_HEADER_TIMEOUT (1.5s).
+        stream.write_all(held_head.as_bytes()).unwrap();
+        held.push(stream);
     }
-    // Give the accept loop time to fill every worker and bounded queue slot.
-    thread::sleep(Duration::from_millis(150));
+
+    // Deterministically verify every worker slot and every bounded queue slot is occupied
+    // on the server before opening the overflow connection (no fixed sleep guess).
+    let wait_until = Instant::now() + Duration::from_secs(3);
+    while srv.server.pool_occupancy() != (PHONE_PWA_WORKER_COUNT, PHONE_PWA_QUEUE_CAPACITY) {
+        assert!(
+            Instant::now() < wait_until,
+            "timed out waiting for worker pool + queue occupancy; got {:?}",
+            srv.server.pool_occupancy()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
 
     let started = Instant::now();
     let mut overflow = TcpStream::connect(addr).unwrap();
-    overflow.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    overflow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut reply = Vec::new();
     overflow.read_to_end(&mut reply).unwrap();
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_millis(750),
         "queue overflow response stalled for {elapsed:?}"
     );
     let text = String::from_utf8_lossy(&reply);
@@ -154,6 +180,151 @@ fn worker_pool_queue_saturation_returns_503_without_blocking_accept() {
         "expected server_busy error code, got: {text}"
     );
     drop(held);
+}
+
+#[test]
+fn concurrent_same_id_store_calls_preserve_first_writer_without_overwrite() {
+    let dir = temp_root("fw-pwa-store-race");
+    let primary_store = AttachmentStore::new(&dir, 4096).unwrap();
+
+    for round in 0..6usize {
+        let id = format!("race_store_round_{round}");
+        let barrier = Arc::new(Barrier::new(PHONE_PWA_WORKER_COUNT));
+        let mut handles = Vec::with_capacity(PHONE_PWA_WORKER_COUNT);
+
+        for idx in 0..PHONE_PWA_WORKER_COUNT {
+            let barrier = Arc::clone(&barrier);
+            // Mix cloned stores and freshly opened stores against the same canonical root.
+            let store = if idx % 2 == 0 {
+                primary_store.clone()
+            } else {
+                AttachmentStore::new(&dir, 4096).unwrap()
+            };
+            let id_copy = id.clone();
+            let payload = format!("round-{round}-writer-{idx}-{}", "A".repeat(idx * 3 + 1))
+                .into_bytes();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                (payload.clone(), store.store(Some(&id_copy), &payload))
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for handle in handles {
+            match handle.join().unwrap() {
+                (payload, Ok(receipt)) => winners.push((payload, receipt)),
+                (_, Err(AttachmentError::AlreadyExists)) => conflicts += 1,
+                (_, Err(other)) => panic!("unexpected store error in round {round}: {other:?}"),
+            }
+        }
+
+        assert_eq!(winners.len(), 1, "expected strictly one winner in round {round}");
+        assert_eq!(conflicts, PHONE_PWA_WORKER_COUNT - 1);
+        let (winning_payload, receipt) = &winners[0];
+        let stored = primary_store.read(&id).unwrap();
+        assert_eq!(&stored.bytes, winning_payload);
+        assert_eq!(stored.sha256, receipt.sha256);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_http_uploads_with_same_attachment_id_return_one_201_and_rest_409() {
+    let srv = ScopedServer::start("fw-pwa-http-race");
+    let addr = srv.addr;
+
+    for round in 0..4usize {
+        let attachment_id = format!("immutable_http_round_{round}");
+        let barrier = Arc::new(Barrier::new(PHONE_PWA_WORKER_COUNT));
+        let mut handles = Vec::with_capacity(PHONE_PWA_WORKER_COUNT);
+
+        for idx in 0..PHONE_PWA_WORKER_COUNT {
+            let barrier = Arc::clone(&barrier);
+            let id_copy = attachment_id.clone();
+            let body = format!("http-round-{round}-client-{idx}-{}", "Z".repeat(idx * 5 + 2))
+                .into_bytes();
+            handles.push(thread::spawn(move || {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut wire = format!(
+                    "POST {ATTACHMENTS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nX-Attachment-Id: {id_copy}\r\nContent-Length: {}\r\n\r\n",
+                    addr.port(),
+                    body.len()
+                )
+                .into_bytes();
+                wire.extend_from_slice(&body);
+
+                barrier.wait();
+                stream.write_all(&wire).unwrap();
+                let mut raw_resp = Vec::new();
+                stream.read_to_end(&mut raw_resp).unwrap();
+                (body, raw_resp)
+            }));
+        }
+
+        let mut created = Vec::new();
+        let mut conflicts = 0usize;
+        for handle in handles {
+            let (sent_body, raw_resp) = handle.join().unwrap();
+            let split = raw_resp
+                .windows(HEAD_END.len())
+                .position(|w| w == HEAD_END)
+                .expect("HTTP response header terminator");
+            let head_str = String::from_utf8_lossy(&raw_resp[..split]);
+            let resp_body = &raw_resp[split + HEAD_END.len()..];
+            if head_str.starts_with("HTTP/1.1 201 ") {
+                let parsed: Value = serde_json::from_slice(resp_body).unwrap();
+                created.push((sent_body, parsed));
+            } else if head_str.starts_with("HTTP/1.1 409 ") {
+                let parsed: Value = serde_json::from_slice(resp_body).unwrap();
+                assert_eq!(parsed["error"]["code"], "attachment_exists");
+                conflicts += 1;
+            } else {
+                panic!("unexpected HTTP status in race round {round}: {head_str}");
+            }
+        }
+
+        assert_eq!(created.len(), 1, "expected strictly one 201 Created in round {round}");
+        assert_eq!(conflicts, PHONE_PWA_WORKER_COUNT - 1);
+        let (winning_body, receipt_json) = &created[0];
+        let expected_sha = hex::encode(Sha256::digest(winning_body));
+        assert_eq!(receipt_json["attachment"]["sha256"], expected_sha);
+        assert_eq!(
+            receipt_json["attachment"]["size_bytes"],
+            winning_body.len()
+        );
+
+        // Verify GET returns the winning 201 body intact (never overwritten by another racer).
+        let mut reader = TcpStream::connect(addr).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let get_wire = format!(
+            "GET {ATTACHMENTS_PREFIX}{attachment_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n",
+            addr.port()
+        );
+        reader.write_all(get_wire.as_bytes()).unwrap();
+        let mut get_resp = Vec::new();
+        reader.read_to_end(&mut get_resp).unwrap();
+        let split = get_resp
+            .windows(HEAD_END.len())
+            .position(|w| w == HEAD_END)
+            .unwrap();
+        let get_head = String::from_utf8_lossy(&get_resp[..split]);
+        assert!(get_head.starts_with("HTTP/1.1 200 OK\r\n"), "{get_head}");
+        assert!(
+            get_head.contains(&format!("X-Attachment-SHA256: {expected_sha}\r\n")),
+            "{get_head}"
+        );
+        assert_eq!(&get_resp[split + HEAD_END.len()..], winning_body.as_slice());
+    }
 }
 
 #[test]

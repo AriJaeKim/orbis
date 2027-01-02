@@ -37,8 +37,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -312,6 +312,7 @@ pub struct AttachmentPayload {
 pub struct AttachmentStore {
     root: PathBuf,
     max_bytes: usize,
+    publish_lock: Arc<Mutex<()>>,
 }
 
 #[cfg(test)]

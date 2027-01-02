@@ -258,6 +258,16 @@ pub struct PhonePwaServer {
     store: AttachmentStore,
     /// State root of the device keys that are also accepted.
     devices: Option<PathBuf>,
+    active_workers: AtomicUsize,
+    queued_connections: AtomicUsize,
+}
+
+struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl PhonePwaServer {
@@ -287,6 +297,8 @@ impl PhonePwaServer {
             token,
             store,
             devices: None,
+            active_workers: AtomicUsize::new(0),
+            queued_connections: AtomicUsize::new(0),
         })
     }
 
@@ -319,6 +331,14 @@ impl PhonePwaServer {
 
     pub fn allowed_remote_bind_ip(&self) -> Option<IpAddr> {
         self.config.allowed_remote_bind_ip
+    }
+
+    #[cfg(test)]
+    fn pool_occupancy(&self) -> (usize, usize) {
+        (
+            self.active_workers.load(Ordering::Acquire),
+            self.queued_connections.load(Ordering::Acquire),
+        )
     }
 
     /// Serves at most one pending connection. Returns `Ok(false)` when none is waiting
@@ -367,7 +387,9 @@ impl PhonePwaServer {
                     self.serve_accepted(stream, Some(stop));
                     continue;
                 }
+                self.queued_connections.fetch_add(1, Ordering::AcqRel);
                 if let Err(err) = tx.try_send(stream) {
+                    self.queued_connections.fetch_sub(1, Ordering::AcqRel);
                     match err {
                         mpsc::TrySendError::Full(stream)
                         | mpsc::TrySendError::Disconnected(stream) => {
@@ -378,6 +400,7 @@ impl PhonePwaServer {
             }
             drop(tx);
         });
+        self.queued_connections.store(0, Ordering::Release);
     }
 
     fn worker_loop(&self, rx: &Mutex<mpsc::Receiver<TcpStream>>, stop: &AtomicBool) {
@@ -392,6 +415,9 @@ impl PhonePwaServer {
             let Ok(stream) = job else {
                 break;
             };
+            self.active_workers.fetch_add(1, Ordering::AcqRel);
+            self.queued_connections.fetch_sub(1, Ordering::AcqRel);
+            let _active_guard = ActiveWorkerGuard(&self.active_workers);
             if stop.load(Ordering::Relaxed) {
                 break;
             }

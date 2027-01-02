@@ -7,8 +7,7 @@
 use super::{UrlBlock, UrlResolveError};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Host;
@@ -19,55 +18,156 @@ pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of concurrent OS DNS lookup threads allowed across the daemon.
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 
+/// Slots within [`MAX_CONCURRENT_DNS_LOOKUPS`] reserved exclusively for
+/// [`DnsLookupClass::ControlPlane`] callers so page-driven proxy traffic cannot
+/// starve daemon control-plane lookups (`push_notify`, `rag_external_http`,
+/// `failover_leases/witness`).
+const DNS_CONTROL_PLANE_RESERVED_SLOTS: usize = 4;
+
+/// Priority class governing admission to bounded OS DNS lookup slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsLookupClass {
+    /// Daemon control-plane lookups eligible to use all [`MAX_CONCURRENT_DNS_LOOKUPS`]
+    /// slots, including [`DNS_CONTROL_PLANE_RESERVED_SLOTS`].
+    ControlPlane,
+    /// Page-driven proxy lookups (`SnapshotProxy`) capped below the total pool so
+    /// untrusted subresource bursts leave [`DNS_CONTROL_PLANE_RESERVED_SLOTS`] free.
+    PageProxy,
+}
+
+struct DnsLimiterState {
+    total_active: usize,
+    proxy_active: usize,
+    control_plane_waiters: usize,
+}
+
 struct DnsLookupLimiter {
-    active: AtomicUsize,
-    limit: usize,
+    state: Mutex<DnsLimiterState>,
+    condvar: Condvar,
+    total_limit: usize,
+    control_plane_reserved: usize,
 }
 
 impl DnsLookupLimiter {
-    const fn new(limit: usize) -> Self {
+    const fn new(total_limit: usize, control_plane_reserved: usize) -> Self {
         Self {
-            active: AtomicUsize::new(0),
-            limit,
+            state: Mutex::new(DnsLimiterState {
+                total_active: 0,
+                proxy_active: 0,
+                control_plane_waiters: 0,
+            }),
+            condvar: Condvar::new(),
+            total_limit,
+            control_plane_reserved,
         }
     }
 
-    fn try_acquire(&self) -> Option<DnsLookupPermit<'_>> {
-        let mut current = self.active.load(Ordering::Acquire);
-        loop {
-            if current >= self.limit {
-                return None;
-            }
-            match self.active.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(DnsLookupPermit { limiter: self }),
-                Err(observed) => current = observed,
+    const fn proxy_limit(&self) -> usize {
+        self.total_limit.saturating_sub(self.control_plane_reserved)
+    }
+
+    fn can_acquire(&self, class: DnsLookupClass, state: &DnsLimiterState) -> bool {
+        match class {
+            DnsLookupClass::ControlPlane => state.total_active < self.total_limit,
+            DnsLookupClass::PageProxy => {
+                state.total_active < self.total_limit
+                    && state.proxy_active < self.proxy_limit()
+                    && state.control_plane_waiters == 0
             }
         }
+    }
+
+    fn acquire_until(
+        &self,
+        class: DnsLookupClass,
+        deadline: Instant,
+    ) -> Option<DnsLookupPermit<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.can_acquire(class, &state) {
+            state.total_active += 1;
+            if class == DnsLookupClass::PageProxy {
+                state.proxy_active += 1;
+            }
+            return Some(DnsLookupPermit {
+                limiter: self,
+                class,
+            });
+        }
+        let wait_budget = deadline.saturating_duration_since(Instant::now());
+        if wait_budget.is_zero() {
+            return None;
+        }
+        if class == DnsLookupClass::ControlPlane {
+            state.control_plane_waiters += 1;
+        }
+        let (mut state, _) = self
+            .condvar
+            .wait_timeout_while(state, wait_budget, |s| !self.can_acquire(class, s))
+            .unwrap_or_else(PoisonError::into_inner);
+        let acquired = if self.can_acquire(class, &state) {
+            state.total_active += 1;
+            if class == DnsLookupClass::PageProxy {
+                state.proxy_active += 1;
+            }
+            Some(DnsLookupPermit {
+                limiter: self,
+                class,
+            })
+        } else {
+            None
+        };
+        if class == DnsLookupClass::ControlPlane {
+            state.control_plane_waiters -= 1;
+            if state.control_plane_waiters == 0 {
+                drop(state);
+                self.condvar.notify_all();
+            }
+        }
+        acquired
     }
 
     #[cfg(test)]
     fn active(&self) -> usize {
-        self.active.load(Ordering::Acquire)
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total_active
+    }
+
+    #[cfg(test)]
+    fn proxy_active(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .proxy_active
     }
 }
 
 struct DnsLookupPermit<'a> {
     limiter: &'a DnsLookupLimiter,
+    class: DnsLookupClass,
 }
 
 impl Drop for DnsLookupPermit<'_> {
     fn drop(&mut self) {
-        self.limiter.active.fetch_sub(1, Ordering::Release);
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.total_active -= 1;
+        if self.class == DnsLookupClass::PageProxy {
+            state.proxy_active -= 1;
+        }
+        drop(state);
+        self.limiter.condvar.notify_all();
     }
 }
 
-static DNS_LOOKUP_LIMITER: DnsLookupLimiter =
-    DnsLookupLimiter::new(MAX_CONCURRENT_DNS_LOOKUPS);
+static DNS_LOOKUP_LIMITER: DnsLookupLimiter = DnsLookupLimiter::new(
+    MAX_CONCURRENT_DNS_LOOKUPS,
+    DNS_CONTROL_PLANE_RESERVED_SLOTS,
+);
 
 /// Most layers of percent-encoding undone when looking for a held secret.
 const MAX_PERCENT_DECODE_PASSES: usize = 4;
@@ -174,11 +274,24 @@ impl EgressPolicy {
         host: &Host<S>,
         port: u16,
         deadline: Instant,
+     ) -> Result<Vec<SocketAddr>, UrlResolveError> {
+        self.resolve_with_class(host, port, deadline, DnsLookupClass::ControlPlane)
+    }
+
+    /// Resolve `host` before `deadline` within the given [`DnsLookupClass`] slot budget,
+    /// waiting up to `deadline` for a slot to free and checking every returned address.
+    pub fn resolve_with_class<S: AsRef<str>>(
+        self,
+        host: &Host<S>,
+        port: u16,
+        deadline: Instant,
+        class: DnsLookupClass,
     ) -> Result<Vec<SocketAddr>, UrlResolveError> {
         self.resolve_with_limiter(
             host,
             port,
             deadline,
+            class,
             &DNS_LOOKUP_LIMITER,
             |lookup, lookup_port| {
                 (lookup, lookup_port)
@@ -193,6 +306,7 @@ impl EgressPolicy {
         host: &Host<S>,
         port: u16,
         deadline: Instant,
+        class: DnsLookupClass,
         limiter: &'static DnsLookupLimiter,
         lookup_fn: F,
     ) -> Result<Vec<SocketAddr>, UrlResolveError>
@@ -206,13 +320,16 @@ impl EgressPolicy {
             Host::Ipv6(ip) => return Ok(vec![SocketAddr::new(IpAddr::V6(*ip), port)]),
             Host::Domain(name) => name.as_ref().to_owned(),
         };
+        if Instant::now() >= deadline {
+            return Err(UrlResolveError::Timeout);
+        }
+        let Some(permit) = limiter.acquire_until(class, deadline) else {
+            return Err(UrlResolveError::Timeout);
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(UrlResolveError::Timeout);
         }
-        let Some(permit) = limiter.try_acquire() else {
-            return Err(UrlResolveError::Timeout);
-        };
         let (tx, rx) = mpsc::sync_channel(1);
         let lookup = name.clone();
         let spawned = thread::Builder::new()
