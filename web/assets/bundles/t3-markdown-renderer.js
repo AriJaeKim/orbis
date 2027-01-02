@@ -42,6 +42,9 @@
     const restore = (text) => expand(text, "html");
     const plainText = (text) => expand(text, "plain");
     const hasToken = (text) => text.includes("\u0000");
+    const unescHtml = (text) => String(text)
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
     const emphasis = (text) => text
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -51,7 +54,7 @@
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (whole, rawAlt, url) => {
       if (hasToken(url)) return whole;
       const alt = plainText(rawAlt);
-      const unescUrl = url.replace(/&amp;/g, "&");
+      const unescUrl = unescHtml(url);
       const canPrivate = window.fwThreadMedia?.canRender?.(unescUrl);
       const safeData = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl);
       const ok = canPrivate || safeData || (typeof window.__fwIsSafeMediaUrl === "function" && window.__fwIsSafeMediaUrl(unescUrl));
@@ -65,23 +68,25 @@
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (whole, label, href) => {
       // A code span or image inside the target is markup, so this is not a link.
       if (hasToken(href)) return whole;
-      if (window.fwThreadMedia?.isT3Attachment?.(href)) {
-        return stash('<fw-local-image data-path="' + escHtml(href) + '">' + restore(label) + '</fw-local-image>', plainText(label));
+      const rawHref = unescHtml(href);
+      const safeHref = escHtml(rawHref);
+      if (window.fwThreadMedia?.isT3Attachment?.(rawHref)) {
+        return stash('<fw-local-image data-path="' + safeHref + '">' + restore(label) + '</fw-local-image>', plainText(label));
       }
       const link = (tag, attrs) => stash('<' + tag + ' ' + attrs + '>' + restore(emphasis(label)) + '</' + tag + '>', plainText(label));
-      const threadMatch = /^orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})$/.exec(href);
+      const threadMatch = /^orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})$/.exec(rawHref);
       if (threadMatch) {
         const tid = threadMatch[1];
         return link('button', 'type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '"');
       }
-      if (window.fwThreadMedia?.parseDocument?.(href.replace(/&amp;/g, "&"))) {
-        return link('button', 'type="button" class="fw-md-file-chip" data-fw-doc="' + href + '"');
+      if (window.fwThreadMedia?.parseDocument?.(rawHref)) {
+        return link('button', 'type="button" class="fw-md-file-chip" data-fw-doc="' + safeHref + '"');
       }
-      if (/^file:\/\//i.test(href)) {
-        return link('span', 'class="fw-md-file-chip" title="' + href + '"');
+      if (/^file:\/\//i.test(rawHref)) {
+        return link('span', 'class="fw-md-file-chip" title="' + safeHref + '"');
       }
-      if (/^https?:\/\//i.test(href)) {
-        return link('a', 'class="fw-md-link" href="' + href + '" target="_blank" rel="noopener noreferrer"');
+      if (/^https?:\/\//i.test(rawHref)) {
+        return link('a', 'class="fw-md-link" href="' + safeHref + '" target="_blank" rel="noopener noreferrer"');
       }
       return link('span', 'class="fw-md-file-chip"');
     });

@@ -60,7 +60,7 @@
     }
     const response = await (host.fwPrivateFetch || host.fetch).call(host, path, options);
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data || typeof data !== "object" || data.error) {
+    if (!response.ok || !data || typeof data !== "object" || Array.isArray(data) || data.error) {
       if (data?.error?.code === "pr_watch_unavailable") {
         throw new Error("PR watching is unavailable. Open Settings → PR Watch & CI Logs on the primary daemon.");
       }

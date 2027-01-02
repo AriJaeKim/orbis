@@ -26,8 +26,7 @@ export const errorText = (error: unknown) => error instanceof Error ? error.mess
 export const NOT_CONNECTED = 'Add a host in System under Hosts & Appearance.';
 
 export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, intervalMs?: number, enabled = true) {
-  const [data, setData] = useState<T>();
-  const [error, setError] = useState('');
+  const [state, setState] = useState<{ read: typeof read; data?: T; error: string }>(() => ({ read, error: '' }));
   const [busy, setBusy] = useState(enabled);
   const active = useRef(false);
   const lifetime = useRef<AbortController | null>(null);
@@ -39,13 +38,11 @@ export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, interva
     try {
       const value = await read(signal);
       if (!signal.aborted) {
-        setData(value);
-        setError('');
+        setState({ read, data: value, error: '' });
       }
     } catch (failure) {
       if (!signal.aborted) {
-        setData(undefined);
-        setError(errorText(failure));
+        setState({ read, data: undefined, error: errorText(failure) });
       }
     } finally {
       if (!signal.aborted) {
@@ -68,7 +65,8 @@ export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, interva
       clearInterval(timer);
     };
   }, [refresh, intervalMs, enabled]);
-  return { data, error, busy, refresh };
+  const current = state.read === read;
+  return { data: current ? state.data : undefined, error: current ? state.error : '', busy, refresh };
 }
 
 export function Page({ title, busy = false, refresh, children, onViewport, shiftScroll }: {

@@ -338,6 +338,12 @@
     function persistSavedThemes(list) {
       try { window.localStorage.setItem(SAVED_THEMES_KEY, JSON.stringify(list)); } catch (_) {}
     }
+    function safeSwatchColor(raw, fallback) {
+      const val = String(raw || "").trim();
+      return /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/.test(val)
+        ? val
+        : (fallback || "#080A0E");
+    }
     function renderSavedThemes() {
       const grid = $("settingsSavedThemesGrid");
       const countEl = $("settingsSavedThemesCount");
@@ -351,17 +357,22 @@
       const activeLabel = (getActiveResolvedTheme() && getActiveResolvedTheme().label) || "";
       grid.innerHTML = list.map((t, idx) => {
         const isAct = state.theme === "custom" && activeLabel === t.name;
-        return '<div class="theme-card' + (isAct ? ' is-active' : '') + '" data-saved-theme-idx="' + idx + '" role="button" tabindex="0" style="cursor:pointer;">' +
+        const bg = safeSwatchColor(t.bg, "#080A0E");
+        const cardBg = safeSwatchColor(t.card, bg);
+        const acc = safeSwatchColor(t.accent, "#7DC9FC");
+        const orb = safeSwatchColor(t.orbAccent, acc);
+        return '<div class="theme-card' + (isAct ? ' is-active' : '') + '" data-saved-theme-idx="' + idx + '" role="group" aria-label="' + escapeHtml(t.name) +
+          '" tabindex="0" style="cursor:pointer;">' +
           '<div class="theme-card-top">' +
             '<span class="theme-card-name">' + escapeHtml(t.name) + '</span>' +
             '<button class="mini-btn" type="button" data-delete-saved-theme="' + idx + '" aria-label="Delete ' + escapeHtml(t.name) +
               '" style="padding:1px 6px; font-size:11px; line-height:1.2;">&times;</button>' +
           '</div>' +
           '<div class="theme-swatches">' +
-            '<span class="theme-swatch" style="background:' + escapeHtml(t.bg) + '"></span>' +
-            '<span class="theme-swatch" style="background:' + escapeHtml(t.card || t.bg) + '"></span>' +
-            '<span class="theme-swatch" style="background:' + escapeHtml(t.accent) + '"></span>' +
-            '<span class="theme-swatch" style="background:' + escapeHtml(t.orbAccent || t.accent) + '"></span>' +
+            '<span class="theme-swatch" style="background:' + bg + '"></span>' +
+            '<span class="theme-swatch" style="background:' + cardBg + '"></span>' +
+            '<span class="theme-swatch" style="background:' + acc + '"></span>' +
+            '<span class="theme-swatch" style="background:' + orb + '"></span>' +
           '</div>' +
         '</div>';
       }).join("");
@@ -402,8 +413,16 @@
           renderSavedThemes();
           showToast("Applied saved theme \"" + t.name + "\"");
         };
-        card.addEventListener("click", activate);
+        const isDeleteTarget = (e) => !!(e && e.target && (
+          (typeof e.target.closest === "function" && e.target.closest("[data-delete-saved-theme]")) ||
+          (typeof e.target.hasAttribute === "function" && e.target.hasAttribute("data-delete-saved-theme"))
+        ));
+        card.addEventListener("click", (e) => {
+          if (isDeleteTarget(e)) return;
+          activate();
+        });
         card.addEventListener("keydown", (e) => {
+          if (isDeleteTarget(e)) return;
           if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); }
         });
       });

@@ -185,7 +185,10 @@
               latestWorkSnapshot.ragTrace = payload.rag_trace || payload.rag;
               if (payload.rag_context_preview) latestWorkSnapshot.ragContextPreview = payload.rag_context_preview;
             }
-            list.forEach((item) => {
+            const idMatch = ev.type === "trace" ? /^(?:[A-Za-z0-9_]+-)?(\d+)$/.exec(String(ev.lastEventId || "")) : null;
+            const parsedSeq = idMatch ? Number(idMatch[1]) : 0;
+            const endSeq = Number.isSafeInteger(parsedSeq) && parsedSeq > 0 ? parsedSeq : 0;
+            list.forEach((item, idx) => {
               if (!item.kind && ev.type && ev.type !== "message") item.kind = ev.type;
               if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
                 latestWorkSnapshot.ragTrace = {
@@ -195,7 +198,10 @@
                   latency_ms: item.rag_latency_ms
                 };
               }
-              acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
+              const itemSeq = endSeq >= list.length
+                ? (endSeq - list.length + idx + 1)
+                : (idx === list.length - 1 ? endSeq : 0);
+              acceptTrace(item, itemSeq);
             });
             if (done) {
               window.fwChatViewport?.flush();

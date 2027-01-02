@@ -7,7 +7,7 @@ import type { ThreadPage, ThreadSummary } from '../api/contracts';
 import { DaemonError, MAIN_CONSOLE_THREAD_ID, type DaemonClient } from '../api/daemonClient';
 import { scoped, type DestinationReads } from '../routeRegistry';
 import { formatCount, formatListTruncation, UNKNOWN } from '../api/formatters';
-import { createConversationMedia, unlistedBoxes } from '../api/consoleProjection';
+import { createConversationMedia, resolveConsoleThreads, unlistedBoxes } from '../api/consoleProjection';
 import { mediaBasename } from '../api/threadImages';
 import {
   type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
@@ -38,16 +38,24 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
 }) {
   const { client, snapshot, connection, threadId, boxes } = view;
   const live = connection === 'live';
-  const [partialThreads, setPartialThreads] = useState<ThreadSummary[]>();
-  const readThreads = useMemo(() => (signal: AbortSignal) => {
+  const [partialThreads, setPartialThreads] = useState<{ client: DaemonClient; rows: ThreadSummary[] }>();
+  const readThreads = useMemo(() => async (signal: AbortSignal) => {
     setPartialThreads(undefined);
-    return client.fetchThreads(signal, setPartialThreads);
+    try {
+      return await client.fetchThreads(signal, rows => {
+        if (!signal.aborted) setPartialThreads({ client, rows });
+      });
+    } catch (error) {
+      if (!signal.aborted) setPartialThreads(undefined);
+      throw error;
+    }
   }, [client]);
   // The synced copy is the list. A daemon without complete paging cannot sync, so
   // ask it directly once the stream has failed.
   const listing = useReading(readThreads, undefined, active && connection === 'offline');
-  const threads: readonly ThreadSummary[] = (connection === 'offline' ? listing.data ?? partialThreads : undefined)
-    ?? snapshot.threads;
+  const threads: readonly ThreadSummary[] = resolveConsoleThreads(
+    connection, client, listing.data, listing.error, partialThreads, snapshot.threads,
+  );
   const activeThread = threads.find(thread => thread.id === threadId);
   const unlisted = useMemo(() => unlistedBoxes(threads, boxes), [threads, boxes]);
   const outbox = boxes.find(box => box.threadId === threadId);
@@ -73,6 +81,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
 
   return <Page title="Chat" busy={refreshing || listing.busy} refresh={refreshAll}
     onViewport={previews.viewport} shiftScroll={shiftScroll}>
+    {connection === 'offline' && !!listing.error && <Copy tone="error">{listing.error}</Copy>}
     {!threads.length && <Copy tone="muted">{live || listing.data ? 'No active threads.'
       : connection === 'connecting' || listing.busy ? 'Loading threads…' : 'No threads saved on this device.'}</Copy>}
     {!!threads.length && <Card title="Threads">

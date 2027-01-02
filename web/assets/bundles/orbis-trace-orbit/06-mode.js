@@ -93,11 +93,12 @@
     }
 
     async _pollAdhocEndpoint() {
-      if (typeof globalScope.fetch !== "function") return;
+      if (this.destroyed || typeof globalScope.fetch !== "function") return;
       try {
         const res = await globalScope.fetch("/v1/adhoc");
-        if (!res || !res.ok) return;
+        if (this.destroyed || !res || !res.ok) return;
         const data = await res.json();
+        if (this.destroyed) return;
         if (data && Array.isArray(data.threads)) {
           this.adhocThreadsCache = data.threads.slice();
           this._recomputeModel();
@@ -115,14 +116,25 @@
         const es = new globalScope.EventSource(url);
         this.sseSource = es;
         this.ssePromptId = promptId;
+        let sawEvent = false;
         es.onmessage = (ev) => {
           if (this.destroyed || this.sseSource !== es) return;
           if (!ev || !ev.data) return;
           try {
             const payload = JSON.parse(ev.data);
-            if (payload && Array.isArray(payload.events)) {
+            if (!payload || typeof payload !== "object") return;
+            if (Array.isArray(payload)) {
+              for (const item of payload) {
+                if (item && typeof item === "object" && !Array.isArray(item)) {
+                  sawEvent = true;
+                  this.ingestEvent(item);
+                }
+              }
+            } else if (Array.isArray(payload.events)) {
+              sawEvent = true;
               this.updateTrace(payload);
-            } else if (payload && typeof payload === "object") {
+            } else {
+              sawEvent = true;
               this.ingestEvent(payload);
             }
           } catch (_) {}
@@ -134,7 +146,9 @@
           this._closeTraceSse();
         });
         es.onerror = () => {
-          if (this.sseSource === es) this._closeTraceSse();
+          if (this.sseSource !== es) return;
+          const closedState = globalScope.EventSource?.CLOSED ?? 2;
+          if (!sawEvent || es.readyState === closedState) this._closeTraceSse();
         };
       } catch (_) {}
     }

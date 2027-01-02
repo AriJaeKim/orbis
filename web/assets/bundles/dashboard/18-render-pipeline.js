@@ -206,8 +206,8 @@
         '<div class="step-card">' +
           '<span class="step-num">3</span>' +
           '<div>' +
-            '<div class="switch-label">' + qArr.length + ' Queued · ' + (prOk ? ('FW PRs · ' + summary) : 'PRs Unknown') + '</div>' +
-            '<div class="switch-sub">' + (qArr.length > 0 ? ("Next up: " + qArr.slice(0, 3).map((x) => "#" + x.pr).join(", ")) : "Queue clear") + '</div>' +
+            '<div class="switch-label">' + qArr.length + ' Queued · ' + (prOk ? ('FW PRs · ' + escapeHtml(summary)) : 'PRs Unknown') + '</div>' +
+            '<div class="switch-sub">' + (qArr.length > 0 ? ("Next up: " + qArr.slice(0, 3).map((x) => "#" + escapeHtml(x.pr)).join(", ")) : "Queue clear") + '</div>' +
           '</div>' +
         '</div>';
     }

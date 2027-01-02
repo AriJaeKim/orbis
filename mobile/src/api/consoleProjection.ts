@@ -5,6 +5,21 @@ import { extractMessageRichMedia } from './threadMedia';
 // Pure projections behind the console. Nothing is cached at module level, so a
 // host switch drops them with the screen that owns them.
 
+/** Prefer a complete offline read, then an in-progress page for the active client, then the synced cache. */
+export function resolveConsoleThreads<Client, Thread>(
+  connection: string,
+  client: Client,
+  listed: readonly Thread[] | undefined,
+  error: string,
+  partial: { client: Client; rows: readonly Thread[] } | undefined,
+  cached: readonly Thread[],
+): readonly Thread[] {
+  if (connection !== 'offline') return cached;
+  if (listed) return listed;
+  if (!error && partial && partial.client === client) return partial.rows;
+  return cached;
+}
+
 /** Boxes whose thread is not in the list. One pass over each side. */
 export function unlistedBoxes<Box extends { threadId: string }>(
   threads: readonly { id: string }[], boxes: readonly Box[]): Box[] {

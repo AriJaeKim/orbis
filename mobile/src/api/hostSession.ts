@@ -7,8 +7,25 @@ import { DEVICE_KEY, InvalidDaemonResponse } from './contracts';
 import { createDaemonClient, DaemonError, type DaemonFetch } from './daemonClient';
 import { type Frame, streamOnce } from './eventStream';
 
+const CURSOR = /^[a-zA-Z0-9_-]{1,128}-[0-9]{1,20}$/;
 const RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
+
+function parseResnapshot(raw: string): { truncates: boolean; cursor: string | null } {
+  try {
+    const info = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) return { truncates: true, cursor: null };
+    const truncates = typeof info.replay_truncated === 'boolean'
+      ? info.replay_truncated
+      : info.reason !== 'subscriber_lagged';
+    const cursor = typeof info.current_cursor === 'string' && CURSOR.test(info.current_cursor)
+      ? info.current_cursor
+      : null;
+    return { truncates, cursor };
+  } catch {
+    return { truncates: true, cursor: null };
+  }
+}
 function pause(ms: number, signal: AbortSignal) {
   return new Promise<void>(resolve => {
     const finish = () => {
@@ -61,7 +78,9 @@ export function bindHost(
     } catch { /* The pairing token still works until the daemon restarts. */ }
   });
 
-  async function reconcile(signal: AbortSignal, reset = false, eventId?: string, changedId?: string) {
+  async function reconcile(
+    signal: AbortSignal, reset = false, eventId?: string | null, changedId?: string, keepCursor = false,
+  ) {
     const previous = await cache.snapshot();
     const revisions = new Map(previous.threads.filter(row => !row.tailStale).map(row => [row.id, row.updatedAt]));
     await cache.clear();
@@ -82,14 +101,18 @@ export function bindHost(
       await cache.stage(thread.id, page);
     }
     if (signal.aborted) return;
-    await cache.publish(reset ? null : eventId ?? previous.lastEventId, { threads, quotas, peers });
+    const nextEventId = eventId !== undefined ? eventId : (reset && !keepCursor ? null : previous.lastEventId);
+    await cache.publish(nextEventId, { threads, quotas, peers });
     connectedProfile = await markConnected();
   }
 
   async function apply(frame: Frame, signal: AbortSignal) {
     const { event, id } = frame;
-    if (event === 'stream_reset' || event === 'resnapshot_required' || event === 'lagged') {
-      return reconcile(signal, true);
+    if (event === 'stream_reset') return reconcile(signal, true);
+    if (event === 'lagged') return reconcile(signal, true, undefined, undefined, true);
+    if (event === 'resnapshot_required') {
+      const { truncates, cursor } = parseResnapshot(frame.data);
+      return reconcile(signal, true, truncates ? cursor : undefined, undefined, !truncates);
     }
     if (event === 'thread_message_delta') {
       let data;
@@ -134,7 +157,7 @@ export function bindHost(
         };
         try {
           const { lastEventId } = await cache.snapshot();
-          let reset = false;
+          let priorControl: 'stream_reset' | 'lagged' | null = null;
           await streamOnce(connection, send, lastEventId, signal, async () => {
             await synchronize(() => reconcile(signal));
             if (signal.aborted) return;
@@ -150,12 +173,19 @@ export function bindHost(
             flush();
           }, async frame => {
             // Both reset controls may be followed by resnapshot_required.
-            if (reset && frame.event === 'resnapshot_required') return;
-            reset = frame.event === 'stream_reset' || frame.event === 'lagged';
+            const previousControl = priorControl;
+            priorControl = frame.event === 'stream_reset' || frame.event === 'lagged' ? frame.event : null;
+            if (previousControl && frame.event === 'resnapshot_required') {
+              const { truncates, cursor } = parseResnapshot(frame.data);
+              if (truncates && (cursor !== null || previousControl === 'lagged')) {
+                await synchronize(() => cache.checkpoint(cursor));
+                if (!signal.aborted) onChange();
+              }
+              return;
+            }
             await synchronize(() => apply(frame, signal));
-            retry = RETRY_MS;
             if (!signal.aborted) onChange();
-          });
+          }, () => { retry = RETRY_MS; });
           if (!signal.aborted) onChange(new DaemonError('Event stream disconnected.'));
         } catch (error) {
           if (!signal.aborted) onChange(error);

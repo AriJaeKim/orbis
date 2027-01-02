@@ -104,7 +104,7 @@ export function cacheDb(access: Access) {
     }));
   }
 
-  const checkpoint = (id: string) => access(async db => {
+  const checkpoint = (id: string | null) => access(async db => {
     await db.runAsync('UPDATE sync_cursors SET lastEventId=?', id);
   });
   const hasThread = (id: string) => access(async db =>
