@@ -63,7 +63,7 @@ pub(super) fn release(
             if matches!(reply.1["error"].as_str(), Some("lease_expired" | "lease_mismatch")) {
                 let host = match caller {
                     Caller::Peer { host, .. } => Some((*host).to_owned()),
-                    Caller::Local => load(tx, id, caller)?.host.or_else(sysinfo::System::host_name),
+                    Caller::Local => sysinfo::System::host_name(),
                 };
                 if let Some(host) = host {
                     deposits.push(PheromoneDeposit::release_rejected(

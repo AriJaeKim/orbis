@@ -212,10 +212,9 @@ fn durable_refill_live_owner_cannot_renew_missing_worker() {
         UNSTARTED_CLAIM_TIMEOUT_MS - 1,
         UNSTARTED_CLAIM_TIMEOUT_MS,
     ] {
-        let recovered = f
-            .ledger
-            .write(|tx| reconcile(tx, &f.store, now + chrono::Duration::milliseconds(elapsed)))
-            .unwrap();
+        let recovered =
+            reconcile_at(&mut f.ledger, &f.store, now + chrono::Duration::milliseconds(elapsed))
+                .unwrap();
         assert_eq!(
             recovered.live.contains(&f.run),
             elapsed < UNSTARTED_CLAIM_TIMEOUT_MS
@@ -343,19 +342,19 @@ fn refill_claims_timers_stay_stable_across_wall_clock_jumps() {
             begin_refill_launch(f.store.state_dir(), &f.run).unwrap();
         }
         // Seed anchor at t=0.
-        let r0 = f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap())).unwrap();
+        let r0 = reconcile_at(&mut f.ledger, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap()).unwrap();
         assert!(r0.live.contains(&f.run));
 
         // Jump UTC +/-1h while only 119_999 ms of boot time passed.
         clock.advance(UNSTARTED_CLAIM_TIMEOUT_MS as u64 - 1);
         clock.step_wall(step);
         let stale_utc = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
-        let r1 = f.ledger.write(|tx| reconcile(tx, &f.store, stale_utc)).unwrap();
+        let r1 = reconcile_at(&mut f.ledger, &f.store, stale_utc).unwrap();
         assert!(r1.live.contains(&f.run), "step={step} ambiguous={ambiguous}");
 
         // Advance 1 ms more (total 120_000 ms elapsed): reclaim/quarantine exactly once.
         clock.advance(1);
-        let r2 = f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap();
+        let r2 = reconcile_at(&mut f.ledger, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap()).unwrap();
         assert!(!r2.live.contains(&f.run), "step={step} ambiguous={ambiguous}");
         assert_eq!(f.status(), if ambiguous { "blocked" } else { "todo" });
     }
@@ -373,12 +372,12 @@ fn refill_claims_timers_stay_stable_across_wall_clock_jumps() {
                 params![std::process::id(), WALL_MS, WALL_MS],
             )
             .unwrap();
-        assert!(f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap())).unwrap().live.contains(&f.run));
+        assert!(reconcile_at(&mut f.ledger, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap()).unwrap().live.contains(&f.run));
         clock.advance(WORKER_EXIT_GRACE_MS as u64 - 1);
         clock.step_wall(step);
-        assert!(f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap().live.contains(&f.run));
+        assert!(reconcile_at(&mut f.ledger, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap()).unwrap().live.contains(&f.run));
         clock.advance(1);
-        assert!(!f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap().live.contains(&f.run));
+        assert!(!reconcile_at(&mut f.ledger, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap()).unwrap().live.contains(&f.run));
         assert_eq!(f.status(), "todo");
     }
 }

@@ -225,8 +225,9 @@ impl Ledger {
         let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
         let run_id = format!("refill-{id}-{}", owner.epoch);
         let denied = std::cell::Cell::new(None);
+        let mut deposits = Vec::new();
         let claim = self.write(|tx| {
-            let now = distributed_claims::local_tick(tx, now)?;
+            let now = distributed_claims::local_tick(tx, now, &mut deposits)?;
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
             }
@@ -294,6 +295,7 @@ impl Ledger {
             event(tx, id, &stamp, "auto_refill_claimed")?;
             Ok(Some(task))
         })?;
+        distributed_claims::flush_deposits(deposits);
         let Some((prompt,light,portable,read_only)) = claim else {
             return Ok(denied.get().unwrap_or("conflict"));
         };
@@ -560,11 +562,12 @@ impl PeerEnd {
 
 impl Ledger {
     pub(crate) fn peer_progress(&mut self,run:&str,finished:Option<PeerEnd>)->Result<bool> {
-        self.write(|tx|{
+        let mut deposits = Vec::new();
+        let done = self.write(|tx|{
             let Some((item,stamp))=tx.query_row("SELECT item_id,claimed_at FROM refill_claims JOIN refill_launching USING(run_id)
                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",params![run,std::process::id()],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(true)};
-            let now = distributed_claims::local_tick(tx, Utc::now())?;
+            let now = distributed_claims::local_tick(tx, Utc::now(), &mut deposits)?;
             let Some((status,kind))=finished.map(PeerEnd::record) else {
                 tx.execute("UPDATE refill_claims SET heartbeat_ms=? WHERE run_id=?",params![now.timestamp_millis(),run])?;
                 return Ok(false)
@@ -577,6 +580,8 @@ impl Ledger {
             }
             tx.execute("DELETE FROM refill_claims WHERE run_id=?",[run])?;
             Ok(true)
-        })
+        })?;
+        distributed_claims::flush_deposits(deposits);
+        Ok(done)
     }
 }

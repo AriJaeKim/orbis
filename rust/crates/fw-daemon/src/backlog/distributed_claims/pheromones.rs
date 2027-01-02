@@ -68,7 +68,7 @@ struct PheromoneEntry {
 /// Deferred pheromone update emitted inside a SQLite transaction and flushed
 /// only after the enclosing transaction commits successfully.
 #[derive(Clone, Debug)]
-pub(super) struct PheromoneDeposit {
+pub(in crate::backlog) struct PheromoneDeposit {
     ledger: String,
     host: Option<String>,
     worker: Option<String>,
@@ -231,9 +231,18 @@ pub(super) fn decay_strength(strength: f64, elapsed_secs: f64) -> f64 {
 
 /// Normalize a SQLite connection path so separate databases never collide in memory.
 pub(super) fn ledger_scope(conn: &Connection) -> String {
-    conn.path()
-        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
-        .unwrap_or_default()
+    conn.path().map(normalize_scope_path).unwrap_or_default()
+}
+
+fn normalize_scope_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('\\', "/").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
 }
 
 pub(super) fn priority_rank(priority: &str) -> u8 {
@@ -262,7 +271,7 @@ fn with_table<T>(f: impl FnOnce(&mut PheromoneTable) -> T) -> T {
 }
 
 /// Flush committed pheromone deposits into the bounded in-memory table.
-pub(super) fn flush_deposits(deposits: Vec<PheromoneDeposit>) {
+pub(in crate::backlog) fn flush_deposits(deposits: Vec<PheromoneDeposit>) {
     if deposits.is_empty() {
         return;
     }
@@ -287,39 +296,58 @@ pub(super) fn flush_deposits(deposits: Vec<PheromoneDeposit>) {
     });
 }
 
-/// Return the lazily decayed repellent penalty for `(host, worker)` claiming `item_id`,
-/// including any uncommitted deposits produced earlier in the same transaction.
-pub(super) fn worker_penalty_with_pending(
+/// Return lazily decayed repellent penalties for `(host, worker)` across `item_ids`
+/// in a single mutex acquisition, including uncommitted deposits from the same transaction.
+pub(super) fn worker_penalties_with_pending<'a, I>(
     ledger: &str,
     host: &str,
     worker: &str,
-    item_id: &str,
+    item_ids: I,
     now_ms: i64,
     pending: &[PheromoneDeposit],
-) -> f64 {
-    let (mut host_s, mut worker_s) = with_table(|table| {
-        (
-            table.strength(&PheromoneKey::host(ledger, host, item_id), now_ms),
-            table.strength(&PheromoneKey::worker(ledger, host, worker, item_id), now_ms),
-        )
+) -> Vec<f64>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let ids: Vec<&'a str> = item_ids.into_iter().collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut strengths: Vec<(f64, f64)> = with_table(|table| {
+        ids.iter()
+            .map(|item_id| {
+                (
+                    table.strength(&PheromoneKey::host(ledger, host, item_id), now_ms),
+                    table.strength(&PheromoneKey::worker(ledger, host, worker, item_id), now_ms),
+                )
+            })
+            .collect()
     });
-    for deposit in pending {
-        if deposit.ledger != ledger || deposit.item_id != item_id {
-            continue;
-        }
-        let Some(d_host) = deposit.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        if d_host != host {
-            continue;
-        }
-        let delta = decay_strength(deposit.amount, elapsed_seconds(now_ms, deposit.at_ms));
-        host_s = (host_s + delta).min(MAX_STRENGTH);
-        if deposit.worker.as_deref().map(str::trim) == Some(worker) {
-            worker_s = (worker_s + delta).min(MAX_STRENGTH);
+    if !pending.is_empty() {
+        for (item_id, (host_s, worker_s)) in ids.iter().zip(&mut strengths) {
+            for deposit in pending {
+                if deposit.ledger != ledger || deposit.item_id != *item_id {
+                    continue;
+                }
+                let Some(d_host) = deposit.host.as_deref().map(str::trim).filter(|h| !h.is_empty())
+                else {
+                    continue;
+                };
+                if d_host != host {
+                    continue;
+                }
+                let delta = decay_strength(deposit.amount, elapsed_seconds(now_ms, deposit.at_ms));
+                *host_s = (*host_s + delta).min(MAX_STRENGTH);
+                if deposit.worker.as_deref().map(str::trim) == Some(worker) {
+                    *worker_s = (*worker_s + delta).min(MAX_STRENGTH);
+                }
+            }
         }
     }
-    worker_s + HOST_PENALTY_WEIGHT * host_s
+    strengths
+        .into_iter()
+        .map(|(host_s, worker_s)| worker_s + HOST_PENALTY_WEIGHT * host_s)
+        .collect()
 }
 
 #[cfg(test)]
@@ -330,7 +358,7 @@ pub(super) fn worker_penalty(
     item_id: &str,
     now_ms: i64,
 ) -> f64 {
-    worker_penalty_with_pending(ledger, host, worker, item_id, now_ms, &[])
+    worker_penalties_with_pending(ledger, host, worker, [item_id], now_ms, &[])[0]
 }
 
 #[cfg(test)]
@@ -461,5 +489,180 @@ mod tests {
         db.0.execute_batch("CREATE TRIGGER fail_ev BEFORE INSERT ON backlog_events BEGIN SELECT RAISE(ABORT,'boom'); END;").unwrap();
         assert!(db.reap_orphans(1).is_err());
         assert_eq!(worker_penalty(&scope, "pc-x", "w-x", &id, t0.timestamp_millis()), 0.0);
+    }
+
+    #[test]
+    fn rollback_after_sweep_or_local_tick_flushes_zero_pheromones() {
+        use super::super::*;
+        use crate::{storage::tests::TempDir, threads::ThreadStore};
+
+        let dir = TempDir::new("pheromone-post-commit");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let mut db = Ledger::open(dir.path()).unwrap();
+        let scope = ledger_scope(&db.0);
+        let id_a = db.upsert(&Entry { repo: "fw".into(), title: "sweep-rb-a".into(), ..Default::default() }).unwrap();
+        let id_b = db.upsert(&Entry { repo: "fw".into(), title: "sweep-rb-b".into(), ..Default::default() }).unwrap();
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = DateTime::from_timestamp(1_700_000_120, 0).unwrap();
+        let t1_ms = t1.timestamp_millis();
+
+        assert_eq!(execute(&mut db, Op::Claim, Some(&id_a), json!({"host_id": "pc-rb", "worker_id": "w-a", "lease_ttl_s": 60}), Caller::Local, &|| t0).unwrap().0, 200);
+        assert_eq!(execute(&mut db, Op::Claim, Some(&id_b), json!({"host_id": "pc-rb", "worker_id": "w-b", "lease_ttl_s": 60}), Caller::Local, &|| t0).unwrap().0, 200);
+
+        // 1) Fallible write failing after `sweep`: transaction rolls back, 0 deposits in memory.
+        let mut sweep_deposits = Vec::new();
+        let err = db.write(|tx| {
+            let _ = sweep(tx, t1, &mut sweep_deposits)?;
+            assert_eq!(sweep_deposits.len(), 2);
+            assert_eq!(worker_penalty(&scope, "pc-rb", "w-a", &id_a, t1_ms), 0.0);
+            Err::<(), _>(Error::Conflict)
+        });
+        assert!(err.is_err());
+        if err.is_ok() {
+            flush_deposits(sweep_deposits);
+        }
+        let active_leases: i64 = db
+            .0
+            .query_row("SELECT count(*) FROM backlog_items WHERE claim_lease_id IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_leases, 2);
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-a", &id_a, t1_ms), 0.0);
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-b", &id_b, t1_ms), 0.0);
+
+        // 2) Fallible write failing after `local_tick` (and via real `reconcile_refills` caller).
+        let mut tick_deposits = Vec::new();
+        let tick_err = db.write(|tx| {
+            let _ = local_tick(tx, t1, &mut tick_deposits)?;
+            assert_eq!(tick_deposits.len(), 2);
+            assert_eq!(worker_penalty(&scope, "pc-rb", "w-b", &id_b, t1_ms), 0.0);
+            Err::<(), _>(Error::Invalid)
+        });
+        assert!(tick_err.is_err());
+        if tick_err.is_ok() {
+            flush_deposits(tick_deposits);
+        }
+        db.0.execute(
+            "INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,epoch,heartbeat_ms)
+             VALUES (?1,'bad-run','2026-01-01T00:00:00Z',1,1,1)",
+            [&id_a],
+        )
+        .unwrap();
+        assert!(crate::backlog::refill_claims::reconcile_refills(&store).is_err());
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-a", &id_a, t1_ms), 0.0);
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-b", &id_b, t1_ms), 0.0);
+
+        // Once the bad refill row is removed, a committed `sweep_expired` flushes both deposits.
+        db.0.execute("DELETE FROM refill_claims", []).unwrap();
+        sweep_expired(&mut db, t1).unwrap();
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-a", &id_a, t1_ms), 1.25);
+        assert_eq!(worker_penalty(&scope, "pc-rb", "w-b", &id_b, t1_ms), 1.25);
+    }
+
+    #[test]
+    fn local_rejected_release_does_not_penalize_remote_holder() {
+        use super::super::*;
+        use crate::storage::tests::TempDir;
+
+        let dir = TempDir::new("pheromone-local-release");
+        let mut db = Ledger::open(dir.path()).unwrap();
+        let scope = ledger_scope(&db.0);
+        let id = db.upsert(&Entry { repo: "fw".into(), title: "remote-held".into(), ..Default::default() }).unwrap();
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = DateTime::from_timestamp(1_700_000_010, 0).unwrap();
+
+        let peer_repos = vec!["fw".to_owned()];
+        let remote_peer = Caller::Peer { host: "pc-remote-holder", repos: &peer_repos };
+        let claimed = execute(
+            &mut db,
+            Op::Claim,
+            Some(&id),
+            json!({"host_id": "pc-remote-holder", "worker_id": "w-remote", "lease_ttl_s": 120}),
+            remote_peer,
+            &|| t0,
+        )
+        .unwrap();
+        assert_eq!(claimed.0, 200);
+
+        // Stale local caller attempts release with wrong lease_id -> 409 lease_mismatch.
+        let rej = execute(
+            &mut db,
+            Op::Release,
+            Some(&id),
+            json!({"lease_id": "stale-local-lease"}),
+            Caller::Local,
+            &|| t1,
+        )
+        .unwrap();
+        assert_eq!((rej.0, rej.1["error"].as_str()), (409, Some("lease_mismatch")));
+
+        let t1_ms = t1.timestamp_millis();
+        assert_eq!(worker_penalty(&scope, "pc-remote-holder", "w-remote", &id, t1_ms), 0.0);
+        if let Some(local_host) = sysinfo::System::host_name()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+        {
+            assert_ne!(local_host, "pc-remote-holder");
+            assert_eq!(worker_penalty(&scope, &local_host, "w-local", &id, t1_ms), HOST_PENALTY_WEIGHT);
+        }
+    }
+
+    #[test]
+    fn normalize_scope_path_lowercases_only_on_windows() {
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_scope_path(r"C:\Temp\CaseCheck\backlog.sqlite3"),
+            "c:/temp/casecheck/backlog.sqlite3"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_scope_path("/tmp/CaseCheck/backlog.sqlite3"),
+                "/tmp/CaseCheck/backlog.sqlite3"
+            );
+            assert_ne!(
+                normalize_scope_path("/tmp/CaseCheck/backlog.sqlite3"),
+                normalize_scope_path("/tmp/casecheck/backlog.sqlite3")
+            );
+        }
+    }
+
+    #[test]
+    fn claim_next_ignores_malformed_file_scope_on_unchosen_lower_priority_item() {
+        use super::super::*;
+        use crate::storage::tests::TempDir;
+
+        let dir = TempDir::new("pheromone-lazy-scope");
+        let mut db = Ledger::open(dir.path()).unwrap();
+        let high = db
+            .upsert(&Entry {
+                repo: "fw".into(),
+                title: "high".into(),
+                priority: Some("P0".into()),
+                file_scope: vec!["src/clean.rs".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let low = db
+            .upsert(&Entry {
+                repo: "fw".into(),
+                title: "low-bad-scope".into(),
+                priority: Some("P2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Valid JSON object satisfies SQLite CHECK(json_valid(file_scope)) while failing Vec<String> parse.
+        db.0.execute("UPDATE backlog_items SET file_scope='{}' WHERE id=?", [&low]).unwrap();
+
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let reply = execute(
+            &mut db,
+            Op::ClaimNext,
+            None,
+            json!({"host_id": "pc-a", "worker_id": "w-a", "lease_ttl_s": 60}),
+            Caller::Local,
+            &|| t0,
+        )
+        .unwrap();
+        assert_eq!((reply.0, reply.1["item"]["id"].as_str()), (200, Some(high.as_str())));
     }
 }

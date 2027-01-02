@@ -202,7 +202,9 @@ pub(super) fn execute(
             return Ok((409, json!({"error": "claimant_outside_group"})));
         }
         if let Some(node) = node.as_deref().filter(|_| claim)
-            && let Some(mut reply) = with(&shared, |tx| retried(tx, op, id, &request, &caller, node, clock))?
+            && let Some(mut reply) = with_deposits(&shared, |tx, deposits| {
+                retried(tx, (op, id, &request), &caller, node, clock, deposits)
+            })?
         {
             reply.1["leader_epoch"] = json!(lead.term);
             return Ok(reply);
@@ -242,6 +244,16 @@ fn with<T>(shared: &Mutex<Ledger>, action: impl FnOnce(&Transaction) -> Result<T
     shared.lock().map_err(|_| Error::Unavailable)?.write(action)
 }
 
+fn with_deposits<T>(
+    shared: &Mutex<Ledger>,
+    action: impl FnOnce(&Transaction, &mut Vec<distributed_claims::PheromoneDeposit>) -> Result<T>,
+) -> Result<T> {
+    let mut deposits = Vec::new();
+    let out = with(shared, |tx| action(tx, &mut deposits))?;
+    distributed_claims::flush_deposits(deposits);
+    Ok(out)
+}
+
 fn reported(tx: &Transaction, id: &str) -> Result<()> {
     tx.execute("UPDATE replicated_claims SET unreported=0 WHERE item_id=?", [id])?;
     Ok(())
@@ -250,8 +262,9 @@ fn reported(tx: &Transaction, id: &str) -> Result<()> {
 /// A claimant that was told `replication_unconfirmed` and asks again gets the
 /// claim made for it, instead of waiting for that claim to expire.
 fn retried(
-    tx: &Transaction, op: Op, id: Option<&str>, request: &Value, caller: &Caller, node: &str,
+    tx: &Transaction, (op, id, request): (Op, Option<&str>, &Value), caller: &Caller, node: &str,
     clock: &dyn Fn() -> DateTime<Utc>,
+    deposits: &mut Vec<distributed_claims::PheromoneDeposit>,
 ) -> Result<Option<Reply>> {
     fn body<T: serde::de::DeserializeOwned>(request: &Value) -> Result<T> {
         serde_json::from_value(request.clone()).map_err(|_| Error::Invalid)
@@ -268,7 +281,7 @@ fn retried(
         }
         _ => return Ok(None),
     };
-    let now = distributed_claims::sweep(tx, clock())?;
+    let now = distributed_claims::sweep(tx, clock(), deposits)?;
     let found = tx
         .prepare(
             "SELECT q.id,q.repo FROM replicated_claims AS r JOIN backlog_items AS q ON q.id=r.item_id
@@ -394,8 +407,8 @@ fn retire(
     balancer: &WorkloadBalancer, shared: &Mutex<Ledger>, lead: &Leadership,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<bool> {
-    let ended = with(shared, |tx| {
-        let now = distributed_claims::sweep(tx, clock())?.timestamp_millis();
+    let ended = with_deposits(shared, |tx, deposits| {
+        let now = distributed_claims::sweep(tx, clock(), deposits)?.timestamp_millis();
         let mut ended = BTreeMap::new();
         for (id, held) in lead.items.iter().filter(|(_, r)| r.lease_id.is_some()) {
             let found = tx

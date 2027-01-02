@@ -56,9 +56,10 @@ pub(crate) fn begin_refill_launch(dir: &Path, id: &str) -> io::Result<()> {
 pub(crate) fn record_refill_worker(dir: &Path, id: &str, pid: u32) -> io::Result<()> {
     let mut ledger =
         Ledger::open(dir).map_err(|_| io::Error::other("refill ledger unavailable"))?;
+    let mut deposits = Vec::new();
     let changed = ledger
         .write(|tx| {
-            let now = distributed_claims::local_tick(tx, Utc::now())?;
+            let now = distributed_claims::local_tick(tx, Utc::now(), &mut deposits)?;
             Ok(tx.execute(
                 "UPDATE refill_claims SET worker_pid=?, worker_start=?, heartbeat_ms=?
          WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",
@@ -75,6 +76,7 @@ pub(crate) fn record_refill_worker(dir: &Path, id: &str, pid: u32) -> io::Result
             )?)
         })
         .map_err(|_| io::Error::other("refill worker registration failed"))?;
+    distributed_claims::flush_deposits(deposits);
     if changed != 1 {
         return Err(io::Error::other("refill ownership lost"));
     }
@@ -120,12 +122,24 @@ pub(crate) fn reconcile_refills(store: &ThreadStore) -> io::Result<Recovery> {
         return Ok(Recovery::default());
     }
     Ledger::open(dir)
-        .and_then(|mut ledger| ledger.write(|tx| reconcile(tx, store, Utc::now())))
+        .and_then(|mut ledger| reconcile_at(&mut ledger, store, Utc::now()))
         .map_err(|_| io::Error::other("refill claim recovery failed"))
 }
 
-fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Result<Recovery> {
-    let now = distributed_claims::local_tick(tx, now)?;
+fn reconcile_at(ledger: &mut Ledger, store: &ThreadStore, now: DateTime<Utc>) -> Result<Recovery> {
+    let mut deposits = Vec::new();
+    let recovery = ledger.write(|tx| reconcile(tx, store, now, &mut deposits))?;
+    distributed_claims::flush_deposits(deposits);
+    Ok(recovery)
+}
+
+fn reconcile(
+    tx: &Transaction,
+    store: &ThreadStore,
+    now: DateTime<Utc>,
+    deposits: &mut Vec<distributed_claims::PheromoneDeposit>,
+) -> Result<Recovery> {
+    let now = distributed_claims::local_tick(tx, now, deposits)?;
     let mut recovery = Recovery::default();
     let mut statement = tx.prepare(
         "SELECT item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms,

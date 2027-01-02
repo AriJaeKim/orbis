@@ -15,9 +15,16 @@ use std::{cmp::Reverse, collections::VecDeque};
 
 /// Maximum connected-component size solved exactly via `u32` bitmask branch-and-bound.
 pub(super) const MAX_EXACT_COMPONENT: usize = 32;
-/// Base weight strictly above `u32::MAX` so higher cardinality always outweighs priority tweaks,
-/// while preserving strict monotonicity over all `TrainSlice.priority` values.
-const SLICE_BASE_WEIGHT: u64 = 1_u64 << 33;
+/// Base weight (`2^40`, 256x `u32::MAX`) so any `(k + 1)`-slice set strictly outweighs any
+/// `k`-slice set across the entire `MAX_TRAIN_SLICES` (30) capacity without `u64` overflow.
+const SLICE_BASE_WEIGHT: u64 = 1_u64 << 40;
+
+const _: () = {
+    let max_single = SLICE_BASE_WEIGHT + (u32::MAX as u64);
+    let max_slices = super::MAX_TRAIN_SLICES as u64;
+    assert!(max_slices.checked_mul(max_single).is_some());
+    assert!(max_slices * max_single < (max_slices + 1) * SLICE_BASE_WEIGHT);
+};
 
 /// One candidate vertex in the conflict graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +40,11 @@ pub(super) struct MwisNode {
 pub(super) struct MwisSolution {
     /// Selected original node indices, sorted ascending.
     pub(super) selected: Vec<usize>,
+    #[cfg(test)]
     pub(super) total_weight: u128,
+    #[cfg(test)]
     pub(super) components_solved: usize,
+    #[cfg(test)]
     pub(super) used_greedy_fallback: bool,
 }
 
@@ -62,8 +72,9 @@ pub(super) fn solve(nodes: &[MwisNode], edges: &[(usize, usize)]) -> MwisSolutio
 
     let mut visited = vec![false; n];
     let mut selected = Vec::new();
-    let mut total_weight = 0_u128;
+    #[cfg(test)]
     let mut components_solved = 0_usize;
+    #[cfg(test)]
     let mut used_greedy_fallback = false;
     let mut queue = VecDeque::new();
 
@@ -86,34 +97,40 @@ pub(super) fn solve(nodes: &[MwisNode], edges: &[(usize, usize)]) -> MwisSolutio
                 }
             }
         }
-        components_solved += 1;
+        #[cfg(test)]
+        {
+            components_solved += 1;
+        }
 
         if comp.len() == 1 {
             selected.push(comp[0]);
-            total_weight += u128::from(nodes[comp[0]].weight);
             continue;
         }
         // Sort component vertices best-first: higher weight, then lower deterministic key.
         comp.sort_by_key(|&idx| (Reverse(nodes[idx].weight), nodes[idx].key));
 
-        let (chosen_local, fell_back) = if comp.len() <= MAX_EXACT_COMPONENT {
-            (solve_exact_component(&comp, nodes, &adj), false)
+        let chosen_local = if comp.len() <= MAX_EXACT_COMPONENT {
+            solve_exact_component(&comp, nodes, &adj)
         } else {
-            (solve_greedy_component(&comp, nodes, &adj), true)
+            #[cfg(test)]
+            {
+                used_greedy_fallback = true;
+            }
+            solve_greedy_component(&comp, nodes, &adj)
         };
-        used_greedy_fallback |= fell_back;
         for local_idx in chosen_local {
-            let orig = comp[local_idx];
-            selected.push(orig);
-            total_weight += u128::from(nodes[orig].weight);
+            selected.push(comp[local_idx]);
         }
     }
 
     selected.sort_unstable();
     MwisSolution {
+        #[cfg(test)]
+        total_weight: selected.iter().map(|&idx| u128::from(nodes[idx].weight)).sum(),
         selected,
-        total_weight,
+        #[cfg(test)]
         components_solved,
+        #[cfg(test)]
         used_greedy_fallback,
     }
 }
@@ -373,7 +390,33 @@ mod tests {
     fn slice_weight_prioritizes_cardinality_then_strict_priority_order() {
         assert!(slice_weight(0) > slice_weight(1));
         assert!(slice_weight(u32::MAX - 1) > slice_weight(u32::MAX));
-        assert!(u128::from(slice_weight(u32::MAX)) * 2 > u128::from(slice_weight(0)));
+        let max_slices = super::super::MAX_TRAIN_SLICES as u64;
+        assert!(max_slices.checked_mul(slice_weight(0)).is_some());
+        assert!((max_slices - 1) * slice_weight(0) < max_slices * slice_weight(u32::MAX));
+    }
+
+    #[test]
+    fn k_3_4_four_lowest_priority_slices_strictly_beat_three_highest_priority_slices() {
+        // Complete bipartite graph K_{3,4}: 3 priority-0 slices vs 4 priority-u32::MAX slices.
+        let mut graph = Vec::new();
+        for pr in 1..=3_u64 {
+            graph.push(MwisNode { key: pr, weight: slice_weight(0) });
+        }
+        for pr in 4..=7_u64 {
+            graph.push(MwisNode { key: pr, weight: slice_weight(u32::MAX) });
+        }
+        let mut edges = Vec::new();
+        for left in 0..3 {
+            for right in 3..7 {
+                edges.push((left, right));
+            }
+        }
+        let sol = solve(&graph, &edges);
+        assert_eq!(sol.selected, vec![3, 4, 5, 6]);
+        assert!(sol.total_weight > u128::from(slice_weight(0)) * 3);
+        assert_eq!(sol.total_weight, u128::from(slice_weight(u32::MAX)) * 4);
+        assert_eq!(sol.components_solved, 1);
+        assert!(!sol.used_greedy_fallback);
     }
 
     #[test]
