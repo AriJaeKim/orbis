@@ -145,3 +145,85 @@ fn git_route_falls_back_to_git_for_includes_worktree_config_and_reftable() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn git_route_local_upstream_and_unusual_config_match_fallback_oracle() {
+    let dir = make_temp_dir("git-gix-local-upstream");
+    init_git(&dir);
+    fs::write(dir.join("README.md"), "base\n").unwrap();
+    assert!(run_git(&dir, &["add", "README.md"]).status.success());
+    assert!(run_git(&dir, &["commit", "-m", "base"]).status.success());
+
+    // Diverge a local-tracking branch (`branch.<name>.remote == "."`): ahead 2, behind 1.
+    assert!(run_git(&dir, &["checkout", "-b", "local-track"]).status.success());
+    assert!(run_git(&dir, &["commit", "--allow-empty", "-m", "local one"]).status.success());
+    assert!(
+        run_git(
+            &dir,
+            &["commit", "--allow-empty", "-m", "multi-line\nfirst paragraph\n\nbody"],
+        )
+        .status
+        .success()
+    );
+    assert!(run_git(&dir, &["checkout", "main"]).status.success());
+    assert!(run_git(&dir, &["commit", "--allow-empty", "-m", "main ahead"]).status.success());
+    assert!(run_git(&dir, &["checkout", "local-track"]).status.success());
+    assert!(run_git(&dir, &["branch", "--set-upstream-to=main"]).status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run_git(&dir, &["config", "branch.local-track.remote"]).stdout)
+            .trim(),
+        "."
+    );
+
+    super::super::CONTEXT_GIT_SPAWNS.with(|n| n.set(0));
+    let resp = git_raw_response(&dir);
+    assert_eq!(resp.status, 200);
+    assert!(
+        super::super::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get) > 0,
+        "local upstream must fall back to git"
+    );
+    let actual: Value = serde_json::from_slice(&resp.body).unwrap();
+    let expected = git_fallback_json(&dir, false);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        (actual["ahead"].as_u64(), actual["behind"].as_u64()),
+        (Some(2), Some(1))
+    );
+
+    // Multi-line first-paragraph summary without local upstream also falls back for exact `%s`.
+    assert!(run_git(&dir, &["branch", "--unset-upstream"]).status.success());
+    super::super::CONTEXT_GIT_SPAWNS.with(|n| n.set(0));
+    let multiline_resp = git_raw_response(&dir);
+    assert!(
+        super::super::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get) > 0,
+        "multi-line summary paragraph must fall back to git"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&multiline_resp.body).unwrap(),
+        git_fallback_json(&dir, false)
+    );
+
+    // Multi-valued `branch.<name>.merge` also falls back cleanly to git.
+    assert!(run_git(&dir, &["checkout", "main"]).status.success());
+    assert!(run_git(&dir, &["remote", "add", "origin", dir.to_str().unwrap()]).status.success());
+    assert!(run_git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]).status.success());
+    assert!(run_git(&dir, &["update-ref", "refs/remotes/origin/local-track", "local-track"]).status.success());
+    assert!(run_git(&dir, &["branch", "--set-upstream-to=origin/main"]).status.success());
+    assert!(
+        run_git(&dir, &["config", "--add", "branch.main.merge", "refs/heads/local-track"])
+            .status
+            .success()
+    );
+    super::super::CONTEXT_GIT_SPAWNS.with(|n| n.set(0));
+    let multi_merge_resp = git_raw_response(&dir);
+    assert!(
+        super::super::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get) > 0,
+        "multi-valued branch.<name>.merge must fall back to git"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&multi_merge_resp.body).unwrap(),
+        git_fallback_json(&dir, false)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

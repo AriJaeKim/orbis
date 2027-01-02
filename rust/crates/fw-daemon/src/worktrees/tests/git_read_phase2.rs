@@ -1,7 +1,8 @@
 #[test]
 fn phase2_worktree_helpers_match_git_oracle_with_zero_spawns() {
-    use crate::worktrees::git::{
-        check_removal_index, collect_filter_drivers_in_context, is_worktree_clean_or_git,
+    use crate::worktrees::{
+        WorktreeError,
+        git::{check_removal_index, collect_filter_drivers_in_context, is_worktree_clean_or_git},
     };
     let f = TempGitFixture::new("gix-p2-helpers");
     let wt = f.worktree_root.join("wt_p2");
@@ -20,8 +21,11 @@ fn phase2_worktree_helpers_match_git_oracle_with_zero_spawns() {
     super::super::GIT_SPAWNS.with(|n| n.set(0));
     collect_filter_drivers_in_context(&wt, Some(&admin), &mut drivers, Duration::from_secs(5)).unwrap();
     assert!(drivers.is_empty());
+    let probe_err = || WorktreeError::LimitExceeded("removal probe incomplete".into());
     check_removal_index(&admin, &wt, &drivers, Duration::from_secs(5)).unwrap();
-    assert!(is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5)).unwrap());
+    assert!(
+        is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5), probe_err).unwrap()
+    );
     let reader = Repository::from_git_dir_with_worktree_all_untracked(&admin, &wt).unwrap();
     assert_eq!(reader.is_head_pushed(deadline()), Some(true));
     assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
@@ -29,21 +33,29 @@ fn phase2_worktree_helpers_match_git_oracle_with_zero_spawns() {
     // 2. Racily-clean same-content rewrite stays clean with 0 spawns.
     fs::write(wt.join("README.md"), "hello world\n").unwrap();
     super::super::GIT_SPAWNS.with(|n| n.set(0));
-    assert!(is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5)).unwrap());
+    assert!(
+        is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5), probe_err).unwrap()
+    );
     assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
 
     // 3. Nested untracked file is still caught despite status.showUntrackedFiles=no.
     fs::create_dir(wt.join("nested")).unwrap();
     fs::write(wt.join("nested/new.txt"), "new\n").unwrap();
     super::super::GIT_SPAWNS.with(|n| n.set(0));
-    assert!(!is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5)).unwrap());
+    assert!(
+        !is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5), probe_err)
+            .unwrap()
+    );
     assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
     fs::remove_dir_all(wt.join("nested")).unwrap();
 
     // 4. Dirty tracked edit reports dirty with 0 spawns.
     fs::write(wt.join("README.md"), "dirty edit\n").unwrap();
     super::super::GIT_SPAWNS.with(|n| n.set(0));
-    assert!(!is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5)).unwrap());
+    assert!(
+        !is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5), probe_err)
+            .unwrap()
+    );
     assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
     fs::write(wt.join("README.md"), "hello world\n").unwrap();
 
@@ -70,8 +82,9 @@ fn phase2_worktree_helpers_match_git_oracle_with_zero_spawns() {
 
 #[test]
 fn phase2_worktree_helpers_fall_back_on_filters_extensions_reftable_and_redirects() {
-    use crate::worktrees::git::{
-        check_removal_index, collect_filter_drivers_in_context, is_worktree_clean_or_git,
+    use crate::worktrees::{
+        WorktreeError,
+        git::{check_removal_index, collect_filter_drivers_in_context, is_worktree_clean_or_git},
     };
     let check_fallback = |label: &str, f: &TempGitFixture| {
         let mut drivers = BTreeSet::new();
@@ -150,7 +163,41 @@ fn phase2_worktree_helpers_fall_back_on_filters_extensions_reftable_and_redirect
         fs::write(f.repo.join("ita.txt"), "intent\n").unwrap();
         git(&f.repo, &["add", "-N", "ita.txt"]);
         super::super::GIT_SPAWNS.with(|n| n.set(0));
-        assert!(!is_worktree_clean_or_git(&admin, &f.repo, &empty, Duration::from_secs(5)).unwrap());
+        assert!(
+            !is_worktree_clean_or_git(&admin, &f.repo, &empty, Duration::from_secs(5), || {
+                WorktreeError::LimitExceeded("removal probe incomplete".into())
+            })
+            .unwrap()
+        );
         assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+    }
+
+    // Manual removal preserves Conflict (not LimitExceeded) when fallback git status truncates.
+    {
+        let f = TempGitFixture::new("gix-p2-manual-conflict");
+        git(&f.repo, &["config", "filter.noop.clean", "cat"]);
+        let svc = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();
+        svc.create("wt_trunc", "feat/trunc", None, None).unwrap();
+        let wt = f.worktree_root.join("wt_trunc");
+        let pad = "a".repeat(90);
+        for idx in 0..160 {
+            fs::write(wt.join(format!("untracked_trunc_{idx:04}_{pad}.txt")), "x").unwrap();
+        }
+        let err = svc.remove("wt_trunc", false).unwrap_err();
+        assert!(
+            matches!(&err, WorktreeError::Conflict(msg) if msg == "dirty or unreadable worktree"),
+            "expected Conflict on truncated fallback status probe, got {err:?}"
+        );
+        let admin = crate::worktrees::validate_workspace_git_dir(&wt, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let mut drivers = BTreeSet::new();
+        drivers.insert("noop".to_owned());
+        assert!(matches!(
+            is_worktree_clean_or_git(&admin, &wt, &drivers, Duration::from_secs(5), || {
+                WorktreeError::LimitExceeded("removal probe incomplete".into())
+            }),
+            Err(WorktreeError::LimitExceeded(_))
+        ));
     }
 }

@@ -145,6 +145,7 @@ pub(super) fn is_worktree_clean_or_git(
     target: &Path,
     drivers: &BTreeSet<String>,
     timeout: Duration,
+    on_incomplete: impl FnOnce() -> WorktreeError,
 ) -> Result<bool, WorktreeError> {
     let deadline = Instant::now() + timeout;
     if drivers.is_empty()
@@ -164,7 +165,7 @@ pub(super) fn is_worktree_clean_or_git(
     ]);
     let out = run_git_bounded_with_timeout(status, MAX_COMMAND_STDOUT_BYTES, MAX_STDERR_BYTES, left)?;
     if !out.status.success() || out.stdout_truncated {
-        return Err(WorktreeError::LimitExceeded("removal probe incomplete".into()));
+        return Err(on_incomplete());
     }
     Ok(out.stdout.is_empty())
 }

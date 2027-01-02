@@ -102,8 +102,9 @@ pub(super) fn remove_worktree_locked_with_admin(
         crate::worktrees::git::check_removal_index(
             &wt_git_dir, &canonical_target, &drivers, timeout,
         )?;
-        if !is_worktree_clean_or_git(&wt_git_dir, &canonical_target, &drivers, timeout)? {
-            return Err(WorktreeError::Conflict("dirty or unreadable worktree".into()));
+        let dirty_err = || WorktreeError::Conflict("dirty or unreadable worktree".into());
+        if !is_worktree_clean_or_git(&wt_git_dir, &canonical_target, &drivers, timeout, dirty_err)? {
+            return Err(dirty_err());
         }
         verify_registration(&canonical_target, &wt_git_dir)?;
         Some(inv)

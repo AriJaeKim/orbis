@@ -196,7 +196,9 @@ impl WorktreeService {
                 if entry_present(&target.join(".gitmodules"))? {
                     return Err(conflict());
                 }
-                if !is_worktree_clean_or_git(&dir, &target, &drivers, timeout)?
+                if !is_worktree_clean_or_git(&dir, &target, &drivers, timeout, || {
+                    WorktreeError::LimitExceeded("removal probe incomplete".into())
+                })?
                     || check_ignored_untracked(&dir, &target, timeout).is_err()
                 {
                     s.skipped_dirty += 1;
