@@ -29,7 +29,9 @@ from tools.backlog_file_scope_common import FailClosedError
 
 MAX_GIT_REF_BYTES = 256
 TERMINAL_STATUSES = frozenset({"done", "dropped", "cancelled", "completed"})
-GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/#+-@]+$")
+GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/#+@-]+$")
+# scheme://host/path or scp-style host:path. Local-path remotes (C:\..., /srv/...) carry no identity.
+REMOTE_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://[^/]+/|[^/\\:]{2,}:(?!//))(?P<path>.+)$", re.I)
 
 
 class Parser(argparse.ArgumentParser):
@@ -115,12 +117,59 @@ def collect_item_git_refs(selected_items, ref_overrides):
         item_id = item["id"]
         raw = ref_overrides.get(item_id)
         if raw is None:
-            sha = item.get("head_sha")
-            branch = item.get("branch")
-            raw = sha if isinstance(sha, str) and sha.strip() else branch
+            raw = item.get("head_sha")
+            if not isinstance(raw, str) or not raw.strip():
+                raw = item.get("branch")
+            if isinstance(raw, str) and not raw.strip():
+                raw = None  # blank means unset; non-strings still fail validate_git_ref
         if raw is not None:
             refs[item_id] = validate_git_ref(raw)
     return refs
+
+
+def repo_key(value):
+    """Lowercased owner/name (or bare name) for a backlog repo value or remote path."""
+    text = value.strip().lower().rstrip("/").removesuffix(".git")
+    return "/".join([part for part in re.split(r"[/:]", text) if part][-2:])
+
+
+def item_repo(item):
+    repo = item.get("repo")
+    return repo_key(repo) if isinstance(repo, str) and repo.strip() else ""
+
+
+def same_repo(left, right):
+    """An unspecified repo is shared; a bare name matches any owner."""
+    if not left or not right:
+        return True
+    if "/" in left and "/" in right:
+        return left == right
+    return left.rsplit("/", 1)[-1] == right.rsplit("/", 1)[-1]
+
+
+def origin_repo_key(repo_root):
+    try:
+        url = pwc.git("config", "--local", "--get", "remote.origin.url", cwd=repo_root).strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+    match = REMOTE_URL_RE.match(url)
+    return repo_key(match["path"]) if match else ""
+
+
+def local_repo_items(selected_items, repo_root):
+    """Keep only items owned by --repo, so no foreign ref is ever resolved or probed there."""
+    named = {item_repo(item) for item in selected_items} - {""}
+    if not named:
+        return selected_items
+    target = origin_repo_key(repo_root) if (repo_root / ".git").exists() else ""
+    if not target:
+        if len(named) > 1:
+            raise FailClosedError("--merge-tree across several repos needs an origin remote URL on --repo")
+        return selected_items
+    local = [item for item in selected_items if same_repo(item_repo(item), target)]
+    if not local:
+        raise FailClosedError(f"--merge-tree: no selected item belongs to the --repo origin {target!r}")
+    return local
 
 
 def resolve_repo_commit(repo_root, ref):
@@ -215,7 +264,9 @@ def classify_pair_collision(left_id, right_id, scope_l, scope_r, repo_index, pol
         ch_l, ch_r = branch_changes
         raw_git = pwc.overlaps(pwc.scope_index(set(scope_l) | ch_l), pwc.scope_index(set(scope_r) | ch_r))
         git_overlaps = set(canonicalize_paths(raw_git, repo_index, policy)) - shared_declared
-    encompassed_hubs = set(common.item_hub_locks(scope_l, policy)) & set(common.item_hub_locks(scope_r, policy))
+    encompassed_hubs = common.shared_hub_locks(
+        common.item_hub_locks(scope_l, policy), common.item_hub_locks(scope_r, policy)
+    )
     canon_merge = None if merge_conflict is None else canonicalize_paths(merge_conflict, repo_index, policy)
     all_paths = canonicalize_paths(
         shared_declared | git_overlaps | encompassed_hubs | set(canon_merge or ()),
@@ -224,7 +275,9 @@ def classify_pair_collision(left_id, right_id, scope_l, scope_r, repo_index, pol
     classes = {"hard_source": [], "implicit_hub_locks": [], "generated_artifacts": []}
     for path in all_paths:
         classes[policy.classify(path)].append(path)
-    exact_files, prefix_hits = split_exact_vs_prefix(scope_l, scope_r, shared_declared | git_overlaps, repo_index, policy)
+    exact_files, prefix_hits = split_exact_vs_prefix(
+        scope_l, scope_r, branch_changes, shared_declared | git_overlaps, repo_index, policy
+    )
     blocking_merge = [p for p in (canon_merge or ()) if policy.classify(p) != "generated_artifacts"]
     ctypes = [
         kind for kind, hit in (
@@ -243,18 +296,25 @@ def classify_pair_collision(left_id, right_id, scope_l, scope_r, repo_index, pol
     }
 
 
-def split_exact_vs_prefix(scope_l, scope_r, overlaps_set, repo_index, policy):
+def split_exact_vs_prefix(scope_l, scope_r, branch_changes, overlaps_set, repo_index, policy):
     blocking = [p for p in sorted(overlaps_set) if policy.classify(p) != "generated_artifacts"]
-    lit_l = {p.lower(): p for p in scope_l if not common.has_glob(p) and p.lower() not in repo_index.dirs_lower}
-    lit_r = {p.lower(): p for p in scope_r if not common.has_glob(p) and p.lower() not in repo_index.dirs_lower}
-    exact_keys = set(lit_l) & set(lit_r)
+
+    def file_keys(scope, changed):
+        declared = {p.lower() for p in scope if not common.has_glob(p) and p.lower() not in repo_index.dirs_lower}
+        return declared | {p.lower() for p in changed}  # diff-tree output is always files
+
+    changed_l, changed_r = branch_changes if branch_changes is not None else ((), ())
+    exact_keys = file_keys(scope_l, changed_l) & file_keys(scope_r, changed_r)
     return [p for p in blocking if p.lower() in exact_keys], [p for p in blocking if p.lower() not in exact_keys]
 
 
 def check_wave_conflicts(selected_items, effective_scopes, repo_index, policy, *, use_merge_tree, base_ref, ref_overrides):
     base_oid, heads, probes, pair_changes = None, {}, {}, {}
+    skipped = []
     if use_merge_tree:
-        item_refs = collect_item_git_refs(selected_items, ref_overrides)
+        local_items = local_repo_items(selected_items, repo_index.root)
+        skipped = sorted({item["id"] for item in selected_items} - {item["id"] for item in local_items})
+        item_refs = collect_item_git_refs(local_items, ref_overrides)
         try:
             base_oid, heads, probes, pair_changes = probe_git_merge_trees(repo_index.root, item_refs, base_ref)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -262,17 +322,15 @@ def check_wave_conflicts(selected_items, effective_scopes, repo_index, policy, *
     by_id = {item["id"]: item for item in selected_items}
     pairs = []
     for left_id, right_id in combinations(sorted(by_id), 2):
-        repo_l, repo_r = by_id[left_id].get("repo"), by_id[right_id].get("repo")
-        if isinstance(repo_l, str) and isinstance(repo_r, str) and repo_l.strip() and repo_r.strip():
-            if repo_l.strip().lower() != repo_r.strip().lower():
-                continue
+        if not same_repo(item_repo(by_id[left_id]), item_repo(by_id[right_id])):
+            continue
         pair_key = (left_id, right_id)
         pairs.append(classify_pair_collision(
             left_id, right_id, effective_scopes.get(left_id, ()), effective_scopes.get(right_id, ()),
             repo_index, policy, probes.get(pair_key), pair_changes.get(pair_key),
         ))
     return {
-        "base": base_oid, "checked_items": sorted(by_id), "heads": heads,
+        "base": base_oid, "checked_items": sorted(by_id), "heads": heads, "merge_tree_skipped": skipped,
         "pairs": pairs, "probed_pairs": len(probes), "ready": all(p["status"] != "conflict" for p in pairs),
     }
 
@@ -356,7 +414,7 @@ def run_tool(args):
     conflicts_ok = True if conflicts is None else conflicts["ready"]
     applied = False
     can_apply = not state["invalid_scopes"] and conflicts_ok and (not state["unresolved"] or args.allow_partial)
-    if mode == "apply" and can_apply:
+    if mode == "apply" and can_apply and (state["backfilled"] or state["normalized_updates"]):
         for item in items:
             iid = item["id"]
             if iid in state["backfilled"] or iid in state["normalized_updates"]:

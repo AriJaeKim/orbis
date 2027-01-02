@@ -1,6 +1,5 @@
 """Shared filesystem, policy, repository-index, and inference helpers for backlog file_scope."""
 from dataclasses import dataclass
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 from tools import predict_wave_conflicts as pwc
+from tools.backlog_file_scope_glob import (
+    FailClosedError, glob_match, has_glob, is_whole_repo_wildcard,
+    item_hub_locks, safe_match_key, shared_hub_locks, validate_glob_syntax,
+)
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_SCOPE_PATHS = 64
 MAX_PATH_BYTES = 512
 SKIP_REPO_DIRS = frozenset({".git", "__pycache__", "node_modules", "target"})
-GLOB_CHARS = frozenset("*?[{")
+# The only symlinked ancestors tolerated: fixed macOS system aliases (TMPDIR lives under /var).
+DARWIN_SYSTEM_ALIASES = {"/etc": "/private/etc", "/tmp": "/private/tmp", "/var": "/private/var"}
 SOURCE_EXTS = frozenset({
     ".bat", ".cjs", ".cmd", ".css", ".cts", ".html", ".java", ".js", ".json",
     ".jsx", ".kt", ".lock", ".md", ".mjs", ".mts", ".ps1", ".py", ".rs", ".sh",
@@ -29,10 +33,6 @@ URL_RE = re.compile(r"\b(?:https?|file|wss?)://\S+", re.I)
 BACKTICK_RE = re.compile(r"`([^`\r\n]+)`")
 DOTTED_MOD_RE = re.compile(r"\b((?:tools|tests)(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_.*?\[{\]}\\/-]+")
-
-
-class FailClosedError(ValueError):
-    """Raised on invalid JSON, schema errors, path escapes, or failed git probes."""
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,11 @@ def is_reparse_or_symlink(path):
     return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
 
 
+def is_darwin_system_alias(path):
+    target = DARWIN_SYSTEM_ALIASES.get(path.as_posix())
+    return sys.platform == "darwin" and target is not None and os.path.realpath(path) == target
+
+
 def validate_fs_path(path, *, allow_missing_leaf=False):
     raw = str(path)
     if is_unc_or_control(raw):
@@ -92,7 +97,7 @@ def validate_fs_path(path, *, allow_missing_leaf=False):
     chain = [candidate, *candidate.parents]
     skip_leaf = allow_missing_leaf and not is_reparse_or_symlink(candidate) and not candidate.exists()
     for entry in chain[1 if skip_leaf else 0:]:
-        if is_reparse_or_symlink(entry):
+        if is_reparse_or_symlink(entry) and not is_darwin_system_alias(entry):
             raise FailClosedError(f"symlink or reparse point rejected: {entry}")
     return candidate.resolve()
 
@@ -119,9 +124,18 @@ def read_json_strict(path):
         return json.loads(text, object_pairs_hook=pwc.unique_object, parse_constant=reject_json_constant)
     except ValueError as exc:
         raise FailClosedError(f"invalid JSON in {path}: {exc}") from exc
+    except RecursionError as exc:
+        raise FailClosedError(f"JSON nested too deeply in {path}") from exc
 
 
 def atomic_write_utf8(path, payload):
+    try:
+        return replace_json_file(path, payload)
+    except (OSError, UnicodeError, RecursionError) as exc:
+        raise FailClosedError(f"failed writing {path}: {exc}") from exc
+
+
+def replace_json_file(path, payload):
     target = validate_fs_path(path, allow_missing_leaf=True)
     if not target.parent.is_dir():
         raise FailClosedError(f"parent directory does not exist: {target.parent}")
@@ -147,29 +161,6 @@ def atomic_write_utf8(path, payload):
     return True
 
 
-def has_glob(path):
-    return any(ch in GLOB_CHARS for ch in path)
-
-
-def validate_glob_syntax(pattern):
-    if "***" in pattern or "[]" in pattern:
-        raise FailClosedError(f"invalid glob syntax: {pattern!r}")
-    bracket = brace = 0
-    for ch in pattern:
-        if ch == "[":
-            bracket += 1
-        elif ch == "]" and bracket > 0:
-            bracket -= 1
-        elif ch == "{" and not bracket:
-            brace += 1
-        elif ch == "}" and not bracket:
-            brace -= 1
-            if brace < 0:
-                raise FailClosedError(f"unbalanced brace in glob: {pattern!r}")
-    if bracket != 0 or brace != 0:
-        raise FailClosedError(f"unclosed bracket or brace in glob: {pattern!r}")
-
-
 def normalize_scope_entry(raw):
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_PATH_BYTES:
         raise FailClosedError(f"invalid file_scope entry: {raw!r}")
@@ -177,9 +168,9 @@ def normalize_scope_entry(raw):
         norm = pwc.normalized(raw)
     except ValueError as exc:
         raise FailClosedError(str(exc)) from exc
-    if norm in {".", "**"}:
+    if is_whole_repo_wildcard(norm):
         raise FailClosedError(f"whole-repository wildcard rejected: {raw!r}")
-    if has_glob(norm):
+    if has_glob(norm) or "]" in norm or "}" in norm:
         validate_glob_syntax(norm)
     return norm
 
@@ -195,61 +186,6 @@ def normalize_scope_list(raw_scope):
             seen.add(key)
             result.append(norm)
     return result
-
-
-def safe_match_key(path):
-    try:
-        return pwc.normalized(path).lower()
-    except ValueError:
-        return None
-
-
-@lru_cache(maxsize=512)
-def segment_regex(pattern):
-    out = ["^"]
-    i, n = 0, len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch == "*":
-            out.append(".*")
-        elif ch == "?":
-            out.append(".")
-        elif ch == "[":
-            end = pattern.find("]", i + 1)
-            body = pattern[i + 1:end]
-            prefix = "^" if body.startswith(("!", "^")) else ""
-            out.append(f"[{prefix}{re.escape(body[1:] if prefix else body)}]")
-            i = end
-        elif ch == "{":
-            end = pattern.find("}", i + 1)
-            alts = "|".join(re.escape(part) for part in pattern[i + 1:end].split(","))
-            out.append(f"(?:{alts})")
-            i = end
-        else:
-            out.append(re.escape(ch))
-        i += 1
-    out.append("$")
-    return re.compile("".join(out), re.I)
-
-
-def glob_match(pattern, candidate):
-    p_key, c_key = safe_match_key(pattern), safe_match_key(candidate)
-    if not p_key or not c_key:
-        return False
-    p_segs, c_segs = p_key.split("/"), c_key.split("/")
-    prev = [True] + [False] * len(c_segs)
-    for seg in p_segs:
-        curr = [False] * (len(c_segs) + 1)
-        if seg == "**":
-            curr[0] = prev[0]
-            for j in range(1, len(c_segs) + 1):
-                curr[j] = prev[j] or curr[j - 1]
-        else:
-            matcher = segment_regex(seg)
-            for j in range(1, len(c_segs) + 1):
-                curr[j] = prev[j - 1] and bool(matcher.fullmatch(c_segs[j - 1]))
-        prev = curr
-    return prev[len(c_segs)]
 
 
 def load_conflict_policy(policy_path):
@@ -334,12 +270,11 @@ def index_repository(repo_path, policy):
 
 
 def check_no_symlink_escape(entry, repo_index):
-    parts = entry.lower().split("/")
-    for idx in range(1, len(parts) + 1):
-        prefix = "/".join(parts[:idx])
-        if has_glob(prefix):
-            break
-        if prefix in repo_index.escaped_symlinks:
+    segments = entry.lower().split("/")
+    for link in sorted(repo_index.escaped_symlinks):
+        head = segments[:link.count("/") + 1]
+        traverses = len(head) == link.count("/") + 1 and "**" not in head and glob_match("/".join(head), link)
+        if traverses or (has_glob(entry) and glob_match(entry, link)):
             raise FailClosedError(f"file_scope traverses symlink or reparse point: {entry}")
 
 
@@ -452,15 +387,3 @@ def infer_item_file_scope(item, repo_index, policy, *, allow_new_files=False):
         if not any(p.lower().startswith(crate_prefix) for p in combined):
             combined.add(cglob)
     return sorted(combined)
-
-
-def item_hub_locks(scope, policy):
-    hubs = set()
-    for entry in scope:
-        if not has_glob(entry) and policy.classify(entry) == "implicit_hub_locks":
-            hubs.add(policy.declared_literals.get(entry.lower(), entry))
-        entry_prefix = entry.rstrip("/").lower() + "/"
-        for hub in policy.concrete_hubs:
-            if glob_match(entry, hub) or (not has_glob(entry) and hub.lower().startswith(entry_prefix)):
-                hubs.add(hub)
-    return sorted(hubs)

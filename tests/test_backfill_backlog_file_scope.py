@@ -2,7 +2,7 @@
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -428,6 +428,113 @@ class BackfillAndConflictTests(unittest.TestCase):
         self.assertEqual(report["conflicts"]["checked_items"], ["BL-219", "BL-222"])
         self.assertEqual(report["conflicts"]["pairs"], [])
 
+    def test_23_glob_syntax_is_validated_per_segment(self):
+        bad = [
+            "src/{a/b,c}.rs", "src/[a/b].rs", "src/[!].rs", "src/[^].rs", "src/[].rs", "src/a].rs",
+            "src/a}.rs", "src/[[a].rs", "src/{a,{b}}.rs", "src/{a,[b]}.rs", "src/[{].rs",
+        ]
+        for pattern in bad:
+            with self.subTest(pattern=pattern):
+                items = [{"id": "BL-1", "file_scope": [pattern]}]
+                report, _ = self.run_inproc(items, "--check", expected_code=2)
+                self.assertIn("glob", report["error"])
+        # Direct matcher calls must also fail closed instead of looping or raising re.error.
+        for segment in ("[abc", "{abc", "a[", "[!]", "[^]", "[]"):
+            with self.subTest(segment=segment), self.assertRaises(backfill.FailClosedError):
+                backfill.common.glob_match(f"src/{segment}", "src/a")
+        self.assertTrue(backfill.common.glob_match("src/[!x].{rs,py}", "src/a.rs"))
+
+    def test_24_whole_repo_wildcards_rejected_and_never_inferred(self):
+        for pattern in ("**/**", "**/*", "*/**", "*", "*/*", "./**/", "**/?*"):
+            with self.subTest(pattern=pattern):
+                items = [{"id": "BL-1", "file_scope": [pattern]}]
+                report, _ = self.run_inproc(items, "--check", expected_code=2)
+                self.assertIn("whole-repository", report["error"])
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(Path(tmp), {"README.md": "root\n"})
+            items = [{"id": "BL-2", "title": "Bullets", "notes": "Fix:\n* first\n* second"}]
+            report, _ = self.run_inproc(items, "--dry-run", expected_code=1, repo=Path(tmp))
+        self.assertEqual(report["unresolved"], ["BL-2"])
+
+    def test_25_glob_matching_a_symlink_fails_even_with_other_matches(self):
+        orig = backfill.common.is_reparse_or_symlink
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            write_tree(repo, {"src/ok.rs": "ok\n", "src/link.rs": "x\n", "src/vendored/ok.rs": "x\n"})
+            for linked, patterns in (
+                ("link.rs", ["src/*.rs", "src/**", "SRC/l?nk.rs"]),
+                ("vendored", ["src/*", "src/*/ok.rs", "src/vend*/**", "src/vendored/*.rs"]),
+            ):
+                with mock.patch.object(
+                    backfill.common, "is_reparse_or_symlink",
+                    side_effect=lambda p, name=linked: Path(p).name == name or orig(p),
+                ):
+                    for pattern in patterns:
+                        with self.subTest(pattern=pattern):
+                            items = [{"id": "BL-1", "file_scope": [pattern]}]
+                            report, _ = self.run_inproc(items, "--check", expected_code=2, repo=repo)
+                            self.assertIn("symlink", report["error"])
+
+    def test_26_glob_hub_locks_cover_narrower_catalog_shards(self):
+        shard = "docs/catalog/domains/alpha.json"
+        for broad in ("docs/catalog/domains/**", "docs/catalog/domains/*.json", "docs/catalog", "docs/**"):
+            with self.subTest(scope=broad):
+                items = [{"id": "BL-1", "file_scope": [broad]}, {"id": "BL-2", "file_scope": [shard]}]
+                report, _ = self.run_inproc(items, "--check-conflicts", expected_code=1)
+                self.assertTrue(report["items"][0]["hub_locks"])
+                pair = report["conflicts"]["pairs"][0]
+                self.assertIn("hub_lock", pair["collision_types"])
+                self.assertIn(shard, pair["hub_lock_collisions"])
+        policy = backfill.common.load_conflict_policy(POLICY)
+        locks = backfill.common.item_hub_locks
+        self.assertEqual(locks(["docs/**"], policy), locks(["docs/catalog/**"], policy))
+        self.assertEqual(backfill.common.shared_hub_locks(
+            locks(["docs/catalog/domains/a*.json"], policy), locks(["docs/catalog/domains/beta.json"], policy),
+        ), set())
+        self.assertEqual(locks(["docs/*.md", "src/**"], policy), [])
+
+    def test_27_git_ref_characters_exclude_pathspec_and_search_syntax(self):
+        for ref in (":/search", "HEAD:path", "a=b", "a?b", "a<b", "a,b", "a;b"):
+            with self.subTest(ref=ref):
+                with self.assertRaises(backfill.FailClosedError):
+                    backfill.validate_git_ref(ref)
+        for ref in ("feat/x-1", "release+2", "user@host", "fix#12"):
+            self.assertEqual(backfill.validate_git_ref(ref), ref)
+
+    def test_28_apply_wraps_write_errors_and_skips_rewrite_without_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "backlog.json"
+            compact = b'[{"id":"BL-1","file_scope":["src/alpha.rs"]}]'
+            bpath.write_bytes(compact)
+            argv = ["--apply", "--repo", str(self.repo), "--policy", str(POLICY), str(bpath)]
+            with mock.patch("sys.stdout", io.StringIO()) as buf:
+                self.assertEqual(backfill.main(argv), 0, buf.getvalue())
+            self.assertFalse(json.loads(buf.getvalue())["applied"])
+            self.assertEqual(bpath.read_bytes(), compact)
+
+            pending = b'[{"id":"BL-1","title":"Update src/alpha.rs"}]'
+            bpath.write_bytes(pending)
+            with mock.patch.object(backfill.common.os, "replace", side_effect=PermissionError("locked")):
+                with mock.patch("sys.stdout", io.StringIO()) as buf:
+                    self.assertEqual(backfill.main(argv), 2, buf.getvalue())
+            self.assertIn("failed writing", json.loads(buf.getvalue())["error"])
+            self.assertEqual(bpath.read_bytes(), pending)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["backlog.json"])
+
+    def test_29_deeply_nested_json_fails_closed(self):
+        report, _ = self.run_inproc("[" * 500_000 + "]" * 500_000, "--check", expected_code=2)
+        self.assertIn("nested too deeply", report["error"])
+
+    def test_30_only_fixed_darwin_system_aliases_are_tolerated(self):
+        common = backfill.common
+        with mock.patch.object(common.os.path, "realpath", return_value="/private/var"):
+            with mock.patch.object(common.sys, "platform", "darwin"):
+                self.assertTrue(common.is_darwin_system_alias(PurePosixPath("/var")))
+                self.assertFalse(common.is_darwin_system_alias(PurePosixPath("/var/folders/link")))
+                self.assertFalse(common.is_darwin_system_alias(PurePosixPath("/tmp")))
+            with mock.patch.object(common.sys, "platform", "linux"):
+                self.assertFalse(common.is_darwin_system_alias(PurePosixPath("/var")))
+
 
 class GitMergeTreeConflictTests(unittest.TestCase):
     @classmethod
@@ -533,6 +640,9 @@ class GitMergeTreeConflictTests(unittest.TestCase):
         self.assertIn("merge_tree", pair["collision_types"])
         self.assertEqual(pair["merge_conflicts"], ["src/shared.rs"])
         self.assertEqual(pair["hard_source"], ["src/shared.rs"])
+        self.assertEqual(pair["collision_types"], ["file", "merge_tree"])
+        self.assertEqual(pair["file_collisions"], ["src/shared.rs"])
+        self.assertEqual(pair["directory_prefix_collisions"], [])
 
         clean_items = [
             {"id": "BL-301", "branch": "feat/conflict-a", "file_scope": ["src/a.rs", "src/shared.rs"]},
@@ -586,6 +696,38 @@ class GitMergeTreeConflictTests(unittest.TestCase):
                 report = self.run_git_tool(items, *extra_flags, expected_code=2)
                 self.assertFalse(report["ready"])
                 self.assertTrue(report["error"])
+
+    def test_31_blank_branch_and_head_sha_are_ignored(self):
+        items = [
+            {"id": "BL-1", "branch": "   ", "head_sha": "", "file_scope": ["src/a.rs"]},
+            {"id": "BL-2", "branch": "feat/clean-b", "head_sha": " ", "file_scope": ["src/b.rs"]},
+        ]
+        report = self.run_git_tool(items, "--base", "base")
+        self.assertEqual(list(report["conflicts"]["heads"]), ["BL-2"])
+
+    def test_32_cross_repo_items_are_filtered_before_ref_resolution(self):
+        def item(item_id, repo, branch, path):
+            return {"id": item_id, "repo": repo, "branch": branch, "file_scope": [path]}
+
+        local = [
+            item("BL-1", "example-org/sample-repo", "feat/conflict-a", "src/a.rs"),
+            item("BL-2", "Sample-Repo", "feat/clean-b", "src/b.rs"),
+        ]
+        foreign = item("BL-3", "example-org/other-repo", "only-exists-elsewhere", "src/a.rs")
+        # Several repos and no origin to tell them apart: refuse rather than guess.
+        report = self.run_git_tool([*local, foreign], "--base", "base", expected_code=2)
+        self.assertIn("origin", report["error"])
+
+        self.git("remote", "add", "origin", "git@example.com:Example-Org/Sample-Repo.git")
+        self.addCleanup(self.git, "remote", "remove", "origin")
+        report = self.run_git_tool([*local, foreign], "--base", "base")
+        conflicts = report["conflicts"]
+        self.assertEqual(sorted(conflicts["heads"]), ["BL-1", "BL-2"])
+        self.assertEqual(conflicts["merge_tree_skipped"], ["BL-3"])
+        self.assertEqual([(p["left"], p["right"]) for p in conflicts["pairs"]], [("BL-1", "BL-2")])
+        # A wave with nothing for this checkout must not report a successful probe.
+        report = self.run_git_tool([foreign], "--base", "base", expected_code=2)
+        self.assertIn("no selected item", report["error"])
 
 
 if __name__ == "__main__":
