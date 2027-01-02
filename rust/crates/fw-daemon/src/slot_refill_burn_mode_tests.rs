@@ -96,7 +96,7 @@ fn queue_item(dir: &Path, repo: &str, i: usize) {
 fn run_tick(rt: &mut SlotRefillRuntime, dir: &Path, status: &Value, svc: &SessionService) -> Value {
     tick(
         rt,
-        status,
+        &status.clone().into(),
         Some(epoch_now()),
         || Some(0),
         Some(svc),
@@ -111,7 +111,7 @@ fn query_pools(dir: &Path, status: &Value, svc: &SessionService) -> ProjectPools
     let toggles = ToggleStore::new(dir);
     let telemetry = ResourceTelemetry::with_host_sample_for_test(40.0, 20.0);
     let snap = Snapshot {
-        status,
+        status: &status.clone().into(),
         providers: &Value::Null,
     };
     let services = pools::Services {
