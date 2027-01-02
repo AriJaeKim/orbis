@@ -50,6 +50,29 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+# Hot CPU-only dependencies build for speed; everything else stays size-optimized.
+# Generic code instantiated in a workspace crate keeps that crate's level.
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.regex]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
 [profile.release-fast]
 inherits = "release"
 # Parallel thin LTO for fast local DEV/PROD deploys (keep release for shipped builds).

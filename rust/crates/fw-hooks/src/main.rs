@@ -1,3 +1,5 @@
+mod deadline_timer;
+
 use fw_hooks::child_checkpoint;
 use fw_hooks::cli::{Mode, parse_cli};
 use fw_hooks::guards;
@@ -36,30 +38,13 @@ fn deadline(mode: &Mode) -> Option<(Duration, bool)> {
     Some((Duration::from_millis(ms), enforcing))
 }
 
-fn arm_deadline(start: Instant, mode: &Mode) {
-    let Some((budget, enforcing)) = deadline(mode) else {
-        return;
-    };
-    // A watchdog in the one-shot shim also covers blocked stdin, filesystem
-    // calls and lock acquisition. Never join a stalled hook on the timeout path.
+// A one-shot deadline (Windows timer-queue timer, Unix watchdog thread) covers
+// blocked stdin, filesystem calls and lock acquisition. The returned guard
+// disarms it when `main` returns.
+fn arm_deadline(start: Instant, mode: &Mode) -> Option<deadline_timer::Armed> {
+    let (budget, enforcing) = deadline(mode)?;
     guards::deadline::set_enforcing(enforcing);
-    let expire = || {
-        if guards::deadline::enforcing() {
-            let _ = writeln!(io::stderr(), "PreToolUse guard deadline exceeded. Tool call blocked.");
-            std::process::exit(2);
-        }
-        std::process::exit(0);
-    };
-    if std::thread::Builder::new()
-        .name("hook-deadline".into())
-        .spawn(move || {
-            std::thread::sleep(budget.saturating_sub(start.elapsed()));
-            expire();
-        })
-        .is_err()
-    {
-        expire();
-    }
+    Some(deadline_timer::arm(budget.saturating_sub(start.elapsed())))
 }
 
 fn write_stdout_safe(mut out: impl Write, bytes: &[u8]) {
@@ -85,7 +70,10 @@ fn main() {
         return;
     }
     let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
-    match parse_cli(args).map(|(_, mode)| mode).inspect(|mode| arm_deadline(start, mode)) {
+    let mut _deadline = None;
+    match parse_cli(args).map(|(_, mode)| mode).inspect(|mode| {
+        _deadline = arm_deadline(start, mode);
+    }) {
         Some(Mode::PostBuildHygiene { config, skill_dir }) => {
             fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
         }
@@ -154,6 +142,8 @@ fn main() {
             std::process::exit(if is_handoff_snapshot { 1 } else { 2 });
         }
     }
+    // Flush while the deadline is still armed, so a host that stops reading is bounded.
+    let _ = io::stdout().flush();
 }
 
 #[cfg(test)]

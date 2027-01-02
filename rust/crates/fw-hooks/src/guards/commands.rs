@@ -5,14 +5,47 @@ use super::{
     Failure::{Invalid, ParserBudgetExceeded},
     ALLOW, COMMANDS, PREVIEW_POWERSHELL_TOOL,
 };
-use regex::Regex;
+use regex::{Regex, RegexSet, SetMatches};
 use serde_json::Value;
 
 const WINDOW: usize = 16_384;
 const SCAN_BUDGET: usize = 65_536;
 
-pub(super) fn compile(opts: &Value) -> Checked<Vec<Regex>> {
-    opts["rules"]
+/// Compiled rule patterns, indexed like `rules`. A set reads each window once
+/// for all rules. Separate regexes are kept for rule lists whose combined
+/// program is over the set size limit although each pattern fits on its own.
+pub(super) enum Patterns {
+    Set(RegexSet),
+    Each(Vec<Regex>),
+}
+
+impl Default for Patterns {
+    fn default() -> Self {
+        Self::Each(Vec::new())
+    }
+}
+
+impl Patterns {
+    fn len(&self) -> usize {
+        match self {
+            Self::Set(set) => set.len(),
+            Self::Each(each) => each.len(),
+        }
+    }
+
+    // `hits` caches the set result for one window across rules.
+    fn is_match(&self, index: usize, window: &str, hits: &mut Option<SetMatches>) -> bool {
+        match self {
+            Self::Set(set) => hits
+                .get_or_insert_with(|| set.matches(window))
+                .matched(index),
+            Self::Each(each) => each[index].is_match(window),
+        }
+    }
+}
+
+pub(super) fn compile(opts: &Value) -> Checked<Patterns> {
+    let sources = opts["rules"]
         .as_array()
         .ok_or(Invalid)?
         .iter()
@@ -21,9 +54,18 @@ pub(super) fn compile(opts: &Value) -> Checked<Vec<Regex>> {
             if pattern.is_empty() || pattern.chars().count() > 256 {
                 return Err(Invalid);
             }
-            Regex::new(pattern).map_err(|_| Invalid)
+            Ok(pattern)
         })
-        .collect()
+        .collect::<Checked<Vec<&str>>>()?;
+    if let Ok(set) = RegexSet::new(&sources) {
+        return Ok(Patterns::Set(set));
+    }
+    // Either one pattern is invalid or only the combined set is too large.
+    sources
+        .iter()
+        .map(|pattern| Regex::new(pattern).map_err(|_| Invalid))
+        .collect::<Checked<_>>()
+        .map(Patterns::Each)
 }
 
 fn windows(text: &str) -> Vec<(&str, usize)> {
@@ -248,6 +290,7 @@ pub(super) fn evaluate(
     let truncated = cmd.chars().nth(WINDOW).is_some();
     let windows: Vec<_> = texts.flat_map(windows).collect();
     let mut budget = SCAN_BUDGET;
+    let mut hits = vec![None; windows.len()];
     for action in ["deny", "ask"] {
         if action == "ask" {
             if let Some(reason) = finding.filter(|f| f.is_deny()) {
@@ -275,11 +318,11 @@ pub(super) fn evaluate(
                 return Ok(owner());
             }
         }
-        for (rule, pattern) in rules.iter().zip(&cfg.patterns) {
+        for (rule, index) in rules.iter().zip(0..cfg.patterns.len()) {
             if rule["action"] != action || !applicable(rule) {
                 continue;
             }
-            for &(window, len) in &windows {
+            for (&(window, len), hits) in windows.iter().zip(&mut hits) {
                 let Some(remaining) = budget.checked_sub(len) else {
                     if let Some(reason) = finding.filter(|f| f.is_deny()) {
                         return Ok(reason.response());
@@ -290,7 +333,7 @@ pub(super) fn evaluate(
                     return Ok(ask(COMMANDS));
                 };
                 budget = remaining;
-                if pattern.is_match(window) {
+                if cfg.patterns.is_match(index, window, hits) {
                     return Ok(envelope(
                         COMMANDS,
                         action,
@@ -307,4 +350,95 @@ pub(super) fn evaluate(
         }
     }
     Ok(ALLOW.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{config, evaluate as run};
+    use super::*;
+    use serde_json::json;
+
+    fn rule(id: &str, pattern: &str, action: &str) -> Value {
+        json!({"id":id,"pattern":pattern,"action":action,"message":"","tools":["Bash"]})
+    }
+
+    fn commands_config(rules: &[Value]) -> Config {
+        let doc = json!({"enabled":true,"modules":{(COMMANDS):{"enabled":true,"rules":rules}}});
+        config(&doc, COMMANDS).unwrap()
+    }
+
+    fn decide(cfg: &Config, command: &str) -> String {
+        let event = json!({"hook_event_name":"PreToolUse","tool_name":"Bash",
+            "tool_input":{"command":command}});
+        run(COMMANDS, cfg, &event).unwrap()
+    }
+
+    #[test]
+    fn set_and_separate_regexes_decide_alike() {
+        let rules = [
+            rule("ask-first", r"\bnpm\s+publish\b", "ask"),
+            rule("deny-late", r"(?i)\bdrop\s+table\b", "deny"),
+            rule("unicode", r"\bdéjà\b", "deny"),
+            rule("anchored", r"^make\s+deploy$", "ask"),
+        ];
+        let set = commands_config(&rules);
+        assert!(matches!(set.patterns, Patterns::Set(_)));
+        let mut each = commands_config(&rules);
+        each.patterns = Patterns::Each(
+            rules
+                .iter()
+                .map(|rule| Regex::new(rule["pattern"].as_str().unwrap()).unwrap())
+                .collect(),
+        );
+        // Long enough to run out of scan budget.
+        let too_long = format!("{}npm publish", "echo hi; ".repeat(4_000));
+        for (command, expected) in [
+            ("ls", ""),
+            ("npm publish", "ask-first"),
+            // Deny rules are all read before any ask rule.
+            ("npm publish; echo DROP TABLE x", "deny-late"),
+            ("echo déjà vu", "unicode"),
+            ("make deploy", "anchored"),
+            ("make deploy now", ""),
+            (too_long.as_str(), "ParserBudgetExceeded"),
+        ] {
+            let decision = decide(&set, command);
+            assert_eq!(decision, decide(&each, command), "{command:.40}");
+            if expected.is_empty() {
+                assert_eq!(decision, ALLOW, "{command:.40}");
+            } else {
+                assert!(decision.contains(expected), "{command:.40}: {decision}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_in_the_second_window_is_found() {
+        // Two rules over two windows use the whole scan budget and no more.
+        let cfg = commands_config(&[
+            rule("absent", "no-such-command", "deny"),
+            rule("late", r"\bnpm\s+publish\b", "deny"),
+        ]);
+        assert!(matches!(cfg.patterns, Patterns::Set(_)));
+        let command = format!("{}npm publish", "echo hi; ".repeat(2_000));
+        assert!(decide(&cfg, &command).contains("late"));
+    }
+
+    #[test]
+    fn oversized_set_falls_back_and_still_blocks() {
+        let mut rules: Vec<_> = (0..8)
+            .map(|i| rule(&format!("wide-{i}"), &format!(r"x{i}\w{{40}}"), "ask"))
+            .collect();
+        rules.push(rule("publish", r"\bnpm\s+publish\b", "deny"));
+        let cfg = commands_config(&rules);
+        assert!(matches!(cfg.patterns, Patterns::Each(_)));
+        assert!(decide(&cfg, "npm publish").contains("publish"));
+        assert_eq!(decide(&cfg, "ls"), ALLOW);
+    }
+
+    #[test]
+    fn one_invalid_pattern_rejects_the_list() {
+        let opts = json!({"rules":[rule("good", "ok", "ask"), rule("bad", "(", "deny")]});
+        assert!(matches!(compile(&opts), Err(Invalid)));
+    }
 }
