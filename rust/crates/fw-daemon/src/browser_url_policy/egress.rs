@@ -5,13 +5,69 @@
 //! addresses, so a DNS answer that changes after the check cannot redirect the connection.
 
 use super::{UrlBlock, UrlResolveError};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 use url::Host;
 
 /// Default wall-clock cap for DNS resolution when a caller does not pass a deadline.
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of concurrent OS DNS lookup threads allowed across the daemon.
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+
+struct DnsLookupLimiter {
+    active: AtomicUsize,
+    limit: usize,
+}
+
+impl DnsLookupLimiter {
+    const fn new(limit: usize) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<DnsLookupPermit<'_>> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(DnsLookupPermit { limiter: self }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+struct DnsLookupPermit<'a> {
+    limiter: &'a DnsLookupLimiter,
+}
+
+impl Drop for DnsLookupPermit<'_> {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
+static DNS_LOOKUP_LIMITER: DnsLookupLimiter =
+    DnsLookupLimiter::new(MAX_CONCURRENT_DNS_LOOKUPS);
 
 /// Most layers of percent-encoding undone when looking for a held secret.
 const MAX_PERCENT_DECODE_PASSES: usize = 4;
@@ -111,14 +167,39 @@ impl EgressPolicy {
     }
 
     /// Resolve `host` before `deadline` and check every address it returned; one refused
-    /// address refuses them all. The lookup runs on its own thread because the system
-    /// resolver takes no timeout.
+    /// address refuses them all. Lookups run on a bounded set of threads (capped by
+    /// `MAX_CONCURRENT_DNS_LOOKUPS`) because the system resolver takes no timeout.
     pub fn resolve<S: AsRef<str>>(
         self,
         host: &Host<S>,
         port: u16,
         deadline: Instant,
     ) -> Result<Vec<SocketAddr>, UrlResolveError> {
+        self.resolve_with_limiter(
+            host,
+            port,
+            deadline,
+            &DNS_LOOKUP_LIMITER,
+            |lookup, lookup_port| {
+                (lookup, lookup_port)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            },
+        )
+    }
+
+    fn resolve_with_limiter<S, F>(
+        self,
+        host: &Host<S>,
+        port: u16,
+        deadline: Instant,
+        limiter: &'static DnsLookupLimiter,
+        lookup_fn: F,
+    ) -> Result<Vec<SocketAddr>, UrlResolveError>
+    where
+        S: AsRef<str>,
+        F: FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    {
         self.check_host(host).map_err(UrlResolveError::Blocked)?;
         let name = match host {
             Host::Ipv4(ip) => return Ok(vec![SocketAddr::new(IpAddr::V4(*ip), port)]),
@@ -129,14 +210,22 @@ impl EgressPolicy {
         if remaining.is_zero() {
             return Err(UrlResolveError::Timeout);
         }
+        let Some(permit) = limiter.try_acquire() else {
+            return Err(UrlResolveError::Timeout);
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         let lookup = name.clone();
-        std::thread::spawn(move || {
-            let resolved = (lookup.as_str(), port)
-                .to_socket_addrs()
-                .map(|iter| iter.collect::<Vec<_>>());
-            let _ = tx.send(resolved);
-        });
+        let spawned = thread::Builder::new()
+            .name("fw-dns-lookup".into())
+            .spawn(move || {
+                // Keep the permit until the OS resolver returns, even if the caller timed out.
+                let resolved = lookup_fn(&lookup, port);
+                drop(permit);
+                let _ = tx.send(resolved);
+            });
+        if spawned.is_err() {
+            return Err(UrlResolveError::DnsFailed);
+        }
         let addrs = match rx.recv_timeout(remaining) {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -387,4 +476,9 @@ fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
         }
         _ => Vec::new(),
     }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    include!("egress_tests.rs");
 }

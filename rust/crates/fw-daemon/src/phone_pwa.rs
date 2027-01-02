@@ -34,9 +34,13 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -59,6 +63,9 @@ pub const MAX_ATTACHMENT_ID_LEN: usize = 128;
 const HEAD_END: &[u8] = b"\r\n\r\n";
 const WWW_AUTHENTICATE: &str = "Bearer";
 const IO_DEADLINE: Duration = Duration::from_secs(5);
+const UNAUTH_HEADER_TIMEOUT: Duration = Duration::from_millis(1500);
+const PHONE_PWA_WORKER_COUNT: usize = 8;
+const PHONE_PWA_QUEUE_CAPACITY: usize = 16;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const READ_POLL_SLICE: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 16 * 1024;
@@ -309,6 +316,9 @@ pub struct AttachmentStore {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod server_tests;
 
 include!("phone_pwa/attachments.rs");
 
