@@ -240,7 +240,18 @@ pub fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {
 
 /// Strong entity tag over the exact representation bytes.
 pub fn etag(body: &[u8]) -> String {
-    let digest = hex::encode(Sha256::digest(body));
+    etag_of(&Sha256::digest(body))
+}
+
+/// [`etag`] of the JSON bytes of `value`, hashed as they are written so that none are kept.
+pub fn etag_json(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, value)?;
+    Ok(etag_of(&hasher.finalize()))
+}
+
+fn etag_of(digest: &[u8]) -> String {
+    let digest = hex::encode(digest);
     format!("\"{}\"", &digest[..ETAG_HEX_LEN])
 }
 

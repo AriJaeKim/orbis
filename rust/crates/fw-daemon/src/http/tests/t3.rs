@@ -3,7 +3,7 @@ fn integration_routes_require_auth_and_reuse_quota_contract() {
     let st = t3_quota_status(NOW);
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let tok = bearer();
@@ -43,7 +43,7 @@ fn t3_chat_requires_auth_and_rejects_invalid_targets() {
     let st = t3_quota_status(NOW);
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let tok = bearer();
@@ -93,7 +93,7 @@ fn t3_integration_status_distinguishes_offline_missing_and_live() {
     let read = |up, status: &Value| {
         let live = LiveServices::new().with_service_prober(Arc::new(Probe(up)));
         let snap = Snapshot {
-            status,
+            status: &status.clone().into(),
             providers: &p,
         };
         let r = route_with_live_services(&request, &snap, Some(&live), Some(&bearer()), at(NOW));
@@ -135,7 +135,7 @@ fn t3_quota_requires_bearer_and_enforces_get_head_only() {
     let st = t3_quota_status(NOW);
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let tok = bearer();
@@ -215,7 +215,7 @@ fn t3_quota_projects_fresh_schema_and_custom_provider_instance_ids() {
     let st = t3_quota_status(NOW);
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let tok = bearer();
@@ -300,7 +300,7 @@ fn t3_quota_omits_unknown_stale_demo_and_expired_returns_empty_accounts() {
     let r = route_at(
         &get("/v1/integrations/t3/quota-source", &hdr),
         &Snapshot {
-            status: &empty_st,
+            status: &empty_st.into(),
             providers: &p,
         },
         Some(&tok),
@@ -315,7 +315,7 @@ fn t3_quota_omits_unknown_stale_demo_and_expired_returns_empty_accounts() {
     let r = route_at(
         &get("/v1/integrations/t3/quota-source", &hdr),
         &Snapshot {
-            status: &demo_st,
+            status: &demo_st.clone().into(),
             providers: &p,
         },
         Some(&tok),
@@ -351,7 +351,7 @@ fn t3_quota_omits_unknown_stale_demo_and_expired_returns_empty_accounts() {
         }
     });
     let snap = Snapshot {
-        status: &partial,
+        status: &partial.into(),
         providers: &p,
     };
     let r = route_at(
@@ -407,7 +407,7 @@ fn t3_quota_served_over_authenticated_loopback_server() {
     let st = t3_quota_status(&now_iso);
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
 

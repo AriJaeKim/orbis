@@ -153,7 +153,7 @@ fn inline_turn_cannot_take_a_staggered_ml_batch_and_cancellation_releases_the_qu
     let mut f = Fixture::new("auto", "auto", true);
     for other in ["antigravity", "claude"] {
         f.ctx.providers[other]["enabled"] = json!(false);
-        f.ctx.status["meters"][other]["enabled"] = json!(false);
+        std::sync::Arc::make_mut(&mut f.ctx.status)["meters"][other]["enabled"] = json!(false);
     }
     let inbox = f.sessions.wake_inbox();
     let post = |id: &str| {

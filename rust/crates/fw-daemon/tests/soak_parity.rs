@@ -470,7 +470,7 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
         "gemini": { "enabled": false }
     });
     let snap = Snapshot {
-        status: &status_doc,
+        status: &status_doc.into(),
         providers: &providers_doc,
     };
     let token = BearerToken::new(TEST_BEARER_TOKEN).expect("valid test bearer token");

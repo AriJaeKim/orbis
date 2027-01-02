@@ -6,7 +6,7 @@ fn burn_mode_models_override_and_provider_fallback() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -114,7 +114,7 @@ fn burn_mode_models_rejects_invalid_model_ids_and_cap_exceeded() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();

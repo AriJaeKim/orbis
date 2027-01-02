@@ -61,15 +61,15 @@ pub(super) struct Socket {
 
 /// What handlers serve between heartbeats. Both parts are replaced together.
 struct View {
-    status: Value,
+    status: Arc<Value>,
     providers: Arc<Value>,
     encoded: status_cache::Published,
 }
 
 impl View {
-    fn new(status: &Value, providers: Arc<Value>, server: &LoopbackServer) -> Self {
+    fn new(status: &Arc<Value>, providers: Arc<Value>, server: &LoopbackServer) -> Self {
         Self {
-            status: status.clone(),
+            status: Arc::clone(status),
             providers,
             encoded: status_cache::Published::new(
                 status, server.status_fields(server.estop_store(None), "unknown"),
@@ -109,7 +109,7 @@ pub(crate) struct Dispatch {
 }
 
 impl Dispatch {
-    pub(crate) fn publish(&self, status: &Value) {
+    pub(crate) fn publish(&self, status: &Arc<Value>) {
         // Settings can also be edited outside the API. Check once per heartbeat, never
         // per request. A failed read keeps the last good settings.
         if let Some(store) = &self.server.toggles {
@@ -612,11 +612,11 @@ mod config_tests {
         let dir = TempDir::new("live-providers");
         let server = Arc::new(server(&dir));
         let initial = Snapshot {
-            status: &json!({"beat": 0}),
+            status: &json!({"beat": 0}).into(),
             providers: &json!({"claude": {"startup": true}}),
         };
         let dispatch = server.start_dispatch(&initial, None, None, None).unwrap();
-        dispatch.publish(&json!({"beat": 1}));
+        dispatch.publish(&json!({"beat": 1}).into());
         let view = dispatch.view.load_full();
         assert_eq!(view.status["beat"], 1);
         assert_eq!(&*view.providers, initial.providers, "no config.json");
@@ -636,13 +636,13 @@ mod config_tests {
             |_| false,
         );
         assert!(config.providers.contains_key("codex_api_team"), "must be a valid profile");
-        dispatch.publish(&json!({"beat": 2}));
+        dispatch.publish(&json!({"beat": 2}).into());
         let saved = dispatch.view.load_full().providers.clone();
         assert_eq!(saved["claude"]["enabled"], false);
         assert!(saved.get("codex_api_team").is_none());
 
         save_providers(&dir, json!([]));
-        dispatch.publish(&json!({"beat": 3}));
+        dispatch.publish(&json!({"beat": 3}).into());
         assert_eq!(dispatch.view.load_full().providers, saved, "invalid config");
     }
 
@@ -669,7 +669,7 @@ mod keep_alive_tests {
 
     fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
         let server = Arc::new(server);
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         let dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
         (server, dispatch)
     }
@@ -683,7 +683,7 @@ mod keep_alive_tests {
         let mut client = connect(server.local_addr().unwrap());
         client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         assert!(reply(&mut client, 200, true).contains("static"));
-        dispatch.publish(&json!({"beat":42}));
+        dispatch.publish(&json!({"beat":42}).into());
         client.write_all(format!("{GET}{}", GET.replace("keep-alive", "close")).as_bytes()).unwrap();
         assert!(reply(&mut client, 200, true).contains("\"beat\":42"));
         reply(&mut client, 200, false);

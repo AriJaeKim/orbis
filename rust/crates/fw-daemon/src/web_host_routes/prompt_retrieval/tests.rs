@@ -105,7 +105,7 @@ fn send(fixture: &Fixture, asynchronous: bool) -> Response {
         "thread_id":"thr_chat", "log_in_thread":true, "prompt_id":"p1", "async":asynchronous
     });
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&fixture.config), Utc::now())
@@ -231,7 +231,7 @@ fn a_failed_read_only_turn_keeps_its_retrieval_and_provider_times() {
     let trace = fixture.config.prompt_trace_store.clone();
     fixture.config = fixture.config.with_prompt_executor(Arc::new(Loopback(trace)));
     let body = json!({"prompt":PROMPT, "read_only":true, "prompt_id":"p1"});
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&fixture.config), Utc::now());
     let reply: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!((response.status, &reply["error"]["code"]), (503, &json!("no_eligible_provider")), "{reply}");

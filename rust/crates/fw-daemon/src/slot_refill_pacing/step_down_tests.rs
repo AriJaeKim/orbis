@@ -441,7 +441,7 @@ fn step_down_toggle_changes_live_dispatch_evaluate_answers() {
             body.len()
         );
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &Value::Null,
         };
         let response = crate::http::route_with_toggles(

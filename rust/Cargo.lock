@@ -1010,6 +1010,7 @@ dependencies = [
  "fw-ml-onnx",
  "fw-workspace-hack",
  "getrandom 0.3.4",
+ "hashlink",
  "hex",
  "html5gum",
  "httparse",

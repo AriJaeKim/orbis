@@ -54,7 +54,7 @@
     fn routes_require_auth_post_method_and_no_query() {
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let token = BearerToken::new(TOKEN).unwrap();
@@ -112,7 +112,7 @@
         let services = LiveServices::new().with_export_import(Arc::new(cfg));
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let token = BearerToken::new(TOKEN).unwrap();
@@ -215,7 +215,7 @@
         });
         let providers = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let token = BearerToken::new(TOKEN).unwrap();
@@ -296,7 +296,7 @@
         let services = LiveServices::new().with_export_import(Arc::new(cfg));
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let token = BearerToken::new(TOKEN).unwrap();
@@ -345,7 +345,7 @@
     fn diagnostics_export_requires_auth_post_and_valid_payload() {
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let token = BearerToken::new(TOKEN).unwrap();

@@ -38,7 +38,7 @@ fn ml_isolation_off_allows_auto_saved_route_project_claude_and_local_gates() {
         "bonsai": {"enabled": false}
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &providers,
     };
     let send = |body: Value| {
@@ -122,7 +122,7 @@ fn ml_isolation_off_allows_auto_saved_route_project_claude_and_local_gates() {
     let local_cfg = WebHostConfig::new().with_prompt_executor(local_exec.clone());
     let auto_policy = AutoPolicyStore::new(root.path());
     let local_snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &json!({"bonsai": {"enabled": true}}),
     };
     let local_payload = serde_json::to_vec(&json!({
@@ -173,7 +173,7 @@ fn orbis_prompt_wake_delivery_honors_claude_ml_context_isolation_toggle() {
         .with_prompt_executor(exec.clone());
     cfg.task_routing_toggles = Some(toggles.clone());
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude": {"enabled": true, "models": ["claude-opus-5-5"]}}),
     };
     let enqueue_tainted = |body: &str| {
@@ -279,7 +279,7 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
     cfg.interactive_browser = true;
     cfg.task_routing_toggles = Some(toggles.clone());
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"antigravity": {"enabled": true, "models": ["claude-opus-5-5"]}}),
     };
     let send = |model: &str| {
@@ -350,7 +350,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     let toggles = ToggleStore::new(root.path());
     let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
     let providers = json!({"antigravity": {"enabled": true, "models": ["claude-opus-5-5", "gemini-helium"]}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {
@@ -518,7 +518,7 @@ fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_r
         "antigravity": {"enabled": true, "models": ["gemini-4-carbon", "gemini-helium", "gemini-4-neon"]},
         "codex": {"enabled": true, "models": ["gpt-6.2-sol", "gpt-6.3-astra"]}
     });
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {

@@ -11,7 +11,7 @@ fn http_routes_require_bearer_auth_and_support_crud_and_run() {
     let status_val = json!({});
     let providers_val = json!({});
     let snap = Snapshot {
-        status: &status_val,
+        status: &status_val.into(),
         providers: &providers_val,
     };
 

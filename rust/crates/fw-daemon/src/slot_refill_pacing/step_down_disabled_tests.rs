@@ -28,7 +28,7 @@ fn check_disabled_without_lock(path: &std::path::Path) {
         &mut choice,
         &toggles,
         &crate::http::Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &Value::Null,
         },
         &crate::auto_task_routing::default_rules()[0],

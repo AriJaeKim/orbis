@@ -8,7 +8,7 @@ fn local_llm_probe_leaves_dispatch_free_and_bounds_workers() {
         .unwrap()
         .with_live_services(crate::live_routes::LiveServices::new().with_fw_dir(&dir));
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let send = |path| {
@@ -42,7 +42,7 @@ fn local_llm_routes_require_bearer_and_scope_browser_credentials() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let server = LoopbackServer::bind(0, Some(bearer()))

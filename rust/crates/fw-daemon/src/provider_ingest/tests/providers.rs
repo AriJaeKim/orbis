@@ -14,7 +14,7 @@ fn crud_persistence_and_atomic_reload() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();
@@ -159,7 +159,7 @@ fn raw_api_keys_are_rejected_and_never_persisted() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();
@@ -340,7 +340,7 @@ fn http_routes_enforce_auth_methods_and_fail_closed_corrupt_store() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();
@@ -477,7 +477,7 @@ fn api_key_env_requires_dedicated_prefix_and_blocks_ambient_secret_probing() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();
@@ -575,7 +575,7 @@ fn legacy_store_entry_remains_manageable_while_blocking_ambient_secret_lookup() 
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();

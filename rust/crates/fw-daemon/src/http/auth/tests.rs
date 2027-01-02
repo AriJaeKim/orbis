@@ -299,7 +299,7 @@ fn cookie_sse_closes_events_on_logout_and_prompt_trace_on_reset() {
         .with_rw_options(root.clone(), root.join("skills"));
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let now = || chrono::Utc::now().timestamp() as u64;

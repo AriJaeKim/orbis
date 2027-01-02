@@ -59,7 +59,7 @@ fn diagnostics_export_builds_redacted_bounded_zip_without_secrets_or_personal_pa
     let services = LiveServices::new().with_skill_dir(&skill);
     let (status, providers) = (json!({"version": "0.9.1"}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -204,7 +204,7 @@ fn diagnostics_export_uses_fw_core_deterministic_zip_contract() {
     let services = LiveServices::new().with_skill_dir(&skill);
     let (status, providers) = (json!({"version": "1.2.3"}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

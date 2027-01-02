@@ -657,7 +657,7 @@ fn lifecycle_route_matches_the_prompt_path_for_a_small_selected_window() {
     );
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let auth = BearerToken::new(TOKEN).unwrap();

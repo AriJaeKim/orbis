@@ -53,7 +53,7 @@ fn send_schedules_at(
     route_full(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         RouteServices {
@@ -96,7 +96,7 @@ fn send_loops(
     route_full(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         RouteServices {

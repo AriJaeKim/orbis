@@ -219,7 +219,7 @@ fn post_ad_hoc(server: &LoopbackServer) -> (u16, String) {
     )
     .unwrap();
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     assert!(server.serve_one(&snap).unwrap());
     let mut reply = String::new();
     socket.read_to_string(&mut reply).unwrap();

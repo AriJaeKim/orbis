@@ -19,7 +19,7 @@ fn put_context_policy(svc: &SessionService, payload: &Value) -> (u16, Value) {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let bearer = BearerToken::new(TOKEN).unwrap();
@@ -185,7 +185,7 @@ fn toggles_context_policy_sync_preserves_other_fields_and_reloads_runtime_truth(
         );
         let response = route_full(
             raw.as_bytes(),
-            &Snapshot { status: &json!({}), providers: &json!({}) },
+            &Snapshot { status: &json!({}).into(), providers: &json!({}) },
             RouteServices { sessions: Some(&svc), toggles: Some(&store), ..Default::default() },
             Some(&BearerToken::new(TOKEN).unwrap()),
             &T3QuotaConfig::default(),

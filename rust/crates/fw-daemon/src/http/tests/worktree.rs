@@ -69,7 +69,7 @@ fn verify_http_returns_bounded_receipt_for_managed_head() {
                 .as_bytes(),
             ),
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             Some(&sessions),
@@ -585,7 +585,7 @@ fn worktree_routes_fail_closed_when_no_bearer_token_configured() {
     let svc = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
 

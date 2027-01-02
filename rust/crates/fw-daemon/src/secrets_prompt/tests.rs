@@ -29,7 +29,7 @@ fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
     let token = BearerToken::new(TEST_TOKEN).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
 
@@ -136,7 +136,7 @@ fn token_delivery_is_one_shot_and_cancel_wakes_waiter() {
     let token = BearerToken::new(TEST_TOKEN).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
 
@@ -145,7 +145,7 @@ fn token_delivery_is_one_shot_and_cancel_wakes_waiter() {
     let waiter = std::thread::spawn(move || {
         let empty_local = json!({});
         let snap_local = Snapshot {
-            status: &empty_local,
+            status: &empty_local.clone().into(),
             providers: &empty_local,
         };
         let tok = BearerToken::new(TEST_TOKEN).unwrap();
@@ -246,7 +246,7 @@ fn an_expired_wait_swept_by_another_reader_reports_timed_out() {
             r#"{"label":"PIN","delivery":"token","timeout_secs":1,"wait":true}"#,
         ),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         &store,
@@ -268,7 +268,7 @@ fn enforces_auth_validation_and_redacts_secret_in_metadata() {
     let token = BearerToken::new(TEST_TOKEN).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
 

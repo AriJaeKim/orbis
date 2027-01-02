@@ -64,7 +64,7 @@ mod calibration;
         route_with_auto_policy(
             &req_bytes("POST", AUTO_CLASSIFY_PATH, &json_hdr(payload.len()), payload),
             &Snapshot {
-                status: &status,
+                status: &status.into(),
                 providers: &providers,
             },
             Some(store),

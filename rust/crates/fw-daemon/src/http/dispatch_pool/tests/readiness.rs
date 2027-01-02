@@ -209,7 +209,7 @@ fn shared_live_summary_has_identical_plain_and_tls_wire_bytes() {
         .with_hardware_prober(Arc::new(NoProbes));
     let server = server.with_live_services(live.clone());
     let (server, dispatch) = start(server);
-    dispatch.publish(&json!({"padding": "xyz ".repeat(20_000)}));
+    dispatch.publish(&json!({"padding": "xyz ".repeat(20_000)}).into());
     let request = |method, extra: &str| {
         format!(
             "{method} /v1/live?view=summary HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n{extra}\r\n"

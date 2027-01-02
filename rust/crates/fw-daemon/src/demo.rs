@@ -249,7 +249,7 @@ pub(crate) fn run(
     {
         server = server.with_web_ui_index_path(index);
     }
-    let mut status = synthetic_status(Utc::now());
+    let mut status = Arc::new(synthetic_status(Utc::now()));
     let providers = synthetic_providers();
     let addr = server.local_addr()?;
     let mut dispatch = Arc::new(server).start_dispatch(
@@ -268,7 +268,7 @@ pub(crate) fn run(
     let mut next = Instant::now() + interval;
     while !stop.load(Ordering::Acquire) && !dir.join("stopped.json").exists() {
         if Instant::now() >= next {
-            status = synthetic_status(Utc::now());
+            status = Arc::new(synthetic_status(Utc::now()));
             dispatch.publish(&status);
             next = Instant::now() + interval;
         }

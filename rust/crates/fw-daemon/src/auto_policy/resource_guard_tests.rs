@@ -172,7 +172,7 @@ fn http_policy_and_classify_auth_methods_and_fail_closed_corrupt_store() {
     let token = BearerToken::new(TOKEN).unwrap();
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let now = Utc::now();
@@ -331,7 +331,7 @@ fn loopback_server_serves_auto_policy_and_classify_end_to_end() {
     let addr = server.local_addr().unwrap();
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
 

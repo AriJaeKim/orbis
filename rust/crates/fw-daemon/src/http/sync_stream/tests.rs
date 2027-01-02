@@ -77,7 +77,7 @@ fn connect(server: &LoopbackServer, raw: &str, status: u16) -> BufReader<TcpStre
     assert!(
         server
             .serve_one(&Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &Value::Null
             })
             .unwrap()
@@ -123,7 +123,7 @@ fn command(key: &str, revision: u64) -> Vec<u8> {
 fn idle_wait_sleeps_until_deadline_or_socket_or_publication() {
     let bus = EventBus::new();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &Value::Null,
     };
     let feed = Feed::subscribe(&bus, &snap, [0; 32]).unwrap();
@@ -254,7 +254,7 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         "updated_at": "2026-12-09T18:00:00Z", "reset": "2026-12-11T22:00:00Z"
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &Value::Null,
     };
     let bus = EventBus::with_config(BusConfig {
@@ -669,7 +669,7 @@ fn tls_websocket_reconnect_keeps_authorization_separate_from_tickets() {
         assert!(
             server
                 .serve_one(&Snapshot {
-                    status: &json!({}),
+                    status: &json!({}).into(),
                     providers: &Value::Null
                 })
                 .unwrap()

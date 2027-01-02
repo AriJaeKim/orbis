@@ -435,7 +435,7 @@ fn idempotency_receipts_restart_recovers_live_worker_before_unfinished_claim() {
     let mut cfg = WebHostConfig::new();
     cfg.core_dir = Some(dir.path().to_owned());
     let body = br#"{"client_request_id":"restart","thread_id":"parent","prompt":"go"}"#;
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let now = Utc::now();
     let mut turn = PromptTurn::default();
     let services = PromptServices { config: Some(&cfg), auto_policy: None, provider_eval: None, now };
@@ -481,7 +481,7 @@ fn idempotency_receipts_dispatched_5xx_keeps_unknown_fence() {
     let mut cfg = WebHostConfig::new();
     cfg.core_dir = Some(dir.path().to_owned());
     let body = br#"{"client_request_id":"lost","prompt":"go"}"#;
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let now = Utc::now();
     let mut turn = PromptTurn::default();
     let services = PromptServices { config: Some(&cfg), auto_policy: None, provider_eval: None, now };

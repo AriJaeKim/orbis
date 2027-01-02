@@ -8,7 +8,7 @@ pub(crate) use restore::RestoreSource;
 
 pub(crate) struct AutoFallbackContext {
     pub(crate) restore: Option<RestoreSource>,
-    pub(crate) status: Value,
+    pub(crate) status: std::sync::Arc<Value>,
     pub(crate) providers: Value,
     pub(crate) policy: AutoRoutePolicy,
     pub(crate) cloud_risk: RiskLevel,

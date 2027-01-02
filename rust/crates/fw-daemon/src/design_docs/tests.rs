@@ -244,7 +244,7 @@
         let store = DesignDocStore::new(&root);
         let (s, p) = empty_snap();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         };
         let tok = test_token();

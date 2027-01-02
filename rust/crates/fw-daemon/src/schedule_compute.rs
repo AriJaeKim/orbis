@@ -57,6 +57,7 @@ impl PromptExecutorScheduleDispatcher {
             toggle_unavailable,
         )
         .unwrap_or(status);
+        let status = std::sync::Arc::new(status);
         if self.toggles.is_some() || toggle_state.is_some() {
             policy.sync_ml_isolation(toggle_state.as_ref());
         }

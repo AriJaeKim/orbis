@@ -282,7 +282,7 @@ impl LoopbackServer {
             write_response(stream, error(503, "tls_policy_unavailable"));
             return;
         };
-        let status = snap.status.clone();
+        let status = Arc::clone(snap.status);
         let providers = snap.providers.clone();
         let policy = self.auto_policy.clone();
         let telemetry = self.resource_telemetry.clone();

@@ -4,7 +4,7 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let dir = crate::storage::tests::temp_root("panel-routes");
     let choices = ModularChoicesStore::new(&dir);
     let snapshot = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &json!({"claude":{"weekly_pct":23}}),
     };
     let now = Utc::now();
@@ -198,7 +198,7 @@ fn panel_routes_auth_and_persisted_round_trips() {
 fn skills_reject_redirected_storage_and_excessive_bodies() {
     let fixture = crate::storage::tests::RedirectFixture::new("skills-redirect");
     let choices = ModularChoicesStore::new(&fixture.link);
-    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let snapshot = Snapshot { status: &status().into(), providers: &json!({}) };
     let send = |raw: Vec<u8>| route_full(
         &raw, &snapshot, RouteServices { modular_choices: Some(&choices), ..Default::default() },
         Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
@@ -215,7 +215,7 @@ fn skills_reject_redirected_storage_and_excessive_bodies() {
 fn skills_http_put_without_a_sidecar_does_not_raise_trust() {
     let dir = crate::storage::tests::temp_root("skills-http-sidecar");
     let choices = ModularChoicesStore::new(&dir);
-    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let snapshot = Snapshot { status: &status().into(), providers: &json!({}) };
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let put = |payload: Value| {
         let raw = json_request("PUT", "/v1/skills", &hdr, payload.to_string().as_bytes());
@@ -279,7 +279,7 @@ fn skills_http_upgrade_from_a_list_without_a_sidecar() {
     let choices = ModularChoicesStore::new(&dir);
     let mut live = crate::live_routes::LiveServices::default();
     live.skills_dirs = vec![root];
-    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let snapshot = Snapshot { status: &status().into(), providers: &json!({}) };
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let send = |raw: Vec<u8>| {
         let services = RouteServices {
@@ -335,7 +335,7 @@ fn skills_http_put_enforces_guard_provenance_and_trust_tiers() {
     let mut live = crate::live_routes::LiveServices::default();
     live.skills_dirs = vec![skills_root];
     let snapshot = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &json!({}),
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -435,7 +435,7 @@ fn panel_engine_limits_block_growth_and_allow_updates() {
     usage["meters"]["codex"]["as_of"] = json!(Utc::now());
     usage["snapshot_at"] = usage["meters"]["codex"]["as_of"].clone();
     let snapshot = Snapshot {
-        status: &usage,
+        status: &usage.clone().into(),
         providers: &providers(),
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -556,7 +556,7 @@ fn panel_capabilities_reflect_the_attached_runner() {
     let reply = route_full(
         &get("/v1/capabilities", &auth(&format!("Bearer {TOKEN}"))),
         &Snapshot {
-            status: &status(),
+            status: &status().into(),
             providers: &providers(),
         },
         RouteServices {
@@ -592,7 +592,7 @@ fn v1_contract_decodes_daemon_payloads() {
     let toggles = ToggleStore::new(&dir);
     let hdr = schedule_auth();
     let send = |raw: Vec<u8>| route_full(
-        &raw, &Snapshot { status: &status(), providers: &providers() },
+        &raw, &Snapshot { status: &status().into(), providers: &providers() },
         RouteServices {
             sessions: Some(&sessions),
             schedules: Some(&schedules),

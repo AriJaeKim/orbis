@@ -127,7 +127,7 @@
        );
        let mut cfg = WebHostConfig::new();
        let snap = Snapshot {
-           status: &json!({}),
+           status: &json!({}).into(),
            providers: &json!({}),
        };
        for provider in ["harness:my-aider", "my-aider"] {
@@ -168,7 +168,7 @@
        }, Some(json!({"pinned":true})), now).unwrap();
        let mut cfg = WebHostConfig::new().with_prompt_threads(std::sync::Arc::new(Mutex::new(store.clone())));
        cfg.harness_dir = Some(dir.path().into());
-       let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+       let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
        let body = json!({"provider":"harness:my-aider","prompt":"continue","thread_id":id,"record_in_thread":true});
        for success in [false, true] {
            let mut spec = fixture();
@@ -288,7 +288,7 @@
            .with_prompt_threads(store.clone());
        cfg.harness_dir = Some(dir.path().into());
        let snap = Snapshot {
-           status: &json!({}),
+           status: &json!({}).into(),
            providers: &json!({}),
        };
 

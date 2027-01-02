@@ -388,7 +388,7 @@ fn paired_token_reaches_only_allowlisted_routes_through_the_full_pipeline() {
     let token = approved["token"].as_str().expect("paired token");
 
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let at = DateTime::from_timestamp(NOW as i64, 0).unwrap();
     let send = |method: &str, path: &str, headers: &str| {
         let body = if method == "POST" { "{}" } else { "" };

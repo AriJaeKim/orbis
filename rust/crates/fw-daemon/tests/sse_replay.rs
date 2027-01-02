@@ -95,7 +95,7 @@ impl Daemon {
         let stopped = Arc::clone(&stop);
         let pump = thread::spawn(move || {
             let empty = json!({});
-            let snap = Snapshot { status: &empty, providers: &empty };
+            let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
             while !stopped.load(Ordering::Acquire) {
                 if !server.serve_one(&snap).unwrap() {
                     thread::sleep(Duration::from_millis(2));

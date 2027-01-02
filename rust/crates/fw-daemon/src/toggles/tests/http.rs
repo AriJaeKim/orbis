@@ -5,7 +5,7 @@ fn oss_reuse_http_persists_and_rejects_invalid_policy() {
     let root = temp_root("oss-reuse");
     let store = ToggleStore::new(&root);
     let (status, providers) = snap_values();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let call = |method, payload: &[u8]| {
         let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), payload.len());
         let raw = req_bytes(method, TOGGLES_PATH, &headers, payload);
@@ -34,7 +34,7 @@ fn air_gap_mode_round_trips_and_rejects_invalid_values() {
     let root = temp_root("fw-air-gap");
     let store = ToggleStore::new(&root);
     let (status, providers) = snap_values();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let call = |method, payload: &[u8]| {
         let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), payload.len());
         let raw = req_bytes(method, TOGGLES_PATH, &headers, payload);
@@ -60,7 +60,7 @@ fn http_route_enforces_auth_first_bounds_and_validation() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -178,7 +178,7 @@ fn http_loopback_server_roundtrip_head_post_patch_and_corrupt_503() {
     let state_dir = root.join("state");
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let hdr = auth_hdr();

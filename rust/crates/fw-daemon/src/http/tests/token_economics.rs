@@ -36,7 +36,7 @@ fn token_economics_prices_missing_charges_from_local_rates_over_loopback() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let request = || {
@@ -103,7 +103,7 @@ fn token_economics_requires_bearer_and_serves_get_and_head_over_loopback() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let request = |method: &str, authorization: &str| {
@@ -175,7 +175,7 @@ fn token_economics_unchanged_generation_performs_zero_additional_reads_across_30
     status["snapshot_at"] = json!(Utc::now().to_rfc3339());
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &providers,
     };
     for _ in 0..30 {
@@ -247,7 +247,7 @@ fn token_economics_slow_refresh_does_not_block_ready_over_loopback() {
     status["snapshot_at"] = json!(Utc::now().to_rfc3339());
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &providers,
     };
     let send_loopback = |req_path: &str| {
@@ -315,7 +315,7 @@ fn token_economics_corrupt_json_replacement_publishes_unavailable_shape() {
     status["snapshot_at"] = json!(Utc::now().to_rfc3339());
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &providers,
     };
     let get_body = || {

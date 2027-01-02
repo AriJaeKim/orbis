@@ -1,4 +1,5 @@
 use super::*;
+use super::super::normal;
 use crate::slot_refill_concurrency::burn_requests_parallel;
 
 const SCALING_OFF: &str = r#"{"slot_refill":{"dynamic_scaling_enabled":false}}"#;
@@ -37,7 +38,7 @@ impl Refill {
         rt.sample_cpu = || Some(20.0);
         let active = || Some(0);
         let at = poll_observation(status, true, epoch_now());
-        super::super::super::tick(&mut rt, status, at, active, Some(&self.svc), ram).unwrap();
+        super::super::super::tick(&mut rt, &status.clone().into(), at, active, Some(&self.svc), ram).unwrap();
         (summary(&self.dir), self.runner.recorded_runs().len())
     }
 }

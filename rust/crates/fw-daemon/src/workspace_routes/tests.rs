@@ -56,7 +56,7 @@
         assert!(link("../outside.md").is_none());
         let empty = json!({});
         let snap = Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         let tok_str = "workspace-secret-token-1234567890abcdef";
@@ -187,7 +187,7 @@
         roots.insert("demo", dir.clone());
         let empty = json!({});
         let snap = Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         let tok_str = "workspace-secret-token-1234567890abcdef";
@@ -267,7 +267,7 @@
             roots.insert("demo", dir.clone());
             let empty = json!({});
             let snap = Snapshot {
-                status: &empty,
+                status: &empty.clone().into(),
                 providers: &empty,
             };
             let tok_str = "workspace-secret-token-1234567890abcdef";
@@ -352,7 +352,7 @@
         roots.insert("demo", dir.to_path_buf());
         let empty = json!({});
         let snap = Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         let tok_str = "workspace-secret-token-1234567890abcdef";

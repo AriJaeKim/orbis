@@ -151,7 +151,7 @@ fn estop_missing_controller_directory_refuses_start() {
     Arc::get_mut(&mut mock).unwrap().dir = None;
     let ctrl: Arc<dyn ColabController> = mock.clone();
     let raw = req_bytes("POST", COLAB_START_PATH, Some(&format!("Bearer {TEST_TOKEN}")), "{}");
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let response = route_with_colab(&raw, &snap, Some(&ctrl), Some(&test_token()), Utc::now());
     assert_eq!(response.status, 503);
     assert_eq!(parse_body(&response)["error"]["code"], "estop_unavailable");

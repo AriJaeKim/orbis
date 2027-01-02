@@ -282,7 +282,7 @@ mod tests {
         let dir = tmp.path();
         let report = || {
             let response = respond(
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 RuntimeEnvironment::Production, None, Some(dir), Utc::now(),
             );
             assert_eq!(response.status, 200);

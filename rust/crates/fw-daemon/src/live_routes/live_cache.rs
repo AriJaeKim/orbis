@@ -1,6 +1,9 @@
 //! Wire representations of one `/v1/live` snapshot. Each is hashed and compressed at most once.
-use crate::http::{Head, Response, WireResponse, error, etag, none_match, tagged_headers, tagged_shared};
+use crate::http::{
+    Head, Response, WireResponse, error, etag, etag_json, none_match, tagged_headers, tagged_shared,
+};
 use crate::web_host_routes::{Coding, negotiate};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
 
@@ -83,7 +86,8 @@ pub(super) struct LiveBody {
     pub(super) full: Vec<u8>,
     /// Names the full view's content. Clients combine it with their `tls_group`.
     content_tag: String,
-    summary: Vec<u8>,
+    /// Shared with the uncompressed summary variant.
+    summary: Arc<[u8]>,
     summary_tag: String,
     shedding: Arc<AtomicBool>,
     variants: Mutex<Vec<(Key, Arc<Variant>)>>,
@@ -91,17 +95,26 @@ pub(super) struct LiveBody {
 
 impl LiveBody {
     pub(super) fn new(payload: Map<String, Value>, shedding: Arc<AtomicBool>) -> Self {
-        let mut summary = summarize(&payload);
-        // A 304 says the retained summary is still current, so the build time is not part of it.
-        let content = serde_json::to_vec(&summary).expect("serializable JSON response");
-        summary["generated_at"] = payload.get("generated_at").cloned().unwrap_or(Value::Null);
-        let stable =
-            serde_json::to_vec(&stable_content(&payload)).expect("serializable JSON response");
+        let full = serde_json::to_vec(&payload).expect("serializable JSON response");
+        // A 304 says the retained summary is still current, so the build time is not part of it:
+        // the tag is taken first and `generated_at` is then appended to the same bytes.
+        let mut summary =
+            serde_json::to_vec(&summarize(&payload)).expect("serializable JSON response");
+        let summary_tag = format!("W/{}", etag(&summary));
+        let end = summary.pop();
+        debug_assert_eq!(end, Some(b'}'));
+        summary.extend_from_slice(br#","generated_at":"#);
+        serde_json::to_writer(&mut summary, payload.get("generated_at").unwrap_or(&Value::Null))
+            .expect("serializable JSON response");
+        summary.push(b'}');
+        // Consumes the payload, so this comes last.
+        let content_tag =
+            etag_json(&stable_content(payload)).expect("serializable JSON response");
         Self {
-            content_tag: etag(&stable),
-            full: serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response"),
-            summary: serde_json::to_vec(&summary).expect("serializable JSON response"),
-            summary_tag: format!("W/{}", etag(&content)),
+            content_tag,
+            full,
+            summary: summary.into(),
+            summary_tag,
             shedding,
             variants: Mutex::default(),
         }
@@ -146,26 +159,26 @@ impl LiveBody {
             return Arc::clone(found);
         }
         let (view, group, coding) = key;
-        let identity = match view {
-            View::Summary => self.summary.clone(),
+        let identity: Arc<[u8]> = match view {
+            View::Summary => Arc::clone(&self.summary),
+            // The stored object with its closing brace replaced, in one allocation.
             View::Full => {
-                let mut body = self.full.clone();
-                let end = body.pop();
-                debug_assert_eq!(end, Some(b'}'));
-                body.extend_from_slice(format!(r#","tls_group":"{group}"}}"#).as_bytes());
-                body
+                let (end, open) = self.full.split_last().expect("a JSON object");
+                debug_assert_eq!(*end, b'}');
+                let group = format!(r#","tls_group":"{group}"}}"#);
+                open.iter().chain(group.as_bytes()).copied().collect()
             }
         };
         let encoded = coding.and_then(|c| Some((c.compress(&identity).ok()?, c)));
         let (bytes, coding) = match encoded {
-            Some((bytes, coding)) => (bytes, Some(coding)),
+            Some((bytes, coding)) => (Arc::from(bytes), Some(coding)),
             None => (identity, None),
         };
         let tag = match view {
             View::Summary => self.summary_tag.clone(),
             View::Full => self.full_tag(group),
         };
-        let variant = Arc::new(Variant { bytes: bytes.into(), coding, tag });
+        let variant = Arc::new(Variant { bytes, coding, tag });
         if variants.len() < MAX_VARIANTS && !self.shedding.load(Ordering::Acquire) {
             variants.push((key, Arc::clone(&variant)));
         }
@@ -209,8 +222,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The full payload without what changes on every build of an unchanged fleet.
-fn stable_content(payload: &Map<String, Value>) -> Value {
-    let mut content = payload.clone();
+fn stable_content(mut content: Map<String, Value>) -> Value {
     content.remove("generated_at");
     content.remove("refresh");
     if let Some(hardware) = content.get_mut("hardware") {
@@ -277,8 +289,31 @@ fn coarsen_load(value: &mut Value) {
 
 /// What a phone needs to draw its overview. Lists become counts, and values that differ on every
 /// probe (latency, CPU, RAM) are left out so that an idle fleet keeps the same tag.
-fn summarize(payload: &Map<String, Value>) -> Value {
-    let get = |key: &str| payload.get(key).unwrap_or(&Value::Null);
+/// Whole sections are borrowed from the payload. Field order is the wire order.
+#[derive(Serialize)]
+struct Summary<'a> {
+    schema_version: &'a Value,
+    view: &'static str,
+    mode: &'a Value,
+    status: &'a Value,
+    active_prompts: &'a Value,
+    pre_reset_burn: &'a Value,
+    services: Map<String, Value>,
+    gate_queue: Value,
+    team_gate: &'a Value,
+    fleet: Value,
+    rag: Value,
+    fw_schedules: Value,
+    open_prs: Value,
+    merged_prs: Value,
+}
+
+fn section<'a>(payload: &'a Map<String, Value>, key: &str) -> &'a Value {
+    payload.get(key).unwrap_or(&Value::Null)
+}
+
+fn summarize(payload: &Map<String, Value>) -> Summary<'_> {
+    let get = |key: &str| section(payload, key);
     let pick = |key: &str, fields: &[&str]| match get(key) {
         Value::Object(all) => fields
             .iter()
@@ -288,31 +323,78 @@ fn summarize(payload: &Map<String, Value>) -> Value {
         // Unknown stays unknown.
         _ => Value::Null,
     };
-    let services: Map<String, Value> = get("services")
+    let services: Map<String, Value> = section(payload, "services")
         .as_object()
         .into_iter()
         .flatten()
         .map(|(name, service)| (name.clone(), json!({"up": service["up"]})))
         .collect();
-    json!({
-        "schema_version": get("schema_version"),
-        "view": "summary",
-        "mode": get("mode"),
-        "status": get("status"),
-        "active_prompts": get("active_prompts"),
-        "pre_reset_burn": get("pre_reset_burn"),
-        "services": services,
-        "gate_queue": pick("gate_queue", &["available", "counts"]),
-        "team_gate": get("team_gate"),
-        "fleet": {
+    Summary {
+        schema_version: section(payload, "schema_version"),
+        view: "summary",
+        mode: section(payload, "mode"),
+        status: section(payload, "status"),
+        active_prompts: section(payload, "active_prompts"),
+        pre_reset_burn: section(payload, "pre_reset_burn"),
+        services,
+        gate_queue: pick("gate_queue", &["available", "counts"]),
+        team_gate: section(payload, "team_gate"),
+        fleet: json!({
             "ok": get("fleet")["ok"],
             "nodes": get("fleet")["nodes"].as_array().map(Vec::len),
-        },
-        "rag": pick("rag", &["healthy", "files_indexed", "chunks", "updated_at"]),
-        "fw_schedules": pick("fw_schedules", &["available", "executes", "counts"]),
-        "open_prs": pick("open_prs", &["ok", "count"]),
-        "merged_prs": pick("merged_prs", &["count"]),
-    })
+        }),
+        rag: pick("rag", &["healthy", "files_indexed", "chunks", "updated_at"]),
+        fw_schedules: pick("fw_schedules", &["available", "executes", "counts"]),
+        open_prs: pick("open_prs", &["ok", "count"]),
+        merged_prs: pick("merged_prs", &["count"]),
+    }
+}
+
+/// Pins the exact bytes and tags that clients already hold.
+#[test]
+fn a_snapshot_keeps_its_exact_bytes_and_tags() {
+    let payload = serde_json::from_str::<Map<String, Value>>(
+        r#"{"schema_version":1,"generated_at":"2027-01-02T03:04:05Z","mode":"local","refresh":true,
+        "status":{"pct":41.5,"age_s":125,"latency_ms":7},"active_prompts":[{"id":"a"}],
+        "hardware":{"cpu_pct":12.25,"ram":{"used_gb":9.5,"used_pct":81.0}},
+        "services":{"rag":{"up":true,"latency_ms":3}},"gate_queue":{"available":true,"rows":[1]},
+        "fleet":{"ok":true,"nodes":[{},{}]},"merged_prs":{"count":2,"items":[]}}"#,
+    )
+    .unwrap();
+    let full = serde_json::to_vec(&payload).unwrap();
+    let body = LiveBody::new(payload, Arc::default());
+    assert_eq!(body.full, full);
+
+    let stable = concat!(
+        r#"{"schema_version":1,"view":"summary","mode":"local","status":{"pct":41.5,"age_s":125,"#,
+        r#""latency_ms":7},"active_prompts":[{"id":"a"}],"pre_reset_burn":null,"#,
+        r#""services":{"rag":{"up":true}},"gate_queue":{"available":true,"counts":null},"team_gate":null,"#,
+        r#""fleet":{"ok":true,"nodes":2},"rag":null,"fw_schedules":null,"open_prs":null,"#,
+        r#""merged_prs":{"count":2}}"#,
+    );
+    let summary = format!(
+        r#"{},"generated_at":"2027-01-02T03:04:05Z"}}"#,
+        stable.strip_suffix('}').unwrap()
+    );
+    assert_eq!(std::str::from_utf8(&body.summary[..]).unwrap(), summary);
+    assert_eq!(body.summary_tag, format!("W/{}", etag(stable.as_bytes())));
+
+    // Removing a member moves the last one into its place, which is part of the hashed bytes.
+    let content = concat!(
+        r#"{"schema_version":1,"merged_prs":{"count":2,"items":[]},"mode":"local","fleet":{"ok":true,"#,
+        r#""nodes":[{},{}]},"status":{"pct":41.5,"age_s":2.0},"active_prompts":[{"id":"a"}],"#,
+        r#""hardware":{"cpu_pct":[1.0,0],"ram":{"used_pct":[8.0,2]}},"services":{"rag":{"up":true}},"#,
+        r#""gate_queue":{"available":true,"rows":[1]}}"#,
+    );
+    assert_eq!(body.content_tag, etag(content.as_bytes()));
+
+    let (gzip_key, plain_key) = ((View::Full, "x25519", Some(Coding::Gzip)), (View::Full, "x25519", None));
+    let mut tagged = full[..full.len() - 1].to_vec();
+    tagged.extend_from_slice(br#","tls_group":"x25519"}"#);
+    assert_eq!(body.variant(plain_key).bytes[..], tagged[..]);
+    assert_eq!(body.variant(gzip_key).bytes[..], Coding::Gzip.compress(&tagged).unwrap()[..]);
+    let plain_summary = body.variant((View::Summary, "", None));
+    assert!(Arc::ptr_eq(&plain_summary.bytes, &body.summary), "no copy of the stored summary");
 }
 
 #[cfg(test)]
@@ -358,7 +440,7 @@ mod pressure_tests {
         assert_eq!(Arc::strong_count(&reader), 1);
         assert_eq!(reader.bytes, body.variant(KEY).bytes);
         assert_eq!(reader.tag, body.variant(KEY).tag);
-        assert_eq!(summary.bytes.as_ref(), body.summary.as_slice());
+        assert_eq!(summary.bytes.as_ref(), &body.summary[..]);
         assert!(lock(&body.variants).is_empty());
     }
 

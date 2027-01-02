@@ -435,7 +435,7 @@ pub(crate) fn poll_observation(status: &Value, valid: bool, at: f64) -> Option<f
 
 pub(crate) fn tick(
     runtime: &mut SlotRefillRuntime,
-    status: &Value,
+    status: &std::sync::Arc<Value>,
     status_observed_at: Option<f64>,
     mut sample_prompts: impl FnMut() -> Option<usize>,
     sessions: Option<&crate::runner::SessionService>,

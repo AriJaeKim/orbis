@@ -73,7 +73,7 @@ fn request(s: &CustomProviderStore, method: &str, path: &str, body: &str, status
     let res = route_with_custom_providers(
         req.as_bytes(),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         Some(s),

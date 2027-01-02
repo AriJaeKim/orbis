@@ -6,7 +6,7 @@ fn legacy_defaults_and_independent_safety_patches() {
     let store = ToggleStore::new(&root);
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = bearer();

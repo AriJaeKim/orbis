@@ -458,7 +458,7 @@ fn http_routes_enforce_methods_auth_and_body_limits() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new("test-secret-token-0123456789abcdef01").unwrap();

@@ -64,7 +64,7 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
     }
     let send = |prompt: &str| {
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({"codex":{"enabled":true,"models":["gpt-6.3-astra"]}}),
         };
         let body = json!({"prompt":prompt,"provider":"codex","model":"gpt-6.3-astra","thread_id":id,"record_in_thread":true}).to_string();
@@ -97,7 +97,7 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
     append("ready for the next stage".into());
     // The handoff fits in history, but not alongside this user prompt in argv.
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"codex":{"enabled":true,"models":["gpt-6.3-astra"]}}),
     };
     let body = json!({"prompt":"x".repeat(MAX_CLI_ARGV_PROMPT_BYTES), "provider":"codex",
@@ -153,7 +153,7 @@ fn context_policy_rearm_on_low_turn_survives_reopen() {
         )
         .unwrap();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let body = json!({"prompt":"next","thread_id":ID,"record_in_thread":true}).to_string();
@@ -206,7 +206,7 @@ fn recorded_30kib_handoff_reaches_loopback_but_cli_rejects_before_append() {
     let before = handoff(ID);
     let original = handoff(local);
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let prompt = "x".repeat(30 * 1024);
@@ -311,7 +311,7 @@ fn check_attachment_preflight(fresh_clear: bool) {
     }
     let original = store.get_thread(id).unwrap();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"codex":{"enabled":true,"models":[model]}}),
     };
     let mut body = json!({"prompt":"next", "thread_id":id, "record_in_thread":true,
@@ -354,7 +354,7 @@ fn explicit_clean_clear_and_replay_allow_local_and_non_ml_cloud_models() {
                 id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
             }, now).unwrap();
         }
-        let snap = Snapshot { status: &json!({}), providers: &json!({(provider):{"enabled":true,"models":[model]}}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({(provider):{"enabled":true,"models":[model]}}) };
         for prompt in ["next", "continue"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true,"provider":provider,"model":model});
             let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
@@ -440,7 +440,7 @@ fn omitted_model_enforces_configured_native_target_canonical_window() {
     let cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::clone(&store_arc))
         .with_prompt_executor(exec.clone());
-    let snap = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":true}}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({"codex":{"enabled":true}}) };
     let body = json!({"prompt":"next","thread_id":id,"record_in_thread":true,"provider":"codex"});
     let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
     assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
@@ -614,7 +614,7 @@ fn mixed_native_and_recorded_web_restores_share_thread_reservation() {
     let post_web = move |cfg: &WebHostConfig, body: &str| {
         let status = json!({});
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         respond_api_prompt(None, body.as_bytes(), &snap, Some(cfg), now)
     };
 
@@ -765,7 +765,7 @@ fn cross_process_stale_restore_only_projection_is_rejected_without_writing_or_re
     let status = json!({});
     let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let req = json!({

@@ -40,7 +40,7 @@ fn health_returns_200_json() {
 fn staging_environment_is_reported_by_health_and_status() {
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let token = bearer();
@@ -86,7 +86,7 @@ fn api_zstd_revalidates_only_matching_wire_bytes() {
     let status = json!({"data": "x".repeat(MIN_COMPRESS_BYTES * 2)});
     let providers = providers();
     let snapshot = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let request = |encoding: &str, validator: &str| {
@@ -208,7 +208,7 @@ fn pacing_etag_ignores_heartbeat_timestamp() {
     });
     let p = providers();
     let first_snapshot = Snapshot {
-        status: &first,
+        status: &first.into(),
         providers: &p,
     };
     let tag = route(&get("/v1/pacing", ""), &first_snapshot)
@@ -217,7 +217,7 @@ fn pacing_etag_ignores_heartbeat_timestamp() {
         .to_owned();
 
     let later_snapshot = Snapshot {
-        status: &later,
+        status: &later.into(),
         providers: &p,
     };
     let response = route(
@@ -259,7 +259,7 @@ fn etag_miss_and_malformed_if_none_match_return_200() {
     let changed = json!({"weekly_pct": 46.0});
     let p = providers();
     let snap = Snapshot {
-        status: &changed,
+        status: &changed.into(),
         providers: &p,
     };
     let r = route(
@@ -502,7 +502,7 @@ fn sanitize_strips_url_credentials_but_keeps_host() {
     let r = route(
         &get("/v1/status", ""),
         &Snapshot {
-            status: &st,
+            status: &st.into(),
             providers: &p,
         },
     );

@@ -45,7 +45,7 @@ impl Harness {
             raw.push_str(b);
         }
         let snap = Snapshot {
-            status: &self.status,
+            status: &self.status.clone().into(),
             providers: &self.providers,
         };
         route_with_provider_eval(
@@ -299,7 +299,7 @@ fn drift_config_rejects_valid_browser_cookie_without_private_bearer() {
     let h = Harness::new("cookie");
     let host = WebHostConfig::new().with_web_ui_index_path(h.store.state_dir().join("index.html"));
     let snap = Snapshot {
-        status: &h.status,
+        status: &h.status.clone().into(),
         providers: &h.providers,
     };
     let body = r#"{"enabled":true,"canaries_enabled":true}"#;

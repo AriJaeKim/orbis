@@ -15,7 +15,7 @@ fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
     let services = LiveServices::new().with_daemon_dir(&root).with_rag(Arc::new(LocalRagBackend::new(&path)));
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

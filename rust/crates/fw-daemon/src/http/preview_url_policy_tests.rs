@@ -1,7 +1,7 @@
 #[test]
 fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
     let snapshot = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let dir = crate::storage::tests::TempDir::new("preview-url-policy");

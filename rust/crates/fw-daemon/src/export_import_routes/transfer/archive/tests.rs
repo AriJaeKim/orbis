@@ -78,7 +78,7 @@ mod tests {
             );
             let empty = json!({});
             let snap = Snapshot {
-                status: &empty,
+                status: &empty.clone().into(),
                 providers: &empty,
             };
             crate::http::route_with_live_services(

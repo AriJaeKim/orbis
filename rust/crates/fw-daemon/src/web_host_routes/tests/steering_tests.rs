@@ -109,7 +109,7 @@ fn threads_follow_up_records_only_the_successful_concurrent_submission() {
 fn prompt_steer_queue_enqueues_redacts_bounds_and_drains_cleanly() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let executor = Arc::new(StubPromptExecutor::new("steered reply"));
@@ -294,7 +294,7 @@ fn live_prompt_drains_three_lanes_in_request_order_and_keeps_inbox_cursor() {
     let request = http_post("/v1/prompt", payload.as_bytes(), "");
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     assert_eq!(route_with_web_host(&request, &snap, &cfg, None, later).status, 200);
@@ -363,7 +363,7 @@ impl PromptExecutor for MidTurnSteerExecutor {
 #[test]
 fn prompt_steer_lost_standalone_response_recovers_after_keyed_replay() {
     let root = temp_dir("standalone-replay");
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::new(Mutex::new(ThreadStore::open(&root).unwrap())));
     let executor = Arc::new(MidTurnSteerExecutor {
@@ -393,7 +393,7 @@ fn prompt_steer_lost_standalone_response_recovers_after_keyed_replay() {
 #[test]
 fn post_api_prompt_mid_turn_steers_are_carried_or_returned_never_dropped() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let queue = Arc::new(PromptSteerQueue::new());
     let run = |fail: bool, payload: Value| {
         let executor = Arc::new(MidTurnSteerExecutor {
@@ -454,7 +454,7 @@ fn post_api_prompt_mid_turn_steers_are_carried_or_returned_never_dropped() {
 #[test]
 fn post_api_prompt_steer_reports_delivery_for_active_and_idle_targets() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let cfg = WebHostConfig::new();
     let post = |payload: Value| {
         let body = serde_json::to_vec(&payload).unwrap();

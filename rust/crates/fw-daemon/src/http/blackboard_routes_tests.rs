@@ -129,7 +129,7 @@ mod blackboard_routes_tests {
         assert!(
             server
                 .serve_one(&Snapshot {
-                    status: &status(),
+                    status: &status().into(),
                     providers: &providers()
                 })
                 .unwrap()

@@ -271,7 +271,7 @@ impl Server {
         let empty = json!({});
         let response: Response = route_with_services(
             raw.as_bytes(),
-            &Snapshot { status: &empty, providers: &empty },
+            &Snapshot { status: &empty.clone().into(), providers: &empty },
             Some(&self.sessions),
             Some(&self.worktrees),
             Some(&self.bearer),

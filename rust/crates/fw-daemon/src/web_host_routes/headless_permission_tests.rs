@@ -152,7 +152,7 @@ mod headless_permission_tests {
         let mut runner = StdCliPromptRunner::new();
         runner.managed_policy_path = policy.clone();
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let check = |cfg: &WebHostConfig, thread: Option<&str>, provider: &str, mode: Option<&str>,
                      expected: PermissionMode, case: &str| {
             let mut body = json!({"prompt": "Check links", "provider": provider, "mode": mode});
@@ -221,7 +221,7 @@ mod headless_permission_tests {
         std::fs::create_dir(&ad_hoc_dir).unwrap();
         let ad_hoc = crate::ad_hoc::AdHocStore::new(ad_hoc_dir);
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         for provider in PROVIDERS {
             for (thread_limit, managed, mode, expected) in [
                 (None, None, None, FullAccess),
@@ -270,7 +270,7 @@ mod headless_permission_tests {
         let status = json!({"meters":{"claude":{"ok":true, "as_of":now.timestamp(),
             "five_hour":{"pct":100,"resets_at_epoch":reset.timestamp()}}}});
         let providers = json!({"claude":{"enabled":true}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.clone().into(), providers: &providers };
         // (request, thread limit before, thread limit before the resume, access, Claude mode)
         for (extra, before, after, access, claude) in [
             (json!({}), None, None, FullAccess, None),
@@ -333,7 +333,7 @@ mod headless_permission_tests {
             .with_prompt_wake_inbox(inbox.clone())
             .with_prompt_executor(exec.clone());
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let push_post = |batch: &str, id: &str| {
             let url = format!("https://x.com/dextune/status/{id}");
             assert!(inbox.push_account_batch(batch, "watch-chat", &fixed_now().to_rfc3339(), vec![json!({

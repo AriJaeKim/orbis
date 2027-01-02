@@ -1,10 +1,12 @@
 //! Parsed copies of the ownership files and encoded answers, for repeated reads.
 //! Writers never use these copies: they read the files again under the writer lock.
+mod saved;
+
 use super::*;
 use crate::http::{etag, tagged_bytes};
 use crate::web_host_routes::{Coding, negotiate};
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -12,7 +14,6 @@ use std::{
 // seconds covers the coarsest file system. A younger file is read every time.
 const SETTLED: Duration = Duration::from_secs(2);
 const UNUSED: Duration = Duration::from_secs(300);
-const MAX_SAVED_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_LINK_FILES: usize = 16;
 const MAX_CHECKED: usize = 4096;
 const MAX_ENCODED: usize = 32;
@@ -109,15 +110,11 @@ pub(super) fn read_history(dir: &Path, id: &str) -> Result<Value> {
     Ok(data)
 }
 
-static SAVED: Files<Arc<Value>> = Mutex::new(BTreeMap::new());
+static SAVED: LazyLock<Mutex<saved::SavedCache>> =
+    LazyLock::new(|| Mutex::new(saved::SavedCache::new(saved::MAX_BYTES)));
 
 pub(super) fn saved_history(dir: &Path, id: &str) -> Result<Arc<Value>> {
-    load(
-        &SAVED,
-        &snapshot(dir, id),
-        |files| files.values().map(|kept| kept.stamp.len).sum::<u64>() > MAX_SAVED_BYTES,
-        || read_history(dir, id).map(Arc::new),
-    )
+    saved::load(&SAVED, &snapshot(dir, id), || read_history(dir, id))
 }
 
 static CHECKED: Files<()> = Mutex::new(BTreeMap::new());

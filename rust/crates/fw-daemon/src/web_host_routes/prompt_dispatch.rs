@@ -435,7 +435,7 @@ pub(super) fn dispatch(
     ) = if let Some(policy) = auto_route_policy.or(inherited.as_ref()) {
         let fallback_ctx = AutoFallbackContext {
             restore: restore.clone(),
-            status: snap.status.clone(),
+            status: std::sync::Arc::clone(snap.status),
             providers: snap.providers.clone(),
             scheduled_auto,
             policy: policy.clone(),
@@ -574,7 +574,7 @@ pub(super) fn dispatch(
                 ).or_else(|| Some(route.effort.as_str().to_owned()));
                 let fallback_ctx = AutoFallbackContext {
                     restore: restore.clone(),
-                    status: snap.status.clone(),
+                    status: std::sync::Arc::clone(snap.status),
                     providers: fallback_providers,
                     scheduled_auto: true,
                     policy,

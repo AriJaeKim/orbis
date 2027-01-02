@@ -486,7 +486,7 @@ mod tests {
         server.tls = Some(listener);
         let server = Arc::new(server);
         let empty = serde_json::json!({});
-        let snap = fw_http_proto::Snapshot { status: &empty, providers: &empty };
+        let snap = fw_http_proto::Snapshot { status: &empty.clone().into(), providers: &empty };
         let _dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
         let client = Arc::new(crate::tls::Mode::default().client(roots).unwrap());
         let (a, _b) = pair();

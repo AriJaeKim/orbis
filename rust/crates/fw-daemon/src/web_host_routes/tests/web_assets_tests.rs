@@ -18,7 +18,7 @@ fn vendor_three_route_serves_only_pinned_embedded_modules() {
     use sha2::Digest;
     use std::io::Read;
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     // A configured bearer token must not gate these: the page imports them as same-origin modules.
     let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
     let send = |cfg: &WebHostConfig, method: &str, name: &str, extra: &str| {
@@ -119,7 +119,7 @@ fn web_host_vite_assets_serves_allowlisted_mime_types_and_immutable_cache() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_ui_dir(&dir);
@@ -280,7 +280,7 @@ fn web_host_vite_assets_rejects_path_traversal_and_unsafe_paths() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_ui_dir(&dir);
@@ -323,7 +323,7 @@ fn web_host_vite_assets_and_index_reject_symlinks_and_reparse_points() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -401,7 +401,7 @@ fn web_host_vite_ui_dir_serves_index_spa_fallback_and_legacy_fallback() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();

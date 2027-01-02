@@ -106,7 +106,7 @@ fn mock_transport_capability_and_speed_ingestion_respects_estop() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();

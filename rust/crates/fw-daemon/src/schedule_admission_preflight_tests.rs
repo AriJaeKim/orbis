@@ -55,7 +55,7 @@ fn retired_or_sundowned_configured_model_pin_is_rejected_before_dispatch() {
         { "id": "claude-opus-5-6", "enabled": true },
         { "id": "claude-sonnet-5-5", "retired": true, "enabled": true }
     ]);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let policy = AutoRoutePolicy::default();
     for retired in ["claude-opus-5-5", "claude-sonnet-5-5"] {
         let err = admit_pin(
@@ -102,7 +102,7 @@ fn non_cloud_pin_validates_retired_flag_and_effort_options() {
             { "id": "qwen-new", "enabled": true, "supported_effort_levels": ["low"] }
         ]
     });
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let policy = AutoRoutePolicy::default();
     let mem = crate::host::snapshot_from_bytes(100, 40);
     assert_eq!(
@@ -145,7 +145,7 @@ fn auto_cli_rejects_route_whose_effort_is_not_offered_by_resulting_model() {
     with_low_only_offer(ProviderKind::Codex, ASTRA_MODEL, || {
         assert!(
             auto_cli(
-                &status,
+                &status.clone().into(),
                 &providers,
                 None,
                 false,
@@ -167,7 +167,7 @@ fn claude_aliases_resolve_to_canonical_model_before_retired_check() {
         { "id": "claude-sonnet-5-6", "retired": true, "enabled": true },
         { "id": "claude-haiku-5-5", "retired": true, "enabled": true }
     ]);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.clone().into(), providers: &providers };
     let policy = AutoRoutePolicy::default();
     for alias in ["opus", "OPUS", "sonnet", "haiku"] {
         let err = admit_pin(
@@ -192,7 +192,7 @@ fn claude_aliases_resolve_to_canonical_model_before_retired_check() {
         { "id": "claude-sonnet-5-6", "enabled": true },
         { "id": "claude-haiku-5-5", "enabled": true }
     ]);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     for alias in ["opus", "sonnet", "haiku"] {
         assert_eq!(
             admit_pin(

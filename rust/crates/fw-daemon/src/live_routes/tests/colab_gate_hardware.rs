@@ -85,7 +85,7 @@ fn colab_profiles_scan_handles_valid_missing_corrupt_and_redirected() {
     // Route integration check on /v1/live.
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -209,7 +209,7 @@ fn gate_queue_summary_projection_handles_valid_missing_and_corrupt() {
     let token = BearerToken::new(TOKEN).unwrap();
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let services = LiveServices::new()
@@ -268,7 +268,7 @@ fn gate_queue_summary_projection_handles_valid_missing_and_corrupt() {
 fn hardware_probe_backend_projects_explicit_metrics_and_null_when_unavailable() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -382,7 +382,7 @@ fn live_route_includes_colab_pacing_under_providers_and_top_level() {
     let status = json!({"ok": true});
     let providers = json!({"claude": {"ok": true, "weekly_pct": 12.0}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -455,7 +455,7 @@ fn live_colab_pacing_prefers_verified_colab_balance_json_over_stale_budgets() {
     let status = json!({"ok": true});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -513,7 +513,7 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -648,7 +648,7 @@ fn scan_installed_skills_extracts_frontmatter_deduplicates_sorts_and_fails_close
     // Live endpoint projects skills from LiveServices.skills_dirs.
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

@@ -2,7 +2,7 @@
 
 use crate::status;
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 /// Version of every v1 response envelope.
 pub const SCHEMA_VERSION: u8 = 1;
@@ -97,7 +97,8 @@ pub const PRIVATE_KEYS: [&str; 1] = ["instance"];
 /// The data a request may read. Values are sanitized before they are served.
 #[derive(Clone, Copy)]
 pub struct Snapshot<'a> {
-    pub status: &'a Value,
+    /// Shared, so that handing the document to a worker copies a pointer and not the JSON tree.
+    pub status: &'a Arc<Value>,
     pub providers: &'a Value,
 }
 

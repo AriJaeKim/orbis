@@ -231,7 +231,7 @@ fn downgrade_compatibility_with_frozen_base_bb4a0497_across_all_states() {
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let choices = ModularChoicesStore::new(&dir_conn);
@@ -541,7 +541,7 @@ fn send_connectors_request(
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let choices = ModularChoicesStore::new(dir);
@@ -757,7 +757,7 @@ fn webhook_url_canonicalizes_scheme_host_and_ipv6_on_patch_and_roundtrips() {
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let now = fixed_now();

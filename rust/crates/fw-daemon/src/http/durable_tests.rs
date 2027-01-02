@@ -69,7 +69,7 @@ fn durable_delegate_response_dropped_on_loopback() {
     client.write_all(&raw).unwrap();
     client.shutdown(std::net::Shutdown::Write).unwrap();
     let snap = Snapshot {
-        status: &live_delegate_status(),
+        status: &live_delegate_status().into(),
         providers: &providers(),
     };
     assert!(server.serve_one_with_sessions(&snap, Some(&svc)).unwrap());
@@ -157,7 +157,7 @@ fn tailnet_dispatch_confirmed_rejection_replays_without_peer_lookup() {
     ticket.bind_peer("worker.test.ts.net", 8444, None).unwrap();
     ticket.resolve_peer(403).unwrap();
     let placement = place_delegate(
-        body_bytes, &svc, &Snapshot { status: &status(), providers: &providers() },
+        body_bytes, &svc, &Snapshot { status: &status().into(), providers: &providers() },
         None, None, BalanceContext { authenticated: true, ..Default::default() }, Utc::now(),
     ).ok().unwrap();
     let DelegatePlacement::Local(response) = placement else {

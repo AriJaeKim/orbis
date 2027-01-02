@@ -279,7 +279,7 @@ fn dispatch_evaluate_loopback_enforces_auth_method_and_16k_limit_before_reading_
     let st = dispatch_status(20.0, 30.0, 40.0);
     let prov = json!({});
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -391,7 +391,7 @@ fn dashboard_snapshot_returns_200_no_store_and_redacted_parity_with_individual_r
     });
     let p = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));

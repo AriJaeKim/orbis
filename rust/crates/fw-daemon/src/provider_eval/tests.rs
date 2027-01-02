@@ -341,7 +341,7 @@ fn http_routes_auth_methods_validation_and_roundtrip() {
     let st = json!({"snapshot_at": "2026-12-10T05:00:00Z"});
     let pr = json!({});
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let now = fixed_now();
@@ -467,7 +467,7 @@ fn unreachable_liveness_probe_returns_503_and_preserves_existing_profile() {
     let st = json!({"snapshot_at": "2026-12-10T05:00:00Z"});
     let pr = json!({});
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let eval_body = br#"{"provider":"anthropic","model":"claude-sonnet-4","skip":false}"#;
@@ -600,7 +600,7 @@ fn denied_model_in_persisted_store_does_not_brick_load() {
     let st = json!({"snapshot_at": "2026-12-10T05:00:00Z"});
     let pr = json!({});
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let get_resp = route_with_provider_eval(
@@ -691,7 +691,7 @@ fn rejects_latency_ms_above_max_bound() {
     let st = json!({"snapshot_at": "2026-12-10T05:00:00Z"});
     let pr = json!({});
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let outcome_body = format!(

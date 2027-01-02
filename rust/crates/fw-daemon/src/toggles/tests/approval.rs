@@ -148,7 +148,7 @@ fn multi_family_approval_toggles_http_round_trip_and_validation() {
     let store = ToggleStore::new(&root);
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let bearer = bearer();

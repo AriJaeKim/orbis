@@ -4,7 +4,7 @@ use super::*;
 fn status_returns_live_fields() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
@@ -49,7 +49,7 @@ fn status_returns_live_fields() {
 fn status_without_controller_returns_unknown_and_never_coerces_cu_to_zero() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = test_token();
@@ -86,7 +86,7 @@ fn status_without_controller_returns_unknown_and_never_coerces_cu_to_zero() {
 fn status_sanitizes_non_finite_and_negative_cu_to_null_not_zero() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
@@ -124,7 +124,7 @@ fn status_sanitizes_non_finite_and_negative_cu_to_null_not_zero() {
 fn start_validates_optional_tier_and_project_and_starts_runtime() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
@@ -178,7 +178,7 @@ fn start_validates_optional_tier_and_project_and_starts_runtime() {
 fn start_rejects_invalid_tier_project_and_unknown_fields() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
@@ -212,7 +212,7 @@ fn start_rejects_invalid_tier_project_and_unknown_fields() {
 fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = test_token();
@@ -297,7 +297,7 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
 fn stop_triggers_shutdown_and_fails_closed_when_unavailable_or_body_present() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = test_token();

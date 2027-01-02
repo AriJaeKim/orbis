@@ -22,7 +22,7 @@ fn estop_request(live: &LiveServices, method: &str, body: &str) -> (u16, Value) 
         body.len()
     );
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({}),
     };
     let resp = route_with_live_services(

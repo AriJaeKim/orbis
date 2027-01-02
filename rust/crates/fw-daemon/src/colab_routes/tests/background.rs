@@ -198,7 +198,7 @@ fn local_controller_records_and_clears_background_error_and_surfaces_unavailable
     // Verify GET /v1/colab/status JSON includes last_error.
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let ctrl_dyn: Arc<dyn ColabController> = Arc::new(ctrl);
@@ -474,7 +474,7 @@ fn colab_error_bodies_carry_actionable_messages_and_keep_codes() {
     // No controller attached: start explains how to recover, not just a bare code.
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = test_token();

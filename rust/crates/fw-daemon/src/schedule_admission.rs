@@ -370,7 +370,7 @@ pub(super) fn check_cloud_pin(
         }
     }
     let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
-    let worker_status = (!is_orchestrator).then_some(snap.status);
+    let worker_status = (!is_orchestrator).then_some(&**snap.status);
     dispatch_eval::check_cloud_quota(snap.providers, kind, &reading, worker_status)
 }
 
@@ -391,7 +391,8 @@ pub(crate) fn admit_pin(
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, String> {
-    let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable);
+    let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable)
+        .map(std::sync::Arc::new);
     let status = pacing_status.as_ref().unwrap_or(snap.status);
     let memory = safe_memory(status, snap.providers, live)?;
     if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
@@ -492,7 +493,7 @@ pub(crate) fn admit_pin(
     reason = "each argument is an independent input to the admission decision"
 )]
 pub(in crate::web_host_routes) fn auto_cli(
-    status: &Value,
+    status: &std::sync::Arc<Value>,
     providers: &Value,
     toggle_state: Option<&ToggleState>,
     toggle_unavailable: bool,
@@ -504,7 +505,8 @@ pub(in crate::web_host_routes) fn auto_cli(
     if toggle_unavailable && !is_orchestrator {
         return None;
     }
-    let pacing_status = overlay_pacing_status(status, toggle_state, toggle_unavailable);
+    let pacing_status = overlay_pacing_status(status, toggle_state, toggle_unavailable)
+        .map(std::sync::Arc::new);
     let status = pacing_status.as_ref().unwrap_or(status);
     let memory = safe_memory(status, providers, memory).ok()?;
     let mut decision = evaluate_for_tier(

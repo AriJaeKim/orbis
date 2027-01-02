@@ -74,7 +74,7 @@ fn explicit_effort_cannot_override_low_only_haiku_discovery() {
             let req = serde_json::from_value(json!({
                 "prompt":"check CSS", "provider":provider, "model":requested, "effort":"high"
             })).unwrap();
-            let snap = Snapshot { status: &status, providers: &providers };
+            let snap = Snapshot { status: &status.clone().into(), providers: &providers };
             let result = store.spawn_detached(req, &snap, Some(&cfg), None, None, now);
             assert!(matches!(result, Err(AdHocError::InvalidInput("invalid_effort"))), "{provider}: {result:?}");
             assert!(!store.store_path().exists());
@@ -116,7 +116,7 @@ fn auto_image_routes_to_vision_cloud_or_fails_closed() {
             "qwen4_colab": {"enabled": true},
             "claude": {"enabled": enabled}
         });
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.clone().into(), providers: &providers };
         let result = store.spawn_detached(
             req.clone(), &snap, Some(&web_host), None, None, now,
         );
@@ -136,7 +136,7 @@ fn detached_uploads_rollback_on_insert_failure_and_worker_rejection() {
     let dir = crate::storage::tests::temp_root("adhoc-rollback");
     let store = AdHocStore::new(&dir);
     let (status, providers) = dummy_snap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let uploads = dir.join("uploads");
     let cfg = WebHostConfig::new().with_uploads_dir(&uploads)
         .with_prompt_executor(Arc::new(crate::web_host_routes::HarnessPromptExecutor::unavailable()));
@@ -167,7 +167,7 @@ fn spawn_detached_completes_and_redacts_secrets() {
     let store = AdHocStore::new(&dir);
     let (status, providers) = dummy_snap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let fake_secret = ["sk", "ant-api03-1234567890abcdefghij"].join("-");
@@ -228,7 +228,7 @@ fn running_thread_cannot_be_dismissed_and_forbidden_model_rejected() {
     let store = AdHocStore::new(&dir);
     let (status, providers) = dummy_snap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let entered = Arc::new(Barrier::new(2));
@@ -322,7 +322,7 @@ fn orphaned_running_record_is_failed_dismissable_and_frees_capacity() {
 
     // A full store of orphans no longer blocks new work, and a live worker is never reconciled.
     let (status, providers) = dummy_snap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let web_host = WebHostConfig::new().with_prompt_executor(Arc::new(BlockingExecutor {
         entered: Arc::clone(&entered),
@@ -397,7 +397,7 @@ fn auto_with_saved_pacing(
     let providers = json!({"codex":{"enabled":false}, "bonsai":{"enabled":false}});
     let req = serde_json::from_value(json!({"prompt":"Adjust the palette","provider":"auto"})).unwrap();
     let rec = store.spawn_detached(
-        req, &Snapshot { status: &status, providers: &providers }, Some(&cfg), None, None, now,
+        req, &Snapshot { status: &status.clone().into(), providers: &providers }, Some(&cfg), None, None, now,
     )?;
     for _ in 0..100 {
         if store.active_workers() == 0 {
@@ -457,7 +457,7 @@ fn auto_detached_falls_back_to_next_provider_and_records_trace() {
         "antigravity": {"enabled": false},
         "bonsai": {"enabled": false}
     });
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let exec = Arc::new(FallbackAdHocExecutor {
         fail_provider: "claude",
         calls: Mutex::new(Vec::new()),

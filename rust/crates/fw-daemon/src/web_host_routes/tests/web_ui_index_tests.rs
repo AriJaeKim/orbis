@@ -4,7 +4,7 @@ use super::*;
 fn get_root_returns_404_when_unconfigured() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new();
@@ -21,7 +21,7 @@ fn get_root_serves_configured_index_html_with_required_headers() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -134,7 +134,7 @@ fn get_root_compresses_large_index_html_when_accept_encoding_includes_gzip() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -207,7 +207,7 @@ fn get_root_skips_gzip_when_missing_excluded_or_below_threshold() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -295,7 +295,7 @@ fn get_root_caches_precompressed_gzip_and_etag_across_repeated_calls() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -352,7 +352,7 @@ fn get_root_returns_304_not_modified_on_matching_if_none_match() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -494,7 +494,7 @@ fn get_root_invalidates_cache_when_index_html_changes_on_disk() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new().with_web_ui_index_path(&index_path);
@@ -567,7 +567,7 @@ fn get_root_rejects_traversal_directory_and_oversized_file() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -597,7 +597,7 @@ fn get_root_rejects_traversal_directory_and_oversized_file() {
 fn get_healthz_returns_expected_payload_without_auth() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new();

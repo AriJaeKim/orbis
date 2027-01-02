@@ -88,7 +88,7 @@ pub(crate) struct DrainContext {
     pub fw_dir: Option<PathBuf>,
     pub auto_policy: Option<AutoPolicyStore>,
     pub provider_eval: Option<ProviderEvalStore>,
-    pub status: Value,
+    pub status: Arc<Value>,
     pub providers: Value,
     pub now: DateTime<Utc>,
 }

@@ -29,7 +29,7 @@ fn fixture(label: &str) -> Fixture {
 impl Fixture {
     fn send(&self, body: &Value) -> (u16, Value) {
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
         };
         let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&self.config), Utc::now());

@@ -20,7 +20,7 @@ fn webview_index_wire_variants() {
         .join("web/index.html");
     let web = WebHostConfig::new().with_web_ui_index_path(&path);
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let send = |headers: &str| route_with_web_host(&get("/", headers), &snap, &web, None, at(NOW));
@@ -224,7 +224,7 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
         route_full(
             raw,
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {

@@ -69,7 +69,7 @@ fn restore_removes_tombstone_and_reenables_checks() {
     let updater = Arc::new(RepoUpdater::with_transport(&state_dir, transport.clone()));
     let (s, l) = snap_values();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &l,
     };
 
@@ -148,7 +148,7 @@ fn corrupt_or_redirected_tombstone_fails_closed_with_zero_network_calls() {
 
     let (s, l) = snap_values();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &l,
     };
     let status_resp = route_with_repo_updater(
@@ -229,7 +229,7 @@ fn release_parsing_handles_valid_draft_malformed_and_upstream_errors() {
     let state_dir = root.join("state");
     let (s, l) = snap_values();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &l,
     };
 
@@ -281,7 +281,7 @@ fn updater_routes_enforce_auth_methods_and_loopback_server_roundtrip() {
     let updater = Arc::new(RepoUpdater::with_transport(&state_dir, transport.clone()));
     let (s, l) = snap_values();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &l,
     };
 

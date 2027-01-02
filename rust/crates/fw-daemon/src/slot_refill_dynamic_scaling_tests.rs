@@ -6,6 +6,11 @@ use std::sync::Arc;
 #[path = "slot_refill_burn_parallel_tests.rs"]
 mod burn_parallel;
 
+/// The shared fixture, held the way a refill tick takes it.
+fn normal() -> Arc<Value> {
+    super::normal().into()
+}
+
 fn seed_repos(dir: &Path, count: usize) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
     for i in 0..count {

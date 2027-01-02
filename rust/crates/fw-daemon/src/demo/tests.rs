@@ -48,7 +48,7 @@ fn http_demo_query_serves_synthetic_without_polluting_normal_status() {
     let real_status = json!({"level": "UNKNOWN", "error": null});
     let real_providers = json!({});
     let snap = fw_http_proto::Snapshot {
-        status: &real_status,
+        status: &real_status.into(),
         providers: &real_providers,
     };
     let normal_req = b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
@@ -137,7 +137,7 @@ fn demo_live_and_status_never_mix_live_fields() {
     let store = crate::toggles::ToggleStore::new(&root.0);
     for (status, suffix) in [(&real, "?demo=1"), (&demo, "")] {
         let snap = Snapshot {
-            status,
+            status: &status.clone().into(),
             providers: &real,
         };
         for path in ["/v1/status", "/v1/live"] {
@@ -187,7 +187,7 @@ fn demo_server_labels_health_and_ready_and_denies_live_routes() {
     let _dispatch = server
         .start_dispatch(
             &Snapshot {
-                status: &synthetic_status(Utc::now()),
+                status: &synthetic_status(Utc::now()).into(),
                 providers: &synthetic_providers(),
             },
             None,

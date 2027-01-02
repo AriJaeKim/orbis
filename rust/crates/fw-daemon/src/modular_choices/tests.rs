@@ -447,7 +447,7 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
     let store = ModularChoicesStore::new(&dir);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -634,7 +634,7 @@ fn http_rag_engine_switching_all_engines_and_config_validation() {
     let store = ModularChoicesStore::new(&dir);
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();

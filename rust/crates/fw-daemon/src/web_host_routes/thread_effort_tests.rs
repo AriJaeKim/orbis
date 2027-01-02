@@ -31,7 +31,7 @@ fn prompt_effort_prefers_request_then_thread_then_triage_then_model_default() {
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
 
     let cases = [
         // (thread, provider, model, saved, requested, expected)
@@ -175,7 +175,7 @@ fn a_task_route_uses_the_thread_level_its_model_supports() {
             "effort":requested, "prompt":"Adjust the palette"});
         let resp = route_with_web_host(
             &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             &cfg,
             None,
             fixed_now(),
@@ -255,7 +255,7 @@ fn a_route_the_thread_does_not_own_ignores_its_saved_effort() {
         }
         let resp = route_with_web_host(
             &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             &cfg,
             None,
             fixed_now(),
@@ -306,7 +306,7 @@ fn a_recorded_scheduled_turn_without_a_provider_ignores_the_saved_effort() {
         let body = json!({"thread_id": "chat", "record_in_thread": true, "prompt": "Summarize status"});
         let resp = route_with_web_host(
             &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             &cfg,
             None,
             fixed_now(),
@@ -341,7 +341,7 @@ fn prompt_provider_selection_light_menu_executes_cloud_pin_and_rejects_unsupport
     cfg.task_routing_toggles = Some(toggles);
     let post = |level| route_with_web_host(
         &http_post("/v1/prompt", json!({"provider":"auto","effort":level,"prompt":"Adjust the palette"}).to_string().as_bytes(),""),
-        &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+        &Snapshot { status: &status.clone().into(), providers: &providers }, &cfg, None, fixed_now());
     let bad = post("high");
     assert_eq!(bad.status, 400, "{}", parse_json_body(&bad));
     assert_eq!(parse_json_body(&bad)["error"]["code"], "invalid_effort");
@@ -385,7 +385,7 @@ fn prompt_provider_selection_saved_terra_requires_its_own_discovery_and_effort()
         effort_matrix::with_catalog(ProviderKind::Codex, catalog, || {
             let response = route_with_web_host(
                 &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-                &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now(),
+                &Snapshot { status: &status.clone().into(), providers: &providers }, &cfg, None, fixed_now(),
             );
             assert_eq!(response.status, 200, "{}", parse_json_body(&response));
         });

@@ -52,7 +52,7 @@ impl Main {
     fn verify(&self, body: &Value) -> (u16, Value) {
         let raw = post("/v1/onboarding/verify", "", body.to_string().as_bytes());
         let head = parse_head(&raw).unwrap();
-        let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+        let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
         let ready = onboarding_routes::prepare(
             &head, Some(&self.svc), &snap, Some(&self.store), None, Some(&self.balancer), None,
             Some(&self.telemetry), Utc::now(),
@@ -95,7 +95,7 @@ fn onboarding_verify_checks_the_receiver_over_tls_without_launching() {
     let telemetry = mesh.server.resource_telemetry.clone();
     assert!(telemetry.is_some());
     let server = Arc::new(mesh.server);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let dispatch = server.start_dispatch(&snap, Some(mesh.svc.clone()), None, None).unwrap();
     let client = Arc::new(crate::tls::Mode::default().client(roots).unwrap());
     let main = Main::new(&mesh.sender_root, &session, port, client);

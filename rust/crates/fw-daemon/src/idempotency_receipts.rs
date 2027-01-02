@@ -402,7 +402,7 @@ mod tests {
         let mut cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
         cfg.core_dir = Some(dir.path().to_owned());
         let snap = fw_http_proto::Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({}),
         };
         let send =
@@ -452,7 +452,7 @@ mod tests {
             crate::web_host_routes::durable_turn::Journal::open(dir.path()).unwrap(),
         ));
         let snap = fw_http_proto::Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({"codex":{"enabled":true,"models":[model]}}),
         };
         let body = json!({"prompt":"go","thread_id":"mobile","record_in_thread":true,

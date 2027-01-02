@@ -124,7 +124,7 @@ fn send_to(
         json!({})
     };
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = json!({
@@ -426,7 +426,7 @@ fn token_economics_adds_the_anchor_summary_only_after_a_checked_prompt() {
         .with_web_host(config);
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let get = || {

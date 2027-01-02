@@ -32,7 +32,7 @@ fn post_api_prompt_accepts_web_ui_optional_fields_and_rejects_unknown_fields() {
     //    are unconfigured -> routes via loopback fallback and returns ok: true.
     let (empty_status, empty_providers) = (json!({}), json!({}));
     let empty_snap = Snapshot {
-        status: &empty_status,
+        status: &empty_status.into(),
         providers: &empty_providers,
     };
     let ui_payload = serde_json::to_vec(&json!({
@@ -82,7 +82,7 @@ fn post_api_prompt_accepts_web_ui_optional_fields_and_rejects_unknown_fields() {
         json!({ "claude": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
     let resp2 = route_with_web_host(

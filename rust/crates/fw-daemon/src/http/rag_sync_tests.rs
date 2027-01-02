@@ -22,7 +22,7 @@ fn rag_sync_requires_auth_and_polls_the_same_job() {
         route_full(
             raw,
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -130,7 +130,7 @@ fn rag_sync_config_requires_auth_validates_and_persists() {
         route_full(
             raw,
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -286,7 +286,7 @@ fn rag_sync_config_fails_closed_without_an_index_or_a_readable_config() {
         let r = route_full(
             &post("/v1/rag/sync/config", &hdr, br#"{"enabled":true}"#),
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {

@@ -14,7 +14,7 @@ struct Fixture {
     svc: SessionService,
     runner: Arc<StubAgentRunner>,
     rt: SlotRefillRuntime,
-    status: Value,
+    status: std::sync::Arc<Value>,
 }
 
 impl Fixture {
@@ -33,7 +33,7 @@ impl Fixture {
             "five_hour":{"pct":20.0}, "weekly":{"pct":35.0}
         }}});
         save(&dir, max, pools);
-        Self { dir, svc, runner, rt, status }
+        Self { dir, svc, runner, rt, status: status.into() }
     }
 
     fn queue(&self, repo: &str, count: usize) {

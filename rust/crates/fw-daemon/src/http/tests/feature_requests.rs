@@ -96,7 +96,7 @@ fn feature_requests_auth_first_bounds_and_errors() {
     let st = status();
     let prov = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let tok = bearer();
@@ -263,7 +263,7 @@ fn feature_requests_loopback_crud_corrupt_503_and_conflict() {
     let st = status();
     let prov = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let server = LoopbackServer::bind(0, Some(bearer()))

@@ -275,7 +275,8 @@ pub(super) fn admit_thread<'a>(
                     snap.status,
                     state.as_ref(),
                     toggle_unavailable,
-                );
+                )
+                .map(std::sync::Arc::new);
                 let admit_snap = Snapshot {
                     status: pacing_status.as_ref().unwrap_or(snap.status),
                     providers: snap.providers,

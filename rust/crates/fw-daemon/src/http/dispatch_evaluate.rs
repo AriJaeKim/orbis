@@ -326,11 +326,12 @@ pub(super) fn respond_dispatch_evaluate(
         let ml = task.has_ml_context();
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
-        let mut status = snap.status.clone();
+        let mut status = Arc::clone(snap.status);
         let settings = toggles.map(ToggleStore::load).transpose()
             .map_err(|_| error(503, "auto_routing_unavailable"))?.unwrap_or_default();
         if toggles.is_some() {
-            crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, &Value::Null, &settings);
+            // Copies the document only here, where saved pacing modes are written into it.
+            crate::dispatch_eval::usage::overlay_saved_pacing(Arc::make_mut(&mut status), &Value::Null, &settings);
         }
         let snap = &Snapshot { status: &status, providers: snap.providers };
         let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
@@ -518,7 +519,7 @@ fn offload_text_delegate_obeys_target_and_provider_gates() {
         })).unwrap();
         let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
         preferred_loopback(
-            &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
+            &svc, &Snapshot { status: &json!({}).into(), providers }, &policy, &rule,
             Some(40.), Utc::now(), false, |_| true,
         ).map(|(name, _, _)| name)
     };
@@ -548,7 +549,7 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
     let bearer = BearerToken::new(token).unwrap();
     let snap = Snapshot {
         status: &json!({"meters":{"claude":{"ok":true,"stale":false,
-            "as_of":"2026-12-06T17:58:00Z","five_hour":{"pct":5.0},"seven_day":{"pct":10.0}}}}),
+            "as_of":"2026-12-06T17:58:00Z","five_hour":{"pct":5.0},"seven_day":{"pct":10.0}}}}).into(),
         providers: &json!({}),
     };
     let evaluate = |extra: &str| {

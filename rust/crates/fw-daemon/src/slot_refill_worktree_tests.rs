@@ -62,7 +62,7 @@ impl Fixture {
     fn run(&mut self, ram: f64) -> Value {
         super::super::tick(
             &mut self.runtime,
-            &normal(),
+            &normal().into(),
             Some(epoch_now()),
             || Some(0),
             Some(&self.svc),
@@ -266,7 +266,7 @@ fn slot_refill_queue_invalid_snapshot_preserves_import_and_blocks_stale_dispatch
     assert!(
         super::super::tick(
             &mut f.runtime,
-            &normal(),
+            &normal().into(),
             Some(epoch_now()),
             || Some(0),
             Some(&f.svc),

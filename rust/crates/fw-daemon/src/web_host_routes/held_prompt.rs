@@ -242,7 +242,7 @@ mod tests {
         let status = json!({});
         let providers = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.clone().into(),
             providers: &providers,
         };
 
@@ -385,7 +385,7 @@ mod tests {
         let status = json!({});
         let providers = json!({"codex":{"enabled":true,"models":["gpt-5.4"]}});
         let snap = Snapshot {
-            status: &status,
+            status: &status.clone().into(),
             providers: &providers,
         };
 
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS);
 
         let (status, providers) = (json!({}), json!({}));
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.clone().into(), providers: &providers };
 
         // Dequeue reserves the slot while in flight so a 257th prompt cannot steal it.
         let (dequeued, prompt_lock) =

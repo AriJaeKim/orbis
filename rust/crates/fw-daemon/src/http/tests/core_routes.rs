@@ -7,7 +7,7 @@ fn trace_context_loopback_links_existing_parent() {
     let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     socket.write_all(&get("/v1/cores", &cli.context().headers())).unwrap();
-    assert!(server.serve_one(&Snapshot { status: &status(), providers: &providers() }).unwrap());
+    assert!(server.serve_one(&Snapshot { status: &status().into(), providers: &providers() }).unwrap());
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 401"), "{response}");
@@ -23,7 +23,7 @@ fn core_routes_preserve_presets_and_reopen_saved_records() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     assert_unauthorized(&send(&get("/v1/cores", "")), "no configured token");
@@ -166,7 +166,7 @@ fn grants_require_auth_and_fail_closed_after_out_of_band_edits() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     assert_unauthorized(&send(&get(crate::grants::PATH, "")), "no configured token");
@@ -273,7 +273,7 @@ fn regression_summary_requires_auth_and_serves_get_and_head() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let request = |method: &str, path: &str, authorization: &str| {
@@ -341,7 +341,7 @@ fn colab_pacing_requires_bearer_and_serves_get_and_head_over_loopback() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let request = |method: &str, authorization: &str| {

@@ -37,7 +37,7 @@ impl Launch {
             body.len(),
         ).unwrap();
         let (status, providers) = (status(), providers());
-        assert!(self.server.serve_one(&Snapshot { status: &status, providers: &providers }).unwrap());
+        assert!(self.server.serve_one(&Snapshot { status: &status.into(), providers: &providers }).unwrap());
         let mut raw = String::new();
         socket.read_to_string(&mut raw).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();

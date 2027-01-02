@@ -250,14 +250,14 @@ impl Pending {
 pub(crate) struct Launch<'a> {
     node: &'a str,
     runtime: &'a SlotRefillRuntime,
-    status: &'a Value,
+    status: &'a std::sync::Arc<Value>,
 }
 impl<'a> Launch<'a> {
     pub(super) fn new(
         batch: &'a burn::Batch,
         c: &RefillCandidate,
         runtime: &'a SlotRefillRuntime,
-        status: &'a Value,
+        status: &'a std::sync::Arc<Value>,
     ) -> Option<Self> {
         if !c.remote_eligible || c.is_heavy_local || !batch.controlled.contains(&c.provider) {
             return None;

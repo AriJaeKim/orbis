@@ -50,7 +50,7 @@ fn slot_refill_open_prs_cap_fails_closed_on_unavailable_or_truncated_snapshot() 
     // 1. No PR snapshot backend configured -> unavailable -> fail closed.
     let mut rt = SlotRefillRuntime::new(store);
     assert_eq!(
-        super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
+        super::super::tick(&mut rt, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
         Outcome::Published
     );
     assert_eq!(summary(&dir)["planned_refills"], 0);
@@ -59,7 +59,7 @@ fn slot_refill_open_prs_cap_fails_closed_on_unavailable_or_truncated_snapshot() 
     // 2. Backend returns unavailable snapshot -> fail closed.
     rt.pr_snapshot = Some(Arc::new(StubPrBackend(OpenPrsSnapshot::unavailable())));
     assert_eq!(
-        super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
+        super::super::tick(&mut rt, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
         Outcome::Published
     );
     assert_eq!(summary(&dir)["planned_refills"], 0);
@@ -73,7 +73,7 @@ fn slot_refill_open_prs_cap_fails_closed_on_unavailable_or_truncated_snapshot() 
         fetched_at: Some(chrono::Utc::now().to_rfc3339()),
     })));
     assert_eq!(
-        super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
+        super::super::tick(&mut rt, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
         Outcome::Published
     );
     assert_eq!(summary(&dir)["planned_refills"], 0);
@@ -87,7 +87,7 @@ fn slot_refill_open_prs_cap_fails_closed_on_unavailable_or_truncated_snapshot() 
         fetched_at: Some(chrono::Utc::now().to_rfc3339()),
     })));
     assert_eq!(
-        super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
+        super::super::tick(&mut rt, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap(),
         Outcome::Published
     );
     assert_eq!(summary(&dir)["launched"], 1);

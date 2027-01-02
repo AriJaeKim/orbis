@@ -135,7 +135,7 @@ fn isolated_rag_writes_and_pending_purges_never_touch_home_shards() {
     let policy = RagPolicyStore::new(&state);
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";

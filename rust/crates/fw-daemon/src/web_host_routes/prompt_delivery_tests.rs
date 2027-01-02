@@ -14,7 +14,7 @@ fn post(cfg: &WebHostConfig, path: &str, payload: &Value) -> Response {
     );
     let status = json!({});
     let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     crate::http::route_with_web_host(raw.as_bytes(), &snap, cfg, None, Utc::now())
 }
 

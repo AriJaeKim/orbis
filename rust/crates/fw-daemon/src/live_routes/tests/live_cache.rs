@@ -28,7 +28,7 @@ fn send_at(
 ) -> Response {
     route_with_live_services(
         &http_get(target, &format!("{}{headers}", auth_hdr())),
-        &Snapshot { status, providers: &json!({"claude": {"weekly_pct": 25}}) },
+        &Snapshot { status: &status.clone().into(), providers: &json!({"claude": {"weekly_pct": 25}}) },
         Some(live),
         Some(&BearerToken::new(TOKEN).unwrap()),
         now,
@@ -61,7 +61,7 @@ fn active_prompts_distinguishes_unwired_idle_and_running() {
     let poll = |target| {
         parse(&crate::http::route_with_web_host(
             &http_get(target, &auth_hdr()),
-            &Snapshot { status: &json!({}), providers: &json!({}) },
+            &Snapshot { status: &json!({}).into(), providers: &json!({}) },
             &web,
             Some(&BearerToken::new(TOKEN).unwrap()),
             Utc::now(),
@@ -81,7 +81,7 @@ fn active_prompts_distinguishes_unwired_idle_and_running() {
 #[test]
 fn active_prompt_changes_invalidate_a_warm_snapshot() {
     let live = stub();
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let raw = http_get("/v1/live", &auth_hdr());
     let head = crate::http::parse_head(&raw).unwrap();
     for (count, stats) in [(0, (0, 1)), (0, (1, 1)), (1, (1, 2)), (1, (2, 2)), (0, (2, 3))] {
@@ -393,7 +393,7 @@ fn live_sanitizes_status_and_providers_on_fresh_and_stale_status_updates() {
     });
     let first = route_with_live_services(
         &http_get("/v1/live", &auth_hdr()),
-        &Snapshot { status: &status, providers: &providers },
+        &Snapshot { status: &status.into(), providers: &providers },
         Some(&live),
         Some(&tok),
         Utc::now(),
@@ -414,7 +414,7 @@ fn live_sanitizes_status_and_providers_on_fresh_and_stale_status_updates() {
     });
     let stale = route_with_live_services(
         &http_get("/v1/live", &auth_hdr()),
-        &Snapshot { status: &updated_status, providers: &providers },
+        &Snapshot { status: &updated_status.into(), providers: &providers },
         Some(&live),
         Some(&tok),
         Utc::now(),
@@ -480,7 +480,7 @@ fn live_filters_rag_report_by_file_policy_and_fails_closed_when_blocked() {
         .with_service_prober(Arc::new(StubServiceProber))
         .with_rag(Arc::new(FilesRag(report)));
     let tok = BearerToken::new(TOKEN).unwrap();
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
 
     let resp = route_with_live_services(
         &http_get("/v1/live?refresh=1", &auth_hdr()),
@@ -555,7 +555,7 @@ fn live_filters_fleet_nodes_local_llms_by_effective_peer_policy() {
             peer("peer-denied", "100.100.1.11"),
         ])));
     let tok = BearerToken::new(TOKEN).unwrap();
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
 
     store
         .apply_patch(
@@ -659,7 +659,7 @@ fn live_cache_invalidates_without_refresh_when_policy_changes() {
         .with_service_prober(Arc::new(StubServiceProber))
         .with_rag(Arc::new(FilesRag(report)))
         .with_snapshot_cache_ttl(Duration::from_secs(20));
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let raw = http_get("/v1/live", &auth_hdr());
     let head = crate::http::parse_head(&raw).unwrap();
     let poll = || {

@@ -227,7 +227,7 @@ mod tests {
     fn send_raw(config: &WebHostConfig, body: &[u8]) -> Response {
         let status = json!({});
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         respond_api_prompt_with_all_stores(None, body, &snap, Some(config), None, None, None, None, now())
     }
 
@@ -261,7 +261,7 @@ mod tests {
         config.journal = Some(journal.clone());
         let token = "0123456789abcdef0123456789abcdef";
         let server = LoopbackServer::bind(0, Some(BearerToken::new(token).unwrap())).unwrap().with_web_host(config);
-        let snap = Snapshot { status: &json!({}), providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}) };
         let body = json!({"prompt":"hello","provider":"claude","thread_id":"thr_chat","prompt_id":"p1","async":true}).to_string();
         let request = format!("POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
         let raw = send_loopback_request(&server,&snap,request.as_bytes());

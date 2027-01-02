@@ -7,7 +7,7 @@ fn rw_routes_auth_validation_round_trip_and_redact_auth() {
     std::fs::create_dir_all(&skill).unwrap();
     let p = status();
     let snap = Snapshot {
-        status: &p,
+        status: &p.clone().into(),
         providers: &p,
     };
     let server = LoopbackServer::bind(0, Some(bearer()))
@@ -302,7 +302,7 @@ fn provider_auth_reports_subscription_and_local_connected_with_ui_aliases() {
     .unwrap();
     let p = status();
     let snap = Snapshot {
-        status: &p,
+        status: &p.clone().into(),
         providers: &p,
     };
     let server = LoopbackServer::bind(0, Some(bearer()))
@@ -366,7 +366,7 @@ fn rw_routes_error_cases_locking_and_preflight_order() {
     std::fs::create_dir_all(&skill).unwrap();
     let p = status();
     let snap = Snapshot {
-        status: &p,
+        status: &p.clone().into(),
         providers: &p,
     };
 

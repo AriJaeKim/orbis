@@ -295,7 +295,7 @@ fn http_catalog_drift_read_and_ack_routes_enforce_auth_and_validation() {
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let now = fixed_now();
@@ -587,7 +587,7 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
     let token = BearerToken::new(TOKEN).unwrap();
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let raw = format!(
         "GET /v1/models/drift/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
     );

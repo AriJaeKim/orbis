@@ -84,7 +84,7 @@ fn preflight_dashboard_session_reads_and_private_mutations() {
     let cookie = format!("Cookie: fw_session={}\r\n", token.legacy_browser_cookie());
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let send = |raw: &[u8]| {
@@ -135,7 +135,7 @@ fn wake_router_routes_reject_invalid_requests() {
     let hdr = schedule_auth();
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let web = WebHostConfig::new().with_web_ui_index_path("index.html");

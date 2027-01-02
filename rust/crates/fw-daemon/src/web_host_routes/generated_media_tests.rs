@@ -137,7 +137,7 @@ fn codex_extension_image_gen_event_captures_saved_path() {
 fn fetch(state: &Path, url: &str) -> Vec<u8> {
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let services = LiveServices::new().with_daemon_dir(state);

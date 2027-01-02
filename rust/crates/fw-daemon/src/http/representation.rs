@@ -46,7 +46,7 @@ pub(super) fn representation_for(
         }
         Resource::Pacing => {
             if demo {
-                let status = crate::demo::synthetic_status(now);
+                let status = std::sync::Arc::new(crate::demo::synthetic_status(now));
                 let providers = crate::demo::synthetic_providers();
                 let demo_snap = Snapshot {
                     status: &status,

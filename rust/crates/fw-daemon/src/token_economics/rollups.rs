@@ -286,6 +286,8 @@ pub(crate) struct TokenEconomicsCache {
     sync: Option<Arc<WorkerSync>>,
     worker: Option<JoinHandle<()>>,
     pr_dir: Arc<OnceLock<AttributionSource>>,
+    /// Limits how often the heartbeat wakes the worker.
+    gate: Mutex<heartbeat_gate::ProbeGate>,
 }
 
 impl TokenEconomicsCache {
@@ -310,9 +312,13 @@ impl TokenEconomicsCache {
                 sync: None,
                 worker: None,
                 pr_dir,
+                gate: Mutex::default(),
             };
         };
 
+        let gate = Mutex::new(heartbeat_gate::ProbeGate::new(
+            std::iter::once(path.as_path()).chain(rate_path.as_deref()),
+        ));
         let sync = Arc::new(WorkerSync {
             state: Mutex::new(WorkerState {
                 refresh_requested: true,
@@ -344,6 +350,7 @@ impl TokenEconomicsCache {
                 sync: None,
                 worker: None,
                 pr_dir,
+                gate,
             };
         }
 
@@ -352,6 +359,7 @@ impl TokenEconomicsCache {
             sync: Some(sync),
             worker: handle,
             pr_dir,
+            gate,
         }
     }
 
@@ -380,6 +388,22 @@ impl TokenEconomicsCache {
         )
     }
 
+    /// The heartbeat's refresh: at most once per cadence unless a watched input changed.
+    /// Returns whether it asked the worker to probe.
+    pub(crate) fn heartbeat_refresh(&self, now: std::time::Instant) -> bool {
+        let noisy = self.pr_dir.get().map(|source| source.dir.as_path());
+        let due = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .due(now, noisy);
+        if due {
+            self.trigger_refresh();
+        }
+        due
+    }
+
+    /// Asks the worker to probe now. On-demand requests use this and are never delayed.
     pub(crate) fn trigger_refresh(&self) {
         let Some(sync) = &self.sync else {
             return;

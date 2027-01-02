@@ -223,7 +223,7 @@ fn readiness_ignores_updated_at_entirely() {
     let fresh = json!({"snapshot_at": Utc::now().to_rfc3339()});
     let p = providers();
     let snap = Snapshot {
-        status: &fresh,
+        status: &fresh.into(),
         providers: &p,
     };
     assert_eq!(route(&get("/v1/ready", ""), &snap).status, 200);

@@ -195,10 +195,10 @@ mod slot_refill_worker {
     //! delivery and execution, so a busy tick cannot accumulate stale polls.
     use super::admission::{AdmissionGate, Permit, WorkKind};
     use serde_json::Value;
-    use std::{io, sync::mpsc, thread};
+    use std::{io, sync::{Arc, mpsc}, thread};
 
     struct Poll {
-        status: Value,
+        status: Arc<Value>,
         observed: Option<f64>,
         _permit: Permit,
     }
@@ -233,7 +233,7 @@ mod slot_refill_worker {
 
         fn spawn(
             gate: AdmissionGate,
-            mut tick: impl FnMut(&Value, Option<f64>) + Send + 'static,
+            mut tick: impl FnMut(&Arc<Value>, Option<f64>) + Send + 'static,
         ) -> io::Result<Self> {
             let (sender, receiver) = mpsc::sync_channel::<Poll>(1);
             let worker_gate = gate.clone();
@@ -253,12 +253,12 @@ mod slot_refill_worker {
             })
         }
 
-        pub(super) fn submit(&mut self, status: &Value, observed: Option<f64>) -> io::Result<()> {
+        pub(super) fn submit(&mut self, status: &Arc<Value>, observed: Option<f64>) -> io::Result<()> {
             if self.gate.held(WorkKind::Refill) == 0
                 && let Ok(permit) = self.gate.try_enter(WorkKind::Refill)
             {
                 let poll = Poll {
-                    status: status.clone(),
+                    status: Arc::clone(status),
                     observed,
                     _permit: permit,
                 };
@@ -294,16 +294,16 @@ mod slot_refill_worker {
             let (tx, rx) = mpsc::channel();
             let (release, wait) = mpsc::channel();
             let mut worker = Worker::spawn(gate.clone(), move |status, at| {
-                tx.send((status.clone(), at)).unwrap();
+                tx.send((Value::clone(status), at)).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
             })
             .unwrap();
-            worker.submit(&Value::Bool(true), Some(17.)).unwrap();
+            worker.submit(&Arc::new(Value::Bool(true)), Some(17.)).unwrap();
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(5)).unwrap(),
                 (Value::Bool(true), Some(17.))
             );
-            worker.submit(&Value::Null, None).unwrap();
+            worker.submit(&Arc::new(Value::Null), None).unwrap();
             assert_eq!(gate.held(WorkKind::Refill), 1);
             gate.close(Duration::ZERO);
             release.send(()).unwrap();
@@ -318,7 +318,7 @@ mod slot_refill_worker {
             gate.close(Duration::ZERO);
             let (tx, rx) = mpsc::channel();
             let mut worker = Worker::spawn(gate, move |_, _| tx.send(()).unwrap()).unwrap();
-            worker.submit(&Value::Null, None).unwrap();
+            worker.submit(&Arc::new(Value::Null), None).unwrap();
             drop(worker);
             assert!(rx.try_recv().is_err());
         }

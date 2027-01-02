@@ -27,7 +27,7 @@ fn loopback_server_end_to_end_serves_all_stage1_web_host_routes() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -109,7 +109,7 @@ fn get_and_head_apk_download_serves_binary_and_enforces_bounds() {
     let snap_status = json!({});
     let snap_providers = json!({});
     let snap = Snapshot {
-        status: &snap_status,
+        status: &snap_status.into(),
         providers: &snap_providers,
     };
 
@@ -204,7 +204,7 @@ fn get_and_head_apk_manifest_and_named_apk_routes() {
     let snap_status = json!({});
     let snap_providers = json!({});
     let snap = Snapshot {
-        status: &snap_status,
+        status: &snap_status.into(),
         providers: &snap_providers,
     };
 
@@ -352,7 +352,7 @@ fn prompt_history_roundtrip_redacts_secrets_bounds_limit_and_fails_closed_on_cor
         .with_prompt_history_path(&history_path);
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();

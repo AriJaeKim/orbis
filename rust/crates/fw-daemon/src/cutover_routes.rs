@@ -120,7 +120,7 @@ mod tests {
         let status =
             json!({"cutover_probes":{"schedules_native_active":false,"remote_mesh_healthy":"yes"}});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &Value::Null,
         };
         let secret = "0123456789abcdef0123456789abcdef";

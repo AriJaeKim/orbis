@@ -28,7 +28,7 @@ fn http(
         payload.len()
     );
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({}),
     };
     let r = route_with_custom_providers(

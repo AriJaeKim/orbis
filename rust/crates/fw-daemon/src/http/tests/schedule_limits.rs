@@ -394,7 +394,7 @@ fn schedule_socket_exchange(server: &LoopbackServer, request: &[u8]) -> (u16, Va
             assert!(
                 server
                     .serve_one(&Snapshot {
-                        status: &s,
+                        status: &s.into(),
                         providers: &p
                     })
                     .unwrap()

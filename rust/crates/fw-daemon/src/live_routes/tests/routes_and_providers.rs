@@ -38,7 +38,7 @@ fn probe_cli_presence_reports_cli_oauth_as_connected_without_api_key() {
 fn live_gzip_revalidates_only_after_authentication() {
     let status = json!({"padding": "x".repeat(4096)});
     let providers = json!({});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let token = BearerToken::new(TOKEN).unwrap();
     let services = LiveServices::new().with_rag(Arc::new(StubRag));
     let now = Utc::now();
@@ -81,7 +81,7 @@ fn live_route_validates_refresh_query() {
     let status = json!({"ok": true});
     let providers = json!({"claude": {"weekly_pct": 50}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -129,7 +129,7 @@ fn live_route_validates_refresh_query() {
 fn providers_test_enforces_allowlist_and_body_bounds() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -234,7 +234,7 @@ fn file_policy_filters_rag_contents() {
 fn rag_contents_and_probe_routes_bound_queries_and_fail_closed() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -354,7 +354,7 @@ fn provider_script_route_returns_steps_and_validates_provider() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let dir = crate::storage::tests::TempDir::new("script-provider");
@@ -436,7 +436,7 @@ fn api_live_returns_injected_service_probes_for_up_and_down_states() {
     let status = json!({"ok": true});
     let providers = json!({"claude": {"weekly_pct": 12}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

@@ -6,7 +6,7 @@ fn post_api_prompt_ad_hoc_detaches_instead_of_running_inline() {
         json!({"meters": {"claude": {"weekly_pct": 40.0, "five_hour_pct": 10.0}}}),
         json!({"providers": [{"id": "claude", "enabled": true}]}),
     );
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     // The inline executor fails; an Ad-Hoc send must still return 202 immediately because the
     // prompt runs on a detached thread rather than through the synchronous chat path.
     let executor = Arc::new(FailingPromptExecutor {
@@ -74,7 +74,7 @@ fn post_api_prompt_ad_hoc_supersedes_record_in_thread() {
         json!({"meters": {"claude": {"weekly_pct": 40.0, "five_hour_pct": 10.0}}}),
         json!({"providers": [{"id": "claude", "enabled": true}]}),
     );
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(FailingPromptExecutor {
         error: PromptError::Backend("cli_failed_exit_1".into()),
         calls: Mutex::new(0),
@@ -133,7 +133,7 @@ fn model_drift_only_reorders_eligible_cloud_peers_at_equal_quota() {
             usage, usage, 20.0, 20.0, 80.0, 80.0, json!({}),
         );
         select_task_route_from_providers(
-            &Snapshot { status: &status, providers: &providers }, rule, Some(policy), None, false, false, now,
+            &Snapshot { status: &status.into(), providers: &providers }, rule, Some(policy), None, false, false, now,
         )
             .unwrap()
             .provider
@@ -171,7 +171,7 @@ fn task_routes_follow_the_step_down_ladder_except_for_orchestrators() {
     // Only Claude has room, and it is inside the model-downgrade band.
     let status = quota_status_with_meters(83.0, 83.0, 20.0, 20.0, 20.0, 20.0, json!({}));
     let providers = json!({"codex":{"enabled":false},"antigravity":{"enabled":false}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let policy = AutoRoutePolicy::default();
     let model = |toggles, orchestrator| {
         select_task_route(&snap, &rule, Some(&policy), toggles, orchestrator, now)
@@ -207,7 +207,7 @@ fn calibration_only_changes_ties_with_fresh_comparable_evidence() {
             json!({}),
         );
         select_task_route_from_providers(
-            &Snapshot { status: &status, providers: &providers }, rule, Some(&policy()), None, false, false, now,
+            &Snapshot { status: &status.into(), providers: &providers }, rule, Some(&policy()), None, false, false, now,
         )
             .unwrap()
             .provider
@@ -255,7 +255,7 @@ fn web_auto_prompt_applies_saved_tier_and_effort_but_honors_explicit_model() {
     let mut config = WebHostConfig::new().with_prompt_executor(executor.clone());
     config.task_routing_toggles = Some(store);
     let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 5.0, 5.0, json!({}));
-    let snap = Snapshot { status: &status, providers: &json!({}) };
+    let snap = Snapshot { status: &status.into(), providers: &json!({}) };
     for (request, model) in [
         (json!({"prompt": "Adjust the palette", "provider": "auto", "model": "auto"}), "claude-haiku-5-5"),
         (json!({"prompt": "Adjust the palette", "provider": "claude", "model": "claude-sonnet-5-5"}), "claude-sonnet-5-5"),
@@ -298,7 +298,7 @@ fn post_api_prompt_auto_high_risk_project_rules_and_corrupt_policy_escalate_to_c
         json!({ "codex": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
 
@@ -474,7 +474,7 @@ fn post_api_prompt_auto_respects_category_tiers_concurrency_limit_and_capability
         json!({ "claude": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
 

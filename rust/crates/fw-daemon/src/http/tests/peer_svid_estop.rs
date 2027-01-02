@@ -228,7 +228,7 @@ fn peer_estop_owner_dispatch_and_svid_restart_recovery_over_tls() {
     mesh.set_mode("require");
     let (port, client) = listen_tls(&mut mesh.server);
     let server = Arc::new(mesh.server);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
     let id = mesh.peer.trim().strip_prefix("Authorization: Peer ").unwrap();
     let endpoint = PeerEndpoint {

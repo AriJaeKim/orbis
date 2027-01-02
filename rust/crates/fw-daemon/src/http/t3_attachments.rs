@@ -226,7 +226,7 @@ mod tests {
             let raw = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n", url("thread-1-img"));
             route_with_workspace_roots_and_web_host(
                 raw.as_bytes(),
-                &Snapshot { status: &empty, providers: &empty },
+                &Snapshot { status: &empty.clone().into(), providers: &empty },
                 None,
                 None,
                 Some(&token),

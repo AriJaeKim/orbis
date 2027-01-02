@@ -17,7 +17,7 @@ fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let dispatch = server
         .start_dispatch(
             &Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             },
             None,
@@ -253,7 +253,7 @@ fn verify_and_delete_exclude_each_other_only_on_the_same_worktree() {
     let _dispatch = server
         .start_dispatch(
             &Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             },
             Some(Arc::new(sessions)),
@@ -467,7 +467,7 @@ fn status_cache_tracks_meter_toggle_estop_and_validator_changes() {
         assert!(hit.starts_with("HTTP/1.1 304") && hit.ends_with("\r\n\r\n"));
         validator
     };
-    dispatch.publish(&json!({"meter":1,"api_key":"hidden"}));
+    dispatch.publish(&json!({"meter":1,"api_key":"hidden"}).into());
     let old = check(1, false, false);
     let patch = serde_json::from_value(json!({"prefer_local_colab_mesh_delegates":true})).unwrap();
     store.apply_patch(&patch, 1).unwrap();
@@ -475,10 +475,10 @@ fn status_cache_tracks_meter_toggle_estop_and_validator_changes() {
     check(1, true, false);
     crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
     check(1, true, true);
-    dispatch.publish(&json!({"meter":2}));
+    dispatch.publish(&json!({"meter":2}).into());
     check(2, true, true);
     let large = "abc".repeat(100_000);
-    dispatch.publish(&json!({"meter": large}));
+    dispatch.publish(&json!({"meter": large}).into());
     let reply = get("");
     let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
     assert!(headers.contains(&format!("Content-Length: {}", body.len())));

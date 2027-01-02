@@ -121,7 +121,7 @@ impl LoopbackServer {
     ) {
         let Conn { stream, slot: conn_slot, raw, _trace } = conn;
         let (slot, shared_slot) = slots;
-        let status_owned = snap.status.clone();
+        let status_owned = Arc::clone(snap.status);
         let providers_owned = snap.providers.clone();
         let prompt_live = self.live_services.clone();
         let balancer = self.workload_balancer.clone().filter(|_| self.token.is_some());

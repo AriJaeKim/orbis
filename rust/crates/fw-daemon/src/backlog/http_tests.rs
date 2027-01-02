@@ -9,7 +9,7 @@ fn backlog_http_lifecycle() {
     let st = status();
     let prov = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let call = |method: &str, path: &str, data: &str| {
@@ -163,7 +163,7 @@ fn backlog_http_intake_review_and_claim() {
     let services = RouteServices { feature_requests: Some(&store), ..Default::default() };
     let st = status();
     let prov = providers();
-    let snap = Snapshot { status: &st, providers: &prov };
+    let snap = Snapshot { status: &st.into(), providers: &prov };
     let call = |method: &str, path: &str, data: &str| {
         let separator = if path.starts_with('?') { "" } else { "/" };
         let raw = format!(

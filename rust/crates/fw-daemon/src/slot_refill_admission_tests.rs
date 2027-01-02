@@ -273,7 +273,7 @@ fn check_project_rules(restrict_testing: bool) {
         fs::write(dir.join("projects.json"), json!([{
             "id":"demo","name":"Demo","workspace":"repo","rules":[{"enabled":true,"text":rule}]
         }]).to_string()).unwrap();
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
         if rule != "Use concise prose" {
             assert!(runner.recorded_runs().is_empty());
             assert_eq!(svc.list_threads().unwrap(), before);
@@ -301,7 +301,7 @@ fn slot_refill_resumes_after_invalid_git_probe_budget() {
     set(&dir, true);
     let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
     for attempt in 0..9 {
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0), None, || Some(40.)).unwrap();
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(0), None, || Some(40.)).unwrap();
         let result: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         if result["candidates"][0]["task_id"] == id {
             assert!(attempt > 0);
@@ -370,7 +370,7 @@ fn slot_refill_full_pool_retries_p0_before_p1() {
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     for active in [2, 1] {
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(active),
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(active),
             Some(&svc), || Some(40.)).unwrap();
         if active == 2 {
             assert!(runner.recorded_runs().is_empty());
@@ -499,7 +499,7 @@ fn slot_refill_resumes_after_approval_held_project_batch() {
         "rules":[{"enabled":true,"text":"Review authentication"}]
     }]).to_string()).unwrap();
     for _ in 0..9 {
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(1),
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(1),
             Some(&svc), || Some(40.)).unwrap();
         if !runner.recorded_runs().is_empty() { break; }
     }
@@ -526,7 +526,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
         runtime.repos = crate::worktrees::RefillRepos::unverified();
         runtime.sample_heavy = || Some(0);
         runtime.sample_cpu = || Some(20.);
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));
     }
@@ -568,7 +568,7 @@ fn slot_refill_resumes_after_missing_directories_without_git_probes() {
     set(&dir, true);
     let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
     for first in [true, false] {
-        super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
+        super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || Some(0),
             None, || Some(40.)).unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         if first {
@@ -705,7 +705,7 @@ fn slot_refill_heavy_recheck_rejects_missing_cpu() {
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     let mut rt = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
     rt.sample_cpu = || None;
-    super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    super::super::tick(&mut rt, &normal().into(), Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
     assert!(runner.recorded_runs().is_empty());
     assert_eq!(summary(&dir)["dispatch_status"], "cpu_guard");
 }

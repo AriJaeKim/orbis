@@ -236,7 +236,7 @@ fn dispatch_evaluate_http_and_slot_refill_surface_and_honor_burn_goals() {
     let token = "0123456789abcdef0123456789abcdef";
     let bearer = crate::http::BearerToken::new(token).unwrap();
     let snap = crate::http::Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &json!({}),
     };
     let body = r#"{"task_kind":"implementation","risk_level":"medium"}"#;

@@ -116,7 +116,7 @@ pub(super) fn dashboard_snapshot_response_for(
 ) -> Response {
     let demo = crate::demo::is_demo_query(query) || crate::demo::is_demo_snapshot(snap.status);
     if demo {
-        let status = crate::demo::synthetic_status(now);
+        let status = std::sync::Arc::new(crate::demo::synthetic_status(now));
         let providers = crate::demo::synthetic_providers();
         let demo_snap = Snapshot {
             status: &status,
@@ -131,7 +131,7 @@ pub(super) fn dashboard_snapshot_response_for(
                 "demo_mode": true,
                 "synthetic": true,
                 "demo_banner": crate::demo::DEMO_BANNER,
-                "status": status,
+                "status": *status,
                 "pacing": derived_pacing(&demo_snap, now),
                 "providers": providers,
             }),

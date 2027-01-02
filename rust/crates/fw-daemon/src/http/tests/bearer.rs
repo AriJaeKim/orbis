@@ -15,7 +15,7 @@ fn server_binds_loopback_only_and_serves_routed_bytes() {
     });
     let (st, p) = (status(), providers());
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -351,7 +351,7 @@ fn authenticated_server_requires_bearer_over_loopback() {
     });
     let (st, p) = (status(), providers());
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &p,
     };
     let deadline = Instant::now() + Duration::from_secs(4);

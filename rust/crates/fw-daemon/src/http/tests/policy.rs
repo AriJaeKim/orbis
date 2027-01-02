@@ -11,7 +11,7 @@ fn file_policy_http_persistence_and_workspace_enforcement() {
     let token = BearerToken::new(secret).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let call = |path: &str, body: Option<Value>, auth: bool| {

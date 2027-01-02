@@ -89,7 +89,7 @@ fn edit_only_run_now_executes_when_wired_and_fails_closed_when_record_only() {
         route_full(
             &bytes,
             &Snapshot {
-                status: &status_json,
+                status: &status_json.into(),
                 providers: &providers_json,
             },
             RouteServices {
@@ -388,7 +388,7 @@ fn pinned_console_quota_fallback_records_single_user_and_assistant_turn() {
         None,
         body.to_string().as_bytes(),
         &Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         },
         Some(&cfg),
@@ -478,7 +478,7 @@ fn delegate_auto_fallback_providers_filters_bonsai_ineligible_and_pinned() {
         "agy": { "enabled": true, "available": true, "installed": true, "authenticated": true }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let filtered = delegate_auto_fallback_providers(&snap, None, "codex");
@@ -601,7 +601,7 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
         "claude": {"enabled": true, "available": true, "installed": true, "authenticated": true}
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let make_run = |id: &str, target: &str, legacy_target: bool| DueScheduleRun {

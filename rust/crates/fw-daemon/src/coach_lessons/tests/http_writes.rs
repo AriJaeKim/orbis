@@ -13,7 +13,7 @@ fn http_loopback_propose_and_verify_enforce_auth_method_and_roundtrip() {
     let token = BearerToken::new(secret).unwrap();
     let status_val = json!({});
     let snap = Snapshot {
-        status: &status_val,
+        status: &status_val.clone().into(),
         providers: &status_val,
     };
 

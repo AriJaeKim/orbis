@@ -4,7 +4,7 @@ use super::*;
 fn prompt_trace_ring_buffer_redacts_bounds_and_streams_from_cli_and_sse() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let cfg = WebHostConfig::new();
@@ -295,7 +295,7 @@ fn dispatch_eval_explicit_loopback_delegates_check_and_bind_the_actual_catalog_e
         let headers = format!("Authorization: Bearer {}\r\n", token.raw_token());
         crate::http::route_with_sessions(
             &http_post("/v1/delegates", payload.to_string().as_bytes(), &headers),
-            &Snapshot { status:&json!({}), providers:&json!({(provider):{"models":models}}) },
+            &Snapshot { status:&json!({}).into(), providers:&json!({(provider):{"models":models}}) },
             Some(&svc), Some(&token), fixed_now(),
         )
     };
@@ -339,7 +339,7 @@ fn loopback_delegates_use_only_the_requested_endpoint_and_wake_the_parent() {
         let headers = format!("Authorization: Bearer {}\r\n", token.raw_token());
         crate::http::route_with_sessions(
             &http_post("/v1/delegates", &payload, &headers),
-            &Snapshot { status: &json!({}), providers: &json!({}) },
+            &Snapshot { status: &json!({}).into(), providers: &json!({}) },
             Some(svc), Some(&token), fixed_now(),
         )
     };
@@ -449,7 +449,7 @@ fn post_api_prompt_auto_routes_local_first_then_colab_then_cloud() {
         json!({ "claude": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -526,7 +526,7 @@ fn post_api_prompt_auto_routes_local_first_then_colab_then_cloud() {
         10.0, 10.0, 20.0, 15.0, 25.0, 30.0,
         json!({"claude": "hold", "codex": "hold", "gemini": "hold", "antigravity": "hold"}),
     );
-    let held_snap = Snapshot { status: &held_status, providers: &cloud_providers };
+    let held_snap = Snapshot { status: &held_status.into(), providers: &cloud_providers };
     let image_payload = serde_json::to_vec(&json!({
         "prompt": "Collisions on desktop",
         "attachments": [{"name": "screenshot.PNG"}],
@@ -614,7 +614,7 @@ fn post_api_prompt_auto_falls_back_to_cloud_on_timeout_and_backend_errors() {
         json!({ "claude": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
     let payload = serde_json::to_vec(&json!({

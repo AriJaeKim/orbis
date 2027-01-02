@@ -46,7 +46,7 @@ fn get(svc: &SessionService, path: &str, tag: Option<&str>) -> Response {
     );
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     route_with_sessions(
@@ -243,7 +243,7 @@ fn a_forwarded_cancel_reports_the_intent_recorded_on_the_predecessor() {
     );
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let response = body(&route_with_sessions(

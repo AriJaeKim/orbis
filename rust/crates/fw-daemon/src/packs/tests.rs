@@ -23,7 +23,7 @@ fn packs_crud_and_portability() {
             payload.len()
         );
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({}),
         };
         let r = route_with_custom_providers(
@@ -240,7 +240,7 @@ fn send(store: &CustomProviderStore, method: &str, path: &str, body: &Value) -> 
         payload.len()
     );
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let now = chrono::Utc::now();
     let r = route_with_custom_providers(raw.as_bytes(), &snap, Some(store), None, None, Some(&token), now);
     (r.status, serde_json::from_slice(&r.body).unwrap_or_default())

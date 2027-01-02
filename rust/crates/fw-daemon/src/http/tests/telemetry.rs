@@ -11,7 +11,7 @@ fn resource_telemetry_serves_native_daemon_samples_over_loopback() {
     let status = status();
     let providers = providers();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let deadline = Instant::now() + Duration::from_secs(5);

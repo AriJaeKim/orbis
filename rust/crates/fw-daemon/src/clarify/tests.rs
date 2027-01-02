@@ -44,7 +44,7 @@ fn post_req(path: &str, token: Option<&str>, body: &str) -> Vec<u8> {
 fn mode_steering_differs_across_default_vibe_and_power() {
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let token = BearerToken::new("clarify-secret-token-1234567890abcdef").unwrap();
@@ -90,7 +90,7 @@ fn mode_steering_differs_across_default_vibe_and_power() {
 fn enforces_auth_method_query_and_strict_json_validation() {
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let token = BearerToken::new("clarify-secret-token-1234567890abcdef").unwrap();
@@ -161,7 +161,7 @@ fn enforces_auth_method_query_and_strict_json_validation() {
 fn live_backend_parses_numbered_questions_redacts_secrets_and_supports_legacy_alias() {
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let token = BearerToken::new("clarify-secret-token-1234567890abcdef").unwrap();
@@ -234,7 +234,7 @@ fn live_backend_parses_numbered_questions_redacts_secrets_and_supports_legacy_al
 fn clarify_defaults_provider_to_auto_and_honors_explicit_override() {
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let token = BearerToken::new("clarify-secret-token-1234567890abcdef").unwrap();

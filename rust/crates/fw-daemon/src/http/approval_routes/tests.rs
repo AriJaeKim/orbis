@@ -92,7 +92,7 @@ impl Site {
 
     fn deliver(&self, via: Via, peer: &str, tls: bool, raw: &[u8]) -> Reply {
         let peer: SocketAddr = peer.parse().unwrap();
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         match via {
             Via::InProcess => {
                 let transport = VerifiedTransport::socket(peer, self.server.local_addr().ok(), tls);
@@ -387,7 +387,7 @@ fn nothing_opens_while_the_login_or_its_owner_is_missing() {
 fn a_real_in_process_request_is_never_the_owner() {
     let site = Site::new();
     let card = site.card();
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     for (method, path, body) in owner_routes(&card) {
         let services = RouteServices {
             live_services: site.server.live_services.as_ref(),
