@@ -11,7 +11,7 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 40] = [
+const MUTATING: [&str; 43] = [
     "backlog_claim", "backlog_claim_next", "backlog_complete", "backlog_heartbeat", "backlog_release",
     "blackboard_ack", "blackboard_post",
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
@@ -19,7 +19,8 @@ const MUTATING: [&str; 40] = [
     "lesson_verify", "link_pull_request", "mcp_server_update", "message_send",
     "preview_open", "preview_screenshot", "project_memory_delete",
     "project_memory_upsert", "request_secret", "schedule_delete", "schedule_notepad",
-    "schedule_task", "task_cancel", "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
+    "schedule_task", "task_cancel", "theme_set", "thread_bookmark", "thread_interrupt",
+    "thread_launch", "thread_organize", "thread_restore", "thread_send", "thread_steer",
     "unlink_pull_request", "unwatch_pull_request", "watch_pull_request", "worktree_create",
     "worktree_remove",
 ];
@@ -171,6 +172,9 @@ fn mixed_tool_read_only_sub_actions_pass_while_mutations_stay_denied() {
         ("mcp_server_update", json!({"action": "list"})),
         ("mcp_server_update", json!({"action": "list", "targets": ["codex"]})),
         ("theme_set", json!({"action": "get"})),
+        ("thread_bookmark", json!({"id": "thr-1", "action": "get"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": false})),
     ];
     let denied = [
         ("mcp_server_update", json!({"action": "upsert", "name": server, "command": "fw-mcp", "targets": ["codex"]})),
@@ -181,6 +185,13 @@ fn mixed_tool_read_only_sub_actions_pass_while_mutations_stay_denied() {
         ("theme_set", json!({"action": "reset"})),
         ("theme_set", json!({})),
         ("theme_set", json!({"theme_preset": "obsidian"})),
+        ("thread_bookmark", json!({"id": "thr-1", "action": "save", "summary": "checkpoint"})),
+        ("thread_bookmark", json!({"id": "thr-1"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": true})),
+        ("thread_steer", json!({"id": "thr-1", "action": "get", "drain": "true"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "send", "message": "focus"})),
+        ("thread_steer", json!({"id": "thr-1", "action": "ack", "ack_ids": ["steer_abc_1"]})),
+        ("thread_steer", json!({"id": "thr-1"})),
     ];
     for mode in LIMITED {
         for (tool, args) in &allowed {

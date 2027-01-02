@@ -458,3 +458,54 @@ fn history_and_preview_budget_the_redacted_page() {
     assert_eq!(page["content_truncated"], true);
     assert_cursor_survives(page, "older_cursor", 1024);
 }
+
+#[test]
+fn bookmark_summary_cap_and_steer_ack_validation_match_daemon_contracts() {
+    let bm_schema = tool("thread_bookmark");
+    assert_eq!(
+        bm_schema["inputSchema"]["properties"]["summary"]["maxLength"],
+        32 * 1024
+    );
+    assert!(
+        validate_call(
+            "thread_bookmark",
+            json!({"id": "t", "action": "save", "summary": "x".repeat(32 * 1024)})
+                .as_object()
+                .unwrap(),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_call(
+            "thread_bookmark",
+            json!({"id": "t", "action": "save", "summary": "x".repeat(32 * 1024 + 1)})
+                .as_object()
+                .unwrap(),
+        )
+        .is_err()
+    );
+
+    assert!(
+        validate_call(
+            "thread_steer",
+            json!({"id": "t", "action": "ack", "ack_ids": ["steer_abc123_1"]})
+                .as_object()
+                .unwrap(),
+        )
+        .is_ok()
+    );
+    for invalid_steer in [
+        json!({"id": "t", "action": "ack"}),
+        json!({"id": "t", "action": "ack", "ack_ids": []}),
+        json!({"id": "t", "action": "ack", "ack_ids": ["not_steer_prefix"]}),
+        json!({"id": "t", "action": "ack", "ack_ids": ["steer_abc_1"], "drain": true}),
+        json!({"id": "t", "action": "ack", "ack_ids": ["steer_abc_1"], "message": "extra"}),
+        json!({"id": "t", "action": "get", "ack_ids": ["steer_abc_1"]}),
+        json!({"id": "t", "action": "send", "message": "hi", "ack_ids": ["steer_abc_1"]}),
+    ] {
+        assert!(
+            validate_call("thread_steer", invalid_steer.as_object().unwrap()).is_err(),
+            "{invalid_steer}"
+        );
+    }
+}

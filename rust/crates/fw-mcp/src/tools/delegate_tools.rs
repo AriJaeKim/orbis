@@ -75,6 +75,10 @@ pub const DEFAULT_LIST_LIMIT: u64 = 20;
 pub const MIN_LIST_LIMIT: u64 = 1;
 /// Largest accepted `task_list` `limit`.
 pub const MAX_LIST_LIMIT: u64 = 100;
+/// Largest accepted `task_cancel` `reason` length in bytes (matches daemon `MAX_SUMMARY_BYTES`).
+pub const MAX_CANCEL_REASON_BYTES: usize = 32 * 1024;
+/// Largest accepted `task_list` hex pagination cursor length in bytes (matches daemon `DelegateKey::decode`).
+pub const MAX_DELEGATE_CURSOR_BYTES: usize = 1_024;
 /// Bounds for group membership on the fw-daemon delegate API.
 pub(super) const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
 pub(super) const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
@@ -174,9 +178,11 @@ pub enum DelegateRequest {
     Rules { project_id: String },
     List {
         limit: u64,
+        cursor: Option<String>,
     },
     Cancel {
         task_id: String,
+        reason: Option<String>,
     },
 }
 
@@ -229,12 +235,20 @@ impl DelegateRequest {
             }
             Self::Status { task_id } => ("GET", format!("{DELEGATES_PATH}/{task_id}"), String::new()),
             Self::Rules { project_id } => ("GET", format!("/v1/projects/{project_id}/rules"), String::new()),
-            Self::List { limit } => ("GET", format!("{DELEGATES_PATH}?limit={limit}"), String::new()),
-            Self::Cancel { task_id } => (
-                "POST",
-                format!("{DELEGATES_PATH}/{task_id}{CANCEL_SUFFIX}"),
-                String::new(),
-            ),
+            Self::List { limit, cursor } => {
+                let route = match cursor {
+                    Some(token) => format!("{DELEGATES_PATH}?limit={limit}&cursor={token}"),
+                    None => format!("{DELEGATES_PATH}?limit={limit}"),
+                };
+                ("GET", route, String::new())
+            }
+            Self::Cancel { task_id, reason } => {
+                let body = match reason {
+                    Some(text) => json!({ "reason": text }).to_string(),
+                    None => String::new(),
+                };
+                ("POST", format!("{DELEGATES_PATH}/{task_id}{CANCEL_SUFFIX}"), body)
+            }
         }
     }
 }
@@ -405,6 +419,13 @@ fn task_list_descriptor() -> Value {
                     "minimum": MIN_LIST_LIMIT,
                     "maximum": MAX_LIST_LIMIT,
                     "description": "Maximum tasks to return (default 20, max 100)."
+                },
+                "cursor": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": MAX_DELEGATE_CURSOR_BYTES,
+                    "pattern": "^[0-9a-fA-F]+$",
+                    "description": "Opaque hex next_cursor from a prior task_list summary page."
                 }
             }
         }
@@ -412,6 +433,13 @@ fn task_list_descriptor() -> Value {
 }
 
 fn task_cancel_descriptor() -> Value {
+    let mut schema = task_id_schema();
+    schema["properties"]["reason"] = json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_CANCEL_REASON_BYTES,
+        "description": "Optional cancellation reason stored as the delegate summary."
+    });
     json!({
         "name": TASK_CANCEL,
         "description": "Cancel a delegated task through the local fw-daemon (POST /v1/delegates/<id>/cancel).",
@@ -421,7 +449,7 @@ fn task_cancel_descriptor() -> Value {
             "idempotentHint": true,
             "openWorldHint": false
         },
-        "inputSchema": task_id_schema()
+        "inputSchema": schema
     })
 }
 

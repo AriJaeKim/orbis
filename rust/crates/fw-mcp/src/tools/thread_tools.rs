@@ -18,9 +18,19 @@ pub(super) const NAMES: &[&str] = &[
     "thread_send",
     "thread_interrupt",
     "thread_organize",
+    "thread_bookmark",
+    "thread_restore",
+    "thread_steer",
 ];
 
 const MAX_BATCH: usize = 20;
+const MAX_BOOKMARK_SUMMARY_BYTES: usize = 32 * 1024;
+const MAX_BOOKMARK_NEXT_STEP_BYTES: usize = 4 * 1024;
+const MAX_BOOKMARK_LIST_ITEMS: usize = 32;
+const MAX_BOOKMARK_ITEM_BYTES: usize = 1024;
+const MAX_STEER_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_QUEUED_STEERS: usize = 16;
+const SHA256_HEX_LEN: usize = 64;
 const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
 const TOOL_BYTES: usize = crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
@@ -61,8 +71,41 @@ pub(super) fn tool(name: &str) -> Value {
         ),
             json!({"id":id(),"expected_prompt_id":{"type":"string","minLength":1,
                 "maxLength":MAX_THREAD_ID_LEN,"pattern":OUTPUT_ID_PATTERN}}), &["id"], false, true),
-        "thread_organize" => descriptor(name, "Rename, pin, archive or settle a thread. Settled suppresses automatic recovery. Set false to undo. Supply at least one change.",
-            json!({"id":id(),"title":string(256),"pinned":boolean(),"archived":boolean(),"settled":boolean()}), &["id"], false, false),
+        "thread_organize" => descriptor(name, "Rename, pin, star, archive or settle a thread. Settled suppresses automatic recovery. Set false to undo. Supply at least one change.",
+            json!({"id":id(),"title":string(256),"pinned":boolean(),"starred":boolean(),"archived":boolean(),"settled":boolean()}), &["id"], false, false),
+        "thread_bookmark" => descriptor(
+            name,
+            "Read or save a dual JSON/Markdown bookmark for a thread. action=get reads it; action=save requires summary (up to 32 KiB).",
+            json!({"id":id(),"action":{"type":"string","enum":["get","save"]},
+                "source":{"type":"string","enum":["manual","external_hook"]},
+                "summary":string(MAX_BOOKMARK_SUMMARY_BYTES),"message_id":id(),
+                "active_goals":{"type":"array","maxItems":MAX_BOOKMARK_LIST_ITEMS,"items":string(MAX_BOOKMARK_ITEM_BYTES)},
+                "pending_tasks":{"type":"array","maxItems":MAX_BOOKMARK_LIST_ITEMS,"items":string(MAX_BOOKMARK_ITEM_BYTES)},
+                "open_files":{"type":"array","maxItems":MAX_BOOKMARK_LIST_ITEMS,"items":string(MAX_BOOKMARK_ITEM_BYTES)},
+                "key_decisions":{"type":"array","maxItems":MAX_BOOKMARK_LIST_ITEMS,"items":string(MAX_BOOKMARK_ITEM_BYTES)},
+                "next_step":string(MAX_BOOKMARK_NEXT_STEP_BYTES)}),
+            &["id","action"], false, false),
+        "thread_restore" => descriptor(
+            name,
+            "Restore a saved thread bookmark bundle. Optional expected_sha256 guards against stale digests.",
+            json!({"id":id(),"expected_sha256":{"type":"string","minLength":SHA256_HEX_LEN,"maxLength":SHA256_HEX_LEN}}),
+            &["id"], false, false),
+        "thread_steer" => descriptor(
+            name,
+            concat!(
+                "Read, enqueue, or acknowledge steering guidance for a thread. ",
+                "action=get lists queued steers (drain=true claims them); ",
+                "action=send requires message; action=ack requires ack_ids."
+            ),
+            json!({"id":id(),"action":{"type":"string","enum":["get","send","ack"]},
+                "message":string(MAX_STEER_MESSAGE_BYTES),"drain":boolean(),
+                "ack_ids":{
+                    "type":"array","minItems":1,"maxItems":MAX_QUEUED_STEERS,
+                    "items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^steer_[A-Za-z0-9_-]{1,58}$"}
+                },
+                "client_request_id":super::daemon_client::client_request_id(),
+                "when_idle":{"type":"string","enum":["queue","reject"]}}),
+            &["id","action"], false, false),
         _ => unreachable!("unknown thread tool"),
     }
 }
@@ -98,8 +141,16 @@ fn handle_call_with_permission(
         return create_threads(args, skill_dir, caller_permission_mode);
     }
     validate_call(name, args)?;
-    let dispatches_prompt =
-        name == "thread_send" || (name == "thread_launch" && args.contains_key("prompt"));
+    let dispatches_prompt = name == "thread_send"
+        || (name == "thread_launch" && args.contains_key("prompt"))
+        || (name == "thread_steer"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("send" | "ack")
+            ))
+        || (name == "thread_steer"
+            && args.get("action").and_then(Value::as_str) == Some("get")
+            && args.get("drain") == Some(&Value::Bool(true)));
     if dispatches_prompt {
         if let Some(blocker) = caller_thread_prompt_blocker(caller_permission_mode) {
             return Ok(blocker);
@@ -124,6 +175,50 @@ fn handle_call_with_permission(
                 patch.remove("id");
                 client.request("PATCH", &route, Some(&Value::Object(patch)))
             }
+            "thread_bookmark" => match args["action"].as_str() {
+                Some("get") => client.request("GET", &format!("{route}/bookmark"), None),
+                Some("save") => {
+                    let mut body = args.clone();
+                    body.remove("id");
+                    body.remove("action");
+                    client.request("POST", &format!("{route}/bookmark"), Some(&Value::Object(body)))
+                }
+                _ => unreachable!("validated bookmark action"),
+            },
+            "thread_restore" => {
+                let body = args
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || json!({}),
+                        |sha| json!({"expected_sha256": sha.to_ascii_lowercase()}),
+                    );
+                client.request("POST", &format!("{route}/restore"), Some(&body))
+            }
+            "thread_steer" => match args["action"].as_str() {
+                Some("get") => {
+                    let mut path = format!("/v1/prompt/steer?thread_id={id}");
+                    if args.get("drain") == Some(&Value::Bool(true)) {
+                        path.push_str("&drain=1");
+                    }
+                    client.request("GET", &path, None)
+                }
+                Some("send") => {
+                    let mut body = json!({"thread_id": id, "message": args["message"]});
+                    if let Some(req_id) = args.get("client_request_id") {
+                        body["client_request_id"] = req_id.clone();
+                    }
+                    if let Some(when_idle) = args.get("when_idle") {
+                        body["whenIdle"] = when_idle.clone();
+                    }
+                    client.request("POST", "/v1/prompt/steer", Some(&body))
+                }
+                Some("ack") => {
+                    let body = json!({"thread_id": id, "ack_ids": args["ack_ids"]});
+                    client.request("POST", "/v1/prompt/steer", Some(&body))
+                }
+                _ => unreachable!("validated steer action"),
+            },
             _ => unreachable!("unknown thread tool"),
         }
     })()))
@@ -277,6 +372,65 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
     validate(&tool(name), args)?;
     if name == "thread_organize" && args.len() == 1 {
         return Err(BadArguments("provide at least one thread change".into()));
+    }
+    if name == "thread_bookmark" {
+        match args["action"].as_str() {
+            Some("get") if args.len() != 2 => {
+                return Err(BadArguments("bookmark get takes id and action only".into()));
+            }
+            Some("save") if !args.contains_key("summary") => {
+                return Err(BadArguments("bookmark save requires summary".into()));
+            }
+            _ => {}
+        }
+    }
+    if name == "thread_restore"
+        && args.get("expected_sha256").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.len() != SHA256_HEX_LEN || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    {
+        return Err(BadArguments("expected_sha256 must be 64 hex characters".into()));
+    }
+    if name == "thread_steer" {
+        match args["action"].as_str() {
+            Some("get")
+                if ["message", "ack_ids", "client_request_id", "when_idle"]
+                    .iter()
+                    .any(|key| args.contains_key(*key)) =>
+            {
+                return Err(BadArguments("steer get accepts id, action, and drain only".into()));
+            }
+            Some("send")
+                if !args.contains_key("message")
+                    || args.contains_key("drain")
+                    || args.contains_key("ack_ids") =>
+            {
+                return Err(BadArguments(
+                    "steer send requires message and forbids drain and ack_ids".into(),
+                ));
+            }
+            Some("ack") => {
+                if args.len() != 3 || !args.contains_key("ack_ids") {
+                    return Err(BadArguments(
+                        "steer ack requires id, action, and ack_ids only".into(),
+                    ));
+                }
+                let ok = args["ack_ids"].as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items.iter().all(|item| {
+                            item.as_str()
+                                .is_some_and(|s| s.starts_with("steer_") && valid_id(s))
+                        })
+                });
+                if !ok {
+                    return Err(BadArguments(
+                        "ack_ids must contain 1-16 valid steer_* identifiers".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
     if name == "thread_launch" && args.contains_key("effort") && !args.contains_key("prompt") {
         return Err(BadArguments("effort requires an initial prompt".into()));

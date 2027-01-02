@@ -452,6 +452,9 @@ fn natural_language_top_three_recall_covers_every_enabled_tool() {
             "Stop the active prompt in this conversation",
         ),
         ("thread_organize", "Archive and rename a conversation"),
+        ("thread_bookmark", "Save or read a handoff bookmark for a thread"),
+        ("thread_restore", "Restore a saved thread bookmark bundle"),
+        ("thread_steer", "Queue steering guidance for a running thread"),
         ("message_send", "Deliver mail to another agent"),
         ("message_poll", "Check my inbox for new messages"),
         ("message_ack", "Mark a mailbox message as received"),
@@ -473,6 +476,7 @@ fn natural_language_top_three_recall_covers_every_enabled_tool() {
         ("worktree_list", "Show managed git checkouts"),
         ("worktree_create", "Make an isolated git checkout"),
         ("worktree_remove", "Delete a clean git checkout"),
+        ("worktree_diff", "Inspect git diff and status of a worktree"),
         (
             "device_list",
             "Which Android phones and simulators are connected",

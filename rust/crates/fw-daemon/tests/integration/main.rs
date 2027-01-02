@@ -30,4 +30,5 @@ mod pace_tick;
 
 mod cli_pace_tick;
 mod lesson_tools_tests;
+mod mcp_daemon_parity;
 mod mcp_pace_tick;

@@ -36,13 +36,16 @@ pub(super) fn tool(name: &str) -> Value {
             let mut descriptor = descriptor(
                 name,
                 concat!(
-                    "Manage a five-field UTC cron schedule in one of three mutually exclusive modes: ",
-                    "(1) create with name, prompt, and cron (omit schedule_id and reset_compute; set once=true for one occurrence); ",
-                    "(2) edit compute only with schedule_id and compute; or ",
-                    "(3) reset compute only with schedule_id and reset_compute=true."
+                    "Manage a five-field UTC cron schedule in one of four mutually exclusive modes: ",
+                    "(1) create with name, prompt, and cron (omit schedule_id, reset_compute, and run_now; set once=true for one occurrence); ",
+                    "(2) patch with schedule_id and one or more editable fields (name, prompt, cron, ",
+                    "target_thread_id, provider, model, reasoning_effort, execution_mode, ",
+                    "use_schedule_provider, status, timezone, compute); ",
+                    "(3) reset compute only with schedule_id and reset_compute=true; or ",
+                    "(4) queue an immediate run only with schedule_id and run_now=true."
                 ),
                 json!({
-                "schedule_id": id(), "reset_compute": boolean(),
+                "schedule_id": id(), "reset_compute": boolean(), "run_now": boolean(),
                 "name": string(96), "prompt": string(8192), "cron": string(256), "once": boolean(),
                 "target_thread_id": id(), "provider": string(128), "model": string(128),
                 "reasoning_effort": {"type":"string","enum":["low","medium","high","xhigh","max"]},
@@ -55,7 +58,7 @@ pub(super) fn tool(name: &str) -> Value {
                         "phase":{"type":"string","enum":["observe","dedup","audit","triage","build"]},
                         "stall_count": integer(0, u64::from(u32::MAX)),
                         "conflict":boolean(), "high_risk":boolean(), "blind_review":boolean(),
-                        "author_provider":{"type":"string","enum":["claude","codex","antigravity","bonsai"]}
+                        "author_provider":{"type":"string","enum":["claude","codex","gemini","antigravity","agy","qwen4","bonsai"]}
                     }
                 },
                 "max_iterations": integer(1, u64::MAX),
@@ -64,14 +67,25 @@ pub(super) fn tool(name: &str) -> Value {
                 "client_request_id": client_request_id()
             }),
             &[], false, false);
-            // Document the 3 mutually exclusive modes on the raw schema. `tools/list` runs
+            // Document the 4 mutually exclusive modes on the raw schema. `tools/list` runs
             // `sanitize_mcp_tool_descriptors`, which intentionally strips top-level `oneOf` for
             // strict OpenAI/Anthropic/Gemini LLM function-calling compatibility; `description`
             // documents the modes for models and `handle_call` enforces them at runtime.
             descriptor["inputSchema"]["oneOf"] = json!([
-                {"required":["name","prompt","cron"],"not":{"anyOf":[{"required":["schedule_id"]},{"required":["reset_compute"]}]}},
-                {"required":["schedule_id","compute"],"maxProperties":2},
-                {"required":["schedule_id","reset_compute"],"properties":{"reset_compute":{"const":true}},"maxProperties":2}
+                {"required":["name","prompt","cron"],"not":{"anyOf":[{"required":["schedule_id"]},{"required":["reset_compute"]},{"required":["run_now"]}]}},
+                {
+                    "required": ["schedule_id"],
+                    "minProperties": 2,
+                    "not": {"anyOf": [
+                        {"required": ["reset_compute"]},
+                        {"required": ["run_now"]},
+                        {"required": ["once"]},
+                        {"required": ["max_iterations"]},
+                        {"required": ["client_request_id"]}
+                    ]}
+                },
+                {"required":["schedule_id","reset_compute"],"properties":{"reset_compute":{"const":true}},"maxProperties":2},
+                {"required":["schedule_id","run_now"],"properties":{"run_now":{"const":true}},"maxProperties":2}
             ]);
             descriptor
         }
@@ -170,28 +184,61 @@ fn handle_call_with_permission(
     validate(&schema, &scalar)?;
     if name == "schedule_task" {
         if let Some(id) = args.get("schedule_id") {
-            let compute = match (args.get("compute"), args.get("reset_compute")) {
-                (Some(value), None) => value.clone(),
-                (None, Some(Value::Bool(true))) => Value::Null,
-                _ => return Err(BadArguments("supply compute or reset_compute=true".into())),
-            };
-            if scalar
-                .keys()
-                .any(|k| !matches!(k.as_str(), "schedule_id" | "reset_compute"))
+            let route = format!("/v1/schedules/{}", id.as_str().expect("validated ID"));
+            if args.contains_key("run_now") {
+                if args.get("run_now") != Some(&Value::Bool(true)) || args.len() != 2 {
+                    return Err(BadArguments(
+                        "run_now=true must be supplied with schedule_id only".into(),
+                    ));
+                }
+                if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+                    return Ok(blocker);
+                }
+                let run_route = format!("{route}/run");
+                return Ok(output(DaemonClient::connect(skill_dir).and_then(
+                    |client| client.request("POST", &run_route, Some(&json!({}))),
+                )));
+            }
+            if args.contains_key("reset_compute") {
+                if args.get("reset_compute") != Some(&Value::Bool(true)) || args.len() != 2 {
+                    return Err(BadArguments(
+                        "reset_compute=true must be supplied with schedule_id only".into(),
+                    ));
+                }
+                if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+                    return Ok(blocker);
+                }
+                return Ok(output(DaemonClient::connect(skill_dir).and_then(
+                    |client| client.request("PATCH", &route, Some(&json!({"compute": null}))),
+                )));
+            }
+            if ["once", "max_iterations", "client_request_id"]
+                .iter()
+                .any(|key| args.contains_key(*key))
             {
                 return Err(BadArguments(
-                    "compute edits cannot change other fields".into(),
+                    "schedule patches cannot set once, max_iterations, or client_request_id".into(),
+                ));
+            }
+            let mut body = args.clone();
+            body.remove("schedule_id");
+            if let Some(cron) = body.remove("cron") {
+                body.insert("cadence".into(), json!({"kind":"cron","expression":cron}));
+            }
+            if body.is_empty() {
+                return Err(BadArguments(
+                    "supply patch fields, reset_compute=true, or run_now=true".into(),
                 ));
             }
             if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
                 return Ok(blocker);
             }
-            let route = format!("/v1/schedules/{}", id.as_str().expect("validated ID"));
             return Ok(output(DaemonClient::connect(skill_dir).and_then(
-                |client| client.request("PATCH", &route, Some(&json!({"compute":compute}))),
+                |client| client.request("PATCH", &route, Some(&Value::Object(body))),
             )));
         }
         if args.contains_key("reset_compute")
+            || args.contains_key("run_now")
             || ["name", "prompt", "cron"]
                 .iter()
                 .any(|k| !args.contains_key(*k))
@@ -418,5 +465,49 @@ mod tests {
         assert!(caller_schedule_blocker(Some("")).is_none());
         assert!(caller_schedule_blocker(Some("full_access")).is_none());
         assert!(caller_schedule_blocker(Some(" FULL_ACCESS ")).is_none());
+        let run_now = json!({"schedule_id": "sch-1", "run_now": true});
+        let patch = json!({"schedule_id": "sch-1", "name": "Renamed", "status": "paused"});
+        for args in [&run_now, &patch] {
+            let out = handle_call_with_permission(
+                "schedule_task",
+                args.as_object().unwrap(),
+                missing,
+                Some("read_only"),
+            )
+            .expect("limited caller returns structured blocker");
+            assert_eq!(out.payload["reason"], "schedule_creation_requires_full_access");
+        }
+    }
+
+    #[test]
+    fn schedule_author_provider_accepts_aliases_and_rejects_invalid_modes() {
+        for provider in ["claude", "codex", "gemini", "antigravity", "agy", "qwen4", "bonsai"] {
+            let args = json!({
+                "name": "review",
+                "prompt": "check",
+                "cron": "0 * * * *",
+                "compute": {"phase": "audit", "blind_review": true, "author_provider": provider}
+            });
+            assert!(validate(
+                &json!({"inputSchema": {"properties": tool("schedule_task")["inputSchema"]["properties"]["compute"]["properties"], "required": []}}),
+                args["compute"].as_object().unwrap(),
+            ).is_ok(), "{provider}");
+        }
+        for bad in [
+            json!({"schedule_id": "sch-1"}),
+            json!({"schedule_id": "sch-1", "run_now": false}),
+            json!({"schedule_id": "sch-1", "run_now": true, "name": "x"}),
+            json!({"schedule_id": "sch-1", "reset_compute": true, "run_now": true}),
+            json!({"schedule_id": "sch-1", "name": "x", "once": true}),
+            json!({"schedule_id": "sch-1", "name": "x", "max_iterations": 1}),
+            json!({"schedule_id": "sch-1", "name": "x", "client_request_id": "r1"}),
+            json!({"name": "tick", "prompt": "check", "cron": "0 * * * *", "run_now": true}),
+            json!({"name": "tick", "prompt": "check", "cron": "0 * * * *", "reasoning_effort": "ultra"}),
+        ] {
+            assert!(
+                handle_call("schedule_task", bad.as_object().unwrap(), Path::new(".")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
