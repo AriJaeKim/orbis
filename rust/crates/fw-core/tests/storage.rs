@@ -377,3 +377,124 @@ fn exit_259_is_dead_while_child_handle_is_held() {
     assert!(process_dead(child.id()));
     assert!(!process_dead(std::process::id()));
 }
+
+#[cfg(windows)]
+#[test]
+fn posix_rename_replaces_file_with_open_reader() {
+    use std::io::Read;
+    let t = common::Temp::new();
+    let dir = open_verified_dir(&t.0).unwrap();
+    dir.atomic_replace("state", b"v1").unwrap();
+    let mut reader = fs::File::open(t.0.join("state")).unwrap();
+
+    // NTFS FileRenameInformationEx with POSIX semantics replaces an entry even while an
+    // external reader holds the previous target open with FILE_SHARE_DELETE.
+    dir.atomic_replace("state", b"v2").unwrap();
+    assert_eq!(dir.bounded_read("state", 16).unwrap(), b"v2");
+    let mut old_bytes = Vec::new();
+    reader.read_to_end(&mut old_bytes).unwrap();
+    assert_eq!(old_bytes, b"v1");
+
+    dir.atomic_replace("log", b"aaa").unwrap();
+    dir.atomic_replace("old", b"prev").unwrap();
+    let mut backup_reader = fs::File::open(t.0.join("old")).unwrap();
+    dir.rotating_append("log", "old", 2, b"b").unwrap();
+    assert_eq!(dir.bounded_read("old", 16).unwrap(), b"aaa");
+    assert_eq!(dir.bounded_read("log", 16).unwrap(), b"b");
+    let mut prev_bytes = Vec::new();
+    backup_reader.read_to_end(&mut prev_bytes).unwrap();
+    assert_eq!(prev_bytes, b"prev");
+}
+
+#[cfg(windows)]
+#[test]
+fn posix_delete_unlinks_immediately_with_open_reader() {
+    use std::io::Read;
+    let t = common::Temp::new();
+    let dir = open_verified_dir(&t.0).unwrap();
+    dir.atomic_replace("target", b"original").unwrap();
+    let mut reader = fs::File::open(t.0.join("target")).unwrap();
+
+    // NTFS FileDispositionInformationEx with POSIX semantics unlinks the name as soon as
+    // the cleanup handle closes, without waiting for external readers to drop.
+    let removed = dir
+        .remove_if_present_checked("target", 32, |data| {
+            assert_eq!(data, b"original");
+            Ok(())
+        })
+        .unwrap();
+    assert!(removed);
+    assert!(!dir.regular_exists("target").unwrap());
+    assert!(dir.create_exclusive("target", b"recreated").unwrap());
+    assert_eq!(dir.bounded_read("target", 32).unwrap(), b"recreated");
+    let mut unlinked = Vec::new();
+    reader.read_to_end(&mut unlinked).unwrap();
+    assert_eq!(unlinked, b"original");
+}
+
+#[cfg(windows)]
+#[test]
+fn transient_av_sharing_violation_retries_and_recovers() {
+    use std::{os::windows::fs::OpenOptionsExt, sync::mpsc};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let t = common::Temp::new();
+    let dir = open_verified_dir(&t.0).unwrap();
+    dir.atomic_replace("log", b"abc").unwrap();
+    dir.atomic_replace("old", b"old").unwrap();
+
+    let blocked = t.0.join("old");
+    let (tx, rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        // Deny FILE_SHARE_DELETE to simulate a transient AV/Defender scan handle.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&blocked)
+            .unwrap();
+        tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        drop(handle);
+    });
+    rx.recv().unwrap();
+    dir.rotating_append("log", "old", 2, b"d").unwrap();
+    holder.join().unwrap();
+    assert_eq!(dir.bounded_read("old", 16).unwrap(), b"abc");
+    assert_eq!(dir.bounded_read("log", 16).unwrap(), b"d");
+}
+
+#[cfg(windows)]
+#[test]
+fn persistent_sharing_violation_fails_within_backoff_bounds() {
+    use std::{os::windows::fs::OpenOptionsExt, time::Instant};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::FILE_SHARE_READ,
+    };
+    let t = common::Temp::new();
+    let dir = open_verified_dir(&t.0).unwrap();
+    dir.atomic_replace("log", b"abc").unwrap();
+    dir.atomic_replace("old", b"old").unwrap();
+    let _blocker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(t.0.join("old"))
+        .unwrap();
+
+    let started = Instant::now();
+    let err = dir.rotating_append("log", "old", 2, b"d").unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err.raw_os_error().and_then(|c| u32::try_from(c).ok()),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(2),
+        "backoff duration out of expected bounds: {elapsed:?}"
+    );
+    drop(_blocker);
+    assert_eq!(dir.bounded_read("old", 16).unwrap(), b"old");
+    assert_eq!(dir.bounded_read("log", 16).unwrap(), b"abc");
+}
