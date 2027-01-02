@@ -1,9 +1,20 @@
 import { approvalSummary } from '../src/screens/approvalSummary';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { humanApprovals, OwnerError, type OwnerTransport } from '../src/api/humanApprovals';
 import type { ApprovalCard, ApprovalSecretMetadata } from '../src/generated/v1-approvals';
-import { ApprovalController, createApprovalSessions, boundCards, validReply } from '../src/api/approvalController';
+import {
+  ApprovalController,
+  type ApprovalHostSnapshot,
+  bindApprovalLifecycle,
+  boundCards,
+  createApprovalSessions,
+  createSecretDraft,
+  SECRET_BACKGROUND_TIMEOUT_MS,
+  validReply,
+} from '../src/api/approvalController';
 
 const origin = 'https://daemon.example:7443';
 const id = 't3r-' + 'a'.repeat(48);
@@ -373,4 +384,146 @@ test('Now shows zero only for a fully loaded empty inbox with no outstanding che
   assert.equal(approvalSummary({ ...empty, section: 't3_unavailable' }, 0), null);
   assert.equal(approvalSummary({ ...empty, issue: 'offline' }, 0), null);
   assert.equal(approvalSummary({ ...empty, secretIssue: 'owner_session_required' }, 0), null);
+});
+
+test('M-02: secret draft survives blur for Android submit/paste and wipes on submit or cancel', async () => {
+  const { f, controller: c, activate } = fixture();
+  await activate();
+  const pendingSecret = c.snapshot().secrets![0];
+  let resets = 0;
+  const draft = createSecretDraft(c, () => { resets++; });
+
+  draft.change('pasted-from-password-manager');
+  draft.blur();
+  assert.equal(draft.hasValue(), true, 'blur must not wipe secret before Submit onPress fires');
+  assert.equal(resets, 0);
+
+  f.post = async () => ok({ ok: true, request_id: pendingSecret.request_id, status: 'submitted' });
+  const submitting = draft.submit(pendingSecret, false);
+  assert.equal(draft.hasValue(), false, 'submit must wipe secret buffer synchronously');
+  assert.equal(resets, 1);
+  await submitting;
+  assert.deepEqual(
+    f.calls.filter(([, , o]) => o.method === 'POST').map(([, url, o]) => [
+      url.slice(origin.length),
+      JSON.parse(o.body!),
+    ]),
+    [['/v1/secrets/' + pendingSecret.request_id + '/submit', { value: 'pasted-from-password-manager' }]],
+  );
+
+  await c.refresh();
+  const refreshedSecret = c.snapshot().secrets![0];
+  draft.change('discard-on-cancel');
+  draft.blur();
+  assert.equal(draft.hasValue(), true);
+  f.post = async () => ok({ ok: true, request_id: refreshedSecret.request_id, status: 'cancelled' });
+  const cancelling = draft.submit(refreshedSecret, true);
+  assert.equal(draft.hasValue(), false, 'cancel must wipe secret buffer synchronously');
+  assert.equal(resets, 2);
+  await cancelling;
+  assert.deepEqual(JSON.parse(f.calls.at(-1)![2].body!), {});
+  draft.dispose();
+
+  const cardSrc = readFileSync(join(__dirname, '../src/screens/InteractionCard.tsx'), 'utf8');
+  assert.match(cardSrc, /createSecretDraft\(controller/);
+  assert.doesNotMatch(cardSrc, /onBlur=\{wipe\}/);
+  assert.doesNotMatch(cardSrc, /contextMenuHidden/);
+  assert.match(cardSrc, /secureTextEntry/);
+  assert.match(cardSrc, /importantForAutofill="noExcludeDescendants"/);
+});
+
+test('M-02: transient AppState preserves drafts while explicit background timeout wipes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(SECRET_BACKGROUND_TIMEOUT_MS, 60_000);
+  const { f, controller: c } = fixture();
+  let host: ApprovalHostSnapshot = {
+    foreground: true,
+    active: { key: 'host:1', connection: 'live' },
+  };
+  const lifecycle = bindApprovalLifecycle(c, () => host, 'host:1');
+  lifecycle.sync();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  let wipes = 0;
+  let approvalDraft = '2fa-code-pending';
+  c.onWipe(() => {
+    wipes++;
+    approvalDraft = '';
+  });
+  const secretDraft = createSecretDraft(c);
+  secretDraft.change('totp-protected-secret');
+
+  // 2FA notification shade / password manager switch (< 60s) must preserve drafts across reconnect.
+  host = { foreground: false, active: { key: 'host:1', connection: 'paused' } };
+  lifecycle.sync();
+  t.mock.timers.tick(12_000);
+  assert.equal(wipes, 0);
+  assert.equal(secretDraft.hasValue(), true);
+  assert.equal(approvalDraft, '2fa-code-pending');
+
+  const readsBeforeResume = f.calls.length;
+  host = { foreground: true, active: { key: 'host:1', connection: 'paused' } };
+  lifecycle.sync();
+  host = { foreground: true, active: { key: 'host:1', connection: 'connecting' } };
+  lifecycle.sync();
+  host = { foreground: true, active: { key: 'host:1', connection: 'live' } };
+  lifecycle.sync();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wipes, 0, 'returning through paused -> connecting -> live must never wipe drafts');
+  assert.equal(secretDraft.hasValue(), true);
+  assert.equal(approvalDraft, '2fa-code-pending');
+  assert.ok(f.calls.length > readsBeforeResume, 'resuming live connection refreshes inbox');
+
+  // Cancelled background timer must never fire while back in foreground.
+  t.mock.timers.tick(SECRET_BACKGROUND_TIMEOUT_MS * 2);
+  assert.equal(wipes, 0);
+  assert.equal(secretDraft.hasValue(), true);
+
+  // Staying in background past SECRET_BACKGROUND_TIMEOUT_MS wipes secrets and drafts.
+  host = { foreground: false, active: { key: 'host:1', connection: 'paused' } };
+  lifecycle.sync();
+  t.mock.timers.tick(SECRET_BACKGROUND_TIMEOUT_MS - 1);
+  assert.equal(wipes, 0);
+  assert.equal(secretDraft.hasValue(), true);
+
+  t.mock.timers.tick(1);
+  assert.equal(wipes, 1);
+  assert.equal(secretDraft.hasValue(), false);
+  assert.equal(approvalDraft, '');
+  assert.equal(c.snapshot().secrets, undefined);
+
+  secretDraft.dispose();
+  lifecycle.dispose();
+});
+
+test('M-02: host switch and offline disconnect still wipe immediately during background grace window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reason of ['switch', 'offline'] as const) {
+    const { controller: c } = fixture();
+    let host: ApprovalHostSnapshot = {
+      foreground: true,
+      active: { key: 'host:1', connection: 'live' },
+    };
+    const lifecycle = bindApprovalLifecycle(c, () => host, 'host:1');
+    lifecycle.sync();
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    const draft = createSecretDraft(c);
+    draft.change('ephemeral-secret');
+    host = { foreground: false, active: { key: 'host:1', connection: 'paused' } };
+    lifecycle.sync();
+    t.mock.timers.tick(2_000);
+    assert.equal(draft.hasValue(), true);
+
+    host = reason === 'switch'
+      ? { foreground: false, switchingTo: 'other', active: { key: 'host:1', connection: 'paused' } }
+      : { foreground: false, active: { key: 'host:1', connection: 'offline' } };
+    lifecycle.sync();
+    assert.equal(draft.hasValue(), false, reason + ' must wipe immediately without waiting for timeout');
+    if (reason === 'offline') assert.equal(c.snapshot().issue, 'offline');
+
+    draft.dispose();
+    lifecycle.dispose();
+  }
 });

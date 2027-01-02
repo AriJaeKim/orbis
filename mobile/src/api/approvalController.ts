@@ -34,6 +34,133 @@ export function validReply(card: ApprovalCard, reply: ApprovalReply) {
     });
 }
 
+export const SECRET_BACKGROUND_TIMEOUT_MS = 60_000;
+
+export type SecretDraft = {
+  change: (text: string) => void;
+  blur: () => void;
+  wipe: () => void;
+  submit: (card: ApprovalSecretMetadata, cancel: boolean) => Promise<void> | undefined;
+  hasValue: () => boolean;
+  dispose: () => void;
+};
+
+export function createSecretDraft(
+  controller: Pick<ApprovalController, 'canSecret' | 'onWipe' | 'secret'>,
+  onReset?: () => void,
+): SecretDraft {
+  let current = '';
+  const wipe = () => {
+    current = '';
+    onReset?.();
+  };
+  const unsubscribe = controller.onWipe(wipe);
+  return {
+    change(text: string) {
+      current = text;
+    },
+    blur() {
+      // Retain draft across focus loss so keyboard dismissal or tapping Submit keeps input.
+    },
+    wipe,
+    submit(card: ApprovalSecretMetadata, cancel: boolean) {
+      if (!controller.canSecret(card, cancel)) return;
+      const input = current;
+      if (!cancel && !input) return;
+      wipe();
+      return controller.secret(card, cancel ? undefined : input);
+    },
+    hasValue: () => current.length > 0,
+    dispose() {
+      unsubscribe();
+      current = '';
+    },
+  };
+}
+
+export type ApprovalHostSnapshot = {
+  foreground: boolean;
+  switchingTo?: string;
+  active?: {
+    key: string;
+    connection: 'connecting' | 'live' | 'offline' | 'paused';
+  };
+};
+
+export function bindApprovalLifecycle(
+  approvals: Pick<ApprovalController, 'activate' | 'refresh'>,
+  readHost: () => ApprovalHostSnapshot,
+  activeKey: string | undefined,
+  timeoutMs = SECRET_BACKGROUND_TIMEOUT_MS,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let liveOnce = false;
+  let pausedInBackground = false;
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const deactivate = (offline = false) => {
+    clearTimer();
+    liveOnce = false;
+    pausedInBackground = false;
+    approvals.activate(false, offline);
+  };
+
+  return {
+    sync() {
+      const host = readHost();
+      const sameHost = !host.switchingTo && !!activeKey && host.active?.key === activeKey;
+      if (!sameHost) {
+        deactivate(false);
+        return;
+      }
+      const connection = host.active?.connection;
+      if (connection === 'offline') {
+        deactivate(true);
+        return;
+      }
+      if (!host.foreground) {
+        if (!liveOnce) {
+          approvals.activate(false, false);
+          return;
+        }
+        pausedInBackground = true;
+        if (timer === undefined) {
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (!readHost().foreground) {
+              liveOnce = false;
+              pausedInBackground = false;
+              approvals.activate(false, false);
+            }
+          }, timeoutMs);
+        }
+        return;
+      }
+      clearTimer();
+      if (connection === 'live') {
+        const resumed = pausedInBackground;
+        liveOnce = true;
+        pausedInBackground = false;
+        approvals.activate(true, false);
+        if (resumed) void approvals.refresh();
+        return;
+      }
+      if (!liveOnce) {
+        approvals.activate(false, false);
+      }
+    },
+    dispose() {
+      deactivate(false);
+    },
+  };
+}
+
 export function createApprovalSessions() {
   const hosts = new Map<string, Map<string, Attempt>>();
   return (profile: { uuid: string; url: string }, client: OwnerClient, uuid: () => string) => {

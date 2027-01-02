@@ -178,7 +178,9 @@ function MessageLinks({ externalLinks, threadLinks, resolveThread, onSelectThrea
             void Share.share({ message: link.url }).catch(() => setLinkError('Could not open share sheet.'));
           }}
           style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
-          <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>
+          <Text numberOfLines={1} style={{
+            color: colors.link, fontWeight: '600', maxWidth: 220, textDecorationLine: 'underline',
+          }}>
             {formatExternalLinkLabel(link.url, link.label)}
           </Text>
         </Pressable>

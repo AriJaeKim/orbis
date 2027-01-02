@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Alert, Switch, View } from 'react-native';
 import type { Connection } from '../api/connection';
 import type { HostProfile } from '../storage/types';
-import { Button, Copy, Field, ListRow, Metric, errorText, styles } from '../ui';
+import { Button, Copy, Field, ListRow, Metric, errorText, styles, usePalette } from '../ui';
 import type { HostController, HostState } from './hostController';
 import { deleteWarning, draftFrom, emptyDraft, planEdit, testTarget, type HostDraft } from './hostForm';
 import { formatAge } from './staleness';
@@ -11,6 +11,7 @@ export function HostManager({ state, controller, test, loadSaved }: {
   state: HostState; controller: HostController;
   test: (connection: Connection) => Promise<void>; loadSaved: () => Promise<Connection | null>;
 }) {
+  const colors = usePalette();
   const { profiles, active, switchingTo } = state;
   // undefined: no form. null: a new host.
   const [editing, setEditing] = useState<HostProfile | null | undefined>(profiles.length ? undefined : null);
@@ -109,11 +110,17 @@ export function HostManager({ state, controller, test, loadSaved }: {
         <Field label="Name" value={draft.name} editable={!busy} placeholder="Studio PC"
           onChangeText={name => set({ name })} />
         <Field label="Server URL" value={draft.url} editable={!busy} keyboardType="url"
-          placeholder="https://orbis.example.org" onChangeText={url => set({ url })} />
-        <Field label={editing ? 'Bearer token (blank keeps the saved one)' : 'Bearer token'} value={draft.token}
-          editable={!busy} secureTextEntry onChangeText={token => set({ token })} />
+          autoComplete="off" placeholder="https://orbis.example.org"
+          onChangeText={url => set({ url })} />
+        <Field label={editing ? 'Bearer token (blank keeps the saved one)' : 'Bearer token'}
+          value={draft.token} editable={!busy} secureTextEntry autoComplete="off"
+          autoCorrect={false} onChangeText={token => set({ token })} />
         <View style={styles.row}>
-          <Switch accessibilityLabel="Allow private HTTP" value={draft.allowPrivateHttp} disabled={busy}
+          <Switch accessibilityLabel="Allow private HTTP" accessibilityRole="switch"
+            value={draft.allowPrivateHttp} disabled={busy}
+            trackColor={{ false: colors.line, true: colors.accent }}
+            thumbColor={draft.allowPrivateHttp ? colors.onAccent : colors.card}
+            ios_backgroundColor={colors.line}
             onValueChange={allowPrivateHttp => set({ allowPrivateHttp })} />
           <Copy>Allow private HTTP</Copy>
         </View>

@@ -3,25 +3,18 @@ import {
   Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
   type TextInputProps, type ViewProps,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import {
+  keyboardAvoidingBehavior,
+  paletteFor,
+  palettes,
+  type Palette,
+  type ThemeName,
+} from './theme';
 
-const obsidian = {
-  bg: '#080A0E', card: '#12151A', line: '#1E2228', text: '#EDF0F6',
-  accent: '#7DC9FC', onAccent: '#080A0E', muted: '#C9D0D9', error: '#F9A19E',
-};
-const palettes = {
-  dark: obsidian,
-  light: {
-    ...obsidian, bg: obsidian.text, card: '#FFFFFF', text: obsidian.bg,
-    muted: obsidian.card, line: obsidian.line, error: '#B02429',
-  },
-  'high-contrast': { ...obsidian, line: obsidian.text, muted: obsidian.text },
-  'xreal-hud': { ...obsidian, muted: obsidian.accent, line: obsidian.accent },
-};
-export type ThemeName = keyof typeof palettes;
-export const Theme = createContext(palettes.dark);
+export { keyboardAvoidingBehavior, paletteFor, type Palette, type ThemeName };
+export const Theme = createContext<Palette>(palettes.dark);
 export const usePalette = () => useContext(Theme);
-export const paletteFor = (theme: ThemeName) => palettes[theme];
 export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 export const NOT_CONNECTED = 'Add a host in System under Hosts & Appearance.';
 
@@ -137,20 +130,22 @@ export function Sheet({ title, open, onClose, children }: {
 }) {
   const colors = usePalette();
   if (!open) return null;
-  return <Modal transparent animationType="slide" onRequestClose={onClose}>
-    <View style={styles.backdrop}>
-      <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={onClose} />
-      <SafeAreaView edges={['bottom', 'left', 'right']} accessibilityViewIsModal
-        style={[styles.sheet, { backgroundColor: colors.bg }]}>
-        <View style={styles.row}>
-          <Text accessibilityRole="header" style={[styles.fill, styles.heading, { color: colors.text }]}>{title}</Text>
-          <Button label="Close" onPress={onClose} />
-        </View>
-        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetContent}>
-          {children}
-        </ScrollView>
-      </SafeAreaView>
-    </View>
+  return <Modal transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
+    <SafeAreaProvider>
+      <View style={styles.backdrop}>
+        <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={onClose} />
+        <SafeAreaView edges={['bottom', 'left', 'right']} accessibilityViewIsModal
+          style={[styles.sheet, { backgroundColor: colors.bg }]}>
+          <View style={styles.row}>
+            <Text accessibilityRole="header" style={[styles.fill, styles.heading, { color: colors.text }]}>{title}</Text>
+            <Button label="Close" onPress={onClose} />
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetContent}>
+            {children}
+          </ScrollView>
+        </SafeAreaView>
+      </View>
+    </SafeAreaProvider>
   </Modal>;
 }
 
@@ -185,22 +180,44 @@ export function Metric({ label, value }: { label: string; value: string }) {
   </View>;
 }
 
-export function Button({ label, onPress, disabled = false, selected = false, tab = false }: {
-  label: string; onPress: () => void; disabled?: boolean; selected?: boolean; tab?: boolean;
+export function Button({
+  label,
+  onPress,
+  disabled = false,
+  selected = false,
+  tab = false,
+  role,
+  accessibilityLabel,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  selected?: boolean;
+  tab?: boolean;
+  role?: 'button' | 'link';
+  accessibilityLabel?: string;
 }) {
   const colors = usePalette();
-  if (tab) return <Pressable accessibilityRole="tab" accessibilityState={{ selected, disabled }}
-    disabled={disabled} onPress={onPress} style={styles.tab}>
+  const a11yLabel = accessibilityLabel ?? label;
+  if (tab) return <Pressable accessibilityRole="tab" accessibilityLabel={a11yLabel}
+    accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress} style={styles.tab}>
     <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.indicator, {
       backgroundColor: selected ? colors.accent : 'transparent', color: selected ? colors.onAccent : colors.text,
     }]}>{label}</Text>
   </Pressable>;
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled, selected }}
+  const effectiveRole = role ?? 'button';
+  const fg = selected ? colors.onAccent : effectiveRole === 'link' ? colors.link : colors.text;
+  return <Pressable accessibilityRole={effectiveRole} accessibilityLabel={a11yLabel}
+    accessibilityState={effectiveRole === 'link' ? { disabled } : { disabled, selected }}
     disabled={disabled} onPress={onPress} style={({ pressed }) => [
       styles.button, { backgroundColor: selected ? colors.accent : colors.card, borderColor: colors.line,
         opacity: disabled || pressed ? 0.6 : 1 },
     ]}>
-    <Text style={{ color: selected ? colors.onAccent : colors.text, fontWeight: '600' }}>{label}</Text>
+    <Text style={{
+      color: fg,
+      fontWeight: '600',
+      textDecorationLine: !selected && effectiveRole === 'link' ? 'underline' : 'none',
+    }}>{label}</Text>
   </Pressable>;
 }
 
@@ -226,7 +243,7 @@ export const styles = StyleSheet.create({
   metricLabel: { flex: 1, fontSize: 15 },
   metricValue: { flexShrink: 1, maxWidth: '70%', textAlign: 'right',
     fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
-  button: { minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 9,
+  button: { minHeight: 44, minWidth: 44, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 9,
     alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
   field: { gap: 6 },

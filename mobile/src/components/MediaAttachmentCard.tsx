@@ -171,6 +171,7 @@ export function MediaAttachmentCard({ item, client, threadId }: {
     <View style={[localStyles.card, { borderColor: colors.line, backgroundColor: colors.bg }]}>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={`${probe?.filename || item.label}, ${metaParts.length ? metaParts.join(', ') : expanded ? 'Inspecting' : 'Tap to inspect'}`}
         accessibilityState={{ expanded }}
         onPress={() => setExpanded(prev => !prev)}
         style={localStyles.header}
@@ -223,7 +224,7 @@ export function MediaAttachmentCard({ item, client, threadId }: {
                   selected
                   onPress={() => void handleLoadSvgSource()}
                 />
-                <Button label="Open in Orbis Web" onPress={() => void handleOpenInWeb()} />
+                <Button label="Open in Orbis Web" role="link" onPress={() => void handleOpenInWeb()} />
                 {svgSource && (
                   <>
                     <Button label={showSvgSource ? 'Hide SVG source' : 'SVG source'}
@@ -235,6 +236,7 @@ export function MediaAttachmentCard({ item, client, threadId }: {
             ) : (
               <Button
                 label={actionBusy ? 'Verifying…' : 'Verify & Open in Orbis Web'}
+                role="link"
                 disabled={actionBusy || !!probe?.refusalReason}
                 selected
                 onPress={() => void handleVerifyAndOpenWeb()}

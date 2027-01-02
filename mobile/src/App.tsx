@@ -3,12 +3,12 @@ import { fetch } from 'expo/fetch';
 import { randomUUID } from 'expo-crypto';
 import { requireOptionalNativeModule } from 'expo';
 import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
-import { createApprovalSessions } from './api/approvalController';
+import { bindApprovalLifecycle, createApprovalSessions } from './api/approvalController';
 import * as SecureStore from 'expo-secure-store';
 import preferences from 'expo-sqlite/kv-store';
 import { createLegacyConnectionStore } from './storage/legacyConnection';
-import { Alert, AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { Alert, AppState, Keyboard, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
+import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { Connection } from './api/connection';
 import { createDaemonClient } from './api/daemonClient';
 import { HeldPrompts } from './components/HeldPrompts';
@@ -20,7 +20,10 @@ import { NowScreen } from './screens/NowScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { createConnectionStore } from './storage/connectionStore';
 import { openMobileStorage } from './storage/native';
-import { Button, Copy, NOT_CONNECTED, Page, Theme, paletteFor, styles, type ThemeName } from './ui';
+import {
+  Button, Copy, keyboardAvoidingBehavior, NOT_CONNECTED, Page,
+  paletteFor, styles, Theme, type ThemeName,
+} from './ui';
 
 const KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
@@ -49,6 +52,7 @@ export default function App() {
   }
   const [theme, setTheme] = useState<ThemeName>('dark');
   const [themeError, setThemeError] = useState('');
+  const [keyboardOpen, setKeyboardOpen] = useState(() => Keyboard.isVisible());
   const hosts = useSyncExternalStore(controller.subscribe, controller.snapshot);
   const colors = paletteFor(theme);
   const { active, foreground, status } = hosts;
@@ -56,14 +60,10 @@ export default function App() {
     humanApprovals(active.profile.url, owner), randomUUID), [active?.key, active?.profile.url]);
   useEffect(() => {
     if (!approvals) return;
-    const sync = () => {
-      const host = controller.snapshot();
-      const current = host.foreground && !host.switchingTo && host.active?.key === active?.key;
-      approvals.activate(current && host.active?.connection === 'live', current && host.active?.connection === 'offline');
-    };
-    const unsubscribe = controller.subscribe(sync);
-    sync();
-    return () => { unsubscribe(); approvals.activate(false); };
+    const lifecycle = bindApprovalLifecycle(approvals, controller.snapshot, active?.key);
+    const unsubscribe = controller.subscribe(lifecycle.sync);
+    lifecycle.sync();
+    return () => { unsubscribe(); lifecycle.dispose(); };
   }, [approvals, active?.key]);
   useEffect(() => {
     if (tab === 'Now' || tab === 'Chat') void approvals?.refresh();
@@ -80,6 +80,12 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     const subscription = AppState.addEventListener('change', state => controller.setForeground(state === 'active'));
+    const kbShow = Platform.OS === 'ios'
+      ? null
+      : Keyboard.addListener('keyboardDidShow', () => setKeyboardOpen(true));
+    const kbHide = Platform.OS === 'ios'
+      ? null
+      : Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
     controller.setForeground(AppState.currentState === 'active');
     void controller.start();
     void SecureStore.getItemAsync(ROUTE_KEY, KEYCHAIN_OPTIONS).then(value => {
@@ -98,6 +104,8 @@ export default function App() {
     return () => {
       mounted = false;
       subscription.remove();
+      kbShow?.remove();
+      kbHide?.remove();
       controller.setForeground(false);
     };
   }, []);
@@ -109,10 +117,13 @@ export default function App() {
     });
   }
 
-  return <SafeAreaProvider><Theme.Provider value={colors}>
-    <SafeAreaView style={[styles.fill, { backgroundColor: colors.bg }]}>
-      <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'} />
-      <KeyboardAvoidingView style={styles.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+  return <SafeAreaProvider initialMetrics={initialWindowMetrics}><Theme.Provider value={colors}>
+    <SafeAreaView edges={['top', 'right', 'bottom', 'left']} style={[styles.fill, { backgroundColor: colors.bg }]}>
+      <StatusBar barStyle={theme === 'light' ? 'dark-content' : 'light-content'}
+        backgroundColor="transparent" translucent />
+      <KeyboardAvoidingView style={styles.fill}
+        behavior={keyboardAvoidingBehavior(Platform.OS)}
+        enabled={Platform.OS === 'ios' || keyboardOpen}>
         {status === 'opening' && <Page title="Orbis"><Copy>Opening Orbis…</Copy></Page>}
         {status === 'failed' && <Page title="Orbis">
           <Copy tone="error">Could not open the saved hosts on this device. {hosts.error}</Copy>
