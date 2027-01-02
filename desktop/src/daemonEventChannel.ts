@@ -31,7 +31,8 @@ export function processSseBatch(
   advanceOnlyWhenApplied: boolean,
   onCursor?: (cursor: string | null) => void,
 ): BatchProcessOutcome {
-  let cursor = advanceOnlyWhenApplied ? currentCursor : (res.last_event_id || currentCursor);
+  // Only inspected frames move the cursor. `res.last_event_id` echoes the last raw frame id without validating it.
+  let cursor = currentCursor;
   const updateCursor = (next: string | null) => {
     cursor = next;
     options.onCursor?.(next);

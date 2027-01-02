@@ -33,6 +33,7 @@ import {
 import type { DashboardSnapshot } from "./types";
 import {
   deriveNextLocalReading,
+  latestReading,
   normalizeDelegateState,
   type LocalReadingState,
 } from "./prompterLocalReading";
@@ -150,7 +151,7 @@ export function prompterStateFromThread(
   promptInFlight: boolean = false,
   localReading?: LocalReadingState,
 ): OrchestratorState {
-  const base = prompterStateFromSnapshot(localReading?.snapshot ?? snap, live);
+  const base = prompterStateFromSnapshot(latestReading(snap, localReading?.snapshot), live);
   const model = activeThread?.model && activeThread.model.trim().length > 0
     ? activeThread.model
     : base.model;
@@ -232,8 +233,9 @@ export function applyDaemonLiveEvent(
     case "stream_reset":
     case "lagged":
       // A lost finish or restarted daemon can otherwise pin the UI in Running.
+      // Streamed readings may predate the gap, so the polled snapshot takes over again.
       return { ...state, ...connection, lastEventId: eventId, activePromptIds: [],
-        promptInFlight: Boolean(state.localPromptCount) };
+        promptInFlight: Boolean(state.localPromptCount), localReading: undefined };
     case "heartbeat":
       return { ...state, ...connection };
     case "local_reading_updated":

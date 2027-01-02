@@ -85,7 +85,7 @@ export interface SourcedSnapshot {
   source: DataSource;
   /** Clock used to interpret the live response's age, before other panel requests settle. */
   receivedAtMs?: number;
-  /** Raw `/v1/status` object from a live daemon view so release/flowchart panels avoid a second fetch. */
+  /** Raw status object from a live daemon view so release/flowchart panels avoid a second fetch. */
   liveStatus?: Record<string, unknown> | null;
 }
 

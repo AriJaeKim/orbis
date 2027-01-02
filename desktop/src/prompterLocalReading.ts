@@ -55,6 +55,15 @@ export function deriveNextLocalReading(
   return { seq, raw, snapshot, updatedAt, estopActive };
 }
 
+/** The later of the polled and streamed readings, so an old event cannot mask a newer poll. */
+export function latestReading(
+  polled: DashboardSnapshot | null,
+  streamed: DashboardSnapshot | null | undefined,
+): DashboardSnapshot | null {
+  if (!streamed) return polled;
+  return !polled || Date.parse(streamed.now ?? "") > Date.parse(polled.now ?? "") ? streamed : polled;
+}
+
 export function normalizeDelegateState(raw: string): DelegateState {
   switch (raw.trim().toLowerCase()) {
     case "starting":

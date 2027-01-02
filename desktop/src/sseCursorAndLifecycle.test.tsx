@@ -18,13 +18,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { App } from "./App";
 import { api } from "./api";
 import { resetBrowserDaemonProbeCache } from "./browserDaemonTransport";
+import { refreshLocalEstop, useLocalEstop } from "./components/settings-shell/LocalEstop";
 import { processSseBatch, startDaemonEventChannelStream } from "./daemonEventChannel";
 import {
   isMonotonicSequencedCursor,
   parseDaemonSseFrame,
   type DaemonStreamMessage,
 } from "./daemonEvents";
-import { DEMO_PROVIDERS_PACING } from "./demo";
+import { DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
 import { V1_ROUTES } from "./generated/v1-client";
 import { browserPersistedModes } from "./pacingPersistence";
 import { LiveFeed } from "./panelWorkbench/LiveFeed";
@@ -177,6 +178,32 @@ describe("D-03: SSE cursor advancement on unrecognized sequenced frames", () => 
     );
     expect(outcome.cursor).toBe("ep1-5");
   });
+
+  it("validates each frame when polling, even if the batch advertises a later or malformed last id", () => {
+    const unknown = (id: string) => ({
+      id, event: "blackboard_posted", data: JSON.stringify({ type: "blackboard_posted" }),
+    });
+    const poll = (ids: string[]) => {
+      const observed: Array<string | null> = [];
+      const onEvent = vi.fn();
+      const outcome = processSseBatch(
+        { last_event_id: ids[ids.length - 1], eof: false, frames: ids.map(unknown) },
+        "ep1-5",
+        "ep1-5",
+        () => true,
+        { onEvent, onCursor: (next) => observed.push(next) },
+        false,
+      );
+      expect(onEvent).not.toHaveBeenCalled();
+      return { cursor: outcome.cursor, delivered: outcome.delivered, observed };
+    };
+
+    expect(poll(["ep1-6", "ep1-7"])).toEqual({ cursor: "ep1-7", delivered: true, observed: ["ep1-6", "ep1-7"] });
+    for (const rejected of ["ep1-3", "ep1-5", "6", "not-valid"]) {
+      expect(poll([rejected])).toEqual({ cursor: "ep1-5", delivered: false, observed: [] });
+    }
+    expect(poll(["ep1-6", "not-valid"])).toEqual({ cursor: "ep1-6", delivered: true, observed: ["ep1-6"] });
+  });
 });
 
 describe("D-03: local_reading_updated state and live shell refresh", () => {
@@ -232,6 +259,29 @@ describe("D-03: local_reading_updated state and live shell refresh", () => {
     expect(
       prompterStateFromThread(null, true, null, true, estopMarker.localReading).status,
     ).toBe("blocked");
+  });
+
+  it("drops streamed readings on replay loss and lets a newer poll replace an older one", () => {
+    const streamed = applyDaemonLiveEvent(INITIAL_DAEMON_WORKSPACE, {
+      type: "local_reading_updated",
+      snapshot: { updated_at: "2027-01-02T01:00:00Z", level: "HOLD" },
+    }, "ep1-30");
+    const marked = applyDaemonLiveEvent(streamed, {
+      type: "local_reading_updated",
+      snapshot: { truncated: true, reason: "oversized" },
+    }, "ep1-31");
+    const polled = (now: string) => ({ ...demoSnapshot(), now, level: "OK" });
+    const status = (now: string) =>
+      prompterStateFromThread(polled(now), true, null, false, marked.localReading).status;
+
+    expect(status("2027-01-02T00:59:00Z")).toBe("blocked");
+    expect(status("2027-01-02T01:00:00Z")).toBe("running");
+    expect(status("2027-01-02T01:01:00Z")).toBe("running");
+
+    for (const type of ["stream_reset", "lagged"] as const) {
+      const reset = applyDaemonLiveEvent(marked, { type, reason: "gap" }, "ep2-1");
+      expect(reset.localReading).toBeUndefined();
+    }
   });
 
   it("refreshes dashboard quota readings and ESTOP banner when local_reading_updated streams in", async () => {
@@ -336,6 +386,76 @@ describe("D-03: local_reading_updated state and live shell refresh", () => {
   });
 });
 
+describe("D-03: background emergency-stop refresh", () => {
+  const identity = { activated_at: "2027-01-02T01:05:00Z", activated_by: "operator" };
+
+  function Controls({ visible = true }: { visible?: boolean }) {
+    return useLocalEstop(true, visible);
+  }
+
+  async function backgroundRefresh() {
+    await act(async () => refreshLocalEstop());
+  }
+
+  function daemon() {
+    const state = { active: false, reads: 0, writes: [] as string[] };
+    tauriMocks.invoke.mockImplementation(async (_cmd, args) => {
+      const { method } = (args as { request: { method: string } }).request;
+      if (method === "GET") state.reads += 1;
+      else state.writes.push(method);
+      return { active: state.active, ...identity };
+    });
+    return state;
+  }
+
+  it.each([
+    { active: false, confirmLabel: "Confirm stop", method: "POST" },
+    { active: true, confirmLabel: "Confirm resume", method: "DELETE" },
+  ])("keeps the open $confirmLabel dialog while the reading refreshes", async ({ active, confirmLabel, method }) => {
+    const state = daemon();
+    state.active = active;
+    render(<Controls />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: /new work on this computer/ }));
+
+    await backgroundRefresh();
+    expect(state.reads).toBe(2);
+    expect(screen.queryByText(/Checking local daemon/)).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(confirmLabel));
+    });
+    expect(state.writes).toEqual([method]);
+  });
+
+  it("keeps the confirmation wording when the stop changes underneath it", async () => {
+    const state = daemon();
+    render(<Controls />);
+    await act(async () => {});
+    fireEvent.click(screen.getByText("Stop new work on this computer"));
+
+    state.active = true;
+    await backgroundRefresh();
+
+    expect(screen.getByRole("status").textContent).toBe("New work stopped on this computer");
+    expect(screen.getByText("Confirm stop")).toBeTruthy();
+    expect(screen.queryByText("Confirm resume")).toBeNull();
+  });
+
+  it("does not poll while its view is not visible", async () => {
+    const state = daemon();
+    const view = render(<Controls />);
+    await act(async () => {});
+    view.rerender(<Controls visible={false} />);
+
+    await backgroundRefresh();
+    expect(state.reads).toBe(1);
+
+    await act(async () => view.rerender(<Controls />));
+    expect(state.reads).toBe(2);
+  });
+});
+
 describe("D-05: hidden-document LiveFeed pauses polling and resumes on visibility change", () => {
   it("pauses active polling when document.hidden becomes true and refreshes on resume", async () => {
     vi.useFakeTimers();
@@ -397,7 +517,7 @@ describe("D-05: hidden-document LiveFeed pauses polling and resumes on visibilit
   });
 });
 
-describe("D-06: cold-start /v1/status deduplication", () => {
+describe("D-06: cold-start status deduplication", () => {
   it("reuses get_daemon_live_view status on cold start instead of calling get_orbis_snapshot", async () => {
     vi.useFakeTimers();
     const nowIso = new Date().toISOString();
@@ -445,7 +565,7 @@ describe("D-06: cold-start /v1/status deduplication", () => {
     expect(countCmd("get_daemon_license_status")).toBe(1);
   });
 
-  it("coalesces concurrent TypeScript /v1/status reads across api, panelFeeds, and pacingPersistence", async () => {
+  it("coalesces concurrent TypeScript status reads across api, panelFeeds, and pacingPersistence", async () => {
     tauriMocks.invoke.mockImplementation(
       () =>
         new Promise((resolve) => {

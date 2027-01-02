@@ -12,7 +12,7 @@ function notifyStopListeners(status: Stop) {
   for (const listener of stopListeners) listener(status);
 }
 
-/** Trigger an immediate `/v1/estop` re-read across mounted ESTOP banners and controls. */
+/** Trigger an immediate emergency-stop re-read across mounted ESTOP banners and controls. */
 export function refreshLocalEstop(): void {
   for (const listener of stopRefreshListeners) listener();
 }
@@ -25,6 +25,9 @@ function localRequest(method: "GET" | "POST" | "DELETE", expected?: Stop) {
     request: method === "GET" ? { method, route } : { method, route, body },
   });
 }
+
+const CORRUPT_ERROR = "The stop record is unreadable. New work is blocked.";
+const UNKNOWN_ERROR = "Emergency stop status unknown. Refresh to check again.";
 
 async function readStop() {
   const status = await localRequest("GET");
@@ -122,12 +125,18 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
   const pending = useRef(false);
   const connection = useRef(0);
   const recheck = useRef(false);
+  // A background read that started before a later check or read must not overwrite its result.
+  const reads = useRef(0);
+  const applied = useRef(0);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const desired = useRef<boolean | undefined>(undefined);
 
   async function check(record?: Stop) {
     if (pending.current) return;
     pending.current = true;
     recheck.current = false;
+    applied.current = ++reads.current;
     const session = connection.current;
     confirm(null);
     setBusy(true);
@@ -158,18 +167,49 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
       if (session !== connection.current) return;
       setStatus(latest);
       notifyStopListeners(latest);
-      setError(latest.corrupt ? "The stop record is unreadable. New work is blocked." :
+      setError(latest.corrupt ? CORRUPT_ERROR :
         failed || (desired.current !== undefined && desired.current !== latest.active)
           ? "Change unconfirmed. Showing the latest daemon reading." : "");
       desired.current = undefined;
     } catch {
       if (session !== connection.current) return;
       setStatus(null);
-      setError("Emergency stop status unknown. Refresh to check again.");
+      setError(UNKNOWN_ERROR);
     } finally {
       pending.current = false;
       setBusy(false);
-      if (onlineRef.current && (session !== connection.current || recheck.current)) void check();
+      if (onlineRef.current) {
+        if (session !== connection.current) void check();
+        else if (recheck.current) void refreshQuietly();
+      }
+    }
+  }
+
+  // Re-reads the status without touching an open confirmation, the busy state or the operator's actions.
+  async function refreshQuietly() {
+    if (!visibleRef.current) return;
+    if (pending.current) {
+      recheck.current = true;
+      return;
+    }
+    recheck.current = false;
+    const read = ++reads.current;
+    const session = connection.current;
+    const stale = () => session !== connection.current || read < applied.current;
+    try {
+      const latest = await readStop();
+      if (stale()) return;
+      applied.current = read;
+      setStatus(latest);
+      notifyStopListeners(latest);
+      // Messages about the operator's own change stay until their next action.
+      setError(previous => latest.corrupt ? CORRUPT_ERROR :
+        previous === CORRUPT_ERROR || previous === UNKNOWN_ERROR ? "" : previous);
+    } catch {
+      if (stale()) return;
+      applied.current = read;
+      setStatus(null);
+      setError(UNKNOWN_ERROR);
     }
   }
 
@@ -180,9 +220,7 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
     confirm(null);
     setStatus(null);
     const onRefresh = () => {
-      if (!onlineRef.current) return;
-      if (pending.current) recheck.current = true;
-      else void check();
+      if (onlineRef.current) void refreshQuietly();
     };
     if (online) {
       stopRefreshListeners.add(onRefresh);
@@ -209,7 +247,7 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
   }, [visible]);
 
   const active = status?.active;
-  const action = active ? "Resume new work on this computer" : "Stop new work on this computer";
+  const label = (resume: boolean | undefined) => resume ? "Resume new work on this computer" : "Stop new work on this computer";
   const identified = typeof status?.activated_at === "string" && status.activated_at.trim() &&
     typeof status.activated_by === "string" && status.activated_by.trim();
   if (!online) return <>
@@ -223,14 +261,14 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
     {active && <span>{identified ? `Stopped by ${status.activated_by} at ${status.activated_at}` : "Stop identity unavailable"}</span>}
     {error && <span role="alert">{error}</span>}
     {confirmation ? <>
-      <span>{action}? Other computers are unaffected.</span>
+      <span>{label(confirmation.active)}? Other computers are unaffected.</span>
       <button type="button" className="btn" onClick={() => confirm(null)}>Cancel</button>
       <button type="button" className="btn" onClick={() => void check(confirmation)}>
-        {active ? "Confirm resume" : "Confirm stop"}
+        {confirmation.active ? "Confirm resume" : "Confirm stop"}
       </button>
     </> : <>
       {status && !busy && !status.corrupt && (!active || identified) &&
-        <button type="button" className="btn" onClick={() => confirm(status)}>{action}</button>}
+        <button type="button" className="btn" onClick={() => confirm(status)}>{label(active)}</button>}
       <button type="button" className="btn" disabled={busy} onClick={() => void check()}>Refresh emergency stop</button>
     </>}
   </section>;
