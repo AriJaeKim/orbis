@@ -21,17 +21,7 @@ pub(super) fn evaluate_cache_warmth_batching(
                 .to_owned(),
         );
     }
-    if ![
-        cfg.cache_ttl_s,
-        cfg.warm_hit_weight_pct,
-        cfg.expiring_soon_threshold_s,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
-        || cfg.cache_ttl_s <= 0.0
-        || !(0.0 < cfg.warm_hit_weight_pct && cfg.warm_hit_weight_pct <= 100.0)
-        || cfg.expiring_soon_threshold_s < 0.0
-    {
+    if !cache_config_is_valid(cfg) {
         return unknown_eval(
             LeverId::CacheWarmthBatching,
             "invalid_config",
@@ -148,23 +138,7 @@ pub(super) fn evaluate_cache_warmth_batching(
         }
     }
 
-    // General batching groups queued work by repo regardless of cache identity.
-    let mut groups: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-    for task in &snapshot.queued_tasks {
-        if task.id.trim().is_empty() {
-            continue;
-        }
-        if let Some(repo) = non_empty_trimmed(task.repo.as_deref()) {
-            let key = repo.to_ascii_lowercase();
-            let entry = groups.entry(key).or_insert_with(|| (repo, Vec::new()));
-            entry.1.push(task.id.trim().to_owned());
-        }
-    }
-    let best_group = groups
-        .into_iter()
-        .filter(|(_, (_, ids))| ids.len() >= 2)
-        .max_by(|(k1, (_, ids1)), (k2, (_, ids2))| ids1.len().cmp(&ids2.len()).then(k2.cmp(k1)))
-        .map(|(_, pair)| pair);
+    let best_group = largest_repo_batch(&snapshot.queued_tasks);
 
     let (status, reason, guidance, repo, matching_task_ids) =
         if let Some((batch_repo, task_ids)) = best_group {
@@ -215,4 +189,38 @@ pub(super) fn evaluate_cache_warmth_batching(
             matching_task_ids,
         },
     }
+}
+
+fn cache_config_is_valid(cfg: &CacheWarmthBatchingConfig) -> bool {
+    [
+        cfg.cache_ttl_s,
+        cfg.warm_hit_weight_pct,
+        cfg.expiring_soon_threshold_s,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+        && cfg.cache_ttl_s > 0.0
+        && (0.0 < cfg.warm_hit_weight_pct && cfg.warm_hit_weight_pct <= 100.0)
+        && cfg.expiring_soon_threshold_s >= 0.0
+}
+
+/// General batching groups queued work by repo regardless of cache identity: the
+/// largest group of two or more, ties broken by repo name.
+fn largest_repo_batch(queued_tasks: &[QueuedTask]) -> Option<(String, Vec<String>)> {
+    let mut groups: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for task in queued_tasks {
+        if task.id.trim().is_empty() {
+            continue;
+        }
+        if let Some(repo) = non_empty_trimmed(task.repo.as_deref()) {
+            let key = repo.to_ascii_lowercase();
+            let entry = groups.entry(key).or_insert_with(|| (repo, Vec::new()));
+            entry.1.push(task.id.trim().to_owned());
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, (_, ids))| ids.len() >= 2)
+        .max_by(|(k1, (_, ids1)), (k2, (_, ids2))| ids1.len().cmp(&ids2.len()).then(k2.cmp(k1)))
+        .map(|(_, pair)| pair)
 }

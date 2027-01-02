@@ -1,10 +1,13 @@
 //! Quota gates and stream modes for each provider.
 use super::*;
 use crate::dispatch_eval::usage::{ProviderPace, catch_up_burn_active, pacing_caps, provider_pace};
-use crate::dispatch_eval::{HARD_CAP_PCT, MeterReading, ProviderKind, cloud_meter, meter_observation_s, read_cloud_meter};
+use crate::dispatch_eval::{
+    HARD_CAP_PCT, MeterReading, ProviderKind, cloud_meter, meter_observation_s, read_cloud_meter,
+};
 use crate::slot_refill_concurrency::{burn_deadline, burn_requests_parallel};
 use fw_core::maximize_usage::{
-    BurnWindow, GlidePathPosture, SchmittLatch, SchmittSample, dhondt_outranks, pipeline_headroom,
+    BurnWindow, GlidePathPosture, SCHMITT_ON_PACE_GAP_PCT, SchmittLatch, SchmittSample,
+    dhondt_outranks, pipeline_headroom,
 };
 use std::collections::BTreeSet;
 
@@ -31,7 +34,9 @@ pub(crate) fn burn_until_on_pace_eligible(
 /// Favors providers further behind weekly pace (`deficit = -gap_pct`) and with
 /// more remaining quota headroom (`100 - used_pct`).
 pub(crate) fn burn_balance_weight(gap_pct: Option<f64>, used_pct: Option<f64>) -> u64 {
-    let deficit = gap_pct.filter(|v| v.is_finite()).map_or(0.0, |g| (-g).max(0.0));
+    let deficit = gap_pct
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |g| (-g).max(0.0));
     let headroom = used_pct
         .filter(|v| v.is_finite())
         .map_or(10.0, |u| (100.0 - u).clamp(0.0, 100.0));
@@ -60,18 +65,25 @@ pub(crate) fn select_balanced_provider(
 
 /// Catch-up latches are process-wide, so planning and locked admission share one decision.
 #[cfg(not(test))]
-static LATCHES: std::sync::Mutex<BTreeMap<String, SchmittLatch>> = std::sync::Mutex::new(BTreeMap::new());
+static LATCHES: std::sync::Mutex<BTreeMap<String, SchmittLatch>> =
+    std::sync::Mutex::new(BTreeMap::new());
 #[cfg(test)]
 thread_local! {
     static LATCHES: std::cell::RefCell<BTreeMap<String, SchmittLatch>> = Default::default();
 }
 
-fn update_latch(provider: &str, sample: SchmittSample) -> bool {
+/// Returns whether the latch is engaged and whether it is cooling down after a release.
+fn update_latch(provider: &str, sample: SchmittSample) -> (bool, bool) {
     let update = |latches: &mut BTreeMap<String, SchmittLatch>| {
-        latches.entry(provider.to_owned()).or_default().update(sample)
+        let latch = latches.entry(provider.to_owned()).or_default();
+        (latch.update(sample), latch.is_cooling(sample.now_s))
     };
     #[cfg(not(test))]
-    return update(&mut LATCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    return update(
+        &mut LATCHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     #[cfg(test)]
     return LATCHES.with_borrow_mut(update);
 }
@@ -85,6 +97,9 @@ const UNREAD_HEADROOM: usize = 1;
 struct BurnSignal {
     /// Catch-up is engaged by the Schmitt latch.
     latched: bool,
+    /// The observed-gap Catch Up latch may not admit burn work: the Schmitt latch is
+    /// cooling down, or the predicted gap is on pace or unknown.
+    stood_down: bool,
     /// Workers that still fit in both windows. `None` when neither has a reading.
     headroom: Option<usize>,
     gap_pct: Option<f64>,
@@ -104,7 +119,11 @@ impl BurnSignal {
     }
 
     fn pipeline(&self) -> usize {
-        self.headroom.unwrap_or(if self.metered { UNREAD_HEADROOM } else { UNMETERED_HEADROOM })
+        self.headroom.unwrap_or(if self.metered {
+            UNREAD_HEADROOM
+        } else {
+            UNMETERED_HEADROOM
+        })
     }
 }
 
@@ -125,11 +144,15 @@ fn burn_signal(
     now: chrono::DateTime<chrono::Utc>,
 ) -> BurnSignal {
     let aliases = crate::web_host_routes::provider_name_aliases(provider);
-    let kind = ProviderKind::ALL.into_iter().find(|kind| aliases.contains(&kind.as_str()));
+    let kind = ProviderKind::ALL
+        .into_iter()
+        .find(|kind| aliases.contains(&kind.as_str()));
     let now_s = now.timestamp_millis() as f64 / 1000.0;
     let meter = kind.and_then(|kind| cloud_meter(status, kind));
     let (session, weekly) = match kind.map(|kind| read_cloud_meter(status, kind, now)) {
-        Some(MeterReading::Known { session, weekly, .. }) => (session, weekly),
+        Some(MeterReading::Known {
+            session, weekly, ..
+        }) => (session, weekly),
         _ => (None, None),
     };
     // Invalid saved caps already hold the gate. A zero cap keeps every window full here too.
@@ -146,20 +169,35 @@ fn burn_signal(
     };
     let headroom = pipeline_headroom(&[weekly_window, five_hour_window]);
     // Share of the week that reservations add on top of the metered reading.
-    let unmetered = weekly_window.effective_pct().zip(weekly_window.observed_pct).map(|(next, seen)| next - seen);
-    let gap_pct = pace.weekly_gap_pct.zip(unmetered).map(|(gap, ahead)| gap + ahead);
-    let latched = update_latch(provider, SchmittSample {
-        now_s,
-        observed_at_s: kind.and_then(|kind| meter_observation_s(status, kind, now_s)),
-        reset_at_s: weekly.and_then(|window| window.reset_in_s).map(|left| now_s + left),
-        gap_pct,
-        tripped: gate != ProviderGateDecision::Allow || headroom == Some(0),
-    });
+    let unmetered = weekly_window
+        .effective_pct()
+        .zip(weekly_window.observed_pct)
+        .map(|(next, seen)| next - seen);
+    let gap_pct = pace
+        .weekly_gap_pct
+        .zip(unmetered)
+        .map(|(gap, ahead)| gap + ahead);
+    let (latched, cooling) = update_latch(
+        provider,
+        SchmittSample {
+            now_s,
+            observed_at_s: kind.and_then(|kind| meter_observation_s(status, kind, now_s)),
+            reset_at_s: weekly
+                .and_then(|window| window.reset_in_s)
+                .map(|left| now_s + left),
+            gap_pct,
+            tripped: gate != ProviderGateDecision::Allow || headroom == Some(0),
+        },
+    );
     BurnSignal {
         latched,
+        stood_down: cooling || !gap_pct.is_some_and(|gap| gap < SCHMITT_ON_PACE_GAP_PCT),
         headroom,
         gap_pct,
-        used_pct: pace.weekly_used_pct.zip(unmetered).map(|(used, ahead)| (used + ahead).min(100.0)),
+        used_pct: pace
+            .weekly_used_pct
+            .zip(unmetered)
+            .map(|(used, ahead)| (used + ahead).min(100.0)),
         account: kind.map_or(provider, |kind| kind.as_str()).to_owned(),
         metered: kind.is_some_and(|kind| kind.has_weekly_quota()),
     }
@@ -178,8 +216,10 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
     let pace = provider_pace(status, providers, toggles, provider, now);
     let signal = burn_signal(status, toggles, provider, gate, &pace, now);
-    let deadline = burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now);
-    let catch_up_burn = catch_up_burn_active(status, modes, providers, toggles, provider, now);
+    let deadline =
+        burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now);
+    let catch_up_burn = catch_up_burn_active(status, modes, providers, toggles, provider, now)
+        && !signal.stood_down;
     let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal_opt(
         toggles, status, providers, provider, None, now,
     );
@@ -198,7 +238,7 @@ pub(super) struct ProviderStreams {
     pub burn_eligible: BTreeSet<String>,
     pub burn_weights: BTreeMap<String, u64>,
     /// Pipeline headroom per account of the burn-eligible providers that are not serial.
-    burn_room: BTreeMap<String, usize>,
+    pub burn_room: BTreeMap<String, usize>,
 }
 
 impl ProviderStreams {
@@ -220,7 +260,10 @@ impl ProviderStreams {
             .map(String::as_str)
             .chain(["codex", "claude", "gemini", "antigravity"])
         {
-            gates.insert(key.to_owned(), pacing_gate_with_toggles(status, &modes, Some(t), key));
+            gates.insert(
+                key.to_owned(),
+                pacing_gate_with_toggles(status, &modes, Some(t), key),
+            );
         }
         let (mut parallel, mut serial) = (BTreeSet::new(), BTreeSet::new());
         let (mut burn_eligible, mut burn_weights) = (BTreeSet::new(), BTreeMap::new());
@@ -228,7 +271,15 @@ impl ProviderStreams {
         let constrained = policy.is_some_and(|p| host_constrained(p, ram, cpu));
         let now = chrono::Utc::now();
         for provider in gates.keys().chain(t.providers.keys()) {
-            let group = match stream_concurrency(status, &modes, providers, Some(t), provider, constrained, now) {
+            let group = match stream_concurrency(
+                status,
+                &modes,
+                providers,
+                Some(t),
+                provider,
+                constrained,
+                now,
+            ) {
                 StreamConcurrency::Parallel => &mut parallel,
                 StreamConcurrency::Serial => &mut serial,
                 StreamConcurrency::Normal => continue,
@@ -239,43 +290,82 @@ impl ProviderStreams {
             let mut explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
             let pace = provider_pace(status, providers, Some(t), provider, now);
             let signal = burn_signal(status, Some(t), provider, gate, &pace, now);
-            let deadline = burn_deadline(status, providers, Some(t), provider, now)
-                .is_some_and(|at| at > now);
-            let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
+            let deadline =
+                burn_deadline(status, providers, Some(t), provider, now).is_some_and(|at| at > now);
+            // Always observed, so the routing latch keeps its history.
+            let legacy = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
+            let catch_up_burn = legacy && !signal.stood_down;
             let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal(
-                &t.burn_goals, status, providers, provider, None, now,
+                &t.burn_goals,
+                status,
+                providers,
+                provider,
+                None,
+                now,
             );
             // A saved burn toggle is an opt-in, not proof of a live window.
-            if burn::enabled(t, provider) && !deadline && !catch_up_burn && !goal_active
+            if burn::enabled(t, provider)
+                && !deadline
+                && !catch_up_burn
+                && !goal_active
                 && pace.reset_burn != Some(true)
                 && !crate::web_host_routes::never_hold(&modes, Some(t), provider)
             {
                 parallel.remove(provider);
                 explicit_burn = false;
             }
-            let adaptive = gate == ProviderGateDecision::Allow && !constrained
-                && !serial.contains(provider) && burn::auto(status, &modes, providers, t, provider, now)
+            // `stream_concurrency` marked it parallel for Catch Up alone, which has released.
+            if legacy
+                && !catch_up_burn
+                && !explicit_burn
+                && !deadline
+                && !goal_active
+                && pace.reset_burn != Some(true)
+            {
+                parallel.remove(provider);
+            }
+            let adaptive = gate == ProviderGateDecision::Allow
+                && !constrained
+                && !serial.contains(provider)
+                && burn::auto(status, &modes, providers, t, provider, now)
                 && !signal.is_full()
                 && (deadline || goal_active || signal.latched || catch_up_burn);
             if adaptive {
                 parallel.insert(provider.clone());
             }
-            if !signal.is_full() && burn_until_on_pace_eligible(
-                gate, explicit_burn || deadline || catch_up_burn || goal_active, signal.posture(),
-            ) {
+            if !signal.is_full()
+                && burn_until_on_pace_eligible(
+                    gate,
+                    explicit_burn || deadline || catch_up_burn || goal_active,
+                    signal.posture(),
+                )
+            {
                 burn_eligible.insert(provider.clone());
-                burn_weights.insert(provider.clone(), burn_balance_weight(signal.gap_pct, signal.used_pct));
+                burn_weights.insert(
+                    provider.clone(),
+                    burn_balance_weight(signal.gap_pct, signal.used_pct),
+                );
                 if !serial.contains(provider) {
                     let room = signal.pipeline();
                     burn_room.insert(signal.account, room);
                 }
             }
         }
-        Self { gates, parallel, serial, burn_eligible, burn_weights, burn_room }
+        Self {
+            gates,
+            parallel,
+            serial,
+            burn_eligible,
+            burn_weights,
+            burn_room,
+        }
     }
 
     fn allowed(&self) -> impl Iterator<Item = &String> {
-        self.gates.iter().filter(|(_, gate)| **gate == ProviderGateDecision::Allow).map(|(name, _)| name)
+        self.gates
+            .iter()
+            .filter(|(_, gate)| **gate == ProviderGateDecision::Allow)
+            .map(|(name, _)| name)
     }
 
     pub fn allows_burn(&self) -> bool {
@@ -297,7 +387,9 @@ impl ProviderStreams {
     /// Finite: it is what their quota windows have room for.
     pub fn burn_eligible_headroom(&self, active: Option<usize>) -> usize {
         if !self.burn_room.is_empty() {
-            self.burn_room.values().fold(0, |sum, &room| sum.saturating_add(room))
+            self.burn_room
+                .values()
+                .fold(0, |sum, &room| sum.saturating_add(room))
         } else if !self.burn_eligible.is_empty() {
             1usize.saturating_sub(active.unwrap_or(1))
         } else {
@@ -379,7 +471,10 @@ fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_se
 /// Saved and metered modes come from hand-edited files and other processes, so case and
 /// surrounding space are not significant.
 pub(crate) fn is_step_down_mode(mode: &str) -> bool {
-    matches!(mode.trim().to_ascii_lowercase().as_str(), "slow" | "step_down")
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "slow" | "step_down"
+    )
 }
 
 #[cfg(test)]
@@ -397,20 +492,30 @@ pub(crate) fn pacing_gate_with_toggles(
     let now = chrono::Utc::now();
     // On a partial poll, a saved mode alone cannot establish live capacity.
     if !status["error"].is_null() {
-        use crate::dispatch_eval::{MeterReading, ProviderKind, meter_observation_s, read_cloud_meter};
+        use crate::dispatch_eval::{
+            MeterReading, ProviderKind, meter_observation_s, read_cloud_meter,
+        };
         let aliases = provider_name_aliases(provider);
-        let Some(kind) = ProviderKind::ALL.into_iter().find(|p| aliases.contains(&p.as_str())) else {
+        let Some(kind) = ProviderKind::ALL
+            .into_iter()
+            .find(|p| aliases.contains(&p.as_str()))
+        else {
             return ProviderGateDecision::Hold;
         };
         if meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.0).is_none()
-            || !matches!(read_cloud_meter(status, kind, now), MeterReading::Known { limit_reached: false, .. })
+            || !matches!(
+                read_cloud_meter(status, kind, now),
+                MeterReading::Known {
+                    limit_reached: false,
+                    ..
+                }
+            )
         {
             return ProviderGateDecision::Hold;
         }
     }
     let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
-    if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
-    {
+    if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes) {
         return ProviderGateDecision::Hold;
     }
     if step_down::holds(status, toggles, provider, now) {
@@ -422,7 +527,8 @@ pub(crate) fn pacing_gate_with_toggles(
             .copied()
             .filter(|&k| k != provider),
     );
-    let Some((five_h_cap, hard_cap)) = crate::dispatch_eval::usage::pacing_caps(toggles, provider) else {
+    let Some((five_h_cap, hard_cap)) = crate::dispatch_eval::usage::pacing_caps(toggles, provider)
+    else {
         return ProviderGateDecision::Hold;
     };
 
@@ -482,7 +588,11 @@ pub(super) fn candidate_capacity(
         snapshot.current_ram_pct,
         snapshot.current_cpu_pct,
     );
-    if snapshot.serial_providers.contains(provider) { cap.min(1) } else { cap }
+    if snapshot.serial_providers.contains(provider) {
+        cap.min(1)
+    } else {
+        cap
+    }
 }
 
 #[cfg(test)]
@@ -513,7 +623,10 @@ mod catch_up_burn_tests {
         use ProviderGateDecision::{Allow, Hold};
         let gate = |cap: Option<f64>, used: f64, window: &str| {
             let mut t = ToggleState::default();
-            t.provider_pacing.entry("codex".into()).or_default().hard_cap_pct = cap;
+            t.provider_pacing
+                .entry("codex".into())
+                .or_default()
+                .hard_cap_pct = cap;
             let mut meter = serde_json::json!({
                 "ok": true, "stale": false,
                 "five_hour": {"pct": 10.0}, "weekly": {"pct": 10.0},
@@ -530,7 +643,11 @@ mod catch_up_burn_tests {
             assert_eq!(gate(Some(95.0), 95.0, window), [Hold, Hold], "{window}");
             assert_eq!(gate(None, 84.9, window), [Allow, Allow], "{window}");
             assert_eq!(gate(None, 85.0, window), [Hold, Hold], "{window}");
-            assert_eq!(gate(Some(f64::NAN), 10.0, window), [Hold, Allow], "{window}");
+            assert_eq!(
+                gate(Some(f64::NAN), 10.0, window),
+                [Hold, Allow],
+                "{window}"
+            );
         }
     }
 
@@ -538,9 +655,11 @@ mod catch_up_burn_tests {
     fn refill_plan_and_locked_admission_follow_the_same_latch() {
         let now = chrono::Utc::now();
         let t = ToggleState::default();
-        for (used, expected) in [(49.0, true), (51.0, false), (49.0, false), (47.0, true)] {
+        // 49 is a gap of -1, which is on pace: the observed-gap latch cannot override that.
+        for (used, expected) in [(48.0, true), (51.0, false), (49.0, false), (47.0, true)] {
             let s = crate::dispatch_eval::usage::catch_up_burn_tests::snapshot(now, used);
-            let streams = ProviderStreams::read(&t, None, &Value::Null, &s, &Value::Null, None, None);
+            let streams =
+                ProviderStreams::read(&t, None, &Value::Null, &s, &Value::Null, None, None);
             assert_eq!(streams.parallel.contains("claude"), expected);
             assert_eq!(streams.burn_eligible.contains("claude"), expected);
             assert_eq!(
@@ -570,11 +689,17 @@ mod catch_up_burn_tests {
         for place in ["meter", "status", "saved"] {
             for mode in ["slow", "Slow", "step_down", "STEP_DOWN", " Step_Down\n"] {
                 let got = gate(mode, place);
-                assert!(matches!(got, ProviderGateDecision::StepDown), "{place} {mode:?}");
+                assert!(
+                    matches!(got, ProviderGateDecision::StepDown),
+                    "{place} {mode:?}"
+                );
             }
             for mode in ["normal", "slower", "step down", ""] {
                 let got = gate(mode, place);
-                assert!(matches!(got, ProviderGateDecision::Allow), "{place} {mode:?}");
+                assert!(
+                    matches!(got, ProviderGateDecision::Allow),
+                    "{place} {mode:?}"
+                );
             }
         }
     }

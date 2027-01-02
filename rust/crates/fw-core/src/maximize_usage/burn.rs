@@ -30,21 +30,7 @@ pub(super) fn evaluate_end_of_window_burn(
                 .to_owned(),
         );
     }
-    if ![
-        cfg.reserve_pct,
-        cfg.five_hour_remaining_max_min,
-        cfg.five_hour_min_headroom_pct,
-        cfg.weekly_remaining_max_hours,
-        cfg.weekly_min_headroom_pct,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
-        || !(0.0..100.0).contains(&cfg.reserve_pct)
-        || cfg.five_hour_remaining_max_min <= 0.0
-        || cfg.weekly_remaining_max_hours <= 0.0
-        || !(0.0..=100.0).contains(&cfg.five_hour_min_headroom_pct)
-        || !(0.0..=100.0).contains(&cfg.weekly_min_headroom_pct)
-    {
+    if !burn_config_is_valid(cfg) {
         return unknown_eval(
             LeverId::EndOfWindowBurn,
             "invalid_config",
@@ -60,8 +46,6 @@ pub(super) fn evaluate_end_of_window_burn(
     let weekly_headroom = valid_weekly.map(|w| round_1((ceiling - w.used_pct).max(0.0)));
 
     let mut triggers = Vec::new();
-    let mut five_hour_triggered = false;
-    let mut weekly_triggered = false;
 
     if let FiveHourParsed::Active(w) = five_hour {
         let headroom = round_1((ceiling - w.used_pct).max(0.0));
@@ -69,7 +53,6 @@ pub(super) fn evaluate_end_of_window_burn(
         if remaining_min <= cfg.five_hour_remaining_max_min
             && headroom >= cfg.five_hour_min_headroom_pct
         {
-            five_hour_triggered = true;
             triggers.push(BurnWindowTrigger {
                 window: BurnWindowKind::FiveHour,
                 used_pct: w.used_pct,
@@ -85,7 +68,6 @@ pub(super) fn evaluate_end_of_window_burn(
         if remaining_hours <= cfg.weekly_remaining_max_hours
             && headroom >= cfg.weekly_min_headroom_pct
         {
-            weekly_triggered = true;
             triggers.push(BurnWindowTrigger {
                 window: BurnWindowKind::Weekly,
                 used_pct: w.used_pct,
@@ -119,64 +101,10 @@ pub(super) fn evaluate_end_of_window_burn(
         );
     }
 
-    // Companion-window reserve safety checks: never burn into an unknown or already exhausted companion window.
-    if five_hour_triggered {
-        let Some(w) = valid_weekly else {
-            return unknown_eval(
-                LeverId::EndOfWindowBurn,
-                "weekly_telemetry_unknown",
-                format!(
-                    "End-of-window 5h burn for {provider} is unknown because weekly usage reading is missing or stale."
-                ),
-            );
-        };
-        if w.used_pct >= ceiling {
-            return LeverEvaluation {
-                lever: LeverId::EndOfWindowBurn,
-                enabled: true,
-                status: LeverStatus::Hold,
-                reason: Some("blocked_by_weekly_reserve".to_owned()),
-                guidance: format!(
-                    "Suppress 5h end-of-window burn for {provider}: weekly usage is already {:.1}% (at/above {:.1}% reserve).",
-                    w.used_pct, ceiling
-                ),
-                action: LeverAction::HoldBurnCompanionReserve {
-                    blocked_by: BurnWindowKind::Weekly,
-                    companion_used_pct: w.used_pct,
-                },
-            };
-        }
-    }
-    if weekly_triggered {
-        match five_hour {
-            FiveHourParsed::Unknown => {
-                return unknown_eval(
-                    LeverId::EndOfWindowBurn,
-                    "five_hour_telemetry_unknown",
-                    format!(
-                        "End-of-window 7d burn for {provider} is unknown because 5h usage reading is missing or stale."
-                    ),
-                );
-            }
-            FiveHourParsed::Active(w) if w.used_pct >= ceiling => {
-                return LeverEvaluation {
-                    lever: LeverId::EndOfWindowBurn,
-                    enabled: true,
-                    status: LeverStatus::Hold,
-                    reason: Some("blocked_by_five_hour_reserve".to_owned()),
-                    guidance: format!(
-                        "Wait to burn 7d surplus for {provider}: current 5h window is already {:.1}% (resets in {}).",
-                        w.used_pct,
-                        format_duration_short(w.remaining_s)
-                    ),
-                    action: LeverAction::HoldBurnCompanionReserve {
-                        blocked_by: BurnWindowKind::FiveHour,
-                        companion_used_pct: w.used_pct,
-                    },
-                };
-            }
-            FiveHourParsed::Active(_) | FiveHourParsed::Idle => {}
-        }
+    if let Some(blocked) =
+        companion_reserve_block(provider, ceiling, five_hour, valid_weekly, &triggers)
+    {
+        return blocked;
     }
 
     let effective_headroom_pct = match (five_hour_headroom, weekly_headroom) {
@@ -186,34 +114,11 @@ pub(super) fn evaluate_end_of_window_burn(
         (None, None) => 0.0,
     };
 
-    let mut remaining_headroom_pct = effective_headroom_pct;
-    let mut suggested_tasks: Vec<BurnTaskSuggestion> = Vec::new();
-    for task in &snapshot.queued_tasks {
-        if suggested_tasks.len() >= cfg.max_tasks_to_surface {
-            break;
-        }
-        if task.risk != TaskRisk::Low
-            || !task.category.is_low_risk_burn_eligible()
-            || task.id.trim().is_empty()
-            || task.title.trim().is_empty()
-        {
-            continue;
-        }
-        let Some(cost) = task.estimated_cost_pct else {
-            continue;
-        };
-        if !cost.is_finite() || cost < 0.0 || cost > remaining_headroom_pct {
-            continue;
-        }
-        remaining_headroom_pct = (remaining_headroom_pct - cost).max(0.0);
-        suggested_tasks.push(BurnTaskSuggestion {
-            id: task.id.trim().to_owned(),
-            title: task.title.trim().to_owned(),
-            category: task.category,
-            repo: non_empty_trimmed(task.repo.as_deref()),
-            estimated_cost_pct: task.estimated_cost_pct.map(round_1),
-        });
-    }
+    let suggested_tasks = suggest_burn_tasks(
+        &snapshot.queued_tasks,
+        cfg.max_tasks_to_surface,
+        effective_headroom_pct,
+    );
 
     let trigger_desc: Vec<String> = triggers
         .iter()
@@ -256,4 +161,134 @@ pub(super) fn evaluate_end_of_window_burn(
             suggested_tasks,
         },
     }
+}
+
+fn burn_config_is_valid(cfg: &EndOfWindowBurnConfig) -> bool {
+    [
+        cfg.reserve_pct,
+        cfg.five_hour_remaining_max_min,
+        cfg.five_hour_min_headroom_pct,
+        cfg.weekly_remaining_max_hours,
+        cfg.weekly_min_headroom_pct,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+        && (0.0..100.0).contains(&cfg.reserve_pct)
+        && cfg.five_hour_remaining_max_min > 0.0
+        && cfg.weekly_remaining_max_hours > 0.0
+        && (0.0..=100.0).contains(&cfg.five_hour_min_headroom_pct)
+        && (0.0..=100.0).contains(&cfg.weekly_min_headroom_pct)
+}
+
+/// Companion-window reserve safety checks: never burn into an unknown or already
+/// exhausted companion window.
+fn companion_reserve_block(
+    provider: &str,
+    ceiling: f64,
+    five_hour: &FiveHourParsed,
+    valid_weekly: Option<ValidWindow>,
+    triggers: &[BurnWindowTrigger],
+) -> Option<LeverEvaluation> {
+    let five_hour_triggered = triggers
+        .iter()
+        .any(|t| matches!(t.window, BurnWindowKind::FiveHour));
+    let weekly_triggered = triggers
+        .iter()
+        .any(|t| matches!(t.window, BurnWindowKind::Weekly));
+    if five_hour_triggered {
+        let Some(w) = valid_weekly else {
+            return Some(unknown_eval(
+                LeverId::EndOfWindowBurn,
+                "weekly_telemetry_unknown",
+                format!(
+                    "End-of-window 5h burn for {provider} is unknown because weekly usage reading is missing or stale."
+                ),
+            ));
+        };
+        if w.used_pct >= ceiling {
+            return Some(LeverEvaluation {
+                lever: LeverId::EndOfWindowBurn,
+                enabled: true,
+                status: LeverStatus::Hold,
+                reason: Some("blocked_by_weekly_reserve".to_owned()),
+                guidance: format!(
+                    "Suppress 5h end-of-window burn for {provider}: weekly usage is already {:.1}% (at/above {:.1}% reserve).",
+                    w.used_pct, ceiling
+                ),
+                action: LeverAction::HoldBurnCompanionReserve {
+                    blocked_by: BurnWindowKind::Weekly,
+                    companion_used_pct: w.used_pct,
+                },
+            });
+        }
+    }
+    if weekly_triggered {
+        match five_hour {
+            FiveHourParsed::Unknown => {
+                return Some(unknown_eval(
+                    LeverId::EndOfWindowBurn,
+                    "five_hour_telemetry_unknown",
+                    format!(
+                        "End-of-window 7d burn for {provider} is unknown because 5h usage reading is missing or stale."
+                    ),
+                ));
+            }
+            FiveHourParsed::Active(w) if w.used_pct >= ceiling => {
+                return Some(LeverEvaluation {
+                    lever: LeverId::EndOfWindowBurn,
+                    enabled: true,
+                    status: LeverStatus::Hold,
+                    reason: Some("blocked_by_five_hour_reserve".to_owned()),
+                    guidance: format!(
+                        "Wait to burn 7d surplus for {provider}: current 5h window is already {:.1}% (resets in {}).",
+                        w.used_pct,
+                        format_duration_short(w.remaining_s)
+                    ),
+                    action: LeverAction::HoldBurnCompanionReserve {
+                        blocked_by: BurnWindowKind::FiveHour,
+                        companion_used_pct: w.used_pct,
+                    },
+                });
+            }
+            FiveHourParsed::Active(_) | FiveHourParsed::Idle => {}
+        }
+    }
+    None
+}
+
+/// Queued low-risk tasks that fit, in queue order, inside `headroom_pct`.
+fn suggest_burn_tasks(
+    queued_tasks: &[QueuedTask],
+    max_tasks: usize,
+    headroom_pct: f64,
+) -> Vec<BurnTaskSuggestion> {
+    let mut remaining_headroom_pct = headroom_pct;
+    let mut suggested_tasks: Vec<BurnTaskSuggestion> = Vec::new();
+    for task in queued_tasks {
+        if suggested_tasks.len() >= max_tasks {
+            break;
+        }
+        if task.risk != TaskRisk::Low
+            || !task.category.is_low_risk_burn_eligible()
+            || task.id.trim().is_empty()
+            || task.title.trim().is_empty()
+        {
+            continue;
+        }
+        let Some(cost) = task.estimated_cost_pct else {
+            continue;
+        };
+        if !cost.is_finite() || cost < 0.0 || cost > remaining_headroom_pct {
+            continue;
+        }
+        remaining_headroom_pct = (remaining_headroom_pct - cost).max(0.0);
+        suggested_tasks.push(BurnTaskSuggestion {
+            id: task.id.trim().to_owned(),
+            title: task.title.trim().to_owned(),
+            category: task.category,
+            repo: non_empty_trimmed(task.repo.as_deref()),
+            estimated_cost_pct: task.estimated_cost_pct.map(round_1),
+        });
+    }
+    suggested_tasks
 }

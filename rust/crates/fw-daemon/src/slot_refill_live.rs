@@ -335,8 +335,8 @@ fn local(
     let headroom = streams.headroom(active);
     let burn_headroom = streams.burn_eligible_headroom(active);
     let burn = streams.allows_burn();
-    routes.burn_eligible = streams.burn_eligible;
-    routes.burn_weights = streams.burn_weights;
+    (routes.burn_eligible, routes.burn_weights, routes.burn_room) =
+        (streams.burn_eligible, streams.burn_weights, streams.burn_room);
     let mut input = Input {
         snapshot: SlotSnapshot {
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),

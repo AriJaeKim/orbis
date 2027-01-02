@@ -45,7 +45,12 @@ fn pipeline_headroom_is_finite_and_follows_the_tighter_window() {
         pipeline_headroom(&[weekly, window(None, 0.0, 85.0)]),
         Some(65)
     );
-    assert_eq!(pipeline_headroom(&[window(Some(84.5), 0.0, 85.0)]), Some(1));
+    assert_eq!(pipeline_headroom(&[window(Some(84.0), 0.0, 85.0)]), Some(1));
+    assert_eq!(
+        pipeline_headroom(&[window(Some(84.5), 0.0, 85.0)]),
+        Some(0),
+        "half a point does not fit one more worker"
+    );
     assert_eq!(pipeline_headroom(&[window(None, 0.0, 85.0)]), None);
     assert_eq!(pipeline_headroom(&[]), None);
 }
@@ -62,6 +67,19 @@ fn pipeline_headroom_is_zero_when_inflight_work_fills_a_window() {
     ] {
         assert!(full.is_full(), "{full:?}");
         assert_eq!(pipeline_headroom(&[open, full]), Some(0), "{full:?}");
+    }
+}
+
+#[test]
+fn pipeline_headroom_treats_a_non_finite_cap_as_full() {
+    let open = window(Some(10.0), 0.0, 85.0);
+    for cap in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        for observed in [Some(10.0), None] {
+            let unbounded = window(observed, 0.0, cap);
+            assert!(unbounded.is_full(), "{unbounded:?}");
+            assert_eq!(pipeline_headroom(&[unbounded]), Some(0), "{unbounded:?}");
+            assert_eq!(pipeline_headroom(&[open, unbounded]), Some(0));
+        }
     }
 }
 
@@ -107,7 +125,10 @@ fn schmitt_releases_at_once_on_pace_trip_or_unknown() {
 #[test]
 fn schmitt_cooldown_blocks_reentry_until_it_expires() {
     let mut latch = engaged();
+    assert!(!latch.is_cooling(NOW), "an engaged latch is not cooling");
     assert!(!latch.update(sample(NOW + 1.0, 1.0)));
+    assert!(latch.is_cooling(NOW + SCHMITT_COOLDOWN_S));
+    assert!(!latch.is_cooling(NOW + 1.0 + SCHMITT_COOLDOWN_S));
     assert!(!latch.update(sample(NOW + SCHMITT_COOLDOWN_S, -30.0)));
     assert!(latch.update(sample(NOW + 1.0 + SCHMITT_COOLDOWN_S, -30.0)));
 }

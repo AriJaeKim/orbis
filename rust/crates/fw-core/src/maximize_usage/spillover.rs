@@ -12,6 +12,16 @@ struct MeteredCandidate {
     five_hour_used_pct: Option<f64>,
 }
 
+#[derive(Default)]
+struct SpilloverCandidates {
+    /// Under-pace metered providers, best first.
+    metered: Vec<MeteredCandidate>,
+    /// Ready local fallbacks as `(id, label)`, ordered by id.
+    local_bonsai: Vec<(String, String)>,
+    /// Secondaries skipped for unknown health or stale telemetry.
+    unknown: usize,
+}
+
 pub(super) fn evaluate_cross_provider_spillover(
     snapshot: &MaximizeSnapshot,
     config: &MaximizeUsageConfig,
@@ -30,17 +40,7 @@ pub(super) fn evaluate_cross_provider_spillover(
                 .to_owned(),
         );
     }
-    if ![
-        cfg.primary_5h_ceiling_pct,
-        cfg.secondary_max_5h_pct,
-        cfg.secondary_max_weekly_gap_pct,
-    ]
-    .into_iter()
-    .all(f64::is_finite)
-        || !(0.0 < cfg.primary_5h_ceiling_pct && cfg.primary_5h_ceiling_pct <= 100.0)
-        || !(0.0 < cfg.secondary_max_5h_pct && cfg.secondary_max_5h_pct <= 100.0)
-        || !(-100.0..=100.0).contains(&cfg.secondary_max_weekly_gap_pct)
-    {
+    if !spillover_config_is_valid(cfg) {
         return unknown_eval(
             LeverId::CrossProviderSpillover,
             "invalid_config",
@@ -88,6 +88,114 @@ pub(super) fn evaluate_cross_provider_spillover(
         };
     }
 
+    let SpilloverCandidates {
+        metered: metered_candidates,
+        local_bonsai: local_bonsai_candidates,
+        unknown: unknown_secondaries,
+    } = spillover_candidates(snapshot, config, provider);
+
+    let fallback_bonsai = local_bonsai_candidates.first().map(|(id, _)| id.clone());
+
+    if let Some(best) = metered_candidates.first() {
+        let fh_note = best
+            .five_hour_used_pct
+            .map(|pct| format!(", 5h {pct:.1}%"))
+            .unwrap_or_default();
+        let bonsai_note = fallback_bonsai
+            .as_deref()
+            .map(|id| format!(" (local fallback '{id}' also ready)"))
+            .unwrap_or_default();
+        return LeverEvaluation {
+            lever: LeverId::CrossProviderSpillover,
+            enabled: true,
+            status: LeverStatus::Actionable,
+            reason: Some("spillover_to_under_pace_secondary".to_owned()),
+            guidance: format!(
+                "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling: route overflow work to under-pace '{}' (weekly gap {:+.1} pts{fh_note}){bonsai_note}.",
+                primary_5h.used_pct, cfg.primary_5h_ceiling_pct, best.label, best.weekly_gap_pct
+            ),
+            action: LeverAction::SpilloverRoute {
+                primary_5h_used_pct: primary_5h.used_pct,
+                ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
+                target_provider: best.provider_id.clone(),
+                target_is_local_bonsai: false,
+                target_weekly_gap_pct: Some(best.weekly_gap_pct),
+                target_5h_used_pct: best.five_hour_used_pct,
+                fallback_local_bonsai: fallback_bonsai,
+            },
+        };
+    }
+
+    if let Some((bonsai_id, bonsai_label)) = local_bonsai_candidates.first() {
+        return LeverEvaluation {
+            lever: LeverId::CrossProviderSpillover,
+            enabled: true,
+            status: LeverStatus::Actionable,
+            reason: Some("spillover_to_local_bonsai".to_owned()),
+            guidance: format!(
+                "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling and no under-pace secondary subscription is eligible: route overflow work to unmetered local '{bonsai_label}'.",
+                primary_5h.used_pct, cfg.primary_5h_ceiling_pct
+            ),
+            action: LeverAction::SpilloverRoute {
+                primary_5h_used_pct: primary_5h.used_pct,
+                ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
+                target_provider: bonsai_id.clone(),
+                target_is_local_bonsai: true,
+                target_weekly_gap_pct: None,
+                target_5h_used_pct: None,
+                fallback_local_bonsai: None,
+            },
+        };
+    }
+
+    let (reason, extra) = if unknown_secondaries > 0 {
+        (
+            "no_eligible_spillover_target_unknown_secondaries",
+            format!(
+                " ({unknown_secondaries} secondary candidate(s) skipped due to unknown health or stale telemetry)"
+            ),
+        )
+    } else {
+        ("no_eligible_spillover_target", String::new())
+    };
+    LeverEvaluation {
+        lever: LeverId::CrossProviderSpillover,
+        enabled: true,
+        status: LeverStatus::Hold,
+        reason: Some(reason.to_owned()),
+        guidance: format!(
+            "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling, but no under-pace secondary provider or local Bonsai is eligible{extra}; hold or throttle new work until reset ({}).",
+            primary_5h.used_pct,
+            cfg.primary_5h_ceiling_pct,
+            format_duration_short(primary_5h.remaining_s)
+        ),
+        action: LeverAction::SpilloverHoldPrimary {
+            primary_5h_used_pct: primary_5h.used_pct,
+            ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
+        },
+    }
+}
+
+fn spillover_config_is_valid(cfg: &CrossProviderSpilloverConfig) -> bool {
+    [
+        cfg.primary_5h_ceiling_pct,
+        cfg.secondary_max_5h_pct,
+        cfg.secondary_max_weekly_gap_pct,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+        && (0.0 < cfg.primary_5h_ceiling_pct && cfg.primary_5h_ceiling_pct <= 100.0)
+        && (0.0 < cfg.secondary_max_5h_pct && cfg.secondary_max_5h_pct <= 100.0)
+        && (-100.0..=100.0).contains(&cfg.secondary_max_weekly_gap_pct)
+}
+
+/// Eligible spillover targets among the secondaries of `provider`.
+fn spillover_candidates(
+    snapshot: &MaximizeSnapshot,
+    config: &MaximizeUsageConfig,
+    provider: &str,
+) -> SpilloverCandidates {
+    let cfg = &config.cross_provider_spillover;
     let mut metered_candidates: Vec<MeteredCandidate> = Vec::new();
     let mut local_bonsai_candidates: Vec<(String, String)> = Vec::new();
     let mut unknown_secondaries = 0usize;
@@ -184,85 +292,9 @@ pub(super) fn evaluate_cross_provider_spillover(
             })
     });
     local_bonsai_candidates.sort_by_key(|a| a.0.to_ascii_lowercase());
-
-    let fallback_bonsai = local_bonsai_candidates.first().map(|(id, _)| id.clone());
-
-    if let Some(best) = metered_candidates.first() {
-        let fh_note = best
-            .five_hour_used_pct
-            .map(|pct| format!(", 5h {pct:.1}%"))
-            .unwrap_or_default();
-        let bonsai_note = fallback_bonsai
-            .as_deref()
-            .map(|id| format!(" (local fallback '{id}' also ready)"))
-            .unwrap_or_default();
-        return LeverEvaluation {
-            lever: LeverId::CrossProviderSpillover,
-            enabled: true,
-            status: LeverStatus::Actionable,
-            reason: Some("spillover_to_under_pace_secondary".to_owned()),
-            guidance: format!(
-                "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling: route overflow work to under-pace '{}' (weekly gap {:+.1} pts{fh_note}){bonsai_note}.",
-                primary_5h.used_pct, cfg.primary_5h_ceiling_pct, best.label, best.weekly_gap_pct
-            ),
-            action: LeverAction::SpilloverRoute {
-                primary_5h_used_pct: primary_5h.used_pct,
-                ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
-                target_provider: best.provider_id.clone(),
-                target_is_local_bonsai: false,
-                target_weekly_gap_pct: Some(best.weekly_gap_pct),
-                target_5h_used_pct: best.five_hour_used_pct,
-                fallback_local_bonsai: fallback_bonsai,
-            },
-        };
-    }
-
-    if let Some((bonsai_id, bonsai_label)) = local_bonsai_candidates.first() {
-        return LeverEvaluation {
-            lever: LeverId::CrossProviderSpillover,
-            enabled: true,
-            status: LeverStatus::Actionable,
-            reason: Some("spillover_to_local_bonsai".to_owned()),
-            guidance: format!(
-                "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling and no under-pace secondary subscription is eligible: route overflow work to unmetered local '{bonsai_label}'.",
-                primary_5h.used_pct, cfg.primary_5h_ceiling_pct
-            ),
-            action: LeverAction::SpilloverRoute {
-                primary_5h_used_pct: primary_5h.used_pct,
-                ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
-                target_provider: bonsai_id.clone(),
-                target_is_local_bonsai: true,
-                target_weekly_gap_pct: None,
-                target_5h_used_pct: None,
-                fallback_local_bonsai: None,
-            },
-        };
-    }
-
-    let (reason, extra) = if unknown_secondaries > 0 {
-        (
-            "no_eligible_spillover_target_unknown_secondaries",
-            format!(
-                " ({unknown_secondaries} secondary candidate(s) skipped due to unknown health or stale telemetry)"
-            ),
-        )
-    } else {
-        ("no_eligible_spillover_target", String::new())
-    };
-    LeverEvaluation {
-        lever: LeverId::CrossProviderSpillover,
-        enabled: true,
-        status: LeverStatus::Hold,
-        reason: Some(reason.to_owned()),
-        guidance: format!(
-            "{provider} 5h usage ({:.1}%) crossed the {:.1}% ceiling, but no under-pace secondary provider or local Bonsai is eligible{extra}; hold or throttle new work until reset ({}).",
-            primary_5h.used_pct,
-            cfg.primary_5h_ceiling_pct,
-            format_duration_short(primary_5h.remaining_s)
-        ),
-        action: LeverAction::SpilloverHoldPrimary {
-            primary_5h_used_pct: primary_5h.used_pct,
-            ceiling_pct: round_1(cfg.primary_5h_ceiling_pct),
-        },
+    SpilloverCandidates {
+        metered: metered_candidates,
+        local_bonsai: local_bonsai_candidates,
+        unknown: unknown_secondaries,
     }
 }

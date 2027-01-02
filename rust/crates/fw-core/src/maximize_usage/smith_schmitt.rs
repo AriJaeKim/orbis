@@ -38,14 +38,18 @@ impl BurnWindow {
         smith_effective_pct(self.observed_pct, self.inflight_pct)
     }
 
-    /// A reading with no room left. An invalid reading, in-flight value or cap counts as full.
+    /// A reading with no room left. An invalid reading or in-flight value counts as full.
+    /// A non-finite cap is full with or without a reading.
     pub fn is_full(self) -> bool {
-        self.observed_pct.is_some() && !self.effective_pct().is_some_and(|used| used < self.cap_pct)
+        !self.cap_pct.is_finite()
+            || (self.observed_pct.is_some()
+                && !self.effective_pct().is_some_and(|used| used < self.cap_pct))
     }
 }
 
 /// Workers that still fit before the tightest known window reaches its cap.
-/// `Some(0)` when any window is full, `None` when no window has a reading.
+/// `Some(0)` when any window is full or has less than one worker's share left,
+/// `None` when no window has a reading.
 pub fn pipeline_headroom(windows: &[BurnWindow]) -> Option<usize> {
     if windows.iter().any(|window| window.is_full()) {
         return Some(0);
@@ -54,7 +58,7 @@ pub fn pipeline_headroom(windows: &[BurnWindow]) -> Option<usize> {
         .iter()
         .filter_map(|window| window.effective_pct().map(|used| window.cap_pct - used))
         .reduce(f64::min)
-        .map(|room| (room / MIN_PCT_PER_WORKER).ceil() as usize)
+        .map(|room| (room / MIN_PCT_PER_WORKER).floor() as usize)
 }
 
 /// One reading offered to a [`SchmittLatch`].
@@ -79,6 +83,14 @@ pub struct SchmittLatch {
 }
 
 impl SchmittLatch {
+    /// True while a release still blocks catch-up from engaging again.
+    pub fn is_cooling(&self, now_s: f64) -> bool {
+        self.engaged_at_s.is_none()
+            && self
+                .released_at_s
+                .is_some_and(|at| now_s - at < SCHMITT_COOLDOWN_S)
+    }
+
     /// Apply a reading and return whether catch-up is engaged for it.
     ///
     /// A reading older than the newest one seen changes nothing. A new weekly window
@@ -100,16 +112,16 @@ impl SchmittLatch {
             .gap_pct
             .filter(|gap| gap.is_finite() && !sample.tripped);
         let Some(engaged_at) = self.engaged_at_s else {
-            let cooling = self
-                .released_at_s
-                .is_some_and(|at| sample.now_s - at < SCHMITT_COOLDOWN_S);
-            if !cooling && gap.is_some_and(|gap| gap <= SCHMITT_ENTER_GAP_PCT) {
+            if !self.is_cooling(sample.now_s) && gap.is_some_and(|gap| gap <= SCHMITT_ENTER_GAP_PCT)
+            {
                 self.engaged_at_s = Some(sample.now_s);
             }
             return self.engaged_at_s.is_some();
         };
         let dwelt = sample.now_s - engaged_at >= SCHMITT_MIN_DWELL_S;
-        let release = gap.is_none_or(|gap| gap >= SCHMITT_ON_PACE_GAP_PCT || (gap > SCHMITT_EXIT_GAP_PCT && dwelt));
+        let release = gap.is_none_or(|gap| {
+            gap >= SCHMITT_ON_PACE_GAP_PCT || (gap > SCHMITT_EXIT_GAP_PCT && dwelt)
+        });
         if release {
             self.engaged_at_s = None;
             self.released_at_s = Some(sample.now_s);
