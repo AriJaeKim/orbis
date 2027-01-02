@@ -34,6 +34,7 @@ fn unchanged_root_uses_cached_fast_path_and_detects_watcher_failure() {
     // Allow at most one trailing NTFS flush notification right after initial file creation,
     // then verify steady-state loads hit the watch fast path without full rescans.
     assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
+    #[cfg(windows)]
     let steady = scan.full_scans;
     assert!(steady <= 2, "expected at most one post-create settle scan, got {steady}");
 
@@ -279,6 +280,7 @@ fn evicting_expired_entry_with_compacted_dedupe_rebuilds_aggregate() {
     let mut scan = Scanner::new(root.clone());
     assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
     assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
+    #[cfg(windows)]
     let steady = scan.full_scans;
     assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
     #[cfg(windows)]
@@ -328,6 +330,7 @@ fn evicting_expired_entry_with_compacted_dedupe_rebuilds_aggregate() {
     let mut scan_none = Scanner::new(root_none.clone());
     assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
     assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
+    #[cfg(windows)]
     let steady_none = scan_none.full_scans;
     assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
     #[cfg(windows)]
@@ -343,8 +346,53 @@ fn evicting_expired_entry_with_compacted_dedupe_rebuilds_aggregate() {
     #[cfg(windows)]
     assert_eq!(scan_none.full_scans, steady_none + 1);
 
+    // Also cover an expired transcript whose final JSON row lacks a trailing newline
+    // (retained in `state.partial`), ensuring pruning evicts it and matches a cold scan.
+    let base_partial = temp_root("fw-tokens-evict-partial");
+    let root_partial = base_partial.join("projects");
+    fs::create_dir_all(root_partial.join("proj-a")).unwrap();
+    fs::create_dir_all(root_partial.join("proj-b")).unwrap();
+    let p1 = root_partial.join("proj-a").join("s1.jsonl");
+    let p2 = root_partial.join("proj-b").join("s2.jsonl");
+    let p1_row = row("dup-partial", "2026-12-04T22:00:02Z", 100);
+    fs::write(&p1, p1_row.trim_end_matches('\n')).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&p1)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    fs::write(&p2, row("dup-partial", "2026-12-04T22:00:30Z", 444)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&p2)
+        .unwrap()
+        .set_modified(new_mtime)
+        .unwrap();
+
+    let mut scan_partial = Scanner::new(root_partial.clone());
+    assert!(scan_partial.load(T0 + 5.0).unwrap().is_empty());
+    assert!(scan_partial.load(T0 + 5.0).unwrap().is_empty());
+    #[cfg(windows)]
+    let steady_partial = scan_partial.full_scans;
+    assert!(scan_partial.load(T0 + 5.0).unwrap().is_empty());
+    #[cfg(windows)]
+    assert_eq!(scan_partial.full_scans, steady_partial);
+    assert!(scan_partial.files[&p1].partial.is_empty());
+    assert_eq!(scan_partial.files[&p1].pruned_ids.len(), 1);
+
+    let after_partial = scan_partial.load(T0 + 20.0).unwrap();
+    let cold_partial = Scanner::new(root_partial).load(T0 + 20.0).unwrap();
+    assert!(!scan_partial.files.contains_key(&p1));
+    assert_eq!(after_partial.as_ref(), [(T0 + 30.0, 444.0)]);
+    assert_eq!(after_partial, cold_partial);
+    #[cfg(windows)]
+    assert_eq!(scan_partial.full_scans, steady_partial + 1);
+
     drop(scan);
     drop(scan_none);
+    drop(scan_partial);
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&base_none);
+    let _ = fs::remove_dir_all(&base_partial);
 }
