@@ -515,13 +515,15 @@ fn retained_variants_share_the_same_allocation_across_hot_reads() {
             assert_eq!(headers.header("Content-Encoding"), (coding != "identity").then_some(coding));
             let second = body.respond(&head, view);
             assert_eq!(first.as_ptr(), second.body().as_ptr());
-            assert_eq!(Arc::strong_count(&first), 3);
+            // The uncompressed summary is also the stored one, so it has one more holder.
+            let holders = 3 + usize::from(coding == "identity" && first.as_ptr() == body.summary.as_ptr());
+            assert_eq!(Arc::strong_count(&first), holders);
             head.if_none_match = headers.header("ETag");
             assert!(body.respond(&head, view).body().is_empty());
             head.if_none_match = None;
             head.method = "HEAD";
             assert!(body.respond(&head, view).body().is_empty());
-            assert_eq!(Arc::strong_count(&first), 3);
+            assert_eq!(Arc::strong_count(&first), holders);
         }
     }
     assert_eq!(lock(&body.variants).len(), 6);
