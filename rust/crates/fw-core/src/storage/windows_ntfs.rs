@@ -6,6 +6,7 @@ use super::{check, unsafe_path};
 use std::{
     fs::File,
     io,
+    marker::PhantomData,
     mem::{offset_of, size_of},
     os::windows::io::AsRawHandle,
     time::Duration,
@@ -71,6 +72,26 @@ fn jitter_byte() -> u8 {
     }
 }
 
+/// One attempt with the POSIX info class. An unsupported filesystem gets the legacy class in
+/// the same attempt, and `use_posix` stays false for any later attempt by the caller.
+fn posix_or_legacy(
+    use_posix: &mut bool,
+    op: &mut impl FnMut(bool) -> io::Result<()>,
+) -> io::Result<()> {
+    if *use_posix {
+        match op(true) {
+            Err(err) if is_posix_info_unsupported(&err) => *use_posix = false,
+            res => return res,
+        }
+    }
+    op(false)
+}
+
+/// The delay after failed attempt number `attempt`, counted from zero.
+pub(super) fn retry_delay(attempt: u32) -> Duration {
+    av_backoff_delay(attempt, jitter_byte())
+}
+
 /// Attempt an NTFS POSIX info-class operation, falling back for the remainder of this call
 /// to the legacy info class when unsupported, and retrying transient AV/sharing errors with
 /// bounded exponential backoff and jitter.
@@ -82,19 +103,7 @@ fn run_with_posix_fallback_and_backoff(
     let mut use_posix = true;
     let mut attempt = 0u32;
     loop {
-        let res = if use_posix {
-            match op(true) {
-                Ok(()) => Ok(()),
-                Err(err) if is_posix_info_unsupported(&err) => {
-                    use_posix = false;
-                    op(false)
-                }
-                Err(err) => Err(err),
-            }
-        } else {
-            op(false)
-        };
-        match res {
+        match posix_or_legacy(&mut use_posix, &mut op) {
             Ok(()) => return Ok(()),
             Err(err) if attempt + 1 < AV_RETRY_MAX_ATTEMPTS && is_transient_av_error(&err) => {
                 sleep_fn(av_backoff_delay(attempt, jitter_fn()));
@@ -105,65 +114,86 @@ fn run_with_posix_fallback_and_backoff(
     }
 }
 
-fn build_rename_record(parent: &File, dst: &str) -> io::Result<(Vec<usize>, u32)> {
-    let name: Vec<u16> = dst.encode_utf16().collect();
-    let name_bytes = u32::try_from(name.len().checked_mul(2).ok_or_else(unsafe_path)?)
-        .map_err(|_| unsafe_path())?;
-    let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
-    let bytes = (offset + name_bytes as usize).max(size_of::<nt::FILE_RENAME_INFORMATION>());
-    let info_len = u32::try_from(bytes).map_err(|_| unsafe_path())?;
+/// A `FILE_RENAME_INFORMATION` record. Its `RootDirectory` field holds the parent's raw
+/// handle, so the record borrows the parent for `'a`.
+struct RenameRecord<'a> {
     // usize storage provides the alignment of HANDLE in the variable-length NT record.
-    let mut record = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let raw = record.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
-    // SAFETY: `record` is zeroed, usize-aligned, and at least `bytes` long (covering the
-    // header and all of `name`), so the field writes and non-overlapping copy stay in bounds.
-    // `parent` remains open for the duration of the rename call that consumes `record`.
-    unsafe {
-        (*raw).RootDirectory = parent.as_raw_handle();
-        (*raw).FileNameLength = name_bytes;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            record.as_mut_ptr().cast::<u8>().add(offset).cast(),
-            name.len(),
-        );
-    }
-    Ok((record, info_len))
-}
-
-fn set_rename_record(
-    file: &File,
-    record: &mut [usize],
+    buf: Vec<usize>,
+    /// Byte length passed to the kernel, never more than `buf` holds.
     info_len: u32,
-    posix: bool,
-) -> io::Result<()> {
-    let raw = record.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
-    // SAFETY: `record` was built by `build_rename_record` with usize alignment and length
-    // `>= info_len`, and `file` keeps its synchronous handle open, so the kernel finishes
-    // reading `record` and writing `IO_STATUS_BLOCK` before returning.
-    unsafe {
-        (*raw).Anonymous.Flags = 0;
-        let class = if posix {
-            (*raw).Anonymous.Flags =
-                nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS;
-            nt::FileRenameInformationEx
-        } else {
-            (*raw).Anonymous.ReplaceIfExists = true;
-            nt::FileRenameInformation
-        };
-        check(nt::NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut IO_STATUS_BLOCK::default(),
-            raw.cast(),
+    parent: PhantomData<&'a File>,
+}
+
+impl<'a> RenameRecord<'a> {
+    fn new(parent: &'a File, dst: &str) -> io::Result<Self> {
+        let name: Vec<u16> = dst.encode_utf16().collect();
+        let name_bytes = u32::try_from(name.len().checked_mul(2).ok_or_else(unsafe_path)?)
+            .map_err(|_| unsafe_path())?;
+        let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
+        // The documented minimum is the whole structure plus the name.
+        let bytes = size_of::<nt::FILE_RENAME_INFORMATION>()
+            .checked_add(name_bytes as usize)
+            .ok_or_else(unsafe_path)?;
+        let info_len = u32::try_from(bytes).map_err(|_| unsafe_path())?;
+        let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let raw = buf.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+        // SAFETY: `buf` is zeroed, usize-aligned, and at least `bytes` long (covering the
+        // header and all of `name`), so the field writes and non-overlapping copy stay in
+        // bounds. `'a` keeps the handle stored in `RootDirectory` open as long as the record.
+        unsafe {
+            (*raw).RootDirectory = parent.as_raw_handle();
+            (*raw).FileNameLength = name_bytes;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<u8>().add(offset).cast(),
+                name.len(),
+            );
+        }
+        Ok(Self {
+            buf,
             info_len,
-            class,
-        ))
+            parent: PhantomData,
+        })
+    }
+
+    /// Issue one rename of `file`, which must be a synchronous handle from `open()`.
+    fn set(&mut self, file: &File, posix: bool) -> io::Result<()> {
+        let raw = self.buf.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+        // SAFETY: `new` built `buf` with usize alignment and length `>= info_len`, and `'a`
+        // keeps the parent handle open. `file` is synchronous, so the kernel finishes reading
+        // `buf` and writing `IO_STATUS_BLOCK` before returning.
+        unsafe {
+            (*raw).Anonymous.Flags = 0;
+            let class = if posix {
+                (*raw).Anonymous.Flags =
+                    nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS;
+                nt::FileRenameInformationEx
+            } else {
+                (*raw).Anonymous.ReplaceIfExists = true;
+                nt::FileRenameInformation
+            };
+            check(nt::NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut IO_STATUS_BLOCK::default(),
+                raw.cast(),
+                self.info_len,
+                class,
+            ))
+        }
     }
 }
 
+/// One rename attempt, for a caller that rechecks its preconditions and backs off itself.
+pub(super) fn rename_once(parent: &File, file: &File, dst: &str) -> io::Result<()> {
+    let mut record = RenameRecord::new(parent, dst)?;
+    posix_or_legacy(&mut true, &mut |posix| record.set(file, posix))
+}
+
+/// Rename with bounded backoff, for a caller that has no retry loop of its own.
 pub(super) fn rename(parent: &File, file: &File, dst: &str) -> io::Result<()> {
-    let (mut record, info_len) = build_rename_record(parent, dst)?;
+    let mut record = RenameRecord::new(parent, dst)?;
     run_with_posix_fallback_and_backoff(
-        |posix| set_rename_record(file, &mut record, info_len, posix),
+        |posix| record.set(file, posix),
         std::thread::sleep,
         jitter_byte,
     )
@@ -360,6 +390,48 @@ mod tests {
     }
 
     #[test]
+    fn single_attempt_falls_back_but_never_retries() {
+        let mut calls = Vec::new();
+        let err = posix_or_legacy(&mut true, &mut |posix| {
+            calls.push(posix);
+            Err(os_err(ERROR_SHARING_VIOLATION))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert_eq!(calls, vec![true]);
+
+        let mut calls = Vec::new();
+        posix_or_legacy(&mut true, &mut |posix| {
+            calls.push(posix);
+            if posix {
+                Err(os_err(ERROR_NOT_SUPPORTED))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, vec![true, false]);
+    }
+
+    #[test]
+    fn handle_to_unlinked_file_reports_interrupted() {
+        let root = std::env::temp_dir().join(format!("fw-ntfs-gone-{}", unique_token().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = VerifiedDir::strict(&root).unwrap();
+        dir.atomic_replace("gone", b"payload").unwrap();
+
+        let reader = super::super::open(&dir.handle, "gone", Mode::Read).unwrap();
+        let cleanup = super::super::open(&dir.handle, "gone", Mode::Cleanup).unwrap();
+        remove(&cleanup).unwrap();
+        drop(cleanup);
+        let err = super::super::id(&reader, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{err:?}");
+
+        drop((reader, dir));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_rename_and_disposition_fallback_paths_work_on_real_files() {
         let root = std::env::temp_dir().join(format!("fw-ntfs-legacy-{}", unique_token().unwrap()));
         std::fs::create_dir(&root).unwrap();
@@ -368,8 +440,12 @@ mod tests {
         dir.atomic_replace("dst", b"stale").unwrap();
 
         let staged = super::super::open(&dir.handle, "src", Mode::Rotate).unwrap();
-        let (mut record, info_len) = build_rename_record(&dir.handle, "dst").unwrap();
-        set_rename_record(&staged, &mut record, info_len, false).unwrap();
+        let mut record = RenameRecord::new(&dir.handle, "dst").unwrap();
+        assert_eq!(
+            record.info_len as usize,
+            size_of::<nt::FILE_RENAME_INFORMATION>() + 2 * "dst".len()
+        );
+        record.set(&staged, false).unwrap();
         drop(staged);
         assert!(!root.join("src").exists());
         assert_eq!(std::fs::read(root.join("dst")).unwrap(), b"payload");

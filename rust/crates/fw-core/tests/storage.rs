@@ -498,3 +498,66 @@ fn persistent_sharing_violation_fails_within_backoff_bounds() {
     assert_eq!(dir.bounded_read("old", 16).unwrap(), b"old");
     assert_eq!(dir.bounded_read("log", 16).unwrap(), b"abc");
 }
+
+#[cfg(windows)]
+#[test]
+fn checked_replace_rechecks_before_every_rename_attempt() {
+    use std::{cell::Cell, io, os::windows::fs::OpenOptionsExt, sync::mpsc};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+    };
+    let t = common::Temp::new();
+    let dir = open_verified_dir(&t.0).unwrap();
+    dir.atomic_replace("state", b"v1").unwrap();
+    let target = t.0.join("state");
+    // Shares write but not delete, so a newer edit can land while every rename fails.
+    let blocker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&target)
+        .unwrap();
+
+    // Persistent contention: one precondition check per rename, six in total.
+    let checks = Cell::new(0);
+    let err = dir
+        .atomic_replace_checked("state", b"mine", || {
+            checks.set(checks.get() + 1);
+            Ok::<_, io::Error>(())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.raw_os_error().and_then(|c| u32::try_from(c).ok()),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(checks.get(), 6);
+
+    // Transient contention: a newer edit lands after the first check and the holder leaves
+    // during the backoff. The next check must see the edit and refuse the rename.
+    let (tx, rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        drop(blocker);
+    });
+    checks.set(0);
+    let err = dir
+        .atomic_replace_checked("state", b"mine", || {
+            checks.set(checks.get() + 1);
+            if fs::read(&target)? != b"v1" {
+                return Err(io::Error::other("conflict"));
+            }
+            fs::write(&target, b"newer")?;
+            tx.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    holder.join().unwrap();
+    assert_eq!(err.to_string(), "conflict");
+    assert_eq!(checks.get(), 2);
+    assert_eq!(fs::read(&target).unwrap(), b"newer");
+    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1, "stage file left");
+}

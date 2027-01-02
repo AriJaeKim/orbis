@@ -651,12 +651,13 @@ impl VerifiedDir {
                 self.leaf(name)?;
                 self.verify(&stage, &file)?;
                 check()?;
-                match platform::rename(&self.handle, &stage, &file, name) {
+                // One syscall attempt per pass, so no retry skips the checks above.
+                match platform::rename_once(&self.handle, &stage, &file, name) {
                     Err(e)
                         if attempt < 5
                             && (e.kind() == io::ErrorKind::PermissionDenied || sharing(&e)) =>
                     {
-                        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)))
+                        std::thread::sleep(platform::retry_delay(attempt))
                     }
                     Ok(()) => return self.sync_replaced().map_err(E::from),
                     Err(e) => return Err(E::from(e)),

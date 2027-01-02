@@ -123,17 +123,31 @@ pub(super) fn id(file: &File, dir: bool) -> io::Result<(u64, u64)> {
     if index == 0
         || i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != dir
-        || !dir
-            && (i.nNumberOfLinks != 1
-                // SAFETY: file keeps the borrowed handle open for the call.
-                || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK)
+        // SAFETY: file keeps the borrowed handle open for the call.
+        || !dir && unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
     {
+        return Err(unsafe_path());
+    }
+    // A POSIX replace or delete can unlink the file between open and this query.
+    if !dir && i.nNumberOfLinks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "file unlinked after open",
+        ));
+    }
+    if !dir && i.nNumberOfLinks != 1 {
         return Err(unsafe_path());
     }
     Ok((i.dwVolumeSerialNumber.into(), index))
 }
 pub(super) fn rename(parent: &File, _: &str, file: &File, dst: &str) -> io::Result<()> {
     ntfs::rename(parent, file, dst)
+}
+pub(super) fn rename_once(parent: &File, _: &str, file: &File, dst: &str) -> io::Result<()> {
+    ntfs::rename_once(parent, file, dst)
+}
+pub(super) fn retry_delay(attempt: u32) -> Duration {
+    ntfs::retry_delay(attempt)
 }
 pub(super) fn remove(_: &File, _: &str, file: &File) -> io::Result<()> {
     ntfs::remove(file)

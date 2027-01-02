@@ -83,6 +83,11 @@ pub(super) fn rename(parent: &File, src: &str, _: &File, dst: &str) -> io::Resul
 #[cfg(test)]
 thread_local! { static FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+// `rename` is already a single attempt.
+pub(super) use rename as rename_once;
+pub(super) fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(50 * u64::from(attempt + 1))
+}
 pub(super) fn remove(parent: &File, src: &str, _: &File) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_UNLINK.replace(false) {

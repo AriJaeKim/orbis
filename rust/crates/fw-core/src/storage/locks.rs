@@ -346,7 +346,12 @@ pub fn lock_readings(path: &Path, wait: Duration, stale: Duration) -> io::Result
                 match recover(dir, &parent, &name, stale) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound || lock_contention(&e) => {}
+                    // Interrupted: the record was unlinked between open and query.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::Interrupted
+                        ) || lock_contention(&e) => {}
                     Err(e) => return Err(e),
                 }
                 pause(end, POLL)?
