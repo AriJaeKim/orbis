@@ -1093,14 +1093,18 @@ fn send_loopback_request(
     Ok(stream)
 }
 
+pub(super) fn http_status_error(status: u16) -> DaemonError {
+    match status {
+        HTTP_STATUS_UNAUTHORIZED => DaemonError::Unauthorized,
+        HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
+        HTTP_STATUS_SERVICE_UNAVAILABLE => DaemonError::Unavailable,
+        other => DaemonError::HttpError(other),
+    }
+}
+
 pub(super) fn checked_response((status, body): Exchange) -> Result<Value, DaemonError> {
     if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
-        return Err(match status {
-            HTTP_STATUS_UNAUTHORIZED => DaemonError::Unauthorized,
-            HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
-            HTTP_STATUS_SERVICE_UNAVAILABLE => DaemonError::Unavailable,
-            other => DaemonError::HttpError(other),
-        });
+        return Err(http_status_error(status));
     }
     body
 }

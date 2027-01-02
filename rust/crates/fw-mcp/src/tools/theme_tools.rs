@@ -208,11 +208,33 @@ fn build_request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
     })
 }
 
+fn caller_theme_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    super::daemon_client::caller_requires_full_access(
+        permission_mode,
+        "theme_update_requires_full_access",
+        "Limited agent sessions cannot change UI theme preferences via theme_set.",
+    )
+}
+
 pub fn handle_call(
     skill_dir: &Path,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(skill_dir, args, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let req = build_request(args)?;
+    if req.method != "GET" {
+        if let Some(blocker) = caller_theme_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    }
     let result = load_local_api(skill_dir).and_then(|endpoint| {
         loopback_request(
             &endpoint,
@@ -311,6 +333,27 @@ mod tests {
             json!({ "extra_field": 1 }),
         ] {
             assert!(build_request(&map(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn theme_mutations_refuse_limited_caller_permission_modes_while_get_stays_open() {
+        let missing = Path::new("unused-nonexistent-skill-dir");
+        let get = map(json!({ "action": "get" }));
+        let set = map(json!({ "action": "set", "theme_preset": "forest-calm" }));
+        let reset = map(json!({ "action": "reset" }));
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            for args in [&set, &reset] {
+                let out = handle_call_with_permission(missing, args, Some(mode)).unwrap();
+                assert!(out.is_error);
+                assert_eq!(out.payload["reason"], "theme_update_requires_full_access");
+                assert_eq!(out.payload["caller_permission_mode"], mode);
+            }
+            let get_out = handle_call_with_permission(missing, &get, Some(mode)).unwrap();
+            assert_ne!(get_out.payload["reason"], "theme_update_requires_full_access");
+        }
+        for allowed in [None, Some(""), Some("full_access"), Some(" FULL_ACCESS ")] {
+            assert!(caller_theme_blocker(allowed).is_none());
         }
     }
 

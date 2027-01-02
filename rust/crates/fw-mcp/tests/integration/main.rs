@@ -19,6 +19,9 @@ mod compact_tests;
 #[path = "../mcp_tests.rs"]
 mod mcp_tests;
 
+#[path = "../mcp1_regressions.rs"]
+mod mcp1_regressions;
+
 #[path = "../orchestration_tools_tests.rs"]
 mod orchestration_tools_tests;
 

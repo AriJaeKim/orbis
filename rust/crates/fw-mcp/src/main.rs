@@ -262,9 +262,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let stdin = io::stdin();
     let stdout = io::stdout();
-    let reader = BufReader::new(stdin.lock());
+    let reader = BufReader::new(io::stdin());
     let writer = stdout.lock();
 
     match serve_stdio(config, reader, writer) {

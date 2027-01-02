@@ -15,7 +15,7 @@
 
 use crate::tools::{permission_gate, pr_tools};
 use fw_contract::tool_profile as names;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Env var naming the profile. The stricter of this and the flag applies.
 pub const TOOL_PROFILE_ENV: &str = names::TOOL_PROFILE_ENV;
@@ -107,13 +107,26 @@ impl ToolProfile {
 
     /// Whether this profile lists and accepts the tool with this descriptor.
     pub fn allows(self, descriptor: &Value) -> bool {
+        self.allows_with(descriptor, permission_gate::open_to_limited_callers(descriptor))
+    }
+
+    /// Whether this profile accepts invoking the tool with these specific arguments.
+    /// Allows explicit read-only sub-actions on mixed read/write tools.
+    pub fn allows_call(self, descriptor: &Value, args: &Map<String, Value>) -> bool {
+        self.allows_with(
+            descriptor,
+            permission_gate::open_to_limited_callers_for_call(descriptor, args),
+        )
+    }
+
+    fn allows_with(self, descriptor: &Value, open_to_limited: bool) -> bool {
         if self == Self::Implementation {
             return true;
         }
         let Some(name) = descriptor["name"].as_str() else {
             return false;
         };
-        if !permission_gate::open_to_limited_callers(descriptor)
+        if !open_to_limited
             || LEAN_EXCLUDED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
         {
             return false;

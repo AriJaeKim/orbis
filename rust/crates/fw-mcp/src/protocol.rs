@@ -1,36 +1,31 @@
 //! Native stdio JSON-RPC 2.0 MCP server protocol implementation.
 
 mod discovery;
+mod serve;
 
-use crate::compact::{
-    apply_compact_defaults, bound_tool_answer, is_compact_call, omit_empty_metadata,
-    strip_delivery_receipts_in_value, CompactOptions,
-};
+use crate::compact::{apply_compact_defaults, is_compact_call, CompactOptions};
 use crate::sources::{read_bytes, MAX_SOURCE_BYTES};
 use crate::strict_json::{
-    contains_nul, encode_compact_string, encode_frame, parse_strict_bytes, redact_secrets,
-    MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
+    contains_nul, parse_strict_bytes, redact_secrets, MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES,
 };
 use crate::tool_exposure::{
     unwrap_proxy_call, ToolExposure, ToolExposureMode, TOOL_CALL, TOOL_SEARCH,
 };
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
-    call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
-    permission_gate, raw_tool_descriptor_with_context,
+    call_tool_with_context, collab_tools, list_tools_with_context, permission_gate,
+    raw_tool_descriptor_with_context, BadArguments, ToolOutput,
 };
-#[cfg(test)]
-use crate::tools::{BadArguments, ToolOutput};
 #[cfg(test)]
 type TestToolHandler = fn(&Map<String, Value>) -> Result<ToolOutput, BadArguments>;
 use fw_core::arg_coercion::coerce_tool_args_map;
 #[cfg(test)]
 use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptor;
+use serve::{execute_tool_call, Dispatch, PreparedToolCall};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -110,7 +105,7 @@ pub struct CancelledNotice {
 
 /// Stateful stdio session with a bounded cancellation log and optional tool discovery.
 pub struct McpServer {
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
     cancelled: VecDeque<CancelledNotice>,
     exposure: ToolExposure,
     list_changed: bool,
@@ -121,7 +116,7 @@ pub struct McpServer {
 impl McpServer {
     pub fn new(config: ServerConfig) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             cancelled: VecDeque::new(),
             exposure: ToolExposure::new(),
             list_changed: false,
@@ -160,6 +155,16 @@ impl McpServer {
                 || permission_gate::open_to_limited_callers(descriptor))
     }
 
+    /// Whether this session accepts invoking this tool with these arguments.
+    /// Allows explicit read-only sub-actions on mixed read/write tools without exposing
+    /// them in read-only `tools/list` catalogs.
+    fn exposes_call(&self, descriptor: &Value, args: &Map<String, Value>) -> bool {
+        self.exposes(descriptor)
+            || (self.config.tool_profile.allows_call(descriptor, args)
+                && (!permission_gate::read_only_catalog(self.config.permission_mode.as_deref())
+                    || permission_gate::open_to_limited_callers_for_call(descriptor, args)))
+    }
+
     fn tool_catalog(&self) -> Vec<Value> {
         let mut catalog = list_tools_with_context(
             &self.config.skill_dir,
@@ -187,14 +192,18 @@ impl McpServer {
         catalog
     }
 
-    fn raw_tool_descriptor(&self, tool_name: &str) -> Option<Value> {
+    fn raw_tool_descriptor_for_call(
+        &self,
+        tool_name: &str,
+        args: &Map<String, Value>,
+    ) -> Option<Value> {
         #[cfg(test)]
         if let Some((raw_desc, _)) = self
             .test_tools
             .iter()
             .find(|(desc, _)| desc["name"] == tool_name)
         {
-            return self.exposes(raw_desc).then(|| raw_desc.clone());
+            return self.exposes_call(raw_desc, args).then(|| raw_desc.clone());
         }
         let descriptor = raw_tool_descriptor_with_context(
             tool_name,
@@ -202,7 +211,7 @@ impl McpServer {
             self.config.collab_file.as_deref(),
             self.config.pinned_agent.as_deref(),
         )?;
-        self.exposes(&descriptor).then_some(descriptor)
+        self.exposes_call(&descriptor, args).then_some(descriptor)
     }
 
     fn now_secs(&self) -> f64 {
@@ -218,32 +227,39 @@ impl McpServer {
     /// Handle one parsed JSON-RPC message. Returns `Some(response)` for requests or protocol
     /// errors, and `None` for valid notifications (including `notifications/cancelled`).
     pub fn handle_value(&mut self, message: Value) -> Option<Value> {
+        match self.dispatch_value(message) {
+            Dispatch::Immediate(resp) => resp,
+            Dispatch::Deferred(task) => Some(execute_tool_call(task)),
+        }
+    }
+
+    fn dispatch_value(&mut self, message: Value) -> Dispatch {
         let Some(obj) = message.as_object() else {
-            return Some(jsonrpc_error(
+            return Dispatch::Immediate(Some(jsonrpc_error(
                 Value::Null,
                 ERR_INVALID_REQUEST,
                 "invalid request: expected one JSON object (batches are not supported)",
-            ));
+            )));
         };
 
         let has_id = obj.contains_key("id");
         let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
         if has_id && !is_valid_id(&id_val) {
-            return Some(jsonrpc_error(
+            return Dispatch::Immediate(Some(jsonrpc_error(
                 Value::Null,
                 ERR_INVALID_REQUEST,
                 "invalid request: id must be a string or an integer",
-            ));
+            )));
         }
 
         let version_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
         let method = obj.get("method").and_then(Value::as_str);
         if !version_ok || method.is_none() || method.is_some_and(|m| m.contains('\0')) {
-            return Some(jsonrpc_error(
+            return Dispatch::Immediate(Some(jsonrpc_error(
                 if has_id { id_val } else { Value::Null },
                 ERR_INVALID_REQUEST,
                 "invalid request",
-            ));
+            )));
         }
         let method = method.unwrap();
 
@@ -252,27 +268,27 @@ impl McpServer {
             if method == "notifications/cancelled" {
                 self.record_cancellation(obj.get("params"));
             }
-            return None;
+            return Dispatch::Immediate(None);
         }
 
         let params_map = match obj.get("params") {
             None => Map::new(),
             Some(Value::Object(m)) => m.clone(),
             Some(_) => {
-                return Some(jsonrpc_error(
+                return Dispatch::Immediate(Some(jsonrpc_error(
                     id_val,
                     ERR_INVALID_PARAMS,
                     "params must be an object",
-                ));
+                )));
             }
         };
 
         if contains_nul(&Value::Object(params_map.clone())) {
-            return Some(jsonrpc_error(
+            return Dispatch::Immediate(Some(jsonrpc_error(
                 id_val,
                 ERR_INVALID_PARAMS,
                 "params hold NUL or text that is not valid UTF-8",
-            ));
+            )));
         }
 
         match method {
@@ -281,7 +297,7 @@ impl McpServer {
                 let version = asked
                     .filter(|v| PROTOCOL_VERSIONS.contains(v))
                     .unwrap_or(PROTOCOL_VERSIONS[0]);
-                Some(jsonrpc_result(
+                Dispatch::Immediate(Some(jsonrpc_result(
                     id_val,
                     json!({
                         "protocolVersion": version,
@@ -296,9 +312,9 @@ impl McpServer {
                         },
                         "instructions": self.instructions()
                     }),
-                ))
+                )))
             }
-            "ping" => Some(jsonrpc_result(id_val, json!({}))),
+            "ping" => Dispatch::Immediate(Some(jsonrpc_result(id_val, json!({})))),
             "tools/list" => {
                 let frame = match self.config.exposure_mode {
                     ToolExposureMode::Eager => {
@@ -308,47 +324,55 @@ impl McpServer {
                         self.deferred_tool_page(id_val, params_map.get("cursor"))
                     }
                 };
-                Some(frame)
+                Dispatch::Immediate(Some(frame))
             }
             "tools/call" => {
-                use fw_core::trace_context::{Hop, Span, TraceContext};
+                use fw_core::trace_context::TraceContext;
                 let meta = params_map.get("_meta");
                 let field = |key: &str| meta?.get(key)?.as_str();
-                let parent = match field("traceparent") {
+                let parent_trace = match field("traceparent") {
                     Some(value) => TraceContext::parse(value, field("tracestate").unwrap_or_default()),
                     None => TraceContext::from_env(),
                 };
-                let mut trace = Span::start(Hop::Mcp, parent);
-                trace.set_success(false);
                 let Some(requested_name) = params_map.get("name").and_then(Value::as_str) else {
-                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                    return Dispatch::Immediate(Some(jsonrpc_error(
+                        id_val,
+                        ERR_INVALID_PARAMS,
+                        "unknown tool",
+                    )));
                 };
                 let mut args_map = match params_map.get("arguments") {
                     None => Map::new(),
                     Some(Value::Object(m)) => m.clone(),
                     Some(_) => {
-                        return Some(jsonrpc_error(
+                        return Dispatch::Immediate(Some(jsonrpc_error(
                             id_val,
                             ERR_INVALID_PARAMS,
                             "arguments must be an object",
-                        ));
+                        )));
                     }
                 };
                 let mode = self.config.exposure_mode;
                 if mode != ToolExposureMode::Eager && requested_name == TOOL_SEARCH {
-                    return Some(self.search_tools(id_val, &args_map));
+                    return Dispatch::Immediate(Some(self.search_tools(id_val, &args_map)));
                 }
                 let (tool_name, proxied) =
                     if mode == ToolExposureMode::DeferredProxy && requested_name == TOOL_CALL {
                         match unwrap_proxy_call(&mut args_map) {
                             Ok(target) => (target, true),
-                            Err(msg) => return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, msg)),
+                            Err(msg) => {
+                                return Dispatch::Immediate(Some(jsonrpc_error(
+                                    id_val,
+                                    ERR_INVALID_PARAMS,
+                                    msg,
+                                )));
+                            }
                         }
                     } else {
                         (requested_name.to_owned(), false)
                     };
                 let tool_name = tool_name.as_str();
-                let raw_descriptor = self.raw_tool_descriptor(tool_name);
+                let raw_descriptor = self.raw_tool_descriptor_for_call(tool_name, &args_map);
                 // Discovery changes visibility only. Keep all existing descriptor
                 // checks for scoped sessions, proxy calls and legacy clients.
                 if raw_descriptor.is_none()
@@ -356,7 +380,11 @@ impl McpServer {
                         || proxied
                         || mode == ToolExposureMode::Deferred)
                 {
-                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                    return Dispatch::Immediate(Some(jsonrpc_error(
+                        id_val,
+                        ERR_INVALID_PARAMS,
+                        "unknown tool",
+                    )));
                 }
                 if let Some(raw_schema) =
                     raw_descriptor.as_ref().and_then(|tool| tool.get("inputSchema"))
@@ -367,11 +395,11 @@ impl McpServer {
                         .iter()
                         .any(|(key, value)| key.contains('\0') || contains_nul(value))
                     {
-                        return Some(jsonrpc_error(
+                        return Dispatch::Immediate(Some(jsonrpc_error(
                             id_val,
                             ERR_INVALID_PARAMS,
                             "params hold NUL or text that is not valid UTF-8",
-                        ));
+                        )));
                     }
                 }
                 let opts = &self.config.compact;
@@ -389,74 +417,33 @@ impl McpServer {
                 let frame_budget = self.config.max_output_bytes.saturating_sub(framing)
                     / if dual { 3 } else { 2 };
                 let text_budget = opts.max_tool_text_bytes.min(frame_budget);
-                let dispatch = || call_tool_with_context(
-                    tool_name,
-                    &args_map,
-                    &self.config.skill_dir,
-                    self.config.queue_file.as_deref(),
-                    self.config.collab_file.as_deref(),
-                    self.config.pinned_agent.as_deref(),
-                    now,
-                    self.config.permission_mode.as_deref(),
-                    text_budget,
-                );
+                let inline = serve::runs_inline(tool_name) || raw_descriptor.is_none();
                 #[cfg(test)]
-                let call_outcome = self.test_tools.iter()
+                let test_handler = self
+                    .test_tools
+                    .iter()
                     .find(|(desc, _)| desc["name"] == tool_name)
-                    .map_or_else(dispatch, |(_, handler)| handler(&args_map));
-                #[cfg(not(test))]
-                let call_outcome = dispatch();
-                trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
-                match call_outcome {
-                    Ok(output) => {
-                        let mut payload = output.payload;
-                        if opts.strip_delivery_receipts {
-                            strip_delivery_receipts_in_value(&mut payload);
-                        }
-                        let explicit_fields = match args_map.get("fields") {
-                            Some(Value::String(s)) => !s.trim().is_empty(),
-                            Some(Value::Array(a)) => !a.is_empty(),
-                            _ => false,
-                        };
-                        if opts.omit_empty_metadata && compact_call && !explicit_fields {
-                            omit_empty_metadata(tool_name, &mut payload);
-                        }
-                        let mut is_error = output.is_error;
-                        if tool_name == "message_poll" && !is_error {
-                            let since = args_map.get("since").and_then(Value::as_u64).unwrap_or(0);
-                            is_error = !message_tools::fit_poll_page(&mut payload, since, text_budget);
-                        }
-                        let Ok(text) = encode_compact_string(&payload) else {
-                            return Some(jsonrpc_error(id_val, ERR_INTERNAL, "internal error"));
-                        };
-                        let (text, structured) =
-                            if collab_tools::is_collab_tool(tool_name)
-                                || lesson_tools::is_lesson_tool(tool_name)
-                            {
-                                // Collab read tools and Coach lesson tools enforce their own
-                                // pagination/char caps and contractually return an explicit error
-                                // rather than a truncated JSON envelope; the JSON-RPC frame cap
-                                // still applies.
-                                (text, payload)
-                            } else {
-                                bound_tool_answer(payload, text, text_budget)
-                            };
-                        let frame = tool_result(id_val, text, dual.then_some(structured), is_error);
-                        if tool_name == "orchestrator_capabilities"
-                            && args_map.get("view").is_some_and(|v| v == "summary")
-                        {
-                            return Some(discovery::bound_summary(frame, dual));
-                        }
-                        Some(frame)
-                    }
-                    Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
-                }
+                    .map(|(_, handler)| *handler);
+                Dispatch::Deferred(PreparedToolCall {
+                    id: id_val,
+                    config: Arc::clone(&self.config),
+                    tool_name: tool_name.to_owned(),
+                    args_map,
+                    compact_call,
+                    now,
+                    dual,
+                    text_budget,
+                    inline,
+                    parent_trace,
+                    #[cfg(test)]
+                    test_handler,
+                })
             }
-            _ => Some(jsonrpc_error(
+            _ => Dispatch::Immediate(Some(jsonrpc_error(
                 id_val,
                 ERR_METHOD_NOT_FOUND,
                 "method not found",
-            )),
+            ))),
         }
     }
 
@@ -481,83 +468,6 @@ impl McpServer {
             request_id: id_str,
             reason,
         });
-    }
-
-    /// Serve newline-delimited JSON-RPC 2.0 frames from `reader` to `writer` until clean EOF.
-    ///
-    /// Guarantees:
-    /// - Strictly bounded input line reads (`max_line_bytes`).
-    /// - Strictly bounded output frames (`max_output_bytes`).
-    /// - Panic isolation and fail-closed `-32603` error envelopes (never leaks secrets).
-    /// - Clean shutdown on stdin EOF or stdout `BrokenPipe`.
-    pub fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> io::Result<()> {
-        let max_line = self.config.max_line_bytes.max(128);
-        let max_output = self.config.max_output_bytes.max(256);
-
-        loop {
-            match read_bounded_line(&mut reader, max_line)? {
-                LineRead::Eof => return Ok(()),
-                LineRead::Oversized => {
-                    let resp = jsonrpc_error(Value::Null, ERR_INVALID_REQUEST, "request too large");
-                    if !write_safe_frame(&mut writer, &resp, Value::Null, max_output)? {
-                        return Ok(());
-                    }
-                }
-                LineRead::Line(raw_line) => {
-                    if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
-                        continue;
-                    }
-                    let (parsed, parse_err) = match parse_strict_bytes(&raw_line, MAX_REQUEST_JSON_DEPTH) {
-                        Ok(val) => (Some(val), None),
-                        Err(_) => (
-                            None,
-                            Some(jsonrpc_error(Value::Null, ERR_PARSE, "parse error")),
-                        ),
-                    };
-
-                    let response = if let Some(err_resp) = parse_err {
-                        Some(err_resp)
-                    } else {
-                        let msg = parsed.unwrap();
-                        let fallback_id = msg
-                            .as_object()
-                            .and_then(|o| o.get("id"))
-                            .filter(|v| is_valid_id(v))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        match catch_unwind(AssertUnwindSafe(|| self.handle_value(msg))) {
-                            Ok(resp) => resp,
-                            Err(_) => {
-                                eprintln!("fw-mcp: internal panic recovered");
-                                Some(jsonrpc_error(fallback_id, ERR_INTERNAL, "internal error"))
-                            }
-                        }
-                    };
-
-                    if let Some(resp) = response {
-                        let id_fallback = resp
-                            .as_object()
-                            .and_then(|o| o.get("id"))
-                            .filter(|v| is_valid_id(v))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        if !write_safe_frame(&mut writer, &resp, id_fallback, max_output)? {
-                            return Ok(());
-                        }
-                    }
-                    if std::mem::take(&mut self.list_changed)
-                        && !write_safe_frame(
-                            &mut writer,
-                            &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
-                            Value::Null,
-                            max_output,
-                        )?
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -592,6 +502,21 @@ pub fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
+fn invoke_tool(task: &PreparedToolCall) -> Result<ToolOutput, BadArguments> {
+    let config = &task.config;
+    call_tool_with_context(
+        &task.tool_name,
+        &task.args_map,
+        &config.skill_dir,
+        config.queue_file.as_deref(),
+        config.collab_file.as_deref(),
+        config.pinned_agent.as_deref(),
+        task.now,
+        config.permission_mode.as_deref(),
+        task.text_budget,
+    )
+}
+
 fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: bool) -> Value {
     // Move the payloads into the frame without copying them through json!.
     let mut frame = jsonrpc_result(id, json!({
@@ -603,89 +528,6 @@ fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: boo
     }
     frame["result"]["isError"] = Value::Bool(is_error);
     frame
-}
-
-fn write_safe_frame<W: Write>(
-    writer: &mut W,
-    response: &Value,
-    fallback_id: Value,
-    max_output: usize,
-) -> io::Result<bool> {
-    let frame = match encode_frame(response, max_output) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            eprintln!("fw-mcp: response framing failed or exceeded limit");
-            let err_with_id = jsonrpc_error(fallback_id, ERR_INTERNAL, "internal error");
-            match encode_frame(&err_with_id, max_output) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    let err_null = jsonrpc_error(Value::Null, ERR_INTERNAL, "internal error");
-                    encode_frame(&err_null, usize::MAX).expect("minimal error frame must encode")
-                }
-            }
-        }
-    };
-
-    match writer.write_all(&frame).and_then(|()| writer.flush()) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-enum LineRead {
-    Eof,
-    Line(Vec<u8>),
-    Oversized,
-}
-
-/// Read one `\n`-delimited line from `reader` without allocating more than `max_bytes`.
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
-    let mut buf = Vec::new();
-    let mut oversized = false;
-
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if buf.is_empty() && !oversized {
-                return Ok(LineRead::Eof);
-            }
-            return Ok(if oversized {
-                LineRead::Oversized
-            } else {
-                LineRead::Line(buf)
-            });
-        }
-
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if !oversized {
-                if buf.len().saturating_add(take) > max_bytes {
-                    oversized = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(&available[..take]);
-                }
-            }
-            reader.consume(take);
-            return Ok(if oversized {
-                LineRead::Oversized
-            } else {
-                LineRead::Line(buf)
-            });
-        }
-
-        let len = available.len();
-        if !oversized {
-            if buf.len().saturating_add(len) > max_bytes {
-                oversized = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(available);
-            }
-        }
-        reader.consume(len);
-    }
 }
 
 /// Read startup-only JSON `--sources-config` safely (expects `{ "queue_file"?: "<abs path>" }`).

@@ -2,6 +2,7 @@
 //! descriptors on `tools/list`.
 
 use super::*;
+use crate::strict_json::encode_frame;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
