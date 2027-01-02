@@ -19,7 +19,11 @@ impl HeldCursor {
     }
 
     pub(super) fn continuation(&self, launched: usize, exhausted: bool) -> Option<(String, i64)> {
-        if launched == 0 && exhausted { self.max_held.clone() } else { None }
+        if launched == 0 && exhausted {
+            self.max_held.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -34,7 +38,10 @@ pub(super) struct PollClock {
 
 impl From<ClockReading> for PollClock {
     fn from(now: ClockReading) -> Self {
-        Self { now, unsafe_through_ms: None }
+        Self {
+            now,
+            unsafe_through_ms: None,
+        }
     }
 }
 
@@ -46,10 +53,16 @@ impl Default for PollClock {
 
 impl PollClock {
     pub(super) fn observe(&mut self, now: ClockReading) {
-        if self.now.boot_ms == 0 || now.boot_ms < self.now.boot_ms || now.step_since(&self.now).is_some() {
+        if self.now.boot_ms == 0
+            || now.boot_ms < self.now.boot_ms
+            || now.step_since(&self.now).is_some()
+        {
             // A backward step can make a cached pre-step timestamp look new
             // once wall time catches up. Exclude the overlap on both scales.
-            let projected = self.now.projected_wall_ms(now.boot_ms).unwrap_or(now.wall_ms);
+            let projected = self
+                .now
+                .projected_wall_ms(now.boot_ms)
+                .unwrap_or(now.wall_ms);
             self.unsafe_through_ms = Some(now.wall_ms.max(projected));
         }
         self.now = now;
@@ -118,13 +131,24 @@ pub(super) struct Selection {
 
 impl Selection {
     pub(super) fn admitted_modes(
-        &self, status: &Value, config: &Value, settings: &ToggleState, providers: &Value, provider: &str,
+        &self,
+        status: &Value,
+        config: &Value,
+        settings: &ToggleState,
+        providers: &Value,
+        provider: &str,
     ) -> Result<Value, &'static str> {
         let modes = pacing_modes(status, config, settings);
-        if pacing_gate_with_toggles(status, &modes, Some(settings), provider) != ProviderGateDecision::Allow
+        if pacing_gate_with_toggles(status, &modes, Some(settings), provider)
+            != ProviderGateDecision::Allow
             || (self.refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace
                 && !pacing::provider_burn_until_on_pace_eligible(
-                    status, &modes, providers, Some(settings), provider, chrono::Utc::now(),
+                    status,
+                    &modes,
+                    providers,
+                    Some(settings),
+                    provider,
+                    chrono::Utc::now(),
                 ))
         {
             return Err("provider_held");
@@ -158,6 +182,9 @@ pub(super) struct Routes<'a> {
     pub burn_weights: BTreeMap<String, u64>,
     /// Number of tasks assigned to each provider during this refill pass.
     pub burn_assigned: BTreeMap<String, u64>,
+    /// Burn workers each account can still take in this pass. A burn-eligible account
+    /// without an entry is serial and takes one.
+    pub burn_room: BTreeMap<String, usize>,
     /// True when no claimable backlog work exists globally.
     pub empty_backlog: bool,
     /// Set only when project pools are saved.
@@ -185,7 +212,14 @@ impl<'a> Routes<'a> {
         Self {
             sample_heavy: || Some(0),
             checks: crate::worktrees::RefillChecks::unverified(),
-            ..Self::with_store(AutoPolicyStore::new(dir), toggles, &Value::Null, status, &status["providers"], sessions)
+            ..Self::with_store(
+                AutoPolicyStore::new(dir),
+                toggles,
+                &Value::Null,
+                status,
+                &status["providers"],
+                sessions,
+            )
         }
     }
 
@@ -219,6 +253,7 @@ impl<'a> Routes<'a> {
             burn_eligible: Default::default(),
             burn_weights: BTreeMap::new(),
             burn_assigned: BTreeMap::new(),
+            burn_room: BTreeMap::new(),
             empty_backlog: false,
             budget: None,
             resting: Default::default(),
@@ -234,7 +269,8 @@ impl<'a> Routes<'a> {
         self.sessions.is_none_or(|svc| {
             svc.delegate_policy(Some(provider)).is_ok()
                 && svc.read_store().is_ok_and(|store| {
-                    SessionService::check_stream_limits(&store, self.toggles, provider, None).is_ok()
+                    SessionService::check_stream_limits(&store, self.toggles, provider, None)
+                        .is_ok()
                 })
         })
     }
@@ -266,7 +302,15 @@ impl<'a> Routes<'a> {
         let key = canonical_burn_provider(provider);
         if self.burn_eligible.contains(key) || self.burn_eligible.contains(provider) {
             *self.burn_assigned.entry(key.to_owned()).or_default() += 1;
+            let left = self.burn_room.entry(key.to_owned()).or_insert(1);
+            *left = left.saturating_sub(1);
         }
+    }
+
+    /// Whether `provider` may take one more `BurnUntilOnPace` worker.
+    fn burn_open(&self, provider: &str) -> bool {
+        self.burn_eligible.contains(provider)
+            && self.burn_room.get(canonical_burn_provider(provider)) != Some(&0)
     }
 
     pub fn admission(&self, toggles: &ToggleState, prompt: &str) -> Option<AutoRoutePolicy> {
@@ -274,13 +318,21 @@ impl<'a> Routes<'a> {
         let admitted = self.store.load().ok()?;
         self.allowed(toggles, &admitted, prompt)?;
         let classified = admitted.classify_for_auto(Some(&self.store), prompt, &[]);
-        Self::route_policy(toggles, prompt, AutoRoutePolicy::from_classification(&admitted, classified, None))
+        Self::route_policy(
+            toggles,
+            prompt,
+            AutoRoutePolicy::from_classification(&admitted, classified, None),
+        )
     }
 
     fn allowed(&self, t: &ToggleState, admitted: &AutoPolicy, prompt: &str) -> Option<()> {
         if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
             || admitted.auto_delegate_mode == AutoDelegateMode::Off
-            || self.store.frozen_security_flags().requires_confirmation(prompt, &[]).ok()?
+            || self
+                .store
+                .frozen_security_flags()
+                .requires_confirmation(prompt, &[])
+                .ok()?
         {
             return None;
         }
@@ -288,7 +340,9 @@ impl<'a> Routes<'a> {
     }
 
     fn route_policy(
-        t: &ToggleState, prompt: &str, mut policy: AutoRoutePolicy,
+        t: &ToggleState,
+        prompt: &str,
+        mut policy: AutoRoutePolicy,
     ) -> Option<AutoRoutePolicy> {
         policy.sync_ml_isolation(Some(t));
         policy.set_task_context(prompt, &[]);
@@ -311,10 +365,16 @@ impl<'a> Routes<'a> {
         let t = self.toggles;
         // An empty scan needs no routing policy. Load at most once for
         // planning, retaining the independent claim-time reload.
-        let admitted = self.policy.get_or_init(|| self.store.load().ok()).as_ref()?;
+        let admitted = self
+            .policy
+            .get_or_init(|| self.store.load().ok())
+            .as_ref()?;
         self.allowed(t, admitted, prompt)?;
         let Some(classified) = self.classifications.classify(
-            &mut self.planning_left, (id, &revision, prompt), admitted, &self.store,
+            &mut self.planning_left,
+            (id, &revision, prompt),
+            admitted,
+            &self.store,
         ) else {
             self.deferred = true;
             return None;
@@ -331,20 +391,28 @@ impl<'a> Routes<'a> {
             .default_schedule_provider
             .as_deref()
             .filter(|p| *p != "auto");
-        let mut rule = crate::auto_task_routing::resolve_task(&t.auto_routing_rules, prompt, &policy);
-        let model_pin = t.default_schedule_model.as_deref()
+        let mut rule =
+            crate::auto_task_routing::resolve_task(&t.auto_routing_rules, prompt, &policy);
+        let model_pin = t
+            .default_schedule_model
+            .as_deref()
             .filter(|m| !m.is_empty() && *m != "auto");
         if let Some(model) = model_pin {
             rule.model = model.to_owned();
             if rule.pinned_provider(self.providers).is_none() {
                 // Cross-tier pins need the destination tier's effort and eligibility checks.
-                rule = crate::auto_task_routing::default_rules().into_iter().find_map(|mut r| {
-                    r.model = model.to_owned();
-                    r.pinned_provider(self.providers).map(|_| r)
-                })?;
+                rule = crate::auto_task_routing::default_rules()
+                    .into_iter()
+                    .find_map(|mut r| {
+                        r.model = model.to_owned();
+                        r.pinned_provider(self.providers).map(|_| r)
+                    })?;
             }
         }
-        let snap = crate::http::Snapshot { status: &self.status, providers: self.providers };
+        let snap = crate::http::Snapshot {
+            status: &self.status,
+            providers: self.providers,
+        };
         let mut decision = crate::web_host_routes::evaluate_worker(
             &snap,
             None,
@@ -385,7 +453,7 @@ impl<'a> Routes<'a> {
             {
                 continue;
             }
-            if burn_only && !self.burn_eligible.contains(provider) {
+            if burn_only && !self.burn_open(provider) {
                 continue;
             }
             if model_pin.is_some_and(|pin| pin != model) {
@@ -397,7 +465,10 @@ impl<'a> Routes<'a> {
             {
                 continue;
             }
-            if !valid.iter().any(|(_, existing, _, _)| *existing == provider) {
+            if !valid
+                .iter()
+                .any(|(_, existing, _, _)| *existing == provider)
+            {
                 valid.push((kind, provider, model, effort));
             }
         }
@@ -484,13 +555,23 @@ mod tests {
         let mut cache = Classifications::default();
         let mut left = CLASSIFICATIONS_PER_PHASE;
         for i in 0..CLASSIFICATIONS_PER_PHASE {
-            assert!(cache.classify(&mut left, (&i.to_string(), "r1", "docs"), &policy, &store).is_some());
+            assert!(
+                cache
+                    .classify(&mut left, (&i.to_string(), "r1", "docs"), &policy, &store)
+                    .is_some()
+            );
         }
         assert_eq!(left, 0);
-        assert!(cache.classify(&mut left, ("new", "r1", "docs"), &policy, &store).is_none());
+        assert!(
+            cache
+                .classify(&mut left, ("new", "r1", "docs"), &policy, &store)
+                .is_none()
+        );
         let mut next = CLASSIFICATIONS_PER_PHASE;
         let mut check = |rev, prompt, policy: &AutoPolicy| {
-            cache.classify(&mut next, ("0", rev, prompt), policy, &store).unwrap();
+            cache
+                .classify(&mut next, ("0", rev, prompt), policy, &store)
+                .unwrap();
             CLASSIFICATIONS_PER_PHASE - next
         };
         assert_eq!(check("r1", "docs", &policy), 0);
@@ -510,10 +591,21 @@ mod tests {
         let mut cache = Classifications::default();
         let expected = cache.classify(&mut 1, item, &policy, &store).unwrap();
         cache.clear_memory();
-        assert_eq!(cache.classify(&mut 0, item, &policy, &store).unwrap(), expected);
+        assert_eq!(
+            cache.classify(&mut 0, item, &policy, &store).unwrap(),
+            expected
+        );
         cache.clear_memory();
-        assert!(cache.classify(&mut 0, ("id","revision","modified"), &policy, &store).is_none());
-        assert!(cache.classify(&mut 0, ("id","next","docs"), &policy, &store).is_none());
+        assert!(
+            cache
+                .classify(&mut 0, ("id", "revision", "modified"), &policy, &store)
+                .is_none()
+        );
+        assert!(
+            cache
+                .classify(&mut 0, ("id", "next", "docs"), &policy, &store)
+                .is_none()
+        );
         policy.high_risk_rules[0].patterns.push("docs".into());
         assert!(cache.classify(&mut 0, item, &policy, &store).is_none());
     }
@@ -542,13 +634,19 @@ mod tests {
         let store = AutoPolicyStore::new(root.path());
         let policy = AutoPolicy::default();
         let item = ("id", "revision", "docs");
-        let expected = Classifications::default().classify(&mut 1, item, &policy, &store).unwrap();
+        let expected = Classifications::default()
+            .classify(&mut 1, item, &policy, &store)
+            .unwrap();
         // A configured model would give each instance its own cache namespace.
         let cached = Classifications::default().classify(&mut 0, item, &policy, &store);
         assert_eq!(cached, Some(expected));
         #[cfg(feature = "onnx-decision")]
         assert_eq!(
-            store.model.get().expect("classification consults the model").availability(),
+            store
+                .model
+                .get()
+                .expect("classification consults the model")
+                .availability(),
             Err("model_not_configured")
         );
     }
@@ -563,8 +661,15 @@ mod tests {
         fallback.fallback_reason = Some("prediction_unavailable");
         cache.remember(("id", "rev", "docs"), &policy, fallback);
         let mut left = 1;
-        assert!(cache.classify(&mut left, ("id", "rev", "docs"), &policy, &store).is_some());
-        assert_eq!(left, 0, "a transient fallback must spend a fresh classification");
+        assert!(
+            cache
+                .classify(&mut left, ("id", "rev", "docs"), &policy, &store)
+                .is_some()
+        );
+        assert_eq!(
+            left, 0,
+            "a transient fallback must spend a fresh classification"
+        );
     }
 
     #[test]
@@ -582,26 +687,48 @@ mod tests {
             "active_slots_per_pool":{"local":0}, "active_slots_per_host":{"local":0},
             "active_heavy_local":0, "current_ram_pct":40, "active_conflict_keys":[],
             "provider_gates":{"claude":"allow", "codex":"allow"}, "burn_mode_providers":[]
-        })).unwrap();
+        }))
+        .unwrap();
         let refill = |t: &ToggleState, used| {
             let status = raw(used);
             Routes::new(root.path(), t, &status, None).select(
-                "docs-1", "Improve documentation", String::new(), Default::default(), &snapshot,
+                "docs-1",
+                "Improve documentation",
+                String::new(),
+                Default::default(),
+                &snapshot,
                 fw_core::elastic_pools::RefillMode::Always,
             )
         };
         let auto = |used| {
             crate::web_host_routes::select_cloud_candidate(
-                &raw(used), &json!({}), crate::dispatch_eval::RiskLevel::Medium, None, Some(&t), true, now,
-            ).unwrap().provider.as_str()
+                &raw(used),
+                &json!({}),
+                crate::dispatch_eval::RiskLevel::Medium,
+                None,
+                Some(&t),
+                true,
+                now,
+            )
+            .unwrap()
+            .provider
+            .as_str()
         };
         assert_eq!(refill(&t, 47.0).as_deref(), Some("claude"));
         assert_eq!(auto(50.0), "codex");
         assert_eq!(refill(&t, 49.0).as_deref(), Some("codex"));
-        assert_eq!(auto(49.0), "codex", "refill must not reset the settled latch");
+        assert_eq!(
+            auto(49.0),
+            "codex",
+            "refill must not reset the settled latch"
+        );
         assert_eq!(refill(&t, 47.0).as_deref(), Some("claude"));
         let mut capped = t.clone();
-        capped.provider_pacing.get_mut("claude").unwrap().hard_cap_pct = Some(45.0);
+        capped
+            .provider_pacing
+            .get_mut("claude")
+            .unwrap()
+            .hard_cap_pct = Some(45.0);
         assert_eq!(refill(&capped, 47.0).as_deref(), Some("codex"));
     }
 }

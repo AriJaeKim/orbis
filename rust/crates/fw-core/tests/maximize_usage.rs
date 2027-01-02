@@ -1,12 +1,13 @@
 //! Integration and edge-case tests for `fw_core::maximize_usage`.
 
 use fw_core::maximize_usage::{
-    BackgroundTaskCategory, BurnWindowKind, CacheWarmthContext, CacheWarmthState,
+    BackgroundTaskCategory, BurnWindow, BurnWindowKind, CacheWarmthContext, CacheWarmthState,
     DEFAULT_MAX_TELEMETRY_AGE_S, EffortHint, FIVE_HOUR_WINDOW_MINUTES, FIVE_HOUR_WINDOW_S,
     FiveHourWindowState, GlidePathPosture, LeverAction, LeverId, LeverStatus, MaximizePlan,
-    MaximizeSnapshot, MaximizeUsageConfig, ModelTierHint, PlanStatus, QueuedTask,
-    SecondaryProviderTelemetry, StreamScalingHint, TaskRisk, WEEKLY_WINDOW_MINUTES,
-    WindowTelemetry, evaluate_maximize_plan,
+    MaximizeSnapshot, MaximizeUsageConfig, ModelTierHint, PlanStatus, QueuedTask, SchmittLatch,
+    SchmittSample, SecondaryProviderTelemetry, StreamScalingHint, TaskRisk, WEEKLY_WINDOW_MINUTES,
+    WindowTelemetry, dhondt_outranks, evaluate_maximize_plan, pipeline_headroom,
+    smith_effective_pct,
 };
 use serde_json::json;
 
@@ -640,4 +641,32 @@ fn full_five_lever_plan_roundtrips_json_and_preserves_canonical_order() {
     let plan_roundtrip: MaximizePlan =
         serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
     assert_eq!(plan, plan_roundtrip);
+}
+
+#[test]
+fn reservations_stop_catch_up_before_the_meter_shows_them() {
+    let weekly = |inflight_pct| BurnWindow {
+        observed_pct: Some(30.0),
+        inflight_pct,
+        cap_pct: 85.0,
+    };
+    let mut latch = SchmittLatch::default();
+    let mut step = |inflight: f64, now_s: f64| {
+        let used = smith_effective_pct(Some(30.0), inflight).unwrap();
+        latch.update(SchmittSample {
+            now_s,
+            observed_at_s: Some(NOW),
+            reset_at_s: Some(NOW + 86_400.0),
+            gap_pct: Some(used - 50.0),
+            tripped: weekly(inflight).is_full(),
+        })
+    };
+    assert!(step(0.0, NOW));
+    assert!(
+        !step(20.0, NOW + 1.0),
+        "the reserved work reaches even pace"
+    );
+    assert_eq!(pipeline_headroom(&[weekly(20.0)]), Some(35));
+    assert_eq!(pipeline_headroom(&[weekly(55.0)]), Some(0));
+    assert!(dhondt_outranks(60, 1, 20, 0));
 }
