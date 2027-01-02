@@ -69,7 +69,10 @@ export interface HostSession {
   readonly client: DaemonClient;
   readonly outbox: DurableOutbox;
   snapshot(): Promise<CacheSnapshot>;
+  /** Includes streamed text the cache does not hold yet. */
   tail(threadId: string): Promise<ThreadPage | null>;
+  /** Moves whenever a sync or a streamed chunk may have changed snapshot() or tail(). */
+  revision(): number;
   sync(): Promise<void>;
   /** Runs until aborted or invalidated. A transient error is reported before retry. */
   watch(signal: AbortSignal, onChange: (error?: unknown) => void, options?: WatchOptions): Promise<void>;

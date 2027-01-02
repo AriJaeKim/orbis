@@ -6,7 +6,13 @@ import { InvalidDaemonResponse } from './contracts';
 export type Frame = { event: string; id: string | null; data: string };
 const MAX_FRAME_CHARS = 256 * 1024;
 const CURSOR = /^[a-zA-Z0-9_-]{1,128}-[0-9]{1,20}$/;
-const IDLE_MS = 90_000;
+// The daemon sends a keepalive every 20 s. Silence this long means the route died, as on a VPN roam.
+const IDLE_MS = 35_000;
+
+/** The event stream refused the bearer token. Retrying with the same token cannot succeed. */
+export class SseAuthError extends DaemonError {
+  constructor() { super('Unable to open the event stream.', 401); }
+}
 
 function parse(frame: string): Frame | null {
   let id: string | null = null;
@@ -47,6 +53,7 @@ export async function streamOnce(
       method: 'GET', headers, signal: controller.signal, credentials: 'omit', redirect: 'error',
     });
     clearTimeout(timer);
+    if (response.status === 401) throw new SseAuthError();
     if (!response.ok) throw new DaemonError('Unable to open the event stream.', response.status);
     if (!response.body || response.headers?.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
       throw new InvalidDaemonResponse();

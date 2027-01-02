@@ -76,7 +76,8 @@ export function cacheDb(access: Access) {
     await db.runAsync('INSERT INTO tails VALUES (?,?)', id, JSON.stringify(page));
   });
 
-  function publish(lastEventId: string | null, listing?: Pick<CacheSnapshot, 'threads' | 'quotas' | 'peers'>) {
+  /** An undefined lastEventId keeps the replay cursor where it is. */
+  function publish(lastEventId: string | null | undefined, listing?: Pick<CacheSnapshot, 'threads' | 'quotas' | 'peers'>) {
     return access(db => transaction(db, async () => {
       if (listing) {
         await db.execAsync('UPDATE threads SET position=NULL; DELETE FROM quotas; DELETE FROM peers;');
@@ -100,7 +101,8 @@ export function cacheDb(access: Access) {
           FROM tails,json_each(tails.page,'$.messages') AS m;
         DELETE FROM tails;
       `);
-      await db.runAsync('UPDATE sync_cursors SET lastEventId=?,lastSyncedAt=?', lastEventId, Date.now());
+      await db.runAsync('UPDATE sync_cursors SET lastSyncedAt=?', Date.now());
+      if (lastEventId !== undefined) await db.runAsync('UPDATE sync_cursors SET lastEventId=?', lastEventId);
     }));
   }
 

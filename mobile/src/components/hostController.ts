@@ -38,6 +38,8 @@ type Host = {
   session: HostSession; view: HostView; boxes: Boxes; previous?: Boxes;
   unsubscribers: (() => void)[];
   closed: boolean; stop?: AbortController; watching: Promise<void>; reading: boolean; stale: boolean;
+  /** The session revision the view was read at. */
+  revision: number;
 };
 const message = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -189,6 +191,8 @@ export class HostController {
   private async bind(session: HostSession) {
     if (this.host?.session === session) return;
     const { uuid } = session.profile;
+    // Taken before the reads, so a change that lands during them is read again.
+    const revision = session.revision();
     const [snapshot, rows, drafts] = await Promise.all([
       session.snapshot(), session.outbox.list(), session.outbox.drafts.list(),
     ]);
@@ -198,7 +202,7 @@ export class HostController {
     this.retire();
     const host: Host = {
       session, boxes: new Map(), unsubscribers: [], previous: this.boxes.get(uuid),
-      closed: false, watching: Promise.resolve(), reading: false, stale: false,
+      closed: false, watching: Promise.resolve(), reading: false, stale: false, revision,
       view: {
         key: uuid + ':' + (++sessions), profile: session.profile, client: session.client, snapshot, threadId, tail,
         connection: this.state.foreground ? 'connecting' : 'paused', connectionError: '',
@@ -331,10 +335,13 @@ export class HostController {
     try {
       while (host.stale && !host.closed) {
         host.stale = false;
+        const revision = host.session.revision();
         const snapshot = await host.session.snapshot();
-        // Two syncs can commit in one millisecond. The event ID tells them apart.
+        // Streamed text, and two syncs in one millisecond, move the revision but not the sync time.
         const shown = host.view.snapshot;
-        if (snapshot.lastSyncedAt === shown.lastSyncedAt && snapshot.lastEventId === shown.lastEventId) continue;
+        if (revision === host.revision && snapshot.lastSyncedAt === shown.lastSyncedAt
+          && snapshot.lastEventId === shown.lastEventId) continue;
+        host.revision = revision;
         const selected = host.view.threadId;
         let threadId = selected;
         if (!snapshot.threads.some(thread => thread.id === threadId)) threadId = snapshot.threads[0]?.id;

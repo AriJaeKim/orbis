@@ -13,6 +13,6 @@
         "NSAppTransportSecurity": { "NSAllowsLocalNetworking": true }
       }
     },
-    "plugins": [["expo-secure-store", { "configureAndroidBackup": true }], ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]]
+    "plugins": [["expo-secure-store", { "configureAndroidBackup": false }], "./plugins/withNoDataTransfer", ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]]
   }
 }

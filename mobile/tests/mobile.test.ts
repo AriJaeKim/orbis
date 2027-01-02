@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { type Connection, validateConnection, validateServerUrl } from '../src/api/connection';
+import { type Connection, isPrivateIp, validateConnection, validateServerUrl } from '../src/api/connection';
 import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
 import { imageGroups, threadImages } from '../src/api/threadImages';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from '../src/screens/threadPreviews';
@@ -410,6 +410,23 @@ test('server URL accepts HTTPS, loopback, and opted-in private addresses', () =>
   for (const host of ['192.168.1.1', '10.0.0.1', '172.31.0.1', '100.64.0.1', '100.127.255.255']) {
     assert.throws(() => validateServerUrl('http://' + host));
     assert.equal(validateServerUrl('http://' + host, true), 'http://' + host);
+  }
+});
+
+test('private HTTP covers Tailscale and ULA IPv6 literals and refuses other IPv6', () => {
+  for (const host of ['[fd7a:115c:a1e0::1]', '[fc00::1]', '[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]']) {
+    const url = 'http://' + host + ':39280';
+    assert.equal(validateServerUrl(url, true), url);
+    assert.throws(() => validateServerUrl(url), /private or Tailscale/);
+  }
+  for (const host of ['[2001:4860:4860::8888]', '[fe80::1]', '[fec0::1]', '[fbff::1]', '[fe00::1]', '[::]',
+    '[::ffff:10.0.0.1]']) assert.throws(() => validateServerUrl('http://' + host, true), host);
+  for (const host of ['::1', '[::1]', 'fd00::', 'FD7A:115C:A1E0::1', '[fd00:1:2:3:4:5:6:7]']) {
+    assert.equal(isPrivateIp(host), true, host);
+  }
+  for (const host of ['', 'fd00', 'fd00:::1', 'fd00::1::2', 'fd00:1:2:3:4:5:6', 'fd00:1:2:3:4:5:6:7:8',
+    'fd00:1:2:3::4:5:6:7', 'fd00::g', 'fd00::12345', 'fd00::1%wlan0', '::2', '2001:db8::1']) {
+    assert.equal(isPrivateIp(host), false, host);
   }
 });
 

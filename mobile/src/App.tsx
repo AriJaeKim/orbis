@@ -19,6 +19,7 @@ import { ConsoleScreen, WorkScreen } from './screens/ConsoleScreen';
 import { NowScreen } from './screens/NowScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { createConnectionStore } from './storage/connectionStore';
+import { movedSetting } from './storage/movedSetting';
 import { openMobileStorage } from './storage/native';
 import {
   Button, Copy, keyboardAvoidingBehavior, NOT_CONNECTED, Page,
@@ -33,8 +34,8 @@ const store = createConnectionStore(SecureStore, KEYCHAIN_OPTIONS);
 const controller = new HostController(() => openMobileStorage(SecureStore, KEYCHAIN_OPTIONS));
 const approvalSession = createApprovalSessions();
 const owner = requireOptionalNativeModule<OwnerTransport>('orbis-owner');
-const THEME_KEY = 'orbis.theme';
-const ROUTE_KEY = 'orbis.destination';
+const themeSetting = movedSetting('orbis.theme', preferences, SecureStore, KEYCHAIN_OPTIONS);
+const routeSetting = movedSetting('orbis.destination', preferences, SecureStore, KEYCHAIN_OPTIONS);
 const testConnection = async (connection: Connection) => {
   await createDaemonClient(connection, fetch).fetchStatus();
 };
@@ -43,12 +44,10 @@ export default function App() {
   const [tab, setTab] = useState<Destination>('Now');
   const [scope, setScope] = useState({ host: '', id: '' });
   const navigated = useRef(false);
-  const saving = useRef(Promise.resolve());
   function navigate(next: Destination) {
     navigated.current = true;
     setTab(next);
-    saving.current = saving.current.then(() => SecureStore.setItemAsync(ROUTE_KEY, next, KEYCHAIN_OPTIONS))
-      .catch(() => { /* Navigation still works if storage is unavailable. */ });
+    void routeSetting.save(next).catch(() => { /* Navigation still works if storage is unavailable. */ });
   }
   const [theme, setTheme] = useState<ThemeName>('dark');
   const [themeError, setThemeError] = useState('');
@@ -70,12 +69,12 @@ export default function App() {
   }, [tab, approvals]);
   const reads = useMemo(() => {
     if (!active) return;
-    const { key, profile } = active;
-    return destinationReads(store.load, fetch, profile.url, () => {
+    const { key, client } = active;
+    return destinationReads(client, () => {
       const host = controller.snapshot();
       return host.active?.key === key && !host.switchingTo;
     });
-  }, [active?.key, active?.profile.url]);
+  }, [active?.key]);
 
   useEffect(() => {
     let mounted = true;
@@ -88,15 +87,10 @@ export default function App() {
       : Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
     controller.setForeground(AppState.currentState === 'active');
     void controller.start();
-    void SecureStore.getItemAsync(ROUTE_KEY, KEYCHAIN_OPTIONS).then(value => {
+    void routeSetting.load().then(value => {
       if (mounted && !navigated.current) setTab(restoreDestination(value));
     }, () => { /* First visit opens Now. */ });
-    void preferences.getItem(THEME_KEY).then(async saved => {
-      if (saved !== null) return saved;
-      const legacy = await SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS);
-      if (legacy !== null) await preferences.setItem(THEME_KEY, legacy);
-      return legacy;
-    }).then(value => {
+    void themeSetting.load().then(value => {
       if (mounted && (value === 'light' || value === 'dark' || value === 'high-contrast' || value === 'xreal-hud')) {
         setTheme(value);
       }
@@ -112,7 +106,7 @@ export default function App() {
 
   function changeTheme(value: ThemeName) {
     setTheme(value);
-    void preferences.setItem(THEME_KEY, value).catch(() => {
+    void themeSetting.save(value).catch(() => {
       setThemeError('Could not remember the appearance setting on this device.');
     });
   }

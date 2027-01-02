@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { validateConnection } from '../src/api/connection';
+import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
+import { unauthorized } from '../src/api/hostSession';
 import { destinationReads, projectsFrom, restoreDestination, scoped, tabs, workFrom } from '../src/routeRegistry';
+import { movedSetting } from '../src/storage/movedSetting';
+import { response } from '../src/storage/nodeSqlite';
+
+const origin = 'https://local.test';
+const client = (transport: DaemonFetch) => createDaemonClient(
+  validateConnection({ serverUrl: origin, token: 't'.repeat(32), allowPrivateHttp: false }), transport);
+const signal = new AbortController().signal;
 
 test('four destinations restore current and legacy tabs, defaulting safely to Now', () => {
   assert.deepEqual(tabs, ['Now', 'Chat', 'Work', 'System']);
@@ -34,32 +44,82 @@ test('daemon backlog repo matches project ID, repository tag and workspace, with
 });
 
 test('a host change discards both late starts and replies', async () => {
-  const origin = 'https://local.test';
   let current = true, calls = 0;
-  const reads = destinationReads(async () => ({ serverUrl: origin, token: 't'.repeat(32), allowPrivateHttp: false }),
-    async () => {
-      calls++;
-      current = false;
-      return { ok: true, status: 200, json: async () => ({ projects: [] }) };
-    }, origin, () => current);
-  const signal = new AbortController().signal;
+  const reads = destinationReads(client(async () => {
+    calls++;
+    current = false;
+    return response({ projects: [] });
+  }), () => current);
   await assert.rejects(reads.projects(signal));
   await assert.rejects(reads.projects(signal));
   assert.equal(calls, 1);
 });
 
 test('only loads memory for the selected project through the generated route', async () => {
-  const origin = 'https://local.test';
   const paths: string[] = [];
-  const reads = destinationReads(async () => ({ serverUrl: origin, token: 't'.repeat(32), allowPrivateHttp: false }),
-    async url => {
-      paths.push(String(url));
-      return { ok: true, status: 200, json: async () => ({ memories: [
-        { project_id: 'a', content: 'Review' }, { project_id: 'b', content: 'Hold' },
-      ] }) };
-    }, origin, () => true);
-  const signal = new AbortController().signal;
+  const reads = destinationReads(client(async url => {
+    paths.push(url);
+    return response({ memories: [{ project_id: 'a', content: 'Review' }, { project_id: 'b', content: 'Hold' }] });
+  }), () => true);
   assert.deepEqual(await reads.memory('a', signal), ['Review']);
   await assert.rejects(reads.memory('../b', signal));
   assert.deepEqual(paths, [origin + '/v1/projects/a/memory']);
+});
+
+test('a refused token reaches the screen as 401; other failures ask for a refresh', async () => {
+  let status = 401;
+  const reads = destinationReads(client(async () => response({}, status)), () => true);
+  for (const read of [() => reads.projects(signal), () => reads.decisions(signal), () => reads.jobs(signal),
+    () => reads.backlog(signal), () => reads.memory('a', signal)]) {
+    await assert.rejects(read(), error => error instanceof DaemonError && unauthorized(error));
+  }
+  status = 503;
+  await assert.rejects(reads.projects(signal), error =>
+    !unauthorized(error) && /Refresh to retry/.test((error as Error).message));
+});
+
+const ROUTE_KEY = 'orbis.destination';
+function stores(stored: Record<string, string> = {}) {
+  const keystore = new Map(Object.entries(stored));
+  const preferences = new Map<string, string>();
+  const state = { full: false, reads: 0 };
+  const setting = movedSetting(ROUTE_KEY, {
+    async getItem(key) { return preferences.get(key) ?? null; },
+    async setItem(key, value) {
+      if (state.full) throw new Error('disk full');
+      preferences.set(key, value);
+    },
+  }, {
+    async getItemAsync(key) { state.reads++; return keystore.get(key) ?? null; },
+    async deleteItemAsync(key) { keystore.delete(key); },
+  }, {});
+  return { keystore, preferences, state, setting };
+}
+
+test('the saved destination moves out of the Keystore once', async () => {
+  const { keystore, preferences, state, setting } = stores({ [ROUTE_KEY]: 'Work', 'orbis.host.a': 'secret' });
+  assert.equal(await setting.load(), 'Work');
+  assert.equal(preferences.get(ROUTE_KEY), 'Work');
+  assert.deepEqual([...keystore.keys()], ['orbis.host.a']);
+  assert.equal(await setting.load(), 'Work');
+  assert.equal(state.reads, 1);
+});
+
+test('a failed move keeps the Keystore copy and the next read retries it', async () => {
+  const { keystore, preferences, state, setting } = stores({ [ROUTE_KEY]: 'Chat' });
+  state.full = true;
+  assert.equal(await setting.load(), 'Chat');
+  assert.equal(keystore.get(ROUTE_KEY), 'Chat');
+  state.full = false;
+  assert.equal(await setting.load(), 'Chat');
+  assert.equal(preferences.get(ROUTE_KEY), 'Chat');
+  assert.equal(keystore.size, 0);
+});
+
+test('a destination chosen during the move is not overwritten by the old one', async () => {
+  const { preferences, setting } = stores({ [ROUTE_KEY]: 'Work' });
+  await Promise.all([setting.load(), setting.save('System')]);
+  assert.equal(preferences.get(ROUTE_KEY), 'System');
+  assert.equal(await setting.load(), 'System');
+  assert.equal(await stores().setting.load(), null);
 });
