@@ -142,7 +142,7 @@ impl Probe<'_> {
     fn symbols_by_name(&self, sql: &SymbolSql<'_>, meta: &mut reader::Metadata, hits: &mut Hits) -> bool {
         let SymbolSql { scol, joined_scope, head, sel_name, display_name, snippet, .. } = sql;
         let conn = self.conn;
-        let sym_indexes = meta.indexes.get_or_insert_with(|| load_table_indexes(conn, "symbols"));
+        let sym_indexes = meta.indexes(conn, "symbols");
         let repo_col = scol.filter(|sc| has_index_prefix(sym_indexes, &[sc, "name"]));
         if repo_col.is_none() && !has_index_prefix(sym_indexes, &["name"]) {
             return false;

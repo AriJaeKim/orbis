@@ -1,5 +1,12 @@
 //! Index metadata stats, read without unbounded full-table `GROUP BY` scans.
 use super::*;
+use std::fmt::Write as _;
+
+/// Maximum bind parameters per batched stats query, well below SQLite's
+/// historical 999-parameter ceiling (`SQLITE_MAX_VARIABLE_NUMBER`).
+const SQLITE_COUNT_BATCH_PARAMS: usize = 500;
+/// Maximum `(source, path)` pairs per batched query (2 bind parameters per pair).
+const SQLITE_COUNT_PAIR_BATCH_SIZE: usize = SQLITE_COUNT_BATCH_PARAMS / 2;
 
 /// The columns and row totals the stats queries choose between.
 struct Shape {
@@ -14,43 +21,65 @@ struct Shape {
 }
 
 /// The table that holds one row per symbol or chunk.
-struct Detail<'s> {
+struct Detail<'s, 'm> {
     table: &'static str,
     src_col: Option<&'s str>,
     path_col: Option<&'static str>,
-    indexes: Vec<Vec<String>>,
+    indexes: &'m [Vec<String>],
     total: Option<u64>,
 }
 
 /// Source, path, language and chunk count (`-1` when the index does not store one).
 type FileRow = (String, String, String, i64);
 // Indexed counts borrow the file rows. GROUP BY yields its own keys.
-type FileCounts<'a> = HashMap<(Cow<'a, str>, Cow<'a, str>), u64>;
+enum FileCounts<'a> {
+    BySource(HashMap<(Cow<'a, str>, Cow<'a, str>), u64>),
+    ByPath(HashMap<Cow<'a, str>, u64>),
+}
 
 pub(crate) fn probe_sqlite_stats_native_until(
     db_path: &Path,
     deadline: Instant,
 ) -> Option<RagSqliteStats> {
-    let mut db = open_readonly_sqlite(db_path, deadline)?;
-    let conn = db.transaction().ok()?;
-    let shape = load_shape(&conn)?;
+    let mut lease = reader::checkout(db_path, deadline)?;
+    let db = lease.reader();
+    #[cfg(test)]
+    if let Some(hook) = tests::ON_STATS_CONN.take() {
+        hook(&mut db.conn);
+    }
+    let meta = &mut db.meta;
+    let conn = db.conn.transaction().ok()?;
+    let stats = probe_sqlite_stats_tx(&conn, meta)?;
+    conn.commit().ok()?;
+    Some(stats)
+}
+
+fn probe_sqlite_stats_tx(
+    conn: &Connection,
+    meta: &mut reader::Metadata,
+) -> Option<RagSqliteStats> {
+    let shape = load_shape(conn, meta)?;
 
     #[cfg(test)]
-    if let Some(change) = tests::AFTER_TOTALS.take() {
+    if let Some(change) = super::tests::AFTER_TOTALS.take() {
         change();
     }
     let mut stats = RagSqliteStats::default();
-    fill_totals(&conn, &shape, &mut stats);
+    fill_totals(conn, meta, &shape, &mut stats);
     if let Some(fcols) = &shape.files {
-        fill_files(&conn, &shape, fcols, &mut stats);
+        fill_files(conn, meta, &shape, fcols, &mut stats);
     }
     Some(stats)
 }
 
-fn load_shape(conn: &Connection) -> Option<Shape> {
-    let tables = load_table_names(conn)?;
-    let columns = |table: &str| tables.contains(table).then(|| load_table_columns(conn, table));
-    let (files, symbols, chunks) = (columns("files"), columns("symbols"), columns("chunks"));
+fn load_shape(conn: &Connection, meta: &mut reader::Metadata) -> Option<Shape> {
+    if meta.tables.is_none() {
+        meta.tables = load_table_names(conn);
+    }
+    let tables = meta.tables.clone()?;
+    let files = tables.contains("files").then(|| meta.columns(conn, "files"));
+    let symbols = tables.contains("symbols").then(|| meta.columns(conn, "symbols"));
+    let chunks = tables.contains("chunks").then(|| meta.columns(conn, "chunks"));
     let has_chunk_count = files.as_ref().is_some_and(|cols| has_col(cols, "chunk_count"));
 
     // Avoid scanning huge tables when `files.chunk_count` exists.
@@ -73,13 +102,18 @@ fn load_shape(conn: &Connection) -> Option<Shape> {
 }
 
 /// Chunk, symbol and vector totals.
-fn fill_totals(conn: &Connection, shape: &Shape, stats: &mut RagSqliteStats) {
+fn fill_totals(
+    conn: &Connection,
+    meta: &mut reader::Metadata,
+    shape: &Shape,
+    stats: &mut RagSqliteStats,
+) {
     let total_chunks = shape.total_chunks;
     if let Some(ccols) = &shape.chunks {
         stats.chunks = total_chunks;
         if has_col(ccols, "embed_digest") {
-            let chunk_indexes = load_table_indexes(conn, "chunks");
-            let can_scan_embed = has_index_prefix(&chunk_indexes, &["embed_digest"])
+            let chunk_indexes = meta.indexes(conn, "chunks");
+            let can_scan_embed = has_index_prefix(chunk_indexes, &["embed_digest"])
                 || total_chunks.is_some_and(|n| n <= MAX_UNINDEXED_VECTOR_SCAN_ROWS);
             if can_scan_embed {
                 stats.vectors = query_u64_scalar(
@@ -104,13 +138,19 @@ fn fill_totals(conn: &Connection, shape: &Shape, stats: &mut RagSqliteStats) {
 }
 
 /// Files metadata, language breakdown, bounded per-file counts, and per-source counts.
-fn fill_files(conn: &Connection, shape: &Shape, fcols: &[String], stats: &mut RagSqliteStats) {
+fn fill_files(
+    conn: &Connection,
+    meta: &mut reader::Metadata,
+    shape: &Shape,
+    fcols: &[String],
+    stats: &mut RagSqliteStats,
+) {
     stats.files_indexed = query_u64_scalar(conn, "SELECT COUNT(*) FROM \"files\"");
 
     let src_col = first_col(fcols, &["repo", "root"]);
     let path_col = first_col(fcols, &["file", "path"]);
     fill_languages(conn, fcols, path_col, stats);
-    let detail = load_detail(conn, shape, src_col);
+    let detail = load_detail(conn, meta, shape, src_col);
 
     if let Some(pcol) = path_col
         && let Some(mut raw_files) = read_files(conn, shape, fcols, src_col, pcol)
@@ -185,11 +225,12 @@ fn fill_languages(
 }
 
 /// Table and index capabilities for the bounded per-file and per-source chunk counts.
-fn load_detail<'s>(
+fn load_detail<'s, 'm>(
     conn: &Connection,
+    meta: &'m mut reader::Metadata,
     shape: &Shape,
     src_col: Option<&'s str>,
-) -> Option<Detail<'s>> {
+) -> Option<Detail<'s, 'm>> {
     let (table, cols, total) = if let Some(scols) = &shape.symbols {
         ("symbols", scols, shape.total_symbols)
     } else {
@@ -199,7 +240,7 @@ fn load_detail<'s>(
         table,
         src_col: src_col.filter(|sc| has_col(cols, sc)),
         path_col: first_col(cols, &["file", "path"]),
-        indexes: load_table_indexes(conn, table),
+        indexes: meta.indexes(conn, table),
         total,
     })
 }
@@ -250,20 +291,96 @@ fn read_files(
 /// `None` means neither is bounded.
 fn count_files<'f>(
     conn: &Connection,
-    detail: &Detail<'_>,
+    detail: &Detail<'_, '_>,
     raw_files: &'f [FileRow],
 ) -> Option<FileCounts<'f>> {
     let (dtbl, dp) = (detail.table, detail.path_col?);
     let indexed_src = detail
         .src_col
-        .filter(|ds| has_index_prefix(&detail.indexes, &[ds, dp]));
-    if indexed_src.is_some() || has_index_prefix(&detail.indexes, &[dp]) {
+        .filter(|ds| has_index_prefix(detail.indexes, &[ds, dp]));
+    if indexed_src.is_some() || has_index_prefix(detail.indexes, &[dp]) {
         Some(count_indexed_files(conn, dtbl, indexed_src, dp, raw_files))
     } else if detail.total.is_some_and(|n| n <= MAX_UNINDEXED_GROUP_ROWS) {
         Some(group_files(conn, dtbl, detail.src_col, dp))
     } else {
         None
     }
+}
+
+fn repeat_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(2));
+    for i in 0..count {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+fn values_ord_pairs(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(10));
+    for i in 0..count {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "({i},?,?)");
+    }
+    out
+}
+
+fn count_column_batched<'f>(
+    conn: &Connection,
+    dtbl: &str,
+    col: &str,
+    keys: impl IntoIterator<Item = &'f str>,
+) -> HashMap<Cow<'f, str>, u64> {
+    let mut seen = HashSet::new();
+    let mut unique: Vec<&'f str> = Vec::new();
+    for key in keys {
+        if seen.insert(key) {
+            unique.push(key);
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    let mut map = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(SQLITE_COUNT_BATCH_PARAMS) {
+        let placeholders = repeat_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT \"{col}\", COUNT(*) FROM \"{dtbl}\" \
+             WHERE \"{col}\" IN ({placeholders}) GROUP BY \"{col}\""
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+        {
+            let mut found = Vec::with_capacity(chunk.len());
+            let mut completed = true;
+            for row in rows {
+                match row {
+                    Ok(pair) => found.push(pair),
+                    Err(_) => {
+                        completed = false;
+                        break;
+                    }
+                }
+            }
+            if completed {
+                for &key in chunk {
+                    map.insert(Cow::Borrowed(key), 0);
+                }
+                for (key, cnt) in found {
+                    if let Ok(u) = u64::try_from(cnt) {
+                        map.insert(Cow::Owned(key), u);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 fn count_indexed_files<'f>(
@@ -273,38 +390,54 @@ fn count_indexed_files<'f>(
     dp: &str,
     raw_files: &'f [FileRow],
 ) -> FileCounts<'f> {
-    let mut map = HashMap::with_capacity(raw_files.len());
     if let Some(ds) = src_col {
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM \"{dtbl}\" WHERE \"{ds}\" = ? AND \"{dp}\" = ?"
-        );
-        if let Ok(mut cstmt) = conn.prepare(&count_sql) {
-            for (s_key, p_key, _, _) in raw_files {
-                if let Ok(cnt) = cstmt.query_row(
-                    [s_key.as_str(), p_key.as_str()],
-                    |r| r.get::<_, i64>(0),
-                ) && let Ok(u) = u64::try_from(cnt)
-                {
-                    map.insert((s_key.as_str().into(), p_key.as_str().into()), u);
+        if raw_files.is_empty() {
+            return FileCounts::BySource(HashMap::new());
+        }
+        let mut map = HashMap::with_capacity(raw_files.len());
+        let mut seen = HashSet::with_capacity(raw_files.len());
+        let mut pairs: Vec<(&'f str, &'f str)> = Vec::with_capacity(raw_files.len());
+        for (s_key, p_key, _, _) in raw_files {
+            let pair = (s_key.as_str(), p_key.as_str());
+            if seen.insert(pair) {
+                pairs.push(pair);
+            }
+        }
+        // SQLite row-value `IN (VALUES ...)` can fall back to a `(ds, ...)` index
+        // instead of the composite `(ds, dp)` index. A `VALUES` CTE with a correlated
+        // covering-index count keeps O(1) batches and avoids temp-B-tree sorting.
+        for chunk in pairs.chunks(SQLITE_COUNT_PAIR_BATCH_SIZE) {
+            let values = values_ord_pairs(chunk.len());
+            let sql = format!(
+                "WITH wanted(ord, s, p) AS (VALUES {values}) \
+                 SELECT w.ord, (SELECT COUNT(*) FROM \"{dtbl}\" t \
+                   WHERE t.\"{ds}\" = w.s AND t.\"{dp}\" = w.p) \
+                 FROM wanted w"
+            );
+            let params = chunk.iter().flat_map(|&(s, p)| [s, p]);
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map(params_from_iter(params), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+            {
+                for (ord, cnt) in rows.flatten() {
+                    if let (Ok(idx), Ok(u)) = (usize::try_from(ord), u64::try_from(cnt))
+                        && let Some(&(s_key, p_key)) = chunk.get(idx)
+                    {
+                        map.insert((Cow::Borrowed(s_key), Cow::Borrowed(p_key)), u);
+                    }
                 }
             }
         }
+        FileCounts::BySource(map)
     } else {
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM \"{dtbl}\" WHERE \"{dp}\" = ?"
-        );
-        if let Ok(mut cstmt) = conn.prepare(&count_sql) {
-            for (_, p_key, _, _) in raw_files {
-                if let Ok(cnt) =
-                    cstmt.query_row([p_key.as_str()], |r| r.get::<_, i64>(0))
-                    && let Ok(u) = u64::try_from(cnt)
-                {
-                    map.insert(("".into(), p_key.as_str().into()), u);
-                }
-            }
-        }
+        FileCounts::ByPath(count_column_batched(
+            conn,
+            dtbl,
+            dp,
+            raw_files.iter().map(|(_, p, _, _)| p.as_str()),
+        ))
     }
-    map
 }
 
 fn group_files(
@@ -313,8 +446,8 @@ fn group_files(
     src_col: Option<&str>,
     dp: &str,
 ) -> FileCounts<'static> {
-    let mut map = HashMap::new();
     if let Some(ds) = src_col {
+        let mut map = HashMap::new();
         let grp_sql = format!(
             "SELECT COALESCE(\"{ds}\", ''), COALESCE(\"{dp}\", ''), COUNT(*) \
              FROM \"{dtbl}\" GROUP BY \"{ds}\", \"{dp}\" LIMIT ?"
@@ -337,7 +470,9 @@ fn group_files(
                 }
             }
         }
+        FileCounts::BySource(map)
     } else {
+        let mut map = HashMap::new();
         let grp_sql = format!(
             "SELECT COALESCE(\"{dp}\", ''), COUNT(*) \
              FROM \"{dtbl}\" GROUP BY \"{dp}\" LIMIT ?"
@@ -350,22 +485,25 @@ fn group_files(
         {
             for (p_k, cnt) in grows.flatten() {
                 if let Ok(u) = u64::try_from(cnt) {
-                    map.insert(("".into(), p_k.into()), u);
+                    map.insert(p_k.into(), u);
                 }
             }
         }
+        FileCounts::ByPath(map)
     }
-    map
 }
 
 fn file_json((s_key, p_key, lang, cc): &FileRow, counts: Option<&FileCounts<'_>>) -> Value {
     let chunks_cnt = if *cc >= 0 {
         u64::try_from(*cc).unwrap_or(0)
-    } else if let Some(map) = counts {
-        map.get(&(s_key.as_str().into(), p_key.as_str().into()))
-            .or_else(|| map.get(&("".into(), p_key.as_str().into())))
-            .copied()
-            .unwrap_or(0)
+    } else if let Some(counts) = counts {
+        match counts {
+            FileCounts::BySource(map) => map
+                .get(&(s_key.as_str().into(), p_key.as_str().into()))
+                .copied()
+                .unwrap_or(0),
+            FileCounts::ByPath(map) => map.get(p_key.as_str()).copied().unwrap_or(0),
+        }
     } else {
         0
     };
@@ -422,27 +560,19 @@ fn read_sources(conn: &Connection, shape: &Shape, sc: &str) -> Vec<(String, u64,
 
 fn count_sources<'f>(
     conn: &Connection,
-    detail: &Detail<'_>,
+    detail: &Detail<'_, '_>,
     file_sources: &'f [(String, u64, Option<u64>)],
 ) -> HashMap<Cow<'f, str>, u64> {
     let (dtbl, Some(ds)) = (detail.table, detail.src_col) else {
         return HashMap::new();
     };
-    let indexed_src = has_index_prefix(&detail.indexes, &[ds]);
-    if indexed_src {
-        let mut map = HashMap::with_capacity(file_sources.len());
-        let count_sql = format!("SELECT COUNT(*) FROM \"{dtbl}\" WHERE \"{ds}\" = ?");
-        if let Ok(mut cstmt) = conn.prepare(&count_sql) {
-            for (src_name, _, _) in file_sources {
-                if let Ok(cnt) =
-                    cstmt.query_row([src_name.as_str()], |r| r.get::<_, i64>(0))
-                    && let Ok(u) = u64::try_from(cnt)
-                {
-                    map.insert(Cow::Borrowed(src_name.as_str()), u);
-                }
-            }
-        }
-        map
+    if has_index_prefix(detail.indexes, &[ds]) {
+        count_column_batched(
+            conn,
+            dtbl,
+            ds,
+            file_sources.iter().map(|(src_name, _, _)| src_name.as_str()),
+        )
     } else if detail.total.is_some_and(|n| n <= MAX_UNINDEXED_GROUP_ROWS) {
         let mut map = HashMap::new();
         let grp_sql = format!(
@@ -464,3 +594,6 @@ fn count_sources<'f>(
         HashMap::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

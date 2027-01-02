@@ -301,30 +301,28 @@ pub(crate) fn load_table_columns(conn: &Connection, table: &str) -> Vec<String> 
 }
 
 fn load_table_indexes(conn: &Connection, table: &str) -> Vec<Vec<String>> {
-    let sql = format!("PRAGMA index_list(\"{table}\")");
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let sql = "SELECT il.seq, ii.name \
+               FROM pragma_index_list(?) AS il \
+               JOIN pragma_index_info(il.name) AS ii \
+               WHERE ii.name IS NOT NULL \
+               ORDER BY il.seq, ii.seqno";
+    let Ok(mut stmt) = conn.prepare_cached(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+    let Ok(rows) = stmt.query_map([table], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    }) else {
         return Vec::new();
     };
-    let index_names: Vec<String> = rows.filter_map(Result::ok).collect();
-    let mut out = Vec::with_capacity(index_names.len());
-    for idx_name in index_names {
-        let escaped = idx_name.replace('"', "\"\"");
-        let info_sql = format!("PRAGMA index_info(\"{escaped}\")");
-        let Ok(mut info_stmt) = conn.prepare(&info_sql) else {
-            continue;
-        };
-        let Ok(info_rows) = info_stmt.query_map([], |row| row.get::<_, Option<String>>(2)) else {
-            continue;
-        };
-        let cols: Vec<String> = info_rows
-            .filter_map(Result::ok)
-            .flatten()
-            .collect();
-        if !cols.is_empty() {
-            out.push(cols);
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut current_seq: Option<i64> = None;
+    for (seq, col) in rows.flatten() {
+        if current_seq != Some(seq) {
+            out.push(Vec::new());
+            current_seq = Some(seq);
+        }
+        if let Some(cols) = out.last_mut() {
+            cols.push(col);
         }
     }
     out
