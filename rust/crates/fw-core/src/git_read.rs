@@ -2,26 +2,53 @@
 //! follow replacement refs or run repository-provided programs.
 #![forbid(unsafe_code)]
 
+mod diff;
+mod diff_format;
 mod hot;
+
+pub use diff::RawWorktreeDiff;
 
 use gix::bstr::ByteSlice;
 use std::{collections::BTreeSet, ops::ControlFlow, path::Path, time::Instant};
 
 pub struct Repository(gix::Repository);
 
-fn options() -> gix::open::Options {
-    gix::open::Options::isolated().config_overrides([
+fn base_overrides() -> [&'static str; 6] {
+    [
         "core.useReplaceRefs=false",
-        // ls-files --others must still see new files when status hides them.
-        "status.showUntrackedFiles=all",
-    ])
+        "core.fsmonitor=false",
+        "core.quotepath=false",
+        "diff.external=",
+        "diff.ignoreSubmodules=all",
+        "submodule.recurse=false",
+    ]
+}
+
+fn options() -> gix::open::Options {
+    let mut overrides = base_overrides().to_vec();
+    // ls-files --others must still see new files when status hides them.
+    overrides.push("status.showUntrackedFiles=all");
+    gix::open::Options::isolated().config_overrides(overrides)
+}
+
+pub(crate) fn porcelain_options() -> gix::open::Options {
+    gix::open::Options::isolated().config_overrides(base_overrides())
 }
 
 impl Repository {
     /// Require the checkout itself, not a bare repo or a directory inside a checkout.
     pub fn open(root: &Path) -> Option<Self> {
+        Self::open_with_options(root, options())
+    }
+
+    /// Open a checkout preserving `status.showUntrackedFiles` for porcelain status/diff.
+    pub fn open_porcelain(root: &Path) -> Option<Self> {
+        Self::open_with_options(root, porcelain_options())
+    }
+
+    fn open_with_options(root: &Path, opts: gix::open::Options) -> Option<Self> {
         let common = hot::checkout_common(root)?;
-        let repo = gix::open_opts(root, options()).ok()?;
+        let repo = gix::open_opts(root, opts).ok()?;
         if repo.is_bare()
             || repo.workdir()?.canonicalize().ok()? != root.canonicalize().ok()?
             || repo.common_dir().canonicalize().ok()? != common.canonicalize().ok()?
@@ -36,6 +63,18 @@ impl Repository {
     pub fn from_git_dir(dir: &Path) -> Option<Self> {
         let repo = gix::open_opts(dir, options().open_path_as_is(true)).ok()?;
         (repo.git_dir().canonicalize().ok()? == dir.canonicalize().ok()?).then_some(Self(repo))
+    }
+
+    /// Open an already validated linked-worktree admin directory paired with its worktree root.
+    /// Does not read `<worktree>/.git`, so tampered worktree gitfiles are ignored.
+    pub fn from_git_dir_with_worktree(admin: &Path, worktree: &Path) -> Option<Self> {
+        hot::check_worktree_admin(admin, worktree)?;
+        let mut repo = gix::open_opts(admin, porcelain_options().open_path_as_is(true)).ok()?;
+        if repo.git_dir().canonicalize().ok()? != admin.canonicalize().ok()? {
+            return None;
+        }
+        repo.set_workdir(Some(worktree.to_owned())).ok()?;
+        Some(Self(repo))
     }
 
     pub fn git_dir(&self) -> &Path {

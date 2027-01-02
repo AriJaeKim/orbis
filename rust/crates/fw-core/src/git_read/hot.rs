@@ -99,6 +99,13 @@ fn check_admin(admin: &Path) -> Option<PathBuf> {
     Some(common)
 }
 
+pub(super) fn check_worktree_admin(admin: &Path, worktree: &Path) -> Option<()> {
+    VerifiedDir::strict(admin).ok()?;
+    check_admin(admin)?;
+    VerifiedDir::strict(worktree).ok()?;
+    Some(())
+}
+
 pub(super) fn checkout_common(root: &Path) -> Option<PathBuf> {
     let marker = root.join(".git");
     let meta = marker.symlink_metadata().ok()?;

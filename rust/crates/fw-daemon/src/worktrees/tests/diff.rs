@@ -717,3 +717,68 @@ fn service_diff_rejects_when_registration_disappears_before_metadata_resolution(
         "expected WorktreeError::NotFound when registration disappears, got: {err:?}"
     );
 }
+
+#[test]
+fn native_gix_worktree_diff_p95_under_budget_with_zero_spawns() {
+    let fix = TempGitFixture::new("fw-wt-gix-p95");
+    for dir in 0..10 {
+        let sub = fix.repo.join(format!("dir_{dir:02}"));
+        fs::create_dir_all(&sub).unwrap();
+        for file in 0..20 {
+            fs::write(
+                sub.join(format!("file_{file:02}.txt")),
+                format!("dir {dir} file {file}\nline 2\nline 3\n"),
+            )
+            .unwrap();
+        }
+    }
+    run_test_git(&fix.repo, &["add", "."]);
+    run_test_git(&fix.repo, &["commit", "-m", "seed 200 files"]);
+
+    let info = create_worktree(
+        &fix.repo,
+        &fix.worktree_root,
+        "wt_p95",
+        "feat/gix-p95",
+        "main",
+    )
+    .unwrap();
+    let wt_path = PathBuf::from(&info.path);
+    for dir in [0, 2, 4, 6, 8] {
+        fs::write(
+            wt_path.join(format!("dir_{dir:02}/file_05.txt")),
+            format!("dir {dir} file 5\nline 2 edited\nline 3\n"),
+        )
+        .unwrap();
+    }
+    fs::write(wt_path.join("untracked_a.txt"), "new a\n").unwrap();
+    fs::write(wt_path.join("untracked_b.txt"), "new b\n").unwrap();
+
+    // Warm once outside the timed window.
+    let warm = worktree_diff(&wt_path, None).unwrap();
+    assert!(warm.diff.contains("+line 2 edited"));
+
+    crate::worktrees::GIT_SPAWNS.with(|n| n.set(0));
+    let mut durations = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let started = Instant::now();
+        let res = worktree_diff(&wt_path, None).unwrap();
+        durations.push(started.elapsed());
+        assert!(!res.truncated && !res.stat_truncated);
+    }
+    assert_eq!(
+        crate::worktrees::GIT_SPAWNS.with(std::cell::Cell::get),
+        0,
+        "native gix worktree_diff must spawn 0 git subprocesses"
+    );
+    durations.sort();
+    let p95 = durations[23];
+    let budget = Duration::from_millis(if cfg!(debug_assertions) { 150 } else { 25 });
+    assert!(
+        p95 <= budget,
+        "expected p95 <= {budget:?}, got {p95:?} (min={:?}, med={:?}, max={:?})",
+        durations[0],
+        durations[12],
+        durations[24]
+    );
+}

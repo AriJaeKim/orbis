@@ -333,6 +333,14 @@ fn zero_git_children() {
         assert!(reader.status(&base, true, 100).is_some());
         let service = WorktreeService::new(root.join("wt-root"), &repo).unwrap();
         assert_eq!(service.list().unwrap().len(), 1);
+        let topic_wt = root.join("wt-root/topic");
+        let direct_diff = crate::worktrees::diff::worktree_diff(&topic_wt, None).unwrap();
+        let svc_diff = service.diff("topic", None).unwrap();
+        assert_eq!(direct_diff, svc_diff);
+        assert!(direct_diff.status.contains("RM"));
+        assert!(direct_diff.status.contains("?? untracked.txt"));
+        assert!(direct_diff.diff.contains("+wt edit"));
+        assert!(direct_diff.diff_stat.contains("Bin"));
         assert_eq!(
             handoff_git(&repo, &["rev-parse", "--verify", "HEAD"]).unwrap(),
             head
@@ -349,7 +357,7 @@ fn zero_git_children() {
                 .unwrap()
                 .unwrap()
                 .len(),
-            1
+            3
         );
         assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
         assert_eq!(
@@ -359,13 +367,24 @@ fn zero_git_children() {
         return;
     }
     let f = TempGitFixture::new("gix-zero");
-    fs::write(f.repo.join("file"), "new").unwrap();
+    fs::write(f.repo.join("file"), "new\n").unwrap();
+    fs::write(f.repo.join("rename_src.txt"), "rename body line 1\nline 2\n").unwrap();
+    fs::write(f.repo.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
     git(&f.repo, &["add", "."]);
     git(&f.repo, &["commit", "-m", "second"]);
     git(
         &f.repo,
         &["worktree", "add", "-b", "topic", "../wt-root/topic"],
     );
+    let topic_wt = f.base.join("wt-root/topic");
+    git(&topic_wt, &["mv", "rename_src.txt", "rename_dst.txt"]);
+    fs::write(
+        topic_wt.join("rename_dst.txt"),
+        "rename body line 1\nwt edit\n",
+    )
+    .unwrap();
+    fs::write(topic_wt.join("blob.bin"), [0u8, 9, 8, 7, 6]).unwrap();
+    fs::write(topic_wt.join("untracked.txt"), "new\n").unwrap();
     assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
     let trace = path_for_git(&f.base.join("trace.json"));
     let trace_path = trace.to_str().unwrap().replace('\\', "/");
@@ -425,4 +444,231 @@ fn nonstandard_metadata_uses_bounded_git_fallback() {
         crate::workspace_routes::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get),
         1
     );
+}
+
+fn oracle_diff(wt: &Path) -> (String, String, String) {
+    let raw_status = git(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=all",
+            "--",
+        ],
+    );
+    let (status, _) =
+        crate::worktrees::diff::process_status_output(raw_status.as_bytes(), false);
+    let stat = git(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "--stat",
+            "--",
+        ],
+    );
+    let patch = git(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "--",
+        ],
+    );
+    (status, stat, patch)
+}
+
+#[test]
+fn differential_worktree_diff_matches_git_oracle_across_states() {
+    let f = TempGitFixture::new("gix-diff-oracle");
+    let utf8_name = "café_日本語.txt";
+    fs::write(f.repo.join("src.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    fs::write(f.repo.join("empty_del.txt"), "").unwrap();
+    fs::write(f.repo.join("text_del.txt"), "only one line\n").unwrap();
+    fs::write(f.repo.join("no_nl_old.txt"), "a\nb").unwrap();
+    fs::write(f.repo.join("no_nl_new.txt"), "a\nb\n").unwrap();
+    fs::write(f.repo.join("no_nl_both.txt"), "a\nb").unwrap();
+    fs::write(f.repo.join("no_nl_ctx.txt"), "a\nb").unwrap();
+    fs::write(f.repo.join("func.rs"), "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let w = 4;\n    let v = x + y + z + w;\n}\n").unwrap();
+    fs::write(f.repo.join(utf8_name), "line one\n").unwrap();
+    fs::write(f.repo.join("bin_mod.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+    fs::write(f.repo.join("bin_del.bin"), [0u8, 4, 5]).unwrap();
+    fs::create_dir_all(f.repo.join("sub")).unwrap();
+    fs::write(f.repo.join("sub/nested.txt"), "one\ntwo\n").unwrap();
+    fs::write(f.repo.join("assume.txt"), "keep\n").unwrap();
+    fs::write(f.repo.join("skip.txt"), "skip\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "seed oracle"]);
+
+    // 1. Clean tree: 0 spawns and empty output.
+    super::super::GIT_SPAWNS.with(|n| n.set(0));
+    let clean = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+    assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
+    assert_eq!((clean.status.as_str(), clean.diff_stat.as_str(), clean.diff.as_str()), ("", "", ""));
+
+    // 2. Mixed staged rename + unstaged edit (RM), staged add/delete, untracked dir,
+    //    EOF-newline combinations, deleted empty/text/binary files, UTF-8 CJK, func ctx,
+    //    and assume-unchanged / skip-worktree.
+    git(&f.repo, &["mv", "src.txt", "dst.txt"]);
+    fs::write(f.repo.join("dst.txt"), "alpha\nbeta-mod\ngamma\n").unwrap();
+    fs::write(f.repo.join("staged_new.txt"), "added\n").unwrap();
+    git(&f.repo, &["add", "staged_new.txt"]);
+    fs::remove_file(f.repo.join("empty_del.txt")).unwrap();
+    fs::remove_file(f.repo.join("text_del.txt")).unwrap();
+    fs::remove_file(f.repo.join("bin_del.bin")).unwrap();
+    fs::write(f.repo.join("no_nl_old.txt"), "a\nb\n").unwrap();
+    fs::write(f.repo.join("no_nl_new.txt"), "a\nb").unwrap();
+    fs::write(f.repo.join("no_nl_both.txt"), "a\nc").unwrap();
+    fs::write(f.repo.join("no_nl_ctx.txt"), "top\na\nb").unwrap();
+    fs::write(f.repo.join("func.rs"), "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let w = 4;\n    let v = x + y + z + w + 1;\n}\n").unwrap();
+    fs::write(f.repo.join(utf8_name), "line one\nrésumé\n").unwrap();
+    fs::write(f.repo.join("bin_mod.bin"), [0u8, 9, 8, 7, 6, 5]).unwrap();
+    fs::write(f.repo.join("sub/nested.txt"), "one\ntwo edited\n").unwrap();
+    fs::create_dir_all(f.repo.join("untracked_dir/inner")).unwrap();
+    fs::write(f.repo.join("untracked_dir/inner/a.txt"), "new\n").unwrap();
+    git(&f.repo, &["update-index", "--assume-unchanged", "assume.txt"]);
+    fs::write(f.repo.join("assume.txt"), "ignored dirty\n").unwrap();
+    git(&f.repo, &["update-index", "--skip-worktree", "skip.txt"]);
+    fs::write(f.repo.join("skip.txt"), "ignored skip\n").unwrap();
+
+    let (exp_status, exp_stat, exp_patch) = oracle_diff(&f.repo);
+    super::super::GIT_SPAWNS.with(|n| n.set(0));
+    let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+    assert_eq!(
+        super::super::GIT_SPAWNS.with(std::cell::Cell::get),
+        0,
+        "oracle states must run purely in Rust with 0 git spawns"
+    );
+    assert_eq!(actual.status, exp_status);
+    assert_eq!(actual.diff_stat, exp_stat);
+    assert_eq!(actual.diff, exp_patch);
+
+    // 3. status.showUntrackedFiles=all expands untracked_dir/inner/a.txt.
+    git(&f.repo, &["config", "status.showUntrackedFiles", "all"]);
+    let (exp_status_all, exp_stat_all, exp_patch_all) = oracle_diff(&f.repo);
+    super::super::GIT_SPAWNS.with(|n| n.set(0));
+    let actual_all = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+    assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
+    assert_eq!(actual_all.status, exp_status_all);
+    assert!(actual_all.status.contains("?? untracked_dir/inner/a.txt"));
+    assert_eq!(actual_all.diff_stat, exp_stat_all);
+    assert_eq!(actual_all.diff, exp_patch_all);
+}
+
+#[test]
+fn fallback_triggers_cleanly_on_submodule_conflict_filter_symlink_and_autocrlf() {
+    // 1. Submodule gitlink (160000) falls back to git.exe.
+    {
+        let f = TempGitFixture::new("gix-fb-sub");
+        let sub_sha = head(&f.repo);
+        git(
+            &f.repo,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{sub_sha},sub")],
+        );
+        fs::write(f.repo.join("README.md"), "hello world\nsub fb\n").unwrap();
+        let (exp_status, exp_stat, exp_patch) = oracle_diff(&f.repo);
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert_eq!((actual.status, actual.diff_stat, actual.diff), (exp_status, exp_stat, exp_patch));
+    }
+
+    // 2. Filter driver config falls back and neutralizes the filter command.
+    {
+        let f = TempGitFixture::new("gix-fb-filter");
+        let marker = f.base.join("filter_should_not_run.txt");
+        let marker_posix = path_for_git(&marker).to_string_lossy().replace('\\', "/");
+        git(
+            &f.repo,
+            &["config", "filter.demo.clean", &format!("sh -c 'echo pwned > \"{marker_posix}\"; cat'")],
+        );
+        fs::write(f.repo.join("README.md"), "hello world\nfilter fb\n").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert!(!marker.exists());
+        assert!(actual.diff.contains("+filter fb"));
+    }
+
+    // 3. Symlink index entry (120000) falls back to git.exe (works without symlink privileges).
+    {
+        let f = TempGitFixture::new("gix-fb-symlink");
+        let oid = git(&f.repo, &["rev-parse", "HEAD:README.md"]);
+        git(
+            &f.repo,
+            &["update-index", "--add", "--cacheinfo", &format!("120000,{},link", oid.trim())],
+        );
+        fs::write(f.repo.join("link"), "target-updated").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert!(actual.status.contains("link"));
+    }
+
+    // 4. core.autocrlf=true falls back to git.exe.
+    {
+        let f = TempGitFixture::new("gix-fb-autocrlf");
+        git(&f.repo, &["config", "core.autocrlf", "true"]);
+        fs::write(f.repo.join("README.md"), "hello world\r\nautocrlf\r\n").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert!(actual.diff.contains("+autocrlf"));
+    }
+
+    // 5. Custom .gitattributes diff driver falls back to git.exe.
+    {
+        let f = TempGitFixture::new("gix-fb-attrs");
+        fs::write(f.repo.join(".gitattributes"), "*.md diff=custom\n").unwrap();
+        fs::write(f.repo.join("README.md"), "hello world\nattr fb\n").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert!(actual.diff.contains("+attr fb"));
+    }
+
+    // 6. Intent-to-add (`git add -N`) falls back to git.exe.
+    {
+        let f = TempGitFixture::new("gix-fb-ita");
+        fs::write(f.repo.join("ita.txt"), "intent\n").unwrap();
+        git(&f.repo, &["add", "-N", "ita.txt"]);
+        let (exp_status, exp_stat, exp_patch) = oracle_diff(&f.repo);
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert_eq!((actual.status, actual.diff_stat, actual.diff), (exp_status, exp_stat, exp_patch));
+    }
+
+    // 7. Unmerged conflict stage falls back to git.exe.
+    {
+        let f = TempGitFixture::new("gix-fb-conflict");
+        let oid = git(&f.repo, &["rev-parse", "HEAD:README.md"]);
+        let entry = format!("100644 {} 2\tconflict.txt\n", oid.trim());
+        let mut child = Command::new("git")
+            .args(["-C", f.repo.to_str().unwrap(), "update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(entry.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        fs::write(f.repo.join("conflict.txt"), "ours\n").unwrap();
+        super::super::GIT_SPAWNS.with(|n| n.set(0));
+        let actual = crate::worktrees::diff::worktree_diff(&f.repo, None).unwrap();
+        assert!(super::super::GIT_SPAWNS.with(std::cell::Cell::get) > 0);
+        assert!(actual.status.contains("conflict.txt"));
+    }
 }

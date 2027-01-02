@@ -1,7 +1,8 @@
 //! Bounded status and patch output, review metadata and diff caching.
 
 use super::git::{
-    collect_filter_drivers, git_command, neutralize_filter_drivers, run_git_bounded_with_timeout,
+    collect_filter_drivers, git_command, git_command_with_dirs, git_timed_out,
+    neutralize_filter_drivers, run_git_bounded_with_timeout,
 };
 use super::redaction::{redact_multiline, redact_output_bytes, sanitized_stderr_bounded};
 use super::validation::validate_existing_safe_dir;
@@ -334,6 +335,73 @@ where
     })
 }
 
+/// Compute status, diffstat, and bounded patch via pure-Rust `gix`, falling back to
+/// the isolated, filter-neutralized `git` subprocess path on unsupported edge cases.
+pub(super) fn worktree_diff_verified(
+    git_dir: Option<&Path>,
+    worktree_path: &Path,
+    cap: usize,
+    remaining: impl Fn() -> Result<Duration, WorktreeError>,
+) -> Result<WorktreeDiff, WorktreeError> {
+    let repo = match git_dir {
+        Some(dir) => fw_core::git_read::Repository::from_git_dir_with_worktree(dir, worktree_path),
+        None => fw_core::git_read::Repository::open_porcelain(worktree_path),
+    };
+    worktree_diff_with_repo(repo, git_dir, worktree_path, cap, remaining)
+}
+
+fn worktree_diff_with_repo(
+    repo: Option<fw_core::git_read::Repository>,
+    git_dir: Option<&Path>,
+    worktree_path: &Path,
+    cap: usize,
+    remaining: impl Fn() -> Result<Duration, WorktreeError>,
+) -> Result<WorktreeDiff, WorktreeError> {
+    remaining()?;
+    #[cfg(test)]
+    BEFORE_DIFF_PHASE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+    let budget = remaining()?;
+    let deadline = Instant::now() + budget;
+    let max_stat = max_stat_bytes();
+    let stat_read_cap = max_stat.saturating_add(REDACTION_READ_MARGIN_BYTES);
+    let patch_read_cap = cap.saturating_add(REDACTION_READ_MARGIN_BYTES);
+
+    if let Some(raw) = repo.and_then(|r| {
+        r.worktree_status_and_diff(MAX_STATUS_BYTES, stat_read_cap, patch_read_cap, deadline)
+    }) {
+        remaining()?;
+        let (status, status_truncated) = process_status_output(&raw.status_z, raw.status_truncated);
+        let redacted_stat = redact_diff(&raw.stat, raw.stat_truncated);
+        let stat_truncated = raw.stat_truncated || redacted_stat.len() > max_stat;
+        let diff_stat = truncate_utf8_str(&redacted_stat, max_stat).to_owned();
+        let redacted_diff = redact_diff(&raw.patch, raw.patch_truncated);
+        let truncated = raw.patch_truncated || redacted_diff.len() > cap;
+        let diff = truncate_utf8_str(&redacted_diff, cap).to_owned();
+        return Ok(WorktreeDiff {
+            status,
+            status_truncated,
+            diff_stat,
+            stat_truncated,
+            diff,
+            truncated,
+            max_bytes: cap,
+        });
+    }
+    if Instant::now() >= deadline {
+        return Err(git_timed_out(budget));
+    }
+    match git_dir {
+        Some(dir) => {
+            run_worktree_diff_commands(|| git_command_with_dirs(dir, worktree_path), cap, remaining)
+        }
+        None => run_worktree_diff_commands(|| git_command(worktree_path), cap, remaining),
+    }
+}
+
 /// Inspect a Git worktree read-only (`git status --porcelain=v1 -z` and a single bounded,
 /// UTF-8 char-boundary safe, secret-redacted `git diff --patch-with-stat`).
 pub fn worktree_diff(
@@ -348,12 +416,12 @@ pub fn worktree_diff(
     }
 
     let canonical_wt = validate_existing_safe_dir(worktree_path, "worktree_path")?;
-    super::git::verify_repo_root(&canonical_wt, DEFAULT_GIT_TIMEOUT)?;
-    run_worktree_diff_commands(
-        || git_command(&canonical_wt),
-        cap,
-        || Ok(DEFAULT_GIT_TIMEOUT),
-    )
+    // `open_porcelain` validates repo root, non-bare layout, and canonical git/common dirs once.
+    let repo = fw_core::git_read::Repository::open_porcelain(&canonical_wt);
+    if repo.is_none() {
+        super::git::verify_repo_root(&canonical_wt, DEFAULT_GIT_TIMEOUT)?;
+    }
+    worktree_diff_with_repo(repo, None, &canonical_wt, cap, || Ok(DEFAULT_GIT_TIMEOUT))
 }
 
 pub(crate) use crate::ports::review_diff::ReviewDiff;
