@@ -459,7 +459,7 @@ fn git_command_base() -> Command {
 
 #[cfg(test)]
 thread_local! {
-    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only override of [`MAX_LIST_BYTES`] so the truncation path is reachable with a
     /// small fixture.
     static LIST_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =

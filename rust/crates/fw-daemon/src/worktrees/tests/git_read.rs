@@ -774,3 +774,5 @@ fn differential_stat_and_header_edge_cases_match_git_oracle() {
         assert_matches(&f, "filenames with spaces");
     }
 }
+
+include!("git_read_phase2.rs");

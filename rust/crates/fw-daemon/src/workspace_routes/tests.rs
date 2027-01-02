@@ -763,4 +763,5 @@
         let _ = fs::remove_dir_all(&base);
     }
 
+include!("git_gix_tests.rs");
 include!("roots_tests.rs");

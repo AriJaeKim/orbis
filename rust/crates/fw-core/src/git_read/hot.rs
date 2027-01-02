@@ -73,7 +73,7 @@ fn check_head(admin: &Path, common: &Path, linked_record: bool) -> Option<()> {
     Some(())
 }
 
-fn check_loose(path: &Path) -> Option<()> {
+pub(super) fn check_loose(path: &Path) -> Option<()> {
     if small(path, POINTER as u64)? {
         // A symbolic chain would make gix open further unchecked loose files.
         let bytes = read(path, POINTER).ok()?;
