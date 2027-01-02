@@ -555,3 +555,13 @@ test('watch retries 503 but ends on a definitive 401', async t => {
   assert.equal(attempts, 2);
   assert.equal(errors.length, 2);
 });
+
+test('a buffered delta repaints the open thread before the cache moves', async t => {
+  const { streams, seeded } = network(t);
+  const app = await seeded(1);
+  const saved = app.view().snapshot.lastSyncedAt;
+  streams.at(-1)!.push('id: e-1\nevent: thread_message_delta\n'
+    + 'data: {"thread_id":"shared","message_id":"m","delta":" more"}\n\n');
+  await until(() => app.view().tail?.messages[0].content === 'host 1 r1 more', 'streamed text');
+  assert.equal(app.view().snapshot.lastSyncedAt, saved);
+});

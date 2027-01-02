@@ -12,6 +12,8 @@ function object(value: unknown): JsonObject {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidDaemonResponse();
   return value as JsonObject;
 }
+/** For routes whose fields the caller checks itself. */
+export const parseRecord = object;
 function envelope(value: unknown): JsonObject {
   const data = object(value);
   if (data.schema_version !== DAEMON_SCHEMA_VERSION) throw new InvalidDaemonResponse();

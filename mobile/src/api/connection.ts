@@ -12,7 +12,32 @@ const ORIGIN = /^(https?):\/\/([a-z0-9.-]+|\[[a-f0-9:.]+\])(?::([0-9]+))?\/*$/i;
 const IPV4 = /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$/;
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-function isPrivateIp(host: string): boolean {
+const HEXTET = /^[0-9a-f]{1,4}$/;
+const IPV6_GROUPS = 8;
+
+// Dotted IPv4-in-IPv6 forms are rejected: a private IPv4 address has its own literal.
+function ipv6Groups(host: string): number[] | null {
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves[1] ? halves[1].split(':') : [];
+  const count = head.length + tail.length;
+  // "::" stands for at least one zero group.
+  if (halves.length === 1 ? count !== IPV6_GROUPS : count >= IPV6_GROUPS) return null;
+  if (![...head, ...tail].every(group => HEXTET.test(group))) return null;
+  const zeros = Array<string>(IPV6_GROUPS - count).fill('0');
+  return [...head, ...zeros, ...tail].map(group => parseInt(group, 16));
+}
+
+/** RFC 1918 and carrier-grade NAT IPv4, RFC 4193 IPv6 (Tailscale uses fd7a:115c:a1e0::/48) and ::1. */
+export function isPrivateIp(value: string): boolean {
+  const host = value.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  if (host.includes(':')) {
+    const groups = ipv6Groups(host);
+    if (!groups) return false;
+    const loopback = groups[7] === 1 && groups.slice(0, 7).every(group => group === 0);
+    return loopback || (groups[0] & 0xfe00) === 0xfc00;
+  }
   if (!IPV4.test(host)) return false;
   const octets = host.split('.').map(Number);
   if (octets.some(octet => octet > 255)) return false;
@@ -37,7 +62,7 @@ export function validateServerUrl(input: string, allowPrivateHttp = false): stri
   }
   if (url.protocol === 'http:' && host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]'
     && !(allowPrivateHttp && isPrivateIp(host))) {
-    throw new Error('Use HTTPS or enable HTTP for a private IPv4 address.');
+    throw new Error('Use HTTPS or enable HTTP for a private or Tailscale IP address.');
   }
   return url.origin;
 }

@@ -1,6 +1,6 @@
-import { validateConnection, type Connection } from './api/connection';
 import { InvalidDaemonResponse, parseBacklog } from './api/contracts';
-import { DAEMON_REQUEST_TIMEOUT_MS, type DaemonFetch } from './api/daemonClient';
+import type { DaemonClient } from './api/daemonClient';
+import { unauthorized } from './api/hostSession';
 import { V1_CLIENT, V1_ROUTES } from './generated/v1-client';
 
 export const tabs = ['Now', 'Chat', 'Work', 'System'] as const;
@@ -66,37 +66,21 @@ export function scoped<T extends { projectId: string; repo: string }>(items: T[]
   return id ? items.filter(item => item.projectId ? item.projectId === id : keys.includes(repoLeaf(item.repo))) : items;
 }
 
-// Read-only projections missing from the mobile summary client. The selected
-// profile can change during a keychain read. Discard both late starts and replies.
-export function destinationReads(load: () => Promise<Connection | null>, transport: DaemonFetch,
-  expectedOrigin: string, current: () => boolean) {
+// Read-only projections missing from the mobile summary client. They go through the active
+// session's client, which holds its device key. Discard both late starts and replies.
+export function destinationReads(client: Pick<DaemonClient, 'fetchRecord'>, current: () => boolean) {
+  const failed = () => new Error('Could not read this host. Refresh to retry.');
   async function read(path: string, signal: AbortSignal): Promise<Row> {
-    const saved = await load();
-    const connection = saved && validateConnection(saved);
-    if (!connection || connection.serverUrl !== expectedOrigin || !current() || signal.aborted) {
-      throw new Error('Host changed.');
+    if (!current() || signal.aborted) throw new Error('Host changed.');
+    let data: Row;
+    try { data = await client.fetchRecord(path, signal); }
+    catch (error) {
+      // A rejected token needs a new one. Refreshing will not help.
+      if (unauthorized(error)) throw error;
+      throw failed();
     }
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    const timer = setTimeout(abort, DAEMON_REQUEST_TIMEOUT_MS);
-    signal.addEventListener('abort', abort);
-    try {
-      const reply = await transport(connection.serverUrl + path, {
-        method: 'GET', headers: { Authorization: 'Bearer ' + connection.token, Accept: 'application/json' },
-        credentials: 'omit', redirect: 'error', signal: controller.signal,
-      });
-      if (!reply.ok) throw new InvalidDaemonResponse();
-      const data = await reply.json();
-      if (controller.signal.aborted || !current() || !data || typeof data !== 'object' || Array.isArray(data)) {
-        throw new InvalidDaemonResponse();
-      }
-      return data as Row;
-    } catch {
-      throw new Error('Could not read this host. Refresh to retry.');
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-    }
+    if (!current() || signal.aborted) throw failed();
+    return data;
   }
   return {
     projects: async (signal: AbortSignal) => projectsFrom((await read(V1_ROUTES.getProjects, signal)).projects),
