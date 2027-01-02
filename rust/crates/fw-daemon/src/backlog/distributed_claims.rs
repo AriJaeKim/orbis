@@ -15,8 +15,13 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 mod conflicts;
+mod pheromones;
 mod transitions;
 use conflicts::*;
+use pheromones::{
+    PheromoneDeposit, effective_item_score, flush_deposits, ledger_scope, priority_rank,
+    worker_penalty_with_pending,
+};
 pub(super) use transitions::last_lease_event;
 use transitions::{complete, heartbeat, release, split};
 
@@ -236,8 +241,19 @@ pub(super) fn clock_tick(tx: &Transaction, label: DateTime<Utc>) -> Result<DateT
 }
 
 pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let mut deposits = Vec::new();
+    let now = sweep_staged(tx, label, &mut deposits)?;
+    flush_deposits(deposits);
+    Ok(now)
+}
+
+fn sweep_staged(
+    tx: &Transaction,
+    label: DateTime<Utc>,
+    deposits: &mut Vec<PheromoneDeposit>,
+) -> Result<DateTime<Utc>> {
     let now = clock_tick(tx, label)?;
-    reap_expired(tx, now, REAP_BATCH)?;
+    reap_expired_staged(tx, now, REAP_BATCH, deposits)?;
     Ok(now)
 }
 
@@ -251,13 +267,20 @@ pub(super) fn local_tick(tx: &Transaction, label: DateTime<Utc>) -> Result<DateT
     if can_reap_locally(tx) { sweep(tx, label) } else { clock_tick(tx, label) }
 }
 
-fn sweep_target(tx: &Transaction, label: DateTime<Utc>, id: Option<&str>) -> Result<DateTime<Utc>> {
-    let now = sweep(tx, label)?;
+fn sweep_target(
+    tx: &Transaction,
+    label: DateTime<Utc>,
+    id: Option<&str>,
+    deposits: &mut Vec<PheromoneDeposit>,
+) -> Result<DateTime<Utc>> {
+    let now = sweep_staged(tx, label, deposits)?;
     // The requested item can fall outside the bounded batch.
     if let Some(id) = id && tx.prepare(
         "SELECT 1 FROM backlog_items WHERE id=? AND claim_expires_at<=?"
-    )?.exists(params![id, now.timestamp_millis()])? {
-        reopen(tx, id, now, "lease_expired")?;
+    )?.exists(params![id, now.timestamp_millis()])?
+        && let Some(deposit) = reopen(tx, id, now, "lease_expired")?
+    {
+        deposits.push(deposit);
     }
     Ok(now)
 }
@@ -268,14 +291,22 @@ impl Ledger {
     /// Reclaim at most 64 expired leases in expiry and insertion order.
     /// Call again after a full batch. The shared boot clock accounts for wall-clock steps.
     pub fn reap_orphans(&mut self, limit: usize) -> Result<usize> {
-        self.write(|tx| {
+        let mut deposits = Vec::new();
+        let count = self.write(|tx| {
             if !can_reap_locally(tx) { return Ok(0); }
-            reap_expired(tx, clock_tick(tx, Utc::now())?, limit.min(REAP_BATCH))
-        })
+            reap_expired_staged(tx, clock_tick(tx, Utc::now())?, limit.min(REAP_BATCH), &mut deposits)
+        })?;
+        flush_deposits(deposits);
+        Ok(count)
     }
 }
 
-fn reap_expired(tx: &Transaction, now: DateTime<Utc>, limit: usize) -> Result<usize> {
+fn reap_expired_staged(
+    tx: &Transaction,
+    now: DateTime<Utc>,
+    limit: usize,
+    deposits: &mut Vec<PheromoneDeposit>,
+) -> Result<usize> {
     let expired = tx
         .prepare("SELECT id FROM backlog_items
                   WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?
@@ -283,7 +314,9 @@ fn reap_expired(tx: &Transaction, now: DateTime<Utc>, limit: usize) -> Result<us
         .query_map(params![now.timestamp_millis(), limit as i64], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in &expired {
-        reopen(tx, id, now, "lease_expired")?;
+        if let Some(deposit) = reopen(tx, id, now, "lease_expired")? {
+            deposits.push(deposit);
+        }
     }
     Ok(expired.len())
 }
@@ -299,7 +332,17 @@ pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
     if due { db.write(|tx| sweep(tx, now))?; }
     Ok(())
 }
-fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<()> {
+fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<Option<PheromoneDeposit>> {
+    let expired_holder = if kind == "lease_expired" {
+        tx.query_row(
+            "SELECT claim_owner_host,claim_worker_id FROM backlog_items WHERE id=? AND claim_lease_id IS NOT NULL",
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
     let stamp = now.to_rfc3339();
     // A collector may have moved the task on, for example to in_review. Keep that.
     let changed = tx.execute(
@@ -310,7 +353,10 @@ fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<
         params![stamp, kind == "lease_expired", id],
     )?;
     if changed != 1 { return Err(Error::Conflict); }
-    event(tx, id, &stamp, kind)
+    event(tx, id, &stamp, kind)?;
+    Ok(expired_holder.map(|(host, worker)| {
+        PheromoneDeposit::lease_expired(ledger_scope(tx), host, worker, id.to_owned(), now.timestamp_millis())
+    }))
 }
 
 /// The conditional update is the claim. One writer sees it change a row.
@@ -364,8 +410,9 @@ fn claim_with_probe_access<A: LedgerAccess>(
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
+        let mut deposits = Vec::new();
         let snapshot = access.with_ledger(|db| db.write(|tx| {
-            let now = sweep_target(tx, clock(), Some(id))?;
+            let now = sweep_target(tx, clock(), Some(id), &mut deposits)?;
             let row = load(tx, id, caller)?;
             let active = holders_conn(tx, &row.repo, now)?;
             if let Some(reply) = claim_precheck(id, &row, &active)? {
@@ -374,6 +421,7 @@ fn claim_with_probe_access<A: LedgerAccess>(
             let sig = holder_signature(&active);
             Ok(ClaimSnapshot::Probe { repo: row.repo, git: row.git, active, sig })
         }))?;
+        flush_deposits(deposits);
         let ClaimSnapshot::Probe { repo, git, active, sig } = snapshot else {
             let ClaimSnapshot::Immediate(reply) = snapshot else { unreachable!() };
             return Ok(reply);
@@ -382,9 +430,10 @@ fn claim_with_probe_access<A: LedgerAccess>(
         if let Some((holder, conflicts)) = git_conflict {
             return file_scope_conflict_reply(holder, &conflicts, "merge_tree");
         }
+        let mut deposits = Vec::new();
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = sweep_target(tx, clock(), Some(id))?;
+                let now = sweep_target(tx, clock(), Some(id), &mut deposits)?;
                 let row = load(tx, id, caller)?;
                 let live = holders_conn(tx, &repo, now)?;
                 if let Some(reply) = claim_precheck(id, &row, &live)? {
@@ -401,6 +450,7 @@ fn claim_with_probe_access<A: LedgerAccess>(
                 }))
             })
         })?;
+        flush_deposits(deposits);
         if let Some(reply) = outcome { return Ok(reply); }
     }
     Err(Error::Conflict)
@@ -435,28 +485,46 @@ fn claim_next_access<A: LedgerAccess>(
 ) -> Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(file_scope::TOTAL_PROBE_BUDGET_SECS);
     for _ in 0..MAX_CLAIM_PROBE_RETRIES {
+        let mut deposits = Vec::new();
         let step = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = sweep(tx, clock())?;
+                let now = sweep_staged(tx, clock(), &mut deposits)?;
+                let scope_key = ledger_scope(tx);
+                let now_ms = now.timestamp_millis();
                 let mut stmt = tx.prepare(&format!(
-                    "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
+                    "SELECT id,repo,file_scope,worktree,head_sha,branch,priority,seq FROM backlog_items AS q WHERE {OPEN}
                      AND (?1 IS NULL OR repo=?1) AND (?2 IS NULL OR slice_id=?2) ORDER BY priority,seq"
                 ))?;
                 let mut rows = stmt.query(params![repo_filter, slice])?;
-                let mut probe_list = Vec::new();
-                let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
-                let mut overlapped: Option<Reply> = None;
+                let mut ranked: Vec<(f64, u8, i64, OpenCandidate)> = Vec::new();
                 while let Some(r) = rows.next()? {
                     let repo: String = r.get(1)?;
                     if !caller.sees(&repo) { continue; }
-                    if !busy.contains_key(&repo) {
-                        busy.insert(repo.clone(), holders_conn(tx, &repo, now)?);
-                    }
+                    let id: String = r.get(0)?;
+                    let priority: String = r.get(6)?;
+                    let seq: i64 = r.get(7)?;
+                    let penalty = worker_penalty_with_pending(
+                        &scope_key, &by.host, &by.id, &id, now_ms, &deposits,
+                    );
+                    let score = effective_item_score(&priority, penalty);
                     let cand = OpenCandidate {
-                        id: r.get(0)?, repo: repo.clone(), scope: file_scope::parse(r.get(2)?)?,
+                        id, repo, scope: file_scope::parse(r.get(2)?)?,
                         git: GitLoc { worktree: r.get(3)?, head_sha: r.get(4)?, branch: r.get(5)? },
                     };
-                    let active = &busy[&repo];
+                    ranked.push((score, priority_rank(&priority), seq, cand));
+                }
+                drop(rows);
+                drop(stmt);
+                ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+
+                let mut probe_list = Vec::new();
+                let mut busy: HashMap<String, Vec<Holder>> = HashMap::new();
+                let mut overlapped: Option<Reply> = None;
+                for (_, _, _, cand) in ranked {
+                    if !busy.contains_key(&cand.repo) {
+                        busy.insert(cand.repo.clone(), holders_conn(tx, &cand.repo, now)?);
+                    }
+                    let active = &busy[&cand.repo];
                     if let Some((holder, conflicts)) = find_static_conflict(active, &cand.id, &cand.scope) {
                         if overlapped.is_none() {
                             overlapped = Some(file_scope_conflict_reply(holder, &conflicts, "file_scope")?);
@@ -482,6 +550,7 @@ fn claim_next_access<A: LedgerAccess>(
                 }))
             })
         })?;
+        flush_deposits(deposits);
         let ClaimNextSnapshot::Probe { candidates, busy } = step else {
             let ClaimNextSnapshot::Done(reply) = step else { unreachable!() };
             return Ok(reply);
@@ -503,9 +572,10 @@ fn claim_next_access<A: LedgerAccess>(
             }
         }
 
+        let mut deposits = Vec::new();
         let outcome = access.with_ledger(|db| {
             db.write(|tx| {
-                let now = sweep(tx, clock())?;
+                let now = sweep_staged(tx, clock(), &mut deposits)?;
                 if let Some((ref id, ref repo, ref snap_git, ref sig)) = selected {
                     let row = load(tx, id, caller)?;
                     let live = holders_conn(tx, repo, now)?;
@@ -521,6 +591,7 @@ fn claim_next_access<A: LedgerAccess>(
                 Ok(Some(find_leased_or_empty(tx, &repo_filter, &slice, caller)?))
             })
         })?;
+        flush_deposits(deposits);
         if let Some(reply) = outcome { return Ok(reply); }
     }
     Err(Error::Conflict)
@@ -555,26 +626,31 @@ pub(super) fn execute_staged<A: LedgerAccess>(
             let repo = r.project_id.as_deref().map(normalize_repo).transpose()?;
             claim_next_access(&mut access, repo, r.slice_id, &by, &caller, clock)
         }
-        _ => access.with_ledger(|db| {
-            db.write(|tx| {
-                let now = sweep_target(tx, clock(), id)?;
-                // Older workers omit the epoch but must still prove lease ownership.
-                if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
-                    load(tx, req_id()?, &caller)?;
-                    if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
-                }
-                let prior = match id { Some(id) => log.image(tx, id)?, None => None };
-                let reply = match op {
-                    Op::SplitSlice => split(tx, body(request)?, now, &caller),
-                    Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),
-                    Op::Release => release(tx, req_id()?, body(request)?, now, &caller),
-                    Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
-                    Op::Claim | Op::ClaimNext => unreachable!(),
-                }?;
-                if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior, now)?; }
-                Ok(reply)
-            })
-        }),
+        _ => {
+            let mut deposits = Vec::new();
+            let reply = access.with_ledger(|db| {
+                db.write(|tx| {
+                    let now = sweep_target(tx, clock(), id, &mut deposits)?;
+                    // Older workers omit the epoch but must still prove lease ownership.
+                    if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
+                        load(tx, req_id()?, &caller)?;
+                        if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }
+                    }
+                    let prior = match id { Some(id) => log.image(tx, id)?, None => None };
+                    let reply = match op {
+                        Op::SplitSlice => split(tx, body(request)?, now, &caller),
+                        Op::Heartbeat => heartbeat(tx, req_id()?, body(request)?, now, &caller),
+                        Op::Release => release(tx, req_id()?, body(request)?, now, &caller, &mut deposits),
+                        Op::Complete => complete(tx, req_id()?, body(request)?, now, &caller),
+                        Op::Claim | Op::ClaimNext => unreachable!(),
+                    }?;
+                    if reply.0 == 200 && let Some(id) = id { log.stage(tx, id, prior, now)?; }
+                    Ok(reply)
+                })
+            })?;
+            flush_deposits(deposits);
+            Ok(reply)
+        }
     }
 }
 

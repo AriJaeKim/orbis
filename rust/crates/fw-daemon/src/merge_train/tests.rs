@@ -543,3 +543,77 @@ fn malformed_merge_output_and_git_failures_stop_the_probe() {
         ));
     }
 }
+
+fn commit_multi(dir: &Path, base: &str, branch: &str, files: &[(&str, &str)]) -> String {
+    let mut head = base.to_owned();
+    for (file, content) in files {
+        head = commit_branch_change(dir, &head, branch, file, content);
+    }
+    head
+}
+
+#[test]
+fn mwis_plan_picks_two_disjoint_slices_over_higher_priority_conflicting_hub() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let base = commit_multi(repo, &root, "dev", &[("a.txt", "base\n"), ("b.txt", "base\n")]);
+    let pr1 = TrainSlice { priority: 0, ..slice(1, commit_multi(repo, &base, "pr-1", &[("a.txt", "hub\n"), ("b.txt", "hub\n")])) };
+    let pr2 = TrainSlice { priority: 2, ..slice(2, commit_branch_change(repo, &base, "pr-2", "a.txt", "left\n")) };
+    let pr3 = TrainSlice { priority: 2, ..slice(3, commit_branch_change(repo, &base, "pr-3", "b.txt", "right\n")) };
+    let report = plan_train(repo, &base, &[pr1, pr2, pr3], &SystemGitMergeTree::default()).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![2, 3]);
+    assert_eq!(report.plan.dropped.len(), 1);
+    assert_eq!(report.plan.dropped[0].slice.pr_number, 1);
+    assert!(matches!(report.plan.dropped[0].reason, TrainDropReason::PairwiseConflict { conflicts_with_pr: 2, .. }));
+}
+
+#[test]
+fn mwis_plan_beats_degree_greedy_on_six_cycle_with_weighted_priorities() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let base_files: Vec<_> = (0..6).map(|i| (format!("e{i}.txt"), "base\n")).collect();
+    let base_refs: Vec<_> = base_files.iter().map(|(f, c)| (f.as_str(), *c)).collect();
+    let base = commit_multi(repo, &root, "dev", &base_refs);
+    // 6-cycle: every slice has degree 2; degree-greedy picks PR 1 (p=0) -> {1,3,5} (sum 10),
+    // while exact MWIS picks {2,4,6} (sum 3, strictly better priority total at max cardinality 3).
+    let priorities = [0_u32, 1, 5, 1, 5, 1];
+    let candidates: Vec<TrainSlice> = (0..6_usize)
+        .map(|i| {
+            let pr = (i + 1) as u64;
+            let f_prev = format!("e{}.txt", (i + 5) % 6);
+            let f_curr = format!("e{i}.txt");
+            let tag = format!("pr-{pr}\n");
+            let sha = commit_multi(repo, &base, &format!("pr-{pr}"), &[(&f_prev, &tag), (&f_curr, &tag)]);
+            TrainSlice { priority: priorities[i], ..slice(pr, sha) }
+        })
+        .collect();
+    let report = plan_train(repo, &base, &candidates, &SystemGitMergeTree::default()).unwrap();
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![2, 4, 6]);
+    assert_eq!(report.plan.dropped.len(), 3);
+    assert!(report.plan.dropped.iter().all(|d| matches!(d.reason, TrainDropReason::PairwiseConflict { .. })));
+}
+
+#[test]
+fn mwis_plan_quotients_generated_artifacts_without_false_conflict_edges() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let root = init_base_repo(repo);
+    let base = commit_branch_change(repo, &root, "dev", ARCHITECTURE_MAP, "modules: 1\n");
+    let candidates: Vec<TrainSlice> = (1..=3_u64)
+        .map(|pr| {
+            let src = format!("s{pr}.txt");
+            let map = format!("modules: {pr}0\n");
+            let sha = commit_multi(repo, &base, &format!("gen-{pr}"), &[(&src, "ok\n"), (ARCHITECTURE_MAP, &map)]);
+            slice(pr, sha)
+        })
+        .collect();
+    let report = plan_train(repo, &base, &candidates, &SystemGitMergeTree::default()).unwrap();
+    assert!(report.plan.pairwise_conflicts.is_empty());
+    assert!(report.plan.dropped.is_empty());
+    assert_eq!((report.pair_probes_run, report.pair_probes_skipped), (0, 3));
+    assert_eq!(numbers(&report.plan.ordered_slices), vec![1, 2, 3]);
+    assert_eq!(report.regenerate.len(), 1);
+    assert_eq!(report.regenerate[0].paths, vec![ARCHITECTURE_MAP]);
+}

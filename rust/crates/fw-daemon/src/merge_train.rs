@@ -11,6 +11,7 @@
 mod bisect;
 pub mod build;
 mod generated;
+mod mwis;
 pub mod plan;
 mod probe;
 pub(crate) mod routes;
