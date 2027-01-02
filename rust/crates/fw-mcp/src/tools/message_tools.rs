@@ -481,7 +481,7 @@ mod tests {
             let mut output = Vec::new();
             crate::serve_stdio(
                 crate::ServerConfig::new(dir.clone()),
-                input.as_bytes(),
+                std::io::Cursor::new(input.into_bytes()),
                 &mut output,
             )
             .unwrap();

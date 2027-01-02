@@ -4,16 +4,16 @@
 //! stay deterministically ordered. Daemon/HTTP tools (and test handlers) run on a bounded
 //! worker pool so `ping` and `notifications/cancelled` are never starved by slow calls.
 
+#[cfg(test)]
+use super::TestToolHandler;
 use super::{
     discovery, is_valid_id, jsonrpc_error, tool_result, McpServer, ServerConfig, ERR_INTERNAL,
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_PARSE,
 };
-#[cfg(test)]
-use super::TestToolHandler;
-use crate::compact::{
-    bound_tool_answer, omit_empty_metadata, strip_delivery_receipts_in_value,
+use crate::compact::{bound_tool_answer, omit_empty_metadata, strip_delivery_receipts_in_value};
+use crate::strict_json::{
+    encode_compact_string, encode_frame, parse_strict_bytes, MAX_REQUEST_JSON_DEPTH,
 };
-use crate::strict_json::{encode_compact_string, encode_frame, parse_strict_bytes, MAX_REQUEST_JSON_DEPTH};
 use crate::tools::{collab_tools, lesson_tools, message_tools};
 use fw_core::trace_context::{Hop, Span, TraceContext};
 use serde_json::{json, Map, Value};
@@ -70,9 +70,10 @@ pub(super) fn execute_tool_call(task: PreparedToolCall) -> Value {
     let mut trace = Span::start(Hop::Mcp, task.parent_trace.clone());
     trace.set_success(false);
     #[cfg(test)]
-    let call_outcome = task
-        .test_handler
-        .map_or_else(|| super::invoke_tool(&task), |handler| handler(&task.args_map));
+    let call_outcome = task.test_handler.map_or_else(
+        || super::invoke_tool(&task),
+        |handler| handler(&task.args_map),
+    );
     #[cfg(not(test))]
     let call_outcome = super::invoke_tool(&task);
     trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
@@ -109,18 +110,17 @@ pub(super) fn execute_tool_call(task: PreparedToolCall) -> Value {
             let Ok(text) = encode_compact_string(&payload) else {
                 return jsonrpc_error(id, ERR_INTERNAL, "internal error");
             };
-            let (text, structured) =
-                if collab_tools::is_collab_tool(&tool_name)
-                    || lesson_tools::is_lesson_tool(&tool_name)
-                {
-                    // Collab read tools and Coach lesson tools enforce their own
-                    // pagination/char caps and contractually return an explicit error
-                    // rather than a truncated JSON envelope; the JSON-RPC frame cap
-                    // still applies.
-                    (text, payload)
-                } else {
-                    bound_tool_answer(payload, text, text_budget)
-                };
+            let (text, structured) = if collab_tools::is_collab_tool(&tool_name)
+                || lesson_tools::is_lesson_tool(&tool_name)
+            {
+                // Collab read tools and Coach lesson tools enforce their own
+                // pagination/char caps and contractually return an explicit error
+                // rather than a truncated JSON envelope; the JSON-RPC frame cap
+                // still applies.
+                (text, payload)
+            } else {
+                bound_tool_answer(payload, text, text_budget)
+            };
             let frame = tool_result(id, text, dual.then_some(structured), is_error);
             if tool_name == "orchestrator_capabilities"
                 && args_map.get("view").is_some_and(|v| v == "summary")
@@ -133,14 +133,14 @@ pub(super) fn execute_tool_call(task: PreparedToolCall) -> Value {
     }
 }
 
-fn spawn_tool_worker<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
+/// Workers are detached so that a dead stdout never waits for a slow daemon call.
+fn spawn_tool_worker(
     tx: mpsc::SyncSender<ServeEvent>,
     task: PreparedToolCall,
 ) -> Result<(), Value> {
     let fallback_id = task.id.clone();
     std::thread::Builder::new()
-        .spawn_scoped(scope, move || {
+        .spawn(move || {
             let response = match catch_unwind(AssertUnwindSafe(|| execute_tool_call(task))) {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -155,6 +155,41 @@ fn spawn_tool_worker<'scope, 'env>(
             eprintln!("fw-mcp: failed to spawn tool worker");
             jsonrpc_error(Value::Null, ERR_INTERNAL, "tool worker unavailable")
         })
+}
+
+/// Read stdin on a detached thread: a blocked `fill_buf` cannot be interrupted, so
+/// `serve` must be able to return without joining it. It exits after EOF, an error,
+/// or the first line it reads once the receiver is gone.
+fn spawn_stdin_reader<R: BufRead + Send + 'static>(
+    mut reader: R,
+    max_line: usize,
+    tx: mpsc::SyncSender<ServeEvent>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .spawn(move || loop {
+            // A panic must still reach the coordinator, which holds its own sender
+            // and would otherwise wait forever.
+            let next = catch_unwind(AssertUnwindSafe(|| {
+                read_bounded_line(&mut reader, max_line)
+            }))
+            .unwrap_or_else(|_| Err(io::Error::other("mcp stdin reader panicked")));
+            let stop = matches!(next, Ok(LineRead::Eof) | Err(_));
+            if tx.send(ServeEvent::Input(next)).is_err() || stop {
+                break;
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| io::Error::other("failed to start mcp stdin reader"))
+}
+
+/// The request id named by a `notifications/cancelled` message.
+fn cancelled_request_id(message: &Value) -> Option<&Value> {
+    let is_cancel = message.get("id").is_none()
+        && message["jsonrpc"] == "2.0"
+        && message["method"] == "notifications/cancelled";
+    is_cancel
+        .then(|| message.pointer("/params/requestId"))
+        .flatten()
 }
 
 fn fallback_id_of(resp: &Value) -> Value {
@@ -178,10 +213,14 @@ impl McpServer {
     /// - Serialized single-thread stdout framing (never interleaves JSON lines).
     /// - Responsive `ping` and `notifications/cancelled` during slow daemon/HTTP tool calls.
     /// - Panic isolation and fail-closed `-32603` error envelopes (never leaks secrets).
-    /// - Clean drain of in-flight tool calls on stdin EOF, and stop on stdout `BrokenPipe`.
-    pub fn serve<R: BufRead + Send, W: Write>(
+    /// - Clean drain of accepted tool calls on stdin EOF or a stdin error, which is
+    ///   returned after the drain.
+    /// - Prompt return on stdout `BrokenPipe` or write error, without waiting for stdin
+    ///   or running tool calls.
+    /// - Queued tool calls cancelled before dispatch never run and get no response.
+    pub fn serve<R: BufRead + Send + 'static, W: Write>(
         &mut self,
-        mut reader: R,
+        reader: R,
         mut writer: W,
     ) -> io::Result<()> {
         let max_line = self.config.max_line_bytes.max(128);
@@ -190,173 +229,141 @@ impl McpServer {
         let mut inflight = 0usize;
         let mut pending: VecDeque<PreparedToolCall> = VecDeque::new();
         let mut eof = false;
+        let mut input_error = None;
+        spawn_stdin_reader(reader, max_line, tx.clone())?;
 
-        std::thread::scope(|scope| {
-            let reader_tx = tx.clone();
-            let reader_spawned = std::thread::Builder::new().spawn_scoped(scope, move || loop {
-                let next = read_bounded_line(&mut reader, max_line);
-                let stop = matches!(next, Ok(LineRead::Eof) | Err(_));
-                if reader_tx.send(ServeEvent::Input(next)).is_err() || stop {
-                    break;
-                }
-            });
-            if reader_spawned.is_err() {
-                return Err(io::Error::other("failed to start mcp stdin reader"));
-            }
-
-            while !eof || inflight > 0 || !pending.is_empty() {
-                let event = match rx.recv() {
-                    Ok(ev) => ev,
-                    Err(_) => break,
-                };
-                match event {
-                    ServeEvent::ToolDone(frame) => {
-                        inflight = inflight.saturating_sub(1);
-                        if !write_response(&mut writer, &frame, max_output)? {
-                            pending.clear();
-                            drop(rx);
-                            return Ok(());
-                        }
-                        while inflight < MAX_INFLIGHT_TOOL_CALLS {
-                            let Some(next_task) = pending.pop_front() else {
-                                break;
-                            };
-                            let err_id = next_task.id.clone();
-                            match spawn_tool_worker(scope, tx.clone(), next_task) {
-                                Ok(()) => inflight += 1,
-                                Err(mut err_frame) => {
-                                    err_frame["id"] = err_id;
-                                    if !write_response(&mut writer, &err_frame, max_output)? {
-                                        pending.clear();
-                                        drop(rx);
-                                        return Ok(());
-                                    }
+        while !eof || inflight > 0 || !pending.is_empty() {
+            let event = match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            };
+            match event {
+                ServeEvent::ToolDone(frame) => {
+                    inflight = inflight.saturating_sub(1);
+                    if !write_response(&mut writer, &frame, max_output)? {
+                        return input_error.map_or(Ok(()), Err);
+                    }
+                    while inflight < MAX_INFLIGHT_TOOL_CALLS {
+                        let Some(next_task) = pending.pop_front() else {
+                            break;
+                        };
+                        let err_id = next_task.id.clone();
+                        match spawn_tool_worker(tx.clone(), next_task) {
+                            Ok(()) => inflight += 1,
+                            Err(mut err_frame) => {
+                                err_frame["id"] = err_id;
+                                if !write_response(&mut writer, &err_frame, max_output)? {
+                                    return input_error.map_or(Ok(()), Err);
                                 }
                             }
                         }
                     }
-                    ServeEvent::Input(Err(err)) => {
-                        if inflight == 0 && pending.is_empty() {
-                            return Err(err);
-                        }
-                        eof = true;
+                }
+                ServeEvent::Input(Err(err)) => {
+                    // The reader stops at its first error.
+                    input_error = Some(err);
+                    eof = true;
+                }
+                ServeEvent::Input(Ok(LineRead::Eof)) => {
+                    eof = true;
+                }
+                ServeEvent::Input(Ok(LineRead::Oversized)) => {
+                    let resp = jsonrpc_error(Value::Null, ERR_INVALID_REQUEST, "request too large");
+                    if !write_safe_frame(&mut writer, &resp, Value::Null, max_output)? {
+                        return input_error.map_or(Ok(()), Err);
                     }
-                    ServeEvent::Input(Ok(LineRead::Eof)) => {
-                        eof = true;
+                }
+                ServeEvent::Input(Ok(LineRead::Line(raw_line))) => {
+                    if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
                     }
-                    ServeEvent::Input(Ok(LineRead::Oversized)) => {
-                        let resp =
-                            jsonrpc_error(Value::Null, ERR_INVALID_REQUEST, "request too large");
-                        if !write_safe_frame(&mut writer, &resp, Value::Null, max_output)? {
-                            pending.clear();
-                            drop(rx);
-                            return Ok(());
+                    let dispatch = match parse_strict_bytes(&raw_line, MAX_REQUEST_JSON_DEPTH) {
+                        Err(_) => Dispatch::Immediate(Some(jsonrpc_error(
+                            Value::Null,
+                            ERR_PARSE,
+                            "parse error",
+                        ))),
+                        Ok(msg) => {
+                            let fallback_id = fallback_id_of(&msg);
+                            if let Some(id) = cancelled_request_id(&msg) {
+                                pending.retain(|task| task.id != *id);
+                            }
+                            match catch_unwind(AssertUnwindSafe(|| self.dispatch_value(msg))) {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    eprintln!("fw-mcp: internal panic recovered");
+                                    Dispatch::Immediate(Some(jsonrpc_error(
+                                        fallback_id,
+                                        ERR_INTERNAL,
+                                        "internal error",
+                                    )))
+                                }
+                            }
                         }
-                    }
-                    ServeEvent::Input(Ok(LineRead::Line(raw_line))) => {
-                        if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
-                            continue;
+                    };
+
+                    match dispatch {
+                        Dispatch::Immediate(Some(resp)) => {
+                            if !write_response(&mut writer, &resp, max_output)? {
+                                return input_error.map_or(Ok(()), Err);
+                            }
                         }
-                        let dispatch = match parse_strict_bytes(&raw_line, MAX_REQUEST_JSON_DEPTH) {
-                            Err(_) => Dispatch::Immediate(Some(jsonrpc_error(
-                                Value::Null,
-                                ERR_PARSE,
-                                "parse error",
-                            ))),
-                            Ok(msg) => {
-                                let fallback_id = fallback_id_of(&msg);
-                                match catch_unwind(AssertUnwindSafe(|| self.dispatch_value(msg))) {
-                                    Ok(d) => d,
+                        Dispatch::Immediate(None) => {}
+                        Dispatch::Deferred(task) => {
+                            if task.inline {
+                                let fallback_id = task.id.clone();
+                                let resp = match catch_unwind(AssertUnwindSafe(|| {
+                                    execute_tool_call(task)
+                                })) {
+                                    Ok(frame) => frame,
                                     Err(_) => {
                                         eprintln!("fw-mcp: internal panic recovered");
-                                        Dispatch::Immediate(Some(jsonrpc_error(
-                                            fallback_id,
-                                            ERR_INTERNAL,
-                                            "internal error",
-                                        )))
+                                        jsonrpc_error(fallback_id, ERR_INTERNAL, "internal error")
                                     }
-                                }
-                            }
-                        };
-
-                        match dispatch {
-                            Dispatch::Immediate(Some(resp)) => {
+                                };
                                 if !write_response(&mut writer, &resp, max_output)? {
-                                    pending.clear();
-                                    drop(rx);
-                                    return Ok(());
+                                    return input_error.map_or(Ok(()), Err);
                                 }
-                            }
-                            Dispatch::Immediate(None) => {}
-                            Dispatch::Deferred(task) => {
-                                if task.inline {
-                                    let fallback_id = task.id.clone();
-                                    let resp = match catch_unwind(AssertUnwindSafe(|| {
-                                        execute_tool_call(task)
-                                    })) {
-                                        Ok(frame) => frame,
-                                        Err(_) => {
-                                            eprintln!("fw-mcp: internal panic recovered");
-                                            jsonrpc_error(
-                                                fallback_id,
-                                                ERR_INTERNAL,
-                                                "internal error",
-                                            )
-                                        }
-                                    };
-                                    if !write_response(&mut writer, &resp, max_output)? {
-                                        pending.clear();
-                                        drop(rx);
-                                        return Ok(());
-                                    }
-                                } else if inflight < MAX_INFLIGHT_TOOL_CALLS {
-                                    let err_id = task.id.clone();
-                                    match spawn_tool_worker(scope, tx.clone(), task) {
-                                        Ok(()) => inflight += 1,
-                                        Err(mut err_frame) => {
-                                            err_frame["id"] = err_id;
-                                            if !write_response(&mut writer, &err_frame, max_output)?
-                                            {
-                                                pending.clear();
-                                                drop(rx);
-                                                return Ok(());
-                                            }
+                            } else if inflight < MAX_INFLIGHT_TOOL_CALLS {
+                                let err_id = task.id.clone();
+                                match spawn_tool_worker(tx.clone(), task) {
+                                    Ok(()) => inflight += 1,
+                                    Err(mut err_frame) => {
+                                        err_frame["id"] = err_id;
+                                        if !write_response(&mut writer, &err_frame, max_output)? {
+                                            return input_error.map_or(Ok(()), Err);
                                         }
                                     }
-                                } else if pending.len() < MAX_PENDING_TOOL_CALLS {
-                                    pending.push_back(task);
-                                } else {
-                                    let err = jsonrpc_error(
-                                        task.id,
-                                        ERR_INTERNAL,
-                                        "too many concurrent tool calls",
-                                    );
-                                    if !write_response(&mut writer, &err, max_output)? {
-                                        pending.clear();
-                                        drop(rx);
-                                        return Ok(());
-                                    }
+                                }
+                            } else if pending.len() < MAX_PENDING_TOOL_CALLS {
+                                pending.push_back(task);
+                            } else {
+                                let err = jsonrpc_error(
+                                    task.id,
+                                    ERR_INTERNAL,
+                                    "too many concurrent tool calls",
+                                );
+                                if !write_response(&mut writer, &err, max_output)? {
+                                    return input_error.map_or(Ok(()), Err);
                                 }
                             }
                         }
+                    }
 
-                        if std::mem::take(&mut self.list_changed)
-                            && !write_safe_frame(
-                                &mut writer,
-                                &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
-                                Value::Null,
-                                max_output,
-                            )?
-                        {
-                            pending.clear();
-                            drop(rx);
-                            return Ok(());
-                        }
+                    if std::mem::take(&mut self.list_changed)
+                        && !write_safe_frame(
+                            &mut writer,
+                            &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
+                            Value::Null,
+                            max_output,
+                        )?
+                    {
+                        return input_error.map_or(Ok(()), Err);
                     }
                 }
             }
-            Ok(())
-        })
+        }
+        input_error.map_or(Ok(()), Err)
     }
 }
 

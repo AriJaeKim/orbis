@@ -220,7 +220,7 @@ pub fn handle_call(
     skill_dir: &Path,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, BadArguments> {
-    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    let caller_mode = super::permission_gate::mode_from_env();
     handle_call_with_permission(skill_dir, args, caller_mode.as_deref())
 }
 

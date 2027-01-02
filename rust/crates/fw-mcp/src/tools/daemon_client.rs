@@ -99,6 +99,10 @@ impl DaemonClient {
         if (200..300).contains(&status) {
             return reply.map_err(daemon_error);
         }
+        // As in `request`, a 401 body's own code never replaces `daemon_auth_rejected`.
+        if status == 401 {
+            return Err(daemon_error(http_status_error(status)));
+        }
         let Ok(Value::Object(mut fields)) = reply else {
             return Err(daemon_error(http_status_error(status)));
         };
