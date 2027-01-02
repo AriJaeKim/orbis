@@ -445,6 +445,7 @@ stay in the metadata replica and never change local policy.
 | project_memory.rs | `project_memory_delete`, `project_memory_list`, `project_memory_upsert` |
 | queue_status.rs | `queue_status` |
 | rag_document.rs | `rag_document` |
+| rag_search.rs | `rag_search` |
 | schedule_tools.rs | `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task` |
 | secret_tools.rs | `request_secret` |
 | team_gate.rs | `team_gate` |

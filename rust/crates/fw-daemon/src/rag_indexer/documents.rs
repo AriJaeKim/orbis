@@ -2,7 +2,7 @@
 use super::{Symbol, clean, markdown};
 use rusqlite::{Result, Transaction, params};
 
-pub(crate) const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 2;
 const CHUNK_BYTES: usize = 4096;
 pub(crate) const MAX_SECTIONS: usize = 16_384;
 const SEPARATOR: &str = " > ";

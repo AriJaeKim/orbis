@@ -6,6 +6,7 @@ use super::{
     simd::{cosine_from_parts, dot_and_norm_sq, dot_only},
 };
 use pulp::Arch;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 /// Validates `values`, appends their quantized levels to `out` and returns the step size.
@@ -163,6 +164,24 @@ impl QuantizedIndex {
 
     pub(crate) fn identity(&self) -> (u64, u64) {
         (self.id, self.version)
+    }
+
+    /// Deterministic SHA-256 fingerprint over dimensions, row count, per-row scales, and `i8`
+    /// codes in row order. Changes on any reorder, replacement, insertion, deletion, or scale edit.
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ORBSIGN1-I8-v2");
+        hasher.update((self.dimensions as u64).to_le_bytes());
+        hasher.update((self.len() as u64).to_le_bytes());
+        for row in 0..self.len() {
+            let scale = self.scales[row];
+            let canon_scale = if scale == 0.0 { 0.0_f32 } else { scale };
+            hasher.update(canon_scale.to_le_bytes());
+            let start = row * self.dimensions;
+            let codes = &self.codes[start..start + self.dimensions];
+            hasher.update(pulp::bytemuck::cast_slice::<i8, u8>(codes));
+        }
+        hasher.finalize().into()
     }
 
     pub fn dimensions(&self) -> usize {

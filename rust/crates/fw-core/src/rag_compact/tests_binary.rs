@@ -571,3 +571,136 @@ fn binary_sign_sidecar_backward_compat_and_fallback() {
         0
     );
 }
+
+#[test]
+fn binary_sign_sidecar_rejects_same_row_count_reordered_or_replaced_index() {
+    let mut rng = TestRng(0xCAFE_BABE_9940_0001);
+    let mut index_a = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    let mut rows: Vec<Vec<f32>> = Vec::with_capacity(24);
+    for _ in 0..24 {
+        let v = rng.vector(SIGN_DIMS);
+        index_a.push(&v).unwrap();
+        rows.push(v);
+    }
+    let sidecar = index_a.binary_sign_sidecar().unwrap();
+    let bytes = sidecar.to_bytes();
+    assert_eq!(sidecar.corpus_fingerprint(), &index_a.fingerprint());
+
+    // Exact index loads cleanly.
+    assert!(BinarySignSidecar::load_for_index(Some(&bytes), &index_a).is_some());
+
+    // Same row count, reordered rows (0 <-> 1): MUST reject and fall back to exact search.
+    let mut reordered = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    for idx in 0..rows.len() {
+        let source = match idx {
+            0 => 1,
+            1 => 0,
+            other => other,
+        };
+        reordered.push(&rows[source]).unwrap();
+    }
+    assert_eq!(reordered.len(), index_a.len());
+    assert!(BinarySignSidecar::load_for_index(Some(&bytes), &reordered).is_none());
+    let q = QuantizedVector::quantize(&rows[0]).unwrap();
+    assert_eq!(
+        reordered
+            .search_with_sign_filter(
+                BinarySignSidecar::load_for_index(Some(&bytes), &reordered).as_ref(),
+                &q,
+                5,
+                2
+            )
+            .unwrap(),
+        reordered.search(&q, 5).unwrap()
+    );
+    // An already-decoded sidecar from index_a also does not match reordered.
+    assert!(!sidecar.matches_index(&reordered));
+    assert_eq!(
+        reordered
+            .search_with_sign_filter(Some(&sidecar), &q, 5, 2)
+            .unwrap(),
+        reordered.search(&q, 5).unwrap()
+    );
+
+    // Same row count, single row replaced: MUST reject.
+    let mut replaced = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        if i == 7 {
+            replaced.push(&rng.vector(SIGN_DIMS)).unwrap();
+        } else {
+            replaced.push(row).unwrap();
+        }
+    }
+    assert_eq!(replaced.len(), index_a.len());
+    assert!(BinarySignSidecar::load_for_index(Some(&bytes), &replaced).is_none());
+
+    // Tampered fingerprint byte is rejected BEFORE decoding `mean` (even with NaN in mean[0]).
+    let mut tampered = bytes;
+    tampered[24] ^= 0x01;
+    let mean_offset = 24 + FINGERPRINT_BYTES;
+    tampered[mean_offset..mean_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(
+        BinarySignSidecar::decode_with_expected(
+            &tampered,
+            Some(index_a.len()),
+            Some(&index_a.fingerprint())
+        ),
+        Err(RagCompactError::InvalidEncoding)
+    );
+    assert!(BinarySignSidecar::load_for_index(Some(&tampered), &index_a).is_none());
+}
+
+#[test]
+fn binary_sign_sidecar_rejects_wrong_row_count_before_decoding_or_allocating() {
+    let mut rng = TestRng(0xDEAD_BEEF_0099_4002);
+    let mut index = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    for _ in 0..8 {
+        index.push(&rng.vector(SIGN_DIMS)).unwrap();
+    }
+    let valid_bytes = index.binary_sign_sidecar().unwrap().to_bytes();
+    let mean_offset = 24 + FINGERPRINT_BYTES;
+
+    // 1. Header-only payload claiming huge row_count (would OOM if allocated before checking).
+    let mut huge_header = valid_bytes[..mean_offset].to_vec();
+    huge_header[16..24].copy_from_slice(&1_000_000_u64.to_le_bytes());
+    assert_eq!(
+        BinarySignSidecar::decode_with_expected(
+            &huge_header,
+            Some(index.len()),
+            Some(&index.fingerprint())
+        ),
+        Err(RagCompactError::InvalidEncoding)
+    );
+    assert!(BinarySignSidecar::load_for_index(Some(&huge_header), &index).is_none());
+    assert!(
+        BinarySignSidecar::from_optional_store_bytes(Some(&huge_header), SIGN_DIMS, index.len())
+            .is_none()
+    );
+
+    // 2. Length-consistent oversized wrong-row-count buffer with NaN in mean[0].
+    // Must fail with InvalidEncoding (not NonFinite), proving mean/codes are never decoded.
+    let mut larger_index = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    for _ in 0..12 {
+        larger_index.push(&rng.vector(SIGN_DIMS)).unwrap();
+    }
+    let mut larger_bytes = larger_index.binary_sign_sidecar().unwrap().to_bytes();
+    larger_bytes[mean_offset..mean_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(
+        BinarySignSidecar::decode_with_expected(
+            &larger_bytes,
+            Some(index.len()),
+            Some(&index.fingerprint())
+        ),
+        Err(RagCompactError::InvalidEncoding)
+    );
+    assert!(BinarySignSidecar::load_for_index(Some(&larger_bytes), &index).is_none());
+    assert!(
+        BinarySignSidecar::from_optional_store_bytes(Some(&larger_bytes), SIGN_DIMS, index.len())
+            .is_none()
+    );
+
+    // 3. Legacy v1 header (version=1) is rejected cleanly.
+    let mut legacy_v1 = valid_bytes;
+    legacy_v1[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    assert!(BinarySignSidecar::load_for_index(Some(&legacy_v1), &index).is_none());
+}

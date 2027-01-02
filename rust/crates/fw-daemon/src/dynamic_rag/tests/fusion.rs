@@ -408,3 +408,51 @@ fn compact_query_uses_mrl_prefix_funnel_above_threshold() {
     // which shows the funnel ran, and is the recall it trades for speed.
     assert_eq!(top(MIN_FUNNEL_ROWS), (true, false));
 }
+
+#[test]
+fn compact_query_uses_384d_sign_filter_above_threshold() {
+    use fw_core::rag_compact::{QuantizedIndex, QuantizedVector, SIGN_DIMS};
+    use fw_core::rag_mrl_funnel::MIN_FUNNEL_ROWS;
+
+    struct Sign384(usize);
+    impl RagVectorProvider for Sign384 {
+        fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
+            let mut index = QuantizedIndex::new(SIGN_DIMS).unwrap();
+            let mut rows = Vec::new();
+            for n in 0..self.0 {
+                let (id, vector) = match n {
+                    // Anisotropic offset (+5.0) exercises mean-centered 1-bit sign quantization.
+                    0 => {
+                        let mut v = vec![5.0_f32; SIGN_DIMS];
+                        v[0] = 6.0;
+                        v[1] = 6.0;
+                        ("best".to_owned(), v)
+                    }
+                    _ => {
+                        let mut v = vec![5.0_f32; SIGN_DIMS];
+                        v[n % SIGN_DIMS] = 4.5;
+                        v[(n * 7) % SIGN_DIMS] = 5.4;
+                        (format!("row-{n:03}"), v)
+                    }
+                };
+                index.push(&vector).unwrap();
+                rows.push(candidate(&id));
+            }
+            let mut query_vec = vec![5.0_f32; SIGN_DIMS];
+            query_vec[0] = 6.0;
+            query_vec[1] = 6.0;
+            Some(CompactQuery {
+                embedding: QuantizedVector::quantize(&query_vec).unwrap(),
+                index: Arc::new(index),
+                rows: rows.into(),
+            })
+        }
+    }
+
+    let VectorSearch::Hits(hits) = Sign384(MIN_FUNNEL_ROWS).search("", None, false, 3) else {
+        panic!("expected hits");
+    };
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].path_or_id, "best");
+    assert!((hits[0].score - 1.0).abs() < 1e-3);
+}

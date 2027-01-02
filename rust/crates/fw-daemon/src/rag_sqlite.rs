@@ -173,6 +173,8 @@ use query::{
     calc_lines, excerpt, is_sqlite_interrupted, optional_fts, round_score, symbol_relevance,
     upsert_hit,
 };
+#[allow(unused_imports, reason = "Re-exported alongside `vector_stats` for crate callers.")]
+pub(crate) use schema::VectorStats;
 pub(crate) use schema::{first_col, load_table_columns, vector_encoding, vector_stats};
 use schema::{
     has_col, has_index_prefix, infer_language_from_path, load_repo_scopes, load_table_indexes,

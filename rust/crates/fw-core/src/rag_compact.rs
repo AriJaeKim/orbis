@@ -34,7 +34,7 @@ mod tests;
 mod tests_binary;
 
 pub use binary_sign::{
-    BinarySignCode, BinarySignSidecar, SIGN_BYTES, SIGN_DIMS, SIGN_WORDS,
+    BinarySignCode, BinarySignSidecar, FINGERPRINT_BYTES, SIGN_BYTES, SIGN_DIMS, SIGN_WORDS,
     search_f32_with_sign_filter,
 };
 pub use budget::{ChunkBudget, ChunkCandidate, PrunePlan, plan_chunk_budget};

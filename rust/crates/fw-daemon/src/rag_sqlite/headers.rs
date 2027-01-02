@@ -9,7 +9,7 @@ fn clean_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if ch.is_control() || ch.is_whitespace() {
+        if ch.is_control() || ch.is_whitespace() || matches!(ch, '|' | '[' | ']') {
             if !out.is_empty() {
                 pending_space = true;
             }
@@ -95,6 +95,10 @@ mod tests {
         assert_eq!(
             format_context_header("orbis\r\n", "src/\tfoo.rs", "fn\n bar"),
             "[orbis | src/ foo.rs | fn bar]"
+        );
+        assert_eq!(
+            format_context_header("orbis|fake", "src/[mod].rs", "fn|bar]baz"),
+            "[orbis fake | src/ mod .rs | fn bar baz]"
         );
     }
 

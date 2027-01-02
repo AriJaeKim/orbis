@@ -1,15 +1,15 @@
-//! MCP tool schema descriptor, strict argument validation, and `local-api.json` loading.
+//! Strict argument validation and `local-api.json` loading for `rag_search`.
 
 use super::{
     DAEMON_DIR, DEFAULT_LIMIT, LOCAL_API_FILE, LocalApiEndpoint, MAX_FILTER_BYTES, MAX_LIMIT,
-    MAX_LOCAL_API_BYTES, MAX_QUERY_BYTES, MIN_LIMIT, RagSearchArgs, SearchScope, TOOL_NAME,
+    MAX_LOCAL_API_BYTES, MAX_QUERY_BYTES, MIN_LIMIT, RagSearchArgs, SearchScope,
     parse_loopback_host, valid_bearer_token, validate_loopback_endpoint,
 };
 use crate::sources::{read_bytes, resolve_skill_root, SourceState};
 use crate::strict_json::{parse_strict_bytes, MAX_FILE_JSON_DEPTH};
-use crate::tools::{parse_fields, read_only_annotations, BadArguments, MAX_FIELDS_LENGTH};
+use crate::tools::{parse_fields, BadArguments};
 use fw_core::loopback_client::MIN_TCP_PORT;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
@@ -17,67 +17,6 @@ use std::path::Path;
 const HOST_KEYS: [&str; 3] = ["host", "http_host", "bind_host"];
 /// Optional URL keys in `local-api.json` checked for loopback enforcement.
 const URL_KEYS: [&str; 2] = ["endpoint", "base_url"];
-
-/// Compact MCP `tools/list` descriptor for `rag_search`.
-pub fn descriptor() -> Value {
-    json!({
-        "name": TOOL_NAME,
-        "description": "Search local Fleet Watch RAG indexes (conversation threads and indexed documents) over loopback fw-daemon. \
-Returns bounded redacted hits with engine, latency_ms, and provenance. Unknown is null, never 0.",
-        "annotations": read_only_annotations(),
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["query"],
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_QUERY_BYTES,
-                    "description": "Search query text."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": ["all", "threads", "docs"],
-                    "description": "Index scope: all (default), threads, or docs."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": MIN_LIMIT,
-                    "maximum": MAX_LIMIT,
-                    "description": "Maximum hits to return (default 5, max 20)."
-                },
-                "project_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_FILTER_BYTES,
-                    "description": "Optional project filter for thread and local search."
-                },
-                "thread_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_FILTER_BYTES,
-                    "description": "Optional thread filter for thread search."
-                },
-                "role": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_FILTER_BYTES,
-                    "description": "Optional role filter for thread search."
-                },
-                "include_delegates": {
-                    "type": "boolean",
-                    "description": "Include delegated child run summaries in thread search."
-                },
-                "fields": {
-                    "type": "string",
-                    "maxLength": MAX_FIELDS_LENGTH,
-                    "description": "Top-level keys; available and reason are included."
-                }
-            }
-        }
-    })
-}
 
 /// Load and validate `<skill_dir>/daemon/local-api.json` with fail-closed loopback enforcement.
 pub fn load_local_api(skill_dir: &Path) -> Result<LocalApiEndpoint, &'static str> {

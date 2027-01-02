@@ -9,6 +9,7 @@ use super::{
     MAX_TOP_K, QuantizedIndex, QuantizedVector, RagCompactError, SearchHit,
     search::insert_top_hit, simd::cosine_f32,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BinaryHeap;
 
 /// Exact embedding width supported by the mean-centered 1-bit sign sidecar.
@@ -17,11 +18,28 @@ pub const SIGN_DIMS: usize = 384;
 pub const SIGN_WORDS: usize = SIGN_DIMS / (u64::BITS as usize);
 /// Byte footprint per quantized 384-d sign vector (`6 * 8 = 48` bytes).
 pub const SIGN_BYTES: usize = SIGN_WORDS * size_of::<u64>();
+/// Byte length of the SHA-256 corpus fingerprint stored in the sidecar header.
+pub const FINGERPRINT_BYTES: usize = 32;
 const BITS_PER_WORD: usize = u64::BITS as usize;
 const STORE_MAGIC: &[u8; 8] = b"ORBSIGN1";
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
 const MEAN_BYTES: usize = SIGN_DIMS * size_of::<f32>();
-const HEADER_BYTES: usize = STORE_MAGIC.len() + size_of::<u32>() * 2 + size_of::<u64>();
+const FINGERPRINT_OFFSET: usize = STORE_MAGIC.len() + size_of::<u32>() * 2 + size_of::<u64>();
+const HEADER_BYTES: usize = FINGERPRINT_OFFSET + FINGERPRINT_BYTES;
+
+fn fingerprint_f32_rows(rows: &[&[f32]]) -> [u8; FINGERPRINT_BYTES] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ORBSIGN1-F32-v2");
+    hasher.update((SIGN_DIMS as u64).to_le_bytes());
+    hasher.update((rows.len() as u64).to_le_bytes());
+    for row in rows {
+        for &val in *row {
+            let canon = if val == 0.0 { 0.0_f32 } else { val };
+            hasher.update(canon.to_le_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
 
 /// Packed 384-bit mean-centered sign vector (`6 x u64` = 48 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +147,7 @@ impl BinarySignCode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinarySignSidecar {
     index_identity: Option<(u64, u64)>,
+    corpus_fingerprint: [u8; FINGERPRINT_BYTES],
     mean: [f32; SIGN_DIMS],
     codes: Vec<BinarySignCode>,
 }
@@ -170,6 +189,7 @@ impl BinarySignSidecar {
         }
         Ok(Some(Self {
             index_identity: None,
+            corpus_fingerprint: fingerprint_f32_rows(rows),
             mean,
             codes,
         }))
@@ -204,6 +224,7 @@ impl BinarySignSidecar {
         }
         Some(Self {
             index_identity: Some(index.identity()),
+            corpus_fingerprint: index.fingerprint(),
             mean,
             codes: packed,
         })
@@ -230,13 +251,17 @@ impl BinarySignSidecar {
         &self.codes
     }
 
-    /// True when this sidecar still matches `index` dimension, row count, and generation.
+    /// SHA-256 corpus fingerprint recorded in this sidecar's header.
+    pub fn corpus_fingerprint(&self) -> &[u8; FINGERPRINT_BYTES] {
+        &self.corpus_fingerprint
+    }
+
+    /// True when this sidecar was built or verified for `index`'s exact dimension, row count,
+    /// and generation identity.
     pub fn matches_index(&self, index: &QuantizedIndex) -> bool {
         index.dimensions() == SIGN_DIMS
             && self.codes.len() == index.len()
-            && self
-                .index_identity
-                .is_none_or(|identity| identity == index.identity())
+            && self.index_identity == Some(index.identity())
     }
 
     /// Quantize a 384-d `f32` query against this sidecar's mean vector.
@@ -279,7 +304,8 @@ impl BinarySignSidecar {
             .collect()
     }
 
-    /// Serialize this sidecar with a versioned header (`ORBSIGN1`).
+    /// Serialize this sidecar with a versioned header (`ORBSIGN1` v2) including the 32-byte
+    /// SHA-256 corpus fingerprint.
     pub fn to_bytes(&self) -> Vec<u8> {
         let total = HEADER_BYTES + MEAN_BYTES + self.codes.len() * SIGN_BYTES;
         let mut out = Vec::with_capacity(total);
@@ -287,6 +313,7 @@ impl BinarySignSidecar {
         out.extend_from_slice(&STORE_VERSION.to_le_bytes());
         out.extend_from_slice(&(SIGN_DIMS as u32).to_le_bytes());
         out.extend_from_slice(&(self.codes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.corpus_fingerprint);
         for &mu in &self.mean {
             out.extend_from_slice(&mu.to_le_bytes());
         }
@@ -296,10 +323,20 @@ impl BinarySignSidecar {
         out
     }
 
-    /// Decode a serialized `ORBSIGN1` sidecar, validating magic, version, dimensions, finiteness,
-    /// and exact payload length.
+    /// Decode a serialized `ORBSIGN1` v2 sidecar, validating magic, version, dimensions,
+    /// finiteness, and exact payload length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RagCompactError> {
-        if bytes.len() < HEADER_BYTES + MEAN_BYTES {
+        Self::decode_with_expected(bytes, None, None)
+    }
+
+    /// Decode a serialized `ORBSIGN1` v2 sidecar, rejecting mismatched row count and corpus
+    /// fingerprint strictly before decoding `mean` or allocating the code buffer.
+    pub(crate) fn decode_with_expected(
+        bytes: &[u8],
+        expected_rows: Option<usize>,
+        expected_fingerprint: Option<&[u8; FINGERPRINT_BYTES]>,
+    ) -> Result<Self, RagCompactError> {
+        if bytes.len() < HEADER_BYTES {
             return Err(RagCompactError::InvalidEncoding);
         }
         if &bytes[..8] != STORE_MAGIC {
@@ -325,6 +362,18 @@ impl BinarySignSidecar {
         );
         let row_count =
             usize::try_from(row_count_u64).map_err(|_| RagCompactError::InvalidEncoding)?;
+        // Validate expected row count BEFORE checking/decoding payload or allocating `codes`.
+        if expected_rows.is_some_and(|exp| row_count != exp) {
+            return Err(RagCompactError::InvalidEncoding);
+        }
+        let corpus_fingerprint: [u8; FINGERPRINT_BYTES] = bytes
+            [FINGERPRINT_OFFSET..HEADER_BYTES]
+            .try_into()
+            .map_err(|_| RagCompactError::InvalidEncoding)?;
+        // Validate corpus fingerprint BEFORE decoding `mean` or allocating `codes`.
+        if expected_fingerprint.is_some_and(|exp| &corpus_fingerprint != exp) {
+            return Err(RagCompactError::InvalidEncoding);
+        }
         let expected_len = HEADER_BYTES
             .checked_add(MEAN_BYTES)
             .and_then(|n| {
@@ -353,10 +402,13 @@ impl BinarySignSidecar {
         let mut codes = Vec::with_capacity(row_count);
         for row in 0..row_count {
             let start = codes_start + row * SIGN_BYTES;
-            codes.push(BinarySignCode::from_le_bytes(&bytes[start..start + SIGN_BYTES])?);
+            codes.push(BinarySignCode::from_le_bytes(
+                &bytes[start..start + SIGN_BYTES],
+            )?);
         }
         Ok(Self {
             index_identity: None,
+            corpus_fingerprint,
             mean,
             codes,
         })
@@ -365,6 +417,7 @@ impl BinarySignSidecar {
     /// Backward-compatible loader for existing compact stores: returns `None` (so callers fall
     /// back to exact `i8` / `f32` search) when sign bytes are absent, `dimensions != 384`, the
     /// header/payload is unrecognized or truncated, or `row_count != expected_rows`.
+    /// Row count is validated from the header before decoding or allocating vector storage.
     pub fn from_optional_store_bytes(
         bytes: Option<&[u8]>,
         dimensions: usize,
@@ -377,14 +430,23 @@ impl BinarySignSidecar {
         if raw.is_empty() {
             return None;
         }
-        let sidecar = Self::from_bytes(raw).ok()?;
-        (sidecar.len() == expected_rows).then_some(sidecar)
+        Self::decode_with_expected(raw, Some(expected_rows), None).ok()
     }
 
     /// Backward-compatible loader bound to an existing [`QuantizedIndex`].
+    /// Validates both expected row count and the 32-byte SHA-256 index fingerprint from the
+    /// header before decoding `mean` or allocating the code buffer.
     pub fn load_for_index(bytes: Option<&[u8]>, index: &QuantizedIndex) -> Option<Self> {
+        if index.dimensions() != SIGN_DIMS {
+            return None;
+        }
+        let raw = bytes?;
+        if raw.is_empty() {
+            return None;
+        }
+        let fingerprint = index.fingerprint();
         let mut sidecar =
-            Self::from_optional_store_bytes(bytes, index.dimensions(), index.len())?;
+            Self::decode_with_expected(raw, Some(index.len()), Some(&fingerprint)).ok()?;
         sidecar.index_identity = Some(index.identity());
         Some(sidecar)
     }

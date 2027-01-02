@@ -7,6 +7,8 @@
 //! ([`MAX_RAG_MCP_BYTES`]), and never reports unknown metrics as `0`.
 #![forbid(unsafe_code)]
 
+use crate::tools::{read_only_annotations, MAX_FIELDS_LENGTH};
+use serde_json::{json, Value};
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -21,7 +23,7 @@ mod formatting;
 mod http_transport;
 mod query;
 
-pub use args::{descriptor, load_local_api, parse_args};
+pub use args::{load_local_api, parse_args};
 pub(super) use args::read_local_api;
 pub use formatting::enforce_byte_budget;
 pub(crate) use http_transport::{loopback_exchange, loopback_request};
@@ -68,6 +70,67 @@ pub const RAG_THREADS_SEARCH_PATH: &str = "/v1/rag/threads/search";
 pub const RAG_PROBE_PATH: &str = "/v1/rag/probe";
 /// Daemon route for active RAG engine metadata.
 pub const RAG_ENGINE_PATH: &str = "/v1/rag/engine";
+
+/// Compact MCP `tools/list` descriptor for `rag_search`.
+pub fn descriptor() -> Value {
+    json!({
+        "name": TOOL_NAME,
+        "description": "Search local Fleet Watch RAG indexes (conversation threads and indexed documents) over loopback fw-daemon. \
+Returns bounded redacted hits with engine, latency_ms, and provenance. Unknown is null, never 0.",
+        "annotations": read_only_annotations(),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query"],
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_QUERY_BYTES,
+                    "description": "Search query text."
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "threads", "docs"],
+                    "description": "Index scope: all (default), threads, or docs."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": MIN_LIMIT,
+                    "maximum": MAX_LIMIT,
+                    "description": "Maximum hits to return (default 5, max 20)."
+                },
+                "project_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_FILTER_BYTES,
+                    "description": "Optional project filter for thread and local search."
+                },
+                "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_FILTER_BYTES,
+                    "description": "Optional thread filter for thread search."
+                },
+                "role": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_FILTER_BYTES,
+                    "description": "Optional role filter for thread search."
+                },
+                "include_delegates": {
+                    "type": "boolean",
+                    "description": "Include delegated child run summaries in thread search."
+                },
+                "fields": {
+                    "type": "string",
+                    "maxLength": MAX_FIELDS_LENGTH,
+                    "description": "Top-level keys; available and reason are included."
+                }
+            }
+        }
+    })
+}
 
 /// Which local RAG backends to query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
