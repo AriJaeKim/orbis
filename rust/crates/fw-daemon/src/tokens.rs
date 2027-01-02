@@ -3,39 +3,33 @@
 //! Each assistant message counts once across all transcripts (first occurrence
 //! wins), weighted by model family. A usage this cannot count fails the whole
 //! load: unknown spend is never reported as 0.
-use chrono::DateTime;
-use memchr::memmem::Finder;
-use serde::Deserialize;
-use serde_json::Value;
-use std::sync::{Arc, LazyLock};
+mod file_scan;
+mod index;
+mod parse;
+
+use file_scan::{FileState, scan_file, walk};
+#[cfg(test)]
+use file_scan::{MAX_PRUNED_IDS, SAMPLE_BYTES};
+use index::{AppendOutcome, DedupIndex, INVALID_TIMESTAMP_ERR, INVALID_USAGE_ERR, ScanDelta};
+use parse::Record;
+#[cfg(test)]
+use parse::{ASSISTANT, BOM, USAGE, id_key, model_weight, parse_line};
+#[cfg(windows)]
+use std::io;
+use std::sync::Arc;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     num::NonZeroU128,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use std::time::Instant;
 
-/// Bytes of a transcript's head and tail remembered to tell an append from a rewrite.
-const SAMPLE_BYTES: usize = 128;
-/// One transcript line is read up to this size; a longer one cannot be an assistant row.
-const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
-const BOM: &[u8] = b"\xef\xbb\xbf";
-const TOKEN_FIELDS: [(&str, f64); 4] = [
-    ("input_tokens", 1.0),
-    ("output_tokens", 5.0),
-    ("cache_creation_input_tokens", 1.25),
-    ("cache_read_input_tokens", 0.1),
-];
-/// Model family weights (`usage_ledger.WEIGHTS`); the first family named in the
-/// lowercased model id applies, any other model counts 1.0.
-const WEIGHTS: [(&str, f64); 4] = [
-    ("haiku", 0.2),
-    ("sonnet", 0.6),
-    ("opus", 1.0),
-    ("fable", 1.0),
-];
+/// Maximum age of a cached `VerifiedDir::strict` stamp when `DirChangeWatch` reports clean.
+#[cfg(windows)]
+pub(crate) const VERIFIED_DIR_RECHECK_INTERVAL_SECS: u64 = 5;
 
 /// The Claude Code transcripts folder: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
 pub(crate) fn transcripts_root() -> Option<PathBuf> {
@@ -55,135 +49,6 @@ pub(crate) fn transcripts_root() -> Option<PathBuf> {
         }
         None => Some(home()?.join(".claude").join("projects")),
     }
-}
-
-fn model_weight(model: Option<&str>) -> f64 {
-    let model = model.unwrap_or_default().to_lowercase();
-    WEIGHTS
-        .iter()
-        .find(|(family, _)| model.contains(family))
-        .map_or(1.0, |(_, weight)| *weight)
-}
-
-/// Python truthiness of a JSON value.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-/// Compact 128-bit digest of a message ID so cached transcripts retain no heap strings.
-fn id_key(id: &str) -> NonZeroU128 {
-    let digest = blake3::hash(id.as_bytes());
-    let raw = u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("16-byte prefix"));
-    NonZeroU128::new(raw).unwrap_or(NonZeroU128::MIN)
-}
-
-/// One assistant usage row. `NaN` in `at` or `weighted` means the row exists but
-/// cannot be counted.
-#[derive(Clone, Copy, Debug)]
-struct Record {
-    id: Option<NonZeroU128>,
-    at: f64,
-    weighted: f64,
-}
-
-impl Record {
-    fn at_opt(self) -> Option<f64> {
-        (!self.at.is_nan()).then_some(self.at)
-    }
-
-    fn weighted_opt(self) -> Option<f64> {
-        (!self.weighted.is_nan()).then_some(self.weighted)
-    }
-}
-
-#[derive(Deserialize)]
-struct Line {
-    #[serde(rename = "type", default)]
-    kind: Value,
-    #[serde(default)]
-    message: Option<Message>,
-    #[serde(default)]
-    timestamp: Value,
-    #[serde(rename = "requestId", default)]
-    request_id: Value,
-    #[serde(default)]
-    uuid: Value,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    #[serde(default)]
-    id: Value,
-    #[serde(default)]
-    model: Value,
-    #[serde(default)]
-    usage: Value,
-}
-
-static ASSISTANT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"assistant\""));
-static USAGE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"usage\""));
-
-/// Opus-equivalent tokens of a usage object before the model weight; `None` when no
-/// recognized token counter is present or a present field is not a finite, nonnegative number.
-fn base_tokens(usage: &Value) -> Option<f64> {
-    let usage = usage.as_object()?;
-    let mut sum = 0.0;
-    let mut seen_counter = false;
-    for (field, factor) in TOKEN_FIELDS {
-        match usage.get(field) {
-            None | Some(Value::Null) => {}
-            Some(Value::Number(n)) => {
-                let n = n.as_f64().filter(|x| x.is_finite() && *x >= 0.0)?;
-                sum += factor * n;
-                seen_counter = true;
-            }
-            Some(_) => return None,
-        }
-    }
-    (seen_counter && sum.is_finite()).then_some(sum)
-}
-
-fn parse_line(raw: &[u8]) -> Option<Record> {
-    if ASSISTANT.find(raw).is_none() || USAGE.find(raw).is_none() {
-        return None;
-    }
-    let raw = raw.strip_prefix(BOM).unwrap_or(raw);
-    // Only a JSON object is a transcript row.
-    if raw.trim_ascii_start().first() != Some(&b'{') {
-        return None;
-    }
-    let line: Line = serde_json::from_slice(raw).ok()?;
-    if line.kind.as_str() != Some("assistant") {
-        return None;
-    }
-    let message = line.message?;
-    if !truthy(&message.usage) || !truthy(&line.timestamp) {
-        return None;
-    }
-    let id = [&message.id, &line.request_id, &line.uuid]
-        .into_iter()
-        .find(|v| truthy(v))
-        .map(|v| match v {
-            Value::String(s) => id_key(s),
-            other => id_key(&other.to_string()),
-        });
-    let at = line
-        .timestamp
-        .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-        .map(|t| t.timestamp_millis() as f64 / 1000.0)
-        .unwrap_or(f64::NAN);
-    let weighted = base_tokens(&message.usage)
-        .map(|n| n * model_weight(message.model.as_str()))
-        .unwrap_or(f64::NAN);
-    Some(Record { id, at, weighted })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -236,246 +101,14 @@ pub(crate) fn file_identity(_file: &File, _meta: &fs::Metadata) -> Option<FileId
     None
 }
 
-#[derive(Debug)]
-struct FileState {
-    identity: Option<FileIdentity>,
-    size: u64,
-    modified: SystemTime,
-    /// End of the last complete line parsed.
-    offset: u64,
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    records: Vec<Record>,
-    /// Compacted message IDs from records strictly older than `pruned_before`.
-    pruned_ids: HashSet<NonZeroU128>,
-    pruned_none_id: bool,
-    pruned_before: Option<f64>,
-    /// Rows of a final line with no newline yet: counted now, parsed again next time.
-    partial: Vec<Record>,
-    #[cfg(test)]
-    last_start_offset: u64,
-    #[cfg(test)]
-    last_lines_parsed: usize,
-}
-
-// At the cap, discard the cache entry and rescan on demand. Forgetting just
-// the IDs could count later duplicates in this file or another transcript.
-const MAX_PRUNED_IDS: usize = 65_536;
-
-impl FileState {
-    /// Evict records strictly older than `cutoff` into compact ID-only dedup state
-    /// so long-lived transcripts do not retain full `Record` entries in RAM.
-    fn prune_before(&mut self, cutoff: f64) {
-        let mut overflow = false;
-        'outer: for list in [&mut self.records, &mut self.partial] {
-            let mut write = 0usize;
-            for read in 0..list.len() {
-                let record = list[read];
-                if record.at_opt().is_some_and(|at| at < cutoff) {
-                    match record.id {
-                        Some(_) if self.pruned_ids.len() == MAX_PRUNED_IDS => {
-                            overflow = true;
-                            break 'outer;
-                        }
-                        Some(id) => {
-                            self.pruned_ids.insert(id);
-                        }
-                        None => self.pruned_none_id = true,
-                    }
-                } else {
-                    list[write] = record;
-                    write += 1;
-                }
-            }
-            if write < list.len() {
-                list.truncate(write);
-                if list.capacity() > 1024 && list.capacity() > write * 4 {
-                    list.shrink_to_fit();
-                }
-            }
-        }
-        if overflow {
-            self.identity = None;
-            self.pruned_ids = HashSet::new();
-            self.records = Vec::new();
-            self.partial = Vec::new();
-            return;
-        }
-        self.pruned_before = Some(self.pruned_before.map_or(cutoff, |prev| prev.max(cutoff)));
-    }
-}
-
-fn sample_matches(file: &mut File, at: u64, sample: &[u8]) -> io::Result<bool> {
-    let mut buf = vec![0; sample.len()];
-    file.seek(SeekFrom::Start(at))?;
-    Ok(file.read_exact(&mut buf).is_ok() && buf == sample)
-}
-
-fn scan_file(path: &Path, cached: Option<FileState>, changed: &mut bool) -> io::Result<FileState> {
-    let (mut file, meta) = crate::storage::regular(path, fs::OpenOptions::new().read(true))?;
-    let size = meta.len();
-    let modified = meta.modified()?;
-    let identity = file_identity(&file, &meta);
-    let cached = match (identity, cached) {
-        (Some(id), Some(state))
-            if state.identity == Some(id) && state.size == size && state.modified == modified =>
-        {
-            #[cfg(test)]
-            {
-                let mut state = state;
-                state.last_lines_parsed = 0;
-                return Ok(state);
-            }
-            #[cfg(not(test))]
-            return Ok(state);
-        }
-        (_, other) => other,
-    };
-    *changed = true;
-    // A transcript only grows: reuse the parsed rows when the handle identity and
-    // bytes already read are still in place, else read it again from the start.
-    let resumed = match (identity, cached) {
-        (Some(id), Some(state))
-            if state.identity == Some(id)
-                && state.offset > 0
-                && size > state.size
-                && modified >= state.modified
-                && sample_matches(&mut file, 0, &state.head)?
-                && sample_matches(
-                    &mut file,
-                    state.offset - state.tail.len() as u64,
-                    &state.tail,
-                )? =>
-        {
-            Some(state)
-        }
-        _ => None,
-    };
-    let mut state = resumed.unwrap_or(FileState {
-        identity,
-        size: 0,
-        modified,
-        offset: 0,
-        head: Vec::new(),
-        tail: Vec::new(),
-        records: Vec::new(),
-        pruned_ids: HashSet::new(),
-        pruned_none_id: false,
-        pruned_before: None,
-        partial: Vec::new(),
-        #[cfg(test)]
-        last_start_offset: 0,
-        #[cfg(test)]
-        last_lines_parsed: 0,
-    });
-    state.partial.clear();
-    #[cfg(test)]
-    let start_offset = state.offset;
-    #[cfg(test)]
-    let mut lines_parsed = 0usize;
-    file.seek(SeekFrom::Start(state.offset))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut line = Vec::new();
-    // Rebuild per-file dedup set only while parsing newly appended bytes, then drop it.
-    let mut seen: Option<HashSet<Option<NonZeroU128>>> = None;
-    loop {
-        line.clear();
-        let read = (&mut reader)
-            .take(MAX_LINE_BYTES)
-            .read_until(b'\n', &mut line)?;
-        if read == 0 {
-            break;
-        }
-        #[cfg(test)]
-        {
-            lines_parsed += 1;
-        }
-        let complete = line.ends_with(b"\n");
-        if !complete && read as u64 == MAX_LINE_BYTES {
-            return Err(io::Error::other("transcript line too long"));
-        }
-        let record = parse_line(&line).filter(|r| {
-            let set = seen.get_or_insert_with(|| {
-                let mut s = HashSet::with_capacity(
-                    state.records.len()
-                        + state.pruned_ids.len()
-                        + usize::from(state.pruned_none_id),
-                );
-                s.extend(state.records.iter().map(|rec| rec.id));
-                s.extend(state.pruned_ids.iter().copied().map(Some));
-                if state.pruned_none_id {
-                    s.insert(None);
-                }
-                s
-            });
-            !set.contains(&r.id)
-        });
-        if complete {
-            state.offset += read as u64;
-            if state.head.len() < SAMPLE_BYTES {
-                let want = SAMPLE_BYTES - state.head.len();
-                state.head.extend_from_slice(&line[..want.min(line.len())]);
-            }
-            if line.len() >= SAMPLE_BYTES {
-                state.tail.clear();
-                state
-                    .tail
-                    .extend_from_slice(&line[line.len() - SAMPLE_BYTES..]);
-            } else {
-                let keep = SAMPLE_BYTES - line.len();
-                let excess = state.tail.len().saturating_sub(keep);
-                state.tail.drain(..excess);
-                state.tail.extend_from_slice(&line);
-            }
-            if let Some(record) = record {
-                if let Some(set) = seen.as_mut() {
-                    set.insert(record.id);
-                }
-                state.records.push(record);
-            }
-        } else if let Some(record) = record {
-            state.partial.push(record);
-        }
-    }
-    state.head.shrink_to_fit();
-    state.tail.shrink_to_fit();
-    if state.records.capacity() > 1024 && state.records.capacity() > state.records.len() * 4 {
-        state.records.shrink_to_fit();
-    }
-    state.partial.shrink_to_fit();
-    state.identity = identity;
-    state.size = size;
-    state.modified = modified;
-    #[cfg(test)]
-    {
-        state.last_start_offset = start_offset;
-        state.last_lines_parsed = lines_parsed;
-    }
-    Ok(state)
-}
-
-fn walk(dir: &Path, since: SystemTime, out: &mut Vec<PathBuf>, depth: usize) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        if crate::storage::is_reparse_or_symlink(&meta) {
-            continue;
-        }
-        if meta.is_dir() {
-            if depth < 32 {
-                walk(&entry.path(), since, out, depth + 1)?;
-            }
-        } else if meta.is_file()
-            && Path::new(&entry.file_name()).extension().is_some_and(|e| e == "jsonl")
-            && meta.modified()? >= since
-        {
-            out.push(entry.path());
-        }
-    }
-    Ok(())
-}
-
 pub(crate) type Events = Arc<[(f64, f64)]>;
+
+#[cfg(windows)]
+struct VerifiedStamp {
+    root_id: (u64, u64),
+    chain_ids: Vec<(u64, u64)>,
+    verified_at: Instant,
+}
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -483,6 +116,8 @@ struct WatchState {
     watcher: fw_core::windows_host::DirChangeWatch,
     root_id: (u64, u64),
     chain_ids: Vec<(u64, u64)>,
+    verified_at: Instant,
+    verified_path: PathBuf,
 }
 
 /// Incremental reader of every transcript under one projects folder.
@@ -491,14 +126,21 @@ pub(crate) struct Scanner {
     root: PathBuf,
     files: HashMap<PathBuf, FileState>,
     events: Option<(f64, Events)>,
+    index: Option<DedupIndex>,
     #[cfg(windows)]
     watch: Option<WatchState>,
     #[cfg(test)]
     full_scans: usize,
     #[cfg(test)]
+    index_rebuilds: usize,
+    #[cfg(test)]
+    incremental_appends: usize,
+    #[cfg(test)]
     fail_next_watch_poll: bool,
     #[cfg(all(test, windows))]
     fail_next_root_check: bool,
+    #[cfg(all(test, windows))]
+    verified_dir_walks: usize,
 }
 
 impl Scanner {
@@ -507,24 +149,65 @@ impl Scanner {
             root,
             files: HashMap::new(),
             events: None,
+            index: None,
             #[cfg(windows)]
             watch: None,
             #[cfg(test)]
             full_scans: 0,
             #[cfg(test)]
+            index_rebuilds: 0,
+            #[cfg(test)]
+            incremental_appends: 0,
+            #[cfg(test)]
             fail_next_watch_poll: false,
             #[cfg(all(test, windows))]
             fail_next_root_check: false,
+            #[cfg(all(test, windows))]
+            verified_dir_walks: 0,
         }
+    }
+
+    #[cfg(windows)]
+    fn verify_root_stamp(&mut self) -> Result<VerifiedStamp, String> {
+        #[cfg(test)]
+        {
+            self.verified_dir_walks += 1;
+        }
+        fw_core::storage::VerifiedDir::strict(&self.root)
+            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
+            .map(|(root_id, chain_ids)| VerifiedStamp {
+                root_id,
+                chain_ids,
+                verified_at: Instant::now(),
+            })
+            .map_err(|e| {
+                self.watch = None;
+                self.events = None;
+                self.index = None;
+                self.files.clear();
+                format!("transcripts unavailable: {e}")
+            })
+    }
+
+    fn clear_cache(&mut self) {
+        #[cfg(windows)]
+        {
+            self.watch = None;
+        }
+        self.events = None;
+        self.index = None;
     }
 
     fn reuse_cached(&mut self, cutoff: f64, since: SystemTime, events: Events) -> Option<Events> {
         let expired = events.partition_point(|(at, _)| *at < cutoff);
+        let mut any_overflow = false;
         let events = if expired == 0 {
             events
         } else {
             for state in self.files.values_mut() {
-                state.prune_before(cutoff);
+                if state.prune_before(cutoff) {
+                    any_overflow = true;
+                }
             }
             Events::from(&events[expired..])
         };
@@ -535,8 +218,8 @@ impl Scanner {
         let mut evicted_dedupe = false;
         self.files.retain(|_, state| {
             let had_dedupe = !state.pruned_ids.is_empty() || state.pruned_none_id;
-            if state.modified < since && expired == 0 {
-                state.prune_before(cutoff);
+            if state.modified < since && expired == 0 && state.prune_before(cutoff) {
+                any_overflow = true;
             }
             let keep =
                 state.modified >= since || !state.records.is_empty() || !state.partial.is_empty();
@@ -550,9 +233,16 @@ impl Scanner {
             }
             keep
         });
+        if any_overflow {
+            self.index = None;
+        }
         if evicted_dedupe {
             self.events = None;
+            self.index = None;
             return None;
+        }
+        if let Some(idx) = self.index.as_mut() {
+            idx.advance_cutoff(cutoff);
         }
         self.events = Some((cutoff, Arc::clone(&events)));
         Some(events)
@@ -568,29 +258,48 @@ impl Scanner {
         // The closure releases `VerifiedDir`'s non-delete-sharing handles before a directory
         // change watch is armed, so `FindFirstChangeNotificationW` never hits a sharing violation.
         #[cfg(windows)]
-        let (root_id, chain_ids) = fw_core::storage::VerifiedDir::strict(&self.root)
-            .and_then(|dir| Ok((dir.dir_id()?, dir.chain_ids().to_vec())))
-            .map_err(|e| {
-                self.watch = None;
-                format!("transcripts unavailable: {e}")
-            })?;
+        let mut verified: Option<VerifiedStamp> = None;
         #[cfg(windows)]
         {
+            let recheck_interval = Duration::from_secs(VERIFIED_DIR_RECHECK_INTERVAL_SECS);
+            let mut action = None;
             if let Some(ref mut ws) = self.watch {
-                let identity_matches = ws.root_id == root_id && ws.chain_ids == chain_ids;
-                #[cfg(test)]
-                let injected = std::mem::take(&mut self.fail_next_watch_poll);
-                #[cfg(not(test))]
-                let injected = false;
-                let poll = if !identity_matches {
-                    None
-                } else if injected {
-                    Some(Err(io::Error::other("injected watch poll failure")))
+                if ws.verified_path != self.root {
+                    action = Some(Err(()));
                 } else {
-                    Some(ws.watcher.poll_changed())
-                };
-                match poll {
-                    Some(Ok(false)) => {
+                    #[cfg(test)]
+                    let injected = std::mem::take(&mut self.fail_next_watch_poll);
+                    #[cfg(not(test))]
+                    let injected = false;
+                    let poll = if injected {
+                        Err(io::Error::other("injected watch poll failure"))
+                    } else {
+                        ws.watcher.poll_changed()
+                    };
+                    let fresh = ws.verified_at.elapsed() < recheck_interval;
+                    action = Some(poll.map(|changed| (changed, fresh)).map_err(|_| ()));
+                }
+            }
+            match action {
+                Some(Ok((false, true))) => {
+                    if let Some((since_cached, ref events)) = self.events
+                        && since_cached <= cutoff
+                    {
+                        let events = Arc::clone(events);
+                        if let Some(reused) = self.reuse_cached(cutoff, since, events) {
+                            return Ok(reused);
+                        }
+                    }
+                }
+                Some(Ok((false, false))) => {
+                    let stamp = self.verify_root_stamp()?;
+                    let matches = self.watch.as_ref().is_some_and(|ws| {
+                        ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids
+                    });
+                    if matches {
+                        if let Some(ws) = self.watch.as_mut() {
+                            ws.verified_at = stamp.verified_at;
+                        }
                         if let Some((since_cached, ref events)) = self.events
                             && since_cached <= cutoff
                         {
@@ -599,14 +308,50 @@ impl Scanner {
                                 return Ok(reused);
                             }
                         }
+                    } else {
+                        self.watch = None;
                     }
-                    Some(Ok(true)) => {}
-                    None | Some(Err(_)) => {
+                    verified = Some(stamp);
+                }
+                Some(Ok((true, _))) => {
+                    let stamp = self.verify_root_stamp()?;
+                    let matches = self.watch.as_ref().is_some_and(|ws| {
+                        ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids
+                    });
+                    if matches {
+                        if let Some(ws) = self.watch.as_mut() {
+                            ws.verified_at = stamp.verified_at;
+                        }
+                    } else {
+                        self.watch = None;
+                    }
+                    verified = Some(stamp);
+                }
+                Some(Err(())) => {
+                    self.watch = None;
+                }
+                None => {}
+            }
+        }
+        #[cfg(windows)]
+        let VerifiedStamp {
+            root_id,
+            chain_ids,
+            verified_at,
+        } = match verified {
+            Some(stamp) => stamp,
+            None => {
+                let stamp = self.verify_root_stamp()?;
+                if let Some(ws) = self.watch.as_mut() {
+                    if ws.root_id == stamp.root_id && ws.chain_ids == stamp.chain_ids {
+                        ws.verified_at = stamp.verified_at;
+                    } else {
                         self.watch = None;
                     }
                 }
+                stamp
             }
-        }
+        };
         #[cfg(test)]
         {
             self.full_scans += 1;
@@ -622,46 +367,68 @@ impl Scanner {
                     watcher,
                     root_id,
                     chain_ids: chain_ids.clone(),
+                    verified_at,
+                    verified_path: self.root.clone(),
                 })
         };
         let mut paths = Vec::new();
         crate::storage::verify_dir_no_reparse(&self.root)
             .and_then(|()| walk(&self.root, since, &mut paths, 0))
             .map_err(|e| {
-                #[cfg(windows)]
-                {
-                    self.watch = None;
-                }
+                self.clear_cache();
                 format!("transcripts unavailable: {e}")
             })?;
         // Never reuse an aggregate after a partial scan, even if the next
         // directory walk happens to match the partially updated file set.
         let prior = self.events.take();
+        let mut prior_index = self.index.take();
         let mut changed = false;
+        let mut single_append: Option<(PathBuf, Vec<Record>)> = None;
+        let mut can_apply_append = true;
         let mut previous = std::mem::take(&mut self.files);
         for path in paths {
             let cached = previous
                 .remove(&path)
                 .filter(|state| state.pruned_before.is_none_or(|p| cutoff >= p));
-            let state = scan_file(&path, cached, &mut changed).map_err(|e| {
-                #[cfg(windows)]
-                {
-                    self.watch = None;
-                }
+            let (state, delta) = scan_file(&path, cached).map_err(|e| {
+                self.clear_cache();
                 format!("transcript unreadable: {e}")
             })?;
+            match delta {
+                ScanDelta::Unchanged => {}
+                ScanDelta::Appended(records) => {
+                    changed = true;
+                    if can_apply_append && single_append.is_none() {
+                        single_append = Some((path.clone(), records));
+                    } else {
+                        can_apply_append = false;
+                        single_append = None;
+                    }
+                }
+                ScanDelta::Replaced => {
+                    changed = true;
+                    can_apply_append = false;
+                    single_append = None;
+                }
+            }
             self.files.insert(path, state);
         }
         #[cfg(windows)]
-        let root_unchanged = fw_core::storage::VerifiedDir::strict(&self.root)
-            .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
-            .unwrap_or(false);
+        let root_unchanged = {
+            #[cfg(test)]
+            {
+                self.verified_dir_walks += 1;
+            }
+            fw_core::storage::VerifiedDir::strict(&self.root)
+                .and_then(|fresh| Ok(fresh.dir_id()? == root_id && fresh.chain_ids() == chain_ids))
+                .unwrap_or(false)
+        };
         #[cfg(all(test, windows))]
         let root_unchanged = root_unchanged && !std::mem::take(&mut self.fail_next_root_check);
         #[cfg(windows)]
         if !root_unchanged {
-            // These files may belong to another tree. `events` is already taken, so dropping
-            // the parsed files leaves nothing for the next load to reuse.
+            // These files may belong to another tree. `events` and `index` are already taken,
+            // so dropping the parsed files leaves nothing for the next load to reuse.
             self.watch = None;
             self.files.clear();
             return Err("transcripts unavailable: folder replaced during scan".to_owned());
@@ -670,18 +437,74 @@ impl Scanner {
         if let Some(ws) = armed_watch {
             self.watch = Some(ws);
         }
-        if !changed && previous.is_empty()
-            && let Some((since_cached, events)) = prior
-            && since_cached <= cutoff
-            && let Some(reused) = self.reuse_cached(cutoff, since, events)
+        if !changed && previous.is_empty() {
+            if let Some((since_cached, events)) = prior
+                && since_cached <= cutoff
+            {
+                self.index = prior_index;
+                if let Some(reused) = self.reuse_cached(cutoff, since, events) {
+                    return Ok(reused);
+                }
+            }
+        } else if can_apply_append
+            && previous.is_empty()
+            && let Some((ref changed_path, ref appended)) = single_append
+            && let Some((prior_cutoff, ref prior_events)) = prior
+            && let Some(idx) = prior_index.as_mut()
         {
-            return Ok(reused);
+            match idx.apply_single_append(
+                cutoff,
+                self.files.len(),
+                prior_cutoff,
+                prior_events,
+                changed_path,
+                appended,
+            ) {
+                AppendOutcome::Applied {
+                    events,
+                    needs_changed_prune,
+                    needs_all_prune,
+                } => {
+                    let mut overflow = false;
+                    if needs_all_prune {
+                        for state in self.files.values_mut() {
+                            if state.prune_before(cutoff) {
+                                overflow = true;
+                            }
+                        }
+                    } else if needs_changed_prune
+                        && let Some(state) = self.files.get_mut(changed_path)
+                        && state.prune_before(cutoff)
+                    {
+                        overflow = true;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.incremental_appends += 1;
+                    }
+                    if !overflow {
+                        self.index = prior_index;
+                    }
+                    self.events = Some((cutoff, Arc::clone(&events)));
+                    return Ok(events);
+                }
+                AppendOutcome::Failed(reason) => {
+                    self.clear_cache();
+                    return Err(reason.to_owned());
+                }
+                AppendOutcome::FallbackRebuild => {}
+            }
+        }
+        #[cfg(test)]
+        {
+            self.index_rebuilds += 1;
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
         let mut events = Vec::new();
         let mut failure = None;
         let mut order: Vec<&PathBuf> = self.files.keys().collect();
         order.sort();
+        let last_path = order.last().copied().cloned();
         for path in order {
             let state = &self.files[path];
             if state.pruned_none_id {
@@ -695,9 +518,7 @@ impl Scanner {
                     continue;
                 }
                 let Some(at) = record.at_opt() else {
-                    failure.get_or_insert(
-                        "Invalid transcript timestamp; cannot calculate usage safely.",
-                    );
+                    failure.get_or_insert(INVALID_TIMESTAMP_ERR);
                     continue;
                 };
                 if at < cutoff {
@@ -706,29 +527,34 @@ impl Scanner {
                 match record.weighted_opt() {
                     Some(weighted) => events.push((at, weighted)),
                     None => {
-                        failure.get_or_insert(
-                            "Invalid transcript token usage; cannot calculate usage safely.",
-                        );
+                        failure.get_or_insert(INVALID_USAGE_ERR);
                     }
                 }
             }
         }
+        let mut any_overflow = false;
         for state in self.files.values_mut() {
-            state.prune_before(cutoff);
+            if state.prune_before(cutoff) {
+                any_overflow = true;
+            }
         }
         if let Some(reason) = failure {
-            #[cfg(windows)]
-            {
-                self.watch = None;
-            }
+            self.clear_cache();
             return Err(reason.to_owned());
         }
         events.sort_by(|a, b| a.0.total_cmp(&b.0));
         let events = Events::from(events);
+        if !any_overflow {
+            self.index = DedupIndex::from_rebuild(cutoff, self.files.len(), last_path, seen);
+        }
         self.events = Some((cutoff, Arc::clone(&events)));
         Ok(events)
     }
 }
+
+#[cfg(test)]
+#[path = "tokens/perf_tests.rs"]
+mod perf_tests;
 
 #[cfg(test)]
 #[path = "tokens_watch_tests.rs"]
@@ -765,7 +591,7 @@ mod tests {
         assert_ne!(id_key("abc"), id_key("abc\0"));
     }
     use crate::storage::tests::temp_root;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::io::Write;
 
     const T0: f64 = 1_796_421_600.0; // 2026-12-04T22:00:00Z
@@ -1489,11 +1315,11 @@ mod tests {
         let path = root.join("proj-a").join("bounded.jsonl");
         let old = row("old", "2026-12-04T22:00:01Z", "claude-opus-5-5", usage(1, 0, 0, 0));
         fs::write(&path, old.repeat(3)).unwrap();
-        let mut state = scan_file(&path, None, &mut false).unwrap();
+        let mut state = scan_file(&path, None).unwrap().0;
         state.records.push(state.records[0]);
         state.prune_before(T0 + 2.0);
         assert_eq!(state.pruned_ids.len(), 1);
-        let mut state = scan_file(&path, None, &mut false).unwrap();
+        let mut state = scan_file(&path, None).unwrap().0;
         state.pruned_ids.extend((1..=MAX_PRUNED_IDS as u128).filter_map(NonZeroU128::new));
         state.prune_before(T0 + 2.0);
         assert!(state.identity.is_none() && state.pruned_ids.is_empty());
