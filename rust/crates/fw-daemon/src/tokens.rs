@@ -512,7 +512,7 @@ impl Scanner {
         }
     }
 
-    fn reuse_cached(&mut self, cutoff: f64, events: Events) -> Events {
+    fn reuse_cached(&mut self, cutoff: f64, since: SystemTime, events: Events) -> Events {
         let expired = events.partition_point(|(at, _)| *at < cutoff);
         let events = if expired == 0 {
             events
@@ -522,6 +522,11 @@ impl Scanner {
             }
             Events::from(&events[expired..])
         };
+        // A full walk skips transcripts last modified before the cutoff. One still holding
+        // records stays, so the next full walk sees it go and rebuilds the aggregate.
+        self.files.retain(|_, state| {
+            state.modified >= since || !state.records.is_empty() || !state.partial.is_empty()
+        });
         self.events = Some((cutoff, Arc::clone(&events)));
         events
     }
@@ -563,7 +568,7 @@ impl Scanner {
                             && since_cached <= cutoff
                         {
                             let events = Arc::clone(events);
-                            return Ok(self.reuse_cached(cutoff, events));
+                            return Ok(self.reuse_cached(cutoff, since, events));
                         }
                     }
                     Some(Ok(true)) => {}
@@ -637,10 +642,10 @@ impl Scanner {
             self.watch = Some(ws);
         }
         if !changed && previous.is_empty()
-            && let Some((since, events)) = prior
-            && since <= cutoff
+            && let Some((since_cached, events)) = prior
+            && since_cached <= cutoff
         {
-            return Ok(self.reuse_cached(cutoff, events));
+            return Ok(self.reuse_cached(cutoff, since, events));
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
         let mut events = Vec::new();

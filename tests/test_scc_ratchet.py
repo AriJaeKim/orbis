@@ -1,12 +1,13 @@
 """Small Rust fixtures and a pinned historical daemon for the production SCC guard."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +118,18 @@ class Ratchet(unittest.TestCase):
             self.assertEqual(verify_rust.main(), 7)
             self.assertEqual(run.call_args.args[0], ["cargo", "test", "--workspace", "--locked"])
             self.assertEqual(run.call_args.kwargs["cwd"], ROOT / "rust")
+
+    def test_core_cargo_ignores_host_decision_model(self):
+        seen = []
+
+        def record(argv, **_):
+            seen.append((argv[:2], "FW_DECISION_MODEL_DIR" in os.environ))
+            return Mock(returncode=0)
+
+        with patch.object(verify_rust.subprocess, "run", record), \
+                patch.dict("os.environ", {"FW_DECISION_MODEL_DIR": "host-model"}):
+            self.assertEqual(verify_rust.main(), 0)
+        self.assertEqual(seen[-1], (["cargo", "test"], False))
 
     def test_historical_graph(self):
         rev = "e517d0098755f2be0e2fe757a023c7cd6ef446a7"

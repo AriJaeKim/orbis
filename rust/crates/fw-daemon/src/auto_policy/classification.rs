@@ -72,7 +72,7 @@ impl AutoPolicy {
         prompt: &str,
     ) -> Result<Decision, &'static str> {
         use crate::decision_model::{
-            DECISION_INFERENCE_TIMEOUT, MAX_PROMPT_BYTES, OnnxGliClassClassifier, Question,
+            DECISION_INFERENCE_TIMEOUT, MAX_PROMPT_BYTES, Question,
         };
 
         if prompt.len() > MAX_PROMPT_BYTES {
@@ -90,7 +90,7 @@ impl AutoPolicy {
             std::sync::Arc::clone(&store.inference_busy),
             DECISION_INFERENCE_TIMEOUT,
             move || {
-                let model = model.get_or_init(OnnxGliClassClassifier::configured);
+                let model = model.get_or_init(crate::decision_model::load_model);
                 model.availability()?;
                 let reason = std::cell::Cell::new(None);
                 classify_category(&(model, &reason), question)

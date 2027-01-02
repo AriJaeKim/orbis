@@ -53,7 +53,7 @@ impl Classifications {
             // Configured model weights and margins can change across restarts.
             // Scope those decisions to the lifetime of this model instance.
             if serde_json::to_writer(&mut namespace, policy).is_err()
-                || std::env::var_os("FW_DECISION_MODEL_DIR").is_some()
+                || crate::decision_model::model_dir().is_some()
             {
                 use std::hash::BuildHasher;
                 namespace.update(&std::hash::RandomState::new().hash_one(()).to_le_bytes());

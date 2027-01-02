@@ -1,6 +1,7 @@
 """Run the daemon dependency guard and Cargo as one supervised CORE check."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -186,6 +187,9 @@ def main(argv=()):
         return check.returncode
     # Run from rust/ so that Cargo discovers the workspace linker configuration.
     scope = [arg for name in packages for arg in ("-p", name)] if packages else ["--workspace"]
+    # A model configured on this host must not change test outcomes. Tests that
+    # need one set it on their own child process.
+    os.environ.pop("FW_DECISION_MODEL_DIR", None)
     return subprocess.run(
         ["cargo", "test", *scope, "--locked"], cwd=ROOT / "rust", check=False,
     ).returncode
