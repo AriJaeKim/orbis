@@ -336,12 +336,6 @@
       "lineage_id": "rust/crates/fw-cli/src/path_safety.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-cli/src/providers.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1184,
-      "lineage_id": "rust/crates/fw-cli/src/providers.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-cli/src/status.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 845,
@@ -358,18 +352,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 924,
       "lineage_id": "rust/crates/fw-core/src/diff_helpers.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-core/src/headless_doctor.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1537,
-      "lineage_id": "rust/crates/fw-core/src/headless_doctor.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-core/src/jira_adf.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1415,
-      "lineage_id": "rust/crates/fw-core/src/jira_adf.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-core/src/output_compactor.rs": {
@@ -406,12 +388,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 850,
       "lineage_id": "rust/crates/fw-daemon/src/colab_pacing.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/feature_requests.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1793,
-      "lineage_id": "rust/crates/fw-daemon/src/feature_requests.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/html_render_safety.rs": {
@@ -460,12 +436,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 2226,
       "lineage_id": "rust/crates/fw-hooks/src/handoff_snapshot.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-hooks/src/lesson_prompt_inject.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1538,
-      "lineage_id": "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-hooks/src/usage_statusline.rs": {
@@ -545,7 +515,10 @@
     "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
     "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
     "rust/crates/fw-cli/src/doctor.rs": "rust/crates/fw-cli/src/doctor.rs",
+    "rust/crates/fw-cli/src/providers.rs": "rust/crates/fw-cli/src/providers.rs",
     "rust/crates/fw-core/src/direct_cli_runner.rs": "rust/crates/fw-core/src/direct_cli_runner.rs",
+    "rust/crates/fw-core/src/headless_doctor.rs": "rust/crates/fw-core/src/headless_doctor.rs",
+    "rust/crates/fw-core/src/jira_adf.rs": "rust/crates/fw-core/src/jira_adf.rs",
     "rust/crates/fw-core/src/maximize_usage.rs": "rust/crates/fw-core/src/maximize_usage.rs",
     "rust/crates/fw-core/src/skills_guard.rs": "rust/crates/fw-core/src/skills_guard.rs",
     "rust/crates/fw-core/src/standalone_cutover.rs": "rust/crates/fw-core/src/standalone_cutover.rs",
@@ -563,6 +536,7 @@
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
     "rust/crates/fw-daemon/src/export_import_routes.rs": "rust/crates/fw-daemon/src/export_import_routes.rs",
+    "rust/crates/fw-daemon/src/feature_requests.rs": "rust/crates/fw-daemon/src/feature_requests.rs",
     "rust/crates/fw-daemon/src/gemini.rs": "rust/crates/fw-daemon/src/gemini.rs",
     "rust/crates/fw-daemon/src/harness_api.rs": "rust/crates/fw-daemon/src/harness_api.rs",
     "rust/crates/fw-daemon/src/harness_api/tests.rs": "rust/crates/fw-daemon/src/harness_api/tests.rs",
@@ -601,6 +575,7 @@
     "rust/crates/fw-daemon/src/web_host_routes.rs": "rust/crates/fw-daemon/src/web_host_routes.rs",
     "rust/crates/fw-daemon/src/workspace_routes.rs": "rust/crates/fw-daemon/src/workspace_routes.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
+    "rust/crates/fw-hooks/src/lesson_prompt_inject.rs": "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
     "rust/crates/fw-hooks/src/rag_inject.rs": "rust/crates/fw-hooks/src/rag_inject.rs",
     "rust/crates/fw-hooks/src/team_gate.rs": "rust/crates/fw-hooks/src/team_gate.rs",
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",

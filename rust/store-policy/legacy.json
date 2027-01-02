@@ -324,9 +324,7 @@
     "49397c43ba17584fa4f4"
   ],
   "crates/fw-daemon/src/feature_requests.rs": [
-    "c7190fb1c9edd74ef4c8",
-    "aa542010497cf7a452c0",
-    "b0ced8d9fbd9ad4ac91c"
+    "c7190fb1c9edd74ef4c8"
   ],
   "crates/fw-daemon/src/file_policy.rs": [
     "5bc9d8074b0652f4cc15"
@@ -1152,15 +1150,6 @@
     "7aca9e648062ab9918ed",
     "7591d7b86f8d3bd4e07a",
     "338d633708cb9ba0e5c8"
-  ],
-  "crates/fw-hooks/src/lesson_prompt_inject.rs": [
-    "dd3fc4415ac7c8b477a4",
-    "08ff5fb0511f6d956a2b",
-    "bc55fd954589d73c64e3",
-    "1faeb19767c74ebede97",
-    "c69caf3bb977df6b1ae2",
-    "df18fe9b8f0968dfed55",
-    "7a40f9ec03922ed10e72"
   ],
   "crates/fw-hooks/src/usage_statusline.rs": [
     "f7545895139bec6470c9",
