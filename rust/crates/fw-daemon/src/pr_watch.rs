@@ -22,6 +22,7 @@ pub(crate) mod repair_route;
 mod train;
 
 pub use gh::{GhBackend, GhCli, GhError, GhText};
+pub use heal::PrRepairCandidate;
 pub use model::{
     ChecksOverall, ChecksSummary, PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatchError,
     diff, parse_pr_url, run_id_from_url, snapshot_from_view,

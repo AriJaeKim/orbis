@@ -740,6 +740,7 @@ impl BudgetStore {
     ) -> Result<super::metamorphic::Ltl3Verdict, BudgetError> {
         let pr_key = normalize_pr_key(pr_key)?;
         let head_sha = normalize_head_sha(head_sha)?;
+        let _ = super::metamorphic::normalize_state_hash(state_hash).map_err(BudgetError::InvalidInput)?;
         let mut live = lock(&self.state);
         let _guard = self.refresh(&mut live)?;
         let mut next = live.clone();
@@ -751,11 +752,12 @@ impl BudgetStore {
         if entry.head_sha != head_sha {
             return Err(BudgetError::InvalidInput("stale_head_sha"));
         }
+        if entry.oscillation_halted {
+            return Ok(super::metamorphic::Ltl3Verdict::False);
+        }
         let mut monitor = super::metamorphic::OscillationMonitor::from_failed_history(&entry.repair_state_hashes)
             .map_err(BudgetError::InvalidInput)?;
-        let verdict = monitor
-            .record_failed_state(state_hash)
-            .map_err(BudgetError::InvalidInput)?;
+        let verdict = monitor.record_failed_state(state_hash).map_err(BudgetError::InvalidInput)?;
         entry.repair_state_hashes = monitor.seen_failed_states().to_vec();
         if monitor.is_halted() {
             entry.oscillation_halted = true;

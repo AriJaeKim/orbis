@@ -29,8 +29,8 @@ pub use classify::{
 pub use metamorphic::{
     AnchorValidationError, DEFAULT_MAX_REPAIR_DIFF_LINES, DEFAULT_MAX_REPAIR_FILES,
     DiagnosticAnchor, Ltl3Verdict, MetamorphicCheckInput, MetamorphicReport, MetamorphicViolation,
-    MonitorState, OscillationMonitor, TrackedRepoTree, parse_anchor_path, state_hash_from_diff,
-    validate_anchor, validate_anchors, verify_metamorphic_repair,
+    MonitorState, OscillationMonitor, TrackedRepoTree, parse_anchor_path, post_repair_state_hash,
+    state_hash_from_diff, validate_anchor, validate_anchors, verify_metamorphic_repair,
 };
 pub use repair::{
     MAX_OPEN_PRS_CAP, RepairDenialReason, RepairDraftOutcome, RepairGateContext,

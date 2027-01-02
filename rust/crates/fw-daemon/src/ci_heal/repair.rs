@@ -318,7 +318,7 @@ fn budget_error_code(err: BudgetError) -> String {
     err.to_string()
 }
 
-fn unquote_git_path(raw: &str) -> String {
+pub(super) fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -419,24 +419,22 @@ fn check_forbidden_path(raw_path: &str) -> Result<String, RepairPolicyViolation>
     Ok(norm)
 }
 
-fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
+pub(super) fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?.trim();
     if rest.starts_with('"') {
-        let mut idx = 1;
-        let bytes = rest.as_bytes();
+        let (mut idx, bytes) = (1, rest.as_bytes());
         while idx < bytes.len() {
-            if bytes[idx] == b'\\' {
-                idx += 2;
-                continue;
-            }
+            if bytes[idx] == b'\\' { idx += 2; continue; }
             if bytes[idx] == b'"' {
-                let first = rest[..=idx].to_owned();
-                let second = rest[idx + 1..].trim().to_owned();
-                return Some((first, second));
+                return Some((rest[..=idx].to_owned(), rest[idx + 1..].trim().to_owned()));
             }
             idx += 1;
         }
         None
+    } else if let Some(q) = rest.find(" \"") {
+        Some((rest[..q].to_owned(), rest[q + 1..].trim().to_owned()))
+    } else if rest.starts_with("a/") && let Some(sep) = rest.rfind(" b/") {
+        Some((rest[..sep].to_owned(), rest[sep + 1..].trim().to_owned()))
     } else {
         let (first, second) = rest.split_once(' ')?;
         Some((first.to_owned(), second.trim().to_owned()))
@@ -608,25 +606,22 @@ fn is_test_deletion_line(trimmed: &str) -> bool {
     is_test_definition_line(trimmed) || trimmed.starts_with("#[test_case(")
 }
 
-fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+pub(super) fn parse_hunk_ranges(line: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = line.strip_prefix("@@ ")?;
     let mut parts = rest[..rest.find(" @@")?].split_whitespace();
-    let parse_count = |spec: &str| -> Option<usize> {
+    let parse_range = |spec: &str| -> Option<(usize, usize)> {
         match spec.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<usize>().ok()?;
-                count.parse::<usize>().ok()
-            }
-            None => {
-                spec.parse::<usize>().ok()?;
-                Some(1)
-            }
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((spec.parse().ok()?, 1)),
         }
     };
-    Some((
-        parse_count(parts.next()?.strip_prefix('-')?)?,
-        parse_count(parts.next()?.strip_prefix('+')?)?,
-    ))
+    let (old_start, old_count) = parse_range(parts.next()?.strip_prefix('-')?)?;
+    let (new_start, new_count) = parse_range(parts.next()?.strip_prefix('+')?)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+pub(super) fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    parse_hunk_ranges(line).map(|(_, old_c, _, new_c)| (old_c, new_c))
 }
 
 /// Validate proposed repair file paths and unified diff text against [`RepairSafetyPolicy`].

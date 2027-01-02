@@ -1,4 +1,5 @@
-//! CI self-healing for watched PRs: budgeted reruns, advice and repair drafts.
+//! CI self-healing for watched PRs: budgeted reruns, advice, guarded repair drafts,
+//! and MR1–MR3 metamorphic verification with LTL3 oscillation persistence.
 //!
 //! A rerun is active only while the daemon submits it. An accepted, timed-out, or
 //! post-dispatch failed submission keeps its slot; only a command that never started gets
@@ -10,13 +11,28 @@ use super::{
     PrWatcher, snapshot_from_view,
 };
 use crate::ci_heal::{
-    self, ActiveAttempt, AttemptKind, BudgetDecision, BudgetError, BudgetStore, DenialReason,
-    RepairDenialReason, RepairDraftOutcome, RepairGateContext, RepairPolicyViolation, RepairRequest,
+    self, ActiveAttempt, AnchorValidationError, AttemptKind, BudgetDecision, BudgetError,
+    BudgetStore, DenialReason, DiagnosticAnchor, Ltl3Verdict, MetamorphicCheckInput,
+    MetamorphicReport, MetamorphicViolation, OscillationMonitor, PrBudgetState, RepairDenialReason,
+    RepairDraftOutcome, RepairGateContext, RepairPolicyViolation, RepairRequest, TrackedRepoTree,
 };
 use chrono::{DateTime, Utc};
 use fw_core::slot_refill::ProviderGateDecision;
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
+
+/// Candidate CI repair verified against a watched PR's tracked repository tree and MR1–MR3 gates.
+#[derive(Debug, Clone, Copy)]
+pub struct PrRepairCandidate<'a> {
+    pub repo_root: &'a Path,
+    pub git_rev: Option<&'a str>,
+    pub line_counts: &'a [(&'a str, usize)],
+    pub changed_paths: &'a [&'a str],
+    pub unified_diff: &'a str,
+    pub anchors: &'a [DiagnosticAnchor],
+    pub baseline_failing_tests: &'a [&'a str],
+    pub post_repair_failing_tests: &'a [&'a str],
+}
 
 /// The failed job and the live gates that one repair draft is checked against.
 struct RepairContext<'a> {
@@ -46,10 +62,35 @@ fn active_body(run: u64, attempt: &ActiveAttempt) -> Value {
 
 fn budget_error(err: BudgetError) -> PrWatchError {
     match err {
+        BudgetError::InvalidInput("stale_head_sha") => PrWatchError::new(409, "stale_head_sha"),
+        BudgetError::InvalidInput("invalid_state_hash") => {
+            PrWatchError::new(400, "invalid_state_hash")
+        }
         BudgetError::InvalidInput(_) => PrWatchError::new(409, "missing_head_sha"),
         BudgetError::CapacityReached | BudgetError::PersistenceFailed => {
             PrWatchError::new(503, "ci_heal_budget_unavailable")
         }
+    }
+}
+
+fn anchor_tree_error(err: AnchorValidationError) -> PrWatchError {
+    match err {
+        AnchorValidationError::InvalidGitRevision => {
+            PrWatchError::new(400, "invalid_git_revision")
+        }
+        _ => PrWatchError::new(503, "git_tree_unavailable"),
+    }
+}
+
+fn oscillation_monitor_for(
+    persisted: Option<&PrBudgetState>,
+) -> Result<OscillationMonitor, PrWatchError> {
+    match persisted {
+        Some(state) => {
+            OscillationMonitor::from_persisted(&state.repair_state_hashes, state.oscillation_halted)
+                .map_err(|_| PrWatchError::new(503, "ci_heal_budget_unavailable"))
+        }
+        None => Ok(OscillationMonitor::new()),
     }
 }
 
@@ -188,12 +229,15 @@ impl PrWatcher {
         let pr = self.watched_pr(id)?;
         let classification = ci_heal::classify_log(raw_log);
         let budget = self.ci_heal_budget.state_for(&pr.url()).map_err(budget_error)?;
+        let monitor = oscillation_monitor_for(budget.as_ref())?;
         Ok(json!({
             "id": id,
             "url": pr.url(),
             "classification": classification,
             "budget": budget,
             "limits": self.ci_heal_budget.limits(),
+            "ltl3_verdict": monitor.verdict(),
+            "oscillation_halted": monitor.is_halted(),
         }))
     }
 
@@ -217,18 +261,7 @@ impl PrWatcher {
         &self.ci_heal_budget
     }
 
-    /// Draft a bounded, fixed-vocabulary CI repair task packet for a watched PR after
-    /// checking ESTOP, provider pacing, the 30-PR open cap, and the per-PR repair budget.
-    /// `open_pr_count` must be the repository's live open PR count (`None` fails closed).
-    pub fn ci_heal_draft_repair(
-        &self,
-        id: &str,
-        raw_log: &str,
-        job_name: &str,
-        pacing: ProviderGateDecision,
-        open_pr_count: Option<usize>,
-        now: DateTime<Utc>,
-    ) -> Result<RepairDraftOutcome, PrWatchError> {
+    fn watched_pr_and_head(&self, id: &str) -> Result<(PrRef, String), PrWatchError> {
         let live = self.snapshot()?;
         let watch = live
             .watches
@@ -240,10 +273,27 @@ impl PrWatcher {
             .as_ref()
             .map(|s| s.head_sha.as_str())
             .filter(|sha| !sha.is_empty())
-            .ok_or(PrWatchError::new(409, "missing_head_sha"))?;
+            .ok_or(PrWatchError::new(409, "missing_head_sha"))?
+            .to_owned();
+        Ok((watch.pr.clone(), head_sha))
+    }
+
+    /// Draft a bounded, fixed-vocabulary CI repair task packet for a watched PR after
+    /// checking ESTOP, provider pacing, the 30-PR open cap, the LTL3 oscillation monitor,
+    /// and the per-PR repair budget. `open_pr_count` (`None` fails closed) is required.
+    pub fn ci_heal_draft_repair(
+        &self,
+        id: &str,
+        raw_log: &str,
+        job_name: &str,
+        pacing: ProviderGateDecision,
+        open_pr_count: Option<usize>,
+        now: DateTime<Utc>,
+    ) -> Result<RepairDraftOutcome, PrWatchError> {
+        let (pr, head_sha) = self.watched_pr_and_head(id)?;
         self.draft_repair_at(
-            &watch.pr,
-            RepairContext { head_sha, raw_log, job_name, pacing, open_pr_count, now },
+            &pr,
+            RepairContext { head_sha: &head_sha, raw_log, job_name, pacing, open_pr_count, now },
         )
     }
 
@@ -269,12 +319,15 @@ impl PrWatcher {
             toggle_state.as_ref(),
         );
         let pr_url = pr.url();
+        let persisted = self.ci_heal_budget.state_for(&pr_url).map_err(budget_error)?;
+        let monitor = oscillation_monitor_for(persisted.as_ref())?;
         let req = RepairRequest { pr_url: &pr_url, pr_number: pr.number, head_sha, job_name };
-        Ok(ci_heal::draft_repair_packet(
+        Ok(ci_heal::draft_repair_packet_guarded(
             &req,
             &ci_heal::classify_log(raw_log),
             &gates,
             &self.ci_heal_budget,
+            &monitor,
             now,
         ))
     }
@@ -286,5 +339,117 @@ impl PrWatcher {
         unified_diff: &str,
     ) -> Result<(), RepairPolicyViolation> {
         ci_heal::repair::validate_repair_diff(changed_paths, unified_diff)
+    }
+
+    /// Verify a candidate CI repair against the local repository tree (`git ls-tree`),
+    /// MR1–MR3 metamorphic safety gates, and persisted LTL3 failed-repair history.
+    /// Failed post-repair states (unresolved test failures, regressions, replays, or
+    /// `A -> B -> A` oscillations) are automatically persisted into [`BudgetStore`].
+    pub fn ci_heal_verify_repair(
+        &self,
+        id: &str,
+        candidate: &PrRepairCandidate<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Result<MetamorphicReport, MetamorphicViolation>, PrWatchError> {
+        let (pr, head_sha) = self.watched_pr_and_head(id)?;
+        let pr_url = pr.url();
+        let git_rev = candidate.git_rev.unwrap_or(&head_sha);
+        let tracked_tree = TrackedRepoTree::from_git_repo(candidate.repo_root, git_rev)
+            .map_err(anchor_tree_error)?
+            .with_line_counts(candidate.line_counts.iter().copied());
+        let persisted = self.ci_heal_budget.state_for(&pr_url).map_err(budget_error)?;
+        if persisted.as_ref().is_some_and(|s| s.oscillation_halted)
+            && !candidate.unified_diff.trim().is_empty()
+        {
+            let state_hash =
+                ci_heal::post_repair_state_hash(candidate.unified_diff, Some(&tracked_tree));
+            let _ = self.record_pr_failed_state(&pr_url, &head_sha, &state_hash, now)?;
+            return Ok(Err(MetamorphicViolation::Mr2StateOscillation { state_hash }));
+        }
+        let prior_hashes = persisted
+            .map(|s| s.repair_state_hashes)
+            .unwrap_or_default();
+        let input = MetamorphicCheckInput {
+            changed_paths: candidate.changed_paths,
+            unified_diff: candidate.unified_diff,
+            anchors: candidate.anchors,
+            tracked_tree: &tracked_tree,
+            prior_failed_state_hashes: &prior_hashes,
+            max_changed_files: ci_heal::DEFAULT_MAX_REPAIR_FILES,
+            max_diff_lines: ci_heal::DEFAULT_MAX_REPAIR_DIFF_LINES,
+            baseline_failing_tests: candidate.baseline_failing_tests,
+            post_repair_failing_tests: candidate.post_repair_failing_tests,
+        };
+        match ci_heal::validate_repair_with_metamorphic_gate(&input) {
+            Ok(mut report) => {
+                if !candidate.post_repair_failing_tests.is_empty() {
+                    report.ltl3_verdict = self.record_pr_failed_state(
+                        &pr_url,
+                        &head_sha,
+                        &report.candidate_state_hash,
+                        now,
+                    )?;
+                }
+                Ok(Ok(report))
+            }
+            Err(violation) => {
+                if matches!(
+                    &violation,
+                    MetamorphicViolation::Mr2IdenticalReplay { .. }
+                        | MetamorphicViolation::Mr2StateOscillation { .. }
+                        | MetamorphicViolation::Mr3RegressionIntroduced { .. }
+                ) {
+                    let state_hash = ci_heal::post_repair_state_hash(
+                        candidate.unified_diff,
+                        Some(&tracked_tree),
+                    );
+                    let _ = self.record_pr_failed_state(&pr_url, &head_sha, &state_hash, now)?;
+                }
+                Ok(Err(violation))
+            }
+        }
+    }
+
+    /// Record a failed CI repair diff for a watched PR into the LTL3 oscillation monitor,
+    /// projecting post-repair state against `repo_root` when available.
+    pub fn ci_heal_record_failed_repair(
+        &self,
+        id: &str,
+        unified_diff: &str,
+        repo_root: Option<&Path>,
+        now: DateTime<Utc>,
+    ) -> Result<Ltl3Verdict, PrWatchError> {
+        if unified_diff.trim().is_empty() {
+            return Err(PrWatchError::new(400, "empty_repair_diff"));
+        }
+        let (pr, head_sha) = self.watched_pr_and_head(id)?;
+        let tree = match repo_root {
+            Some(root) => {
+                Some(TrackedRepoTree::from_git_repo(root, &head_sha).map_err(anchor_tree_error)?)
+            }
+            None => None,
+        };
+        let state_hash = ci_heal::post_repair_state_hash(unified_diff, tree.as_ref());
+        self.record_pr_failed_state(&pr.url(), &head_sha, &state_hash, now)
+    }
+
+    fn record_pr_failed_state(
+        &self,
+        pr_url: &str,
+        head_sha: &str,
+        state_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Ltl3Verdict, PrWatchError> {
+        if self
+            .ci_heal_budget
+            .observe_head_sha(pr_url, head_sha, now)
+            .map_err(budget_error)?
+            .stale
+        {
+            return Err(PrWatchError::new(409, "stale_head_sha"));
+        }
+        self.ci_heal_budget
+            .record_failed_repair_state(pr_url, head_sha, state_hash, now)
+            .map_err(budget_error)
     }
 }
