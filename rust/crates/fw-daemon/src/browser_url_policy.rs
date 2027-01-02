@@ -23,7 +23,10 @@
 
 mod egress;
 
-pub use egress::{DEFAULT_DNS_TIMEOUT, EgressPolicy, always_refused_host_patterns, is_localhost_name};
+pub use egress::{
+    DEFAULT_DNS_TIMEOUT, DnsLookupClass, EgressPolicy, always_refused_host_patterns,
+    is_localhost_name,
+};
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -147,15 +150,41 @@ pub fn resolve_public_addrs_with_deadline(
     resolve_url(EgressPolicy::Public, url, deadline)
 }
 
+/// Resolve a validated public URL for page-driven proxy traffic (`SnapshotProxy`),
+/// waiting up to `deadline` within [`DnsLookupClass::PageProxy`] so subresource bursts
+/// cannot exhaust reserved control-plane DNS slots.
+pub fn resolve_public_proxy_addrs_with_deadline(
+    url: &Url,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    resolve_url_with_class(
+        EgressPolicy::Public,
+        url,
+        deadline,
+        DnsLookupClass::PageProxy,
+    )
+}
+
 /// Resolve the host of `url` before `deadline`, checking every address against `policy`.
 pub fn resolve_url(
     policy: EgressPolicy,
     url: &Url,
     deadline: Instant,
 ) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    resolve_url_with_class(policy, url, deadline, DnsLookupClass::ControlPlane)
+}
+
+/// Resolve the host of `url` before `deadline` under `class`, checking every address
+/// against `policy`.
+pub fn resolve_url_with_class(
+    policy: EgressPolicy,
+    url: &Url,
+    deadline: Instant,
+    class: DnsLookupClass,
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
     let unparseable = UrlResolveError::Blocked(UrlBlock::Unparseable);
     let port = url.port_or_known_default().ok_or(unparseable)?;
-    policy.resolve(&url.host().ok_or(unparseable)?, port, deadline)
+    policy.resolve_with_class(&url.host().ok_or(unparseable)?, port, deadline, class)
 }
 
 #[cfg(test)]

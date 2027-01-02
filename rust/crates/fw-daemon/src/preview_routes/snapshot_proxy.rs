@@ -2,7 +2,7 @@
 //!
 //! Binds strictly to `127.0.0.1:0` for one `preview_snapshot` capture. Every HTTP
 //! request, redirect `Location`, and `CONNECT host:port` tunnel is validated via
-//! [`parse_public_url`] + [`resolve_public_addrs_with_deadline`] and dialed to the
+//! [`parse_public_url`] + [`resolve_public_proxy_addrs_with_deadline`] and dialed to the
 //! pinned public IP under a wall-clock deadline. Blocked subresources or background
 //! requests return `403 Forbidden` without poisoning unrelated main-frame captures;
 //! synthetic proxy errors carry a per-session `X-Orbis-Proxy-Error` nonce header and
@@ -11,7 +11,7 @@
 
 use crate::{
     browser_url_policy::{
-        UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
+        UrlBlock, UrlResolveError, parse_public_url, resolve_public_proxy_addrs_with_deadline,
     },
     preview_routes::{snapshot::SnapshotError, snapshot_cdp::ProxyErrorLookup},
     storage::nonce,
@@ -109,7 +109,7 @@ pub trait ProxyTargetResolver: Send + Sync {
     ) -> Result<(Url, Vec<SocketAddr>), ProxyResolveError>;
 }
 
-/// Production resolver enforcing [`parse_public_url`] + [`resolve_public_addrs_with_deadline`].
+/// Production resolver enforcing [`parse_public_url`] + [`resolve_public_proxy_addrs_with_deadline`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PublicProxyResolver;
 
@@ -120,7 +120,7 @@ impl ProxyTargetResolver for PublicProxyResolver {
         deadline: Instant,
     ) -> Result<(Url, Vec<SocketAddr>), ProxyResolveError> {
         let url = parse_public_url(raw_url).map_err(ProxyResolveError::Blocked)?;
-        let addrs = resolve_public_addrs_with_deadline(&url, deadline).map_err(|err| match err {
+        let addrs = resolve_public_proxy_addrs_with_deadline(&url, deadline).map_err(|err| match err {
             UrlResolveError::Blocked(b) => ProxyResolveError::Blocked(b),
             UrlResolveError::DnsFailed => ProxyResolveError::DnsFailed,
             UrlResolveError::Timeout => ProxyResolveError::Timeout,

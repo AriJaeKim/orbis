@@ -1,3 +1,18 @@
+static PUBLISH_LOCKS: Mutex<Vec<(PathBuf, Weak<Mutex<()>>)>> = Mutex::new(Vec::new());
+
+fn publish_lock_for_root(canonical_root: &Path) -> Arc<Mutex<()>> {
+    let mut registry = PUBLISH_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    registry.retain(|(_, weak)| weak.strong_count() > 0);
+    if let Some((_, weak)) = registry.iter().find(|(path, _)| path == canonical_root)
+        && let Some(existing) = weak.upgrade()
+    {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    registry.push((canonical_root.to_path_buf(), Arc::downgrade(&lock)));
+    lock
+}
+
 impl AttachmentStore {
     /// Creates (if needed) and validates an attachments root directory with an explicit
     /// per-file byte limit. Rejects symlinked/reparse roots or ancestors.
@@ -10,9 +25,11 @@ impl AttachmentStore {
         let root = root.into();
         ensure_dir_no_reparse(&root).map_err(map_storage_dir_error)?;
         let canonical = fs::canonicalize(&root)?;
+        let publish_lock = publish_lock_for_root(&canonical);
         Ok(Self {
             root: canonical,
             max_bytes,
+            publish_lock,
         })
     }
 
@@ -85,6 +102,15 @@ impl AttachmentStore {
             }
             None => format!("att_{}", nonce()?),
         };
+        let sha256 = hex::encode(Sha256::digest(bytes));
+
+        // Serialize the existence check and atomic publish per canonical root so concurrent
+        // workers uploading the same X-Attachment-Id cannot both pass symlink_metadata()
+        // and replace an already-published immutable attachment.
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let canonical_root = self.verified_canonical_root()?;
         let dest = canonical_root.join(&id);
         Self::verify_contained_path(&canonical_root, &dest)?;
@@ -104,7 +130,6 @@ impl AttachmentStore {
         let canonical_dest = fs::canonicalize(&dest)?;
         Self::verify_contained_path(&canonical_root, &canonical_dest)?;
 
-        let sha256 = hex::encode(Sha256::digest(bytes));
         Ok(AttachmentReceipt {
             download_path: format!("{ATTACHMENTS_PREFIX}{id}"),
             id,

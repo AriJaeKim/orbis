@@ -150,17 +150,13 @@ fn authorized_post_body_len(head: &[u8], accept: Accept<'_>, max_body: usize) ->
     content_length.filter(|&n| n > 0 && n <= max_body)
 }
 
-fn read_bounded_request(
+fn read_with_deadline(
     stream: &mut TcpStream,
-    accept: Accept<'_>,
-    max_body: usize,
+    dst: &mut [u8],
+    until: Instant,
     stop: Option<&AtomicBool>,
-) -> io::Result<Vec<u8>> {
-    let until = Instant::now() + IO_DEADLINE;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; READ_CHUNK];
-    // Phase 1: read request head up to MAX_REQUEST_BYTES + 1.
-    let end = loop {
+) -> io::Result<usize> {
+    loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -174,8 +170,7 @@ fn read_bounded_request(
             remaining
         };
         stream.set_read_timeout(Some(timeout))?;
-        let room = MAX_REQUEST_BYTES + 1 - buf.len();
-        let n = match stream.read(&mut chunk[..room.min(READ_CHUNK)]) {
+        match stream.read(dst) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if stop.is_some()
@@ -186,8 +181,30 @@ fn read_bounded_request(
             {
                 continue;
             }
-            other => other?,
-        };
+            other => return other,
+        }
+    }
+}
+
+fn read_bounded_request(
+    stream: &mut TcpStream,
+    accept: Accept<'_>,
+    max_body: usize,
+    stop: Option<&AtomicBool>,
+) -> io::Result<Vec<u8>> {
+    // Phase 1: enforce a short total wall-clock deadline on unauthenticated request headers
+    // so idle or slowloris clients cannot occupy worker threads for the full IO_DEADLINE.
+    let head_until = Instant::now() + UNAUTH_HEADER_TIMEOUT;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; READ_CHUNK];
+    let end = loop {
+        let room = MAX_REQUEST_BYTES + 1 - buf.len();
+        let n = read_with_deadline(
+            stream,
+            &mut chunk[..room.min(READ_CHUNK)],
+            head_until,
+            stop,
+        )?;
         if n == 0 {
             return Ok(buf);
         }
@@ -204,45 +221,29 @@ fn read_bounded_request(
         return Ok(buf);
     }
 
-    // Phase 2: only read a request body for authenticated, bounded POST uploads.
+    // Phase 2: reserve the longer IO_DEADLINE for authenticated, bounded POST upload bodies.
     let Some(body_len) = authorized_post_body_len(&buf[..end], accept, max_body) else {
         return Ok(buf);
     };
+    let body_until = Instant::now() + IO_DEADLINE;
     let target_len = end + HEAD_END.len() + body_len;
     while buf.len() < target_len {
-        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let timeout = if stop.is_some() {
-            remaining.min(READ_POLL_SLICE)
-        } else {
-            remaining
-        };
-        stream.set_read_timeout(Some(timeout))?;
         let need = (target_len - buf.len()).min(READ_CHUNK);
-        let n = match stream.read(&mut chunk[..need]) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if stop.is_some()
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-            {
-                continue;
-            }
-            other => other?,
-        };
+        let n = read_with_deadline(stream, &mut chunk[..need], body_until, stop)?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
+}
+
+fn reject_nonblocking(mut stream: TcpStream, status: u16, code: &'static str) {
+    if stream.set_nonblocking(true).is_ok() {
+        let resp = error_response(status, code, None);
+        let _ = stream.write(&resp.to_bytes());
+        let _ = stream.shutdown(Shutdown::Write);
+    }
 }
 
 /// Authenticated HTTP/1.1 listener for the Phone PWA & Attachment Delivery surface.
@@ -257,6 +258,16 @@ pub struct PhonePwaServer {
     store: AttachmentStore,
     /// State root of the device keys that are also accepted.
     devices: Option<PathBuf>,
+    active_workers: AtomicUsize,
+    queued_connections: AtomicUsize,
+}
+
+struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl PhonePwaServer {
@@ -286,6 +297,8 @@ impl PhonePwaServer {
             token,
             store,
             devices: None,
+            active_workers: AtomicUsize::new(0),
+            queued_connections: AtomicUsize::new(0),
         })
     }
 
@@ -320,29 +333,107 @@ impl PhonePwaServer {
         self.config.allowed_remote_bind_ip
     }
 
+    #[cfg(test)]
+    fn pool_occupancy(&self) -> (usize, usize) {
+        (
+            self.active_workers.load(Ordering::Acquire),
+            self.queued_connections.load(Ordering::Acquire),
+        )
+    }
+
     /// Serves at most one pending connection. Returns `Ok(false)` when none is waiting
     /// or when `accept()` encounters a transient/OS error.
     pub fn serve_one(&self) -> io::Result<bool> {
         self.serve_one_with_stop(None)
     }
 
-    /// Runs the Phone PWA accept/serve loop until `stop` becomes `true`.
+    /// Runs the Phone PWA accept loop until `stop` becomes `true`, dispatching accepted
+    /// connections onto a fixed-size worker pool (`PHONE_PWA_WORKER_COUNT`) with a bounded
+    /// queue (`PHONE_PWA_QUEUE_CAPACITY`).
     ///
-    /// Designed to run on a dedicated background thread so slow or idle phone
-    /// connections cannot block the daemon's main loop, line API, or heartbeat.
+    /// Designed to run on a dedicated background thread so slow, idle, or slowloris phone
+    /// connections cannot block healthy clients or the daemon's main loop.
     pub fn serve_until(&self, stop: &AtomicBool) {
-        while !stop.load(Ordering::Relaxed) {
-            if !self.serve_one_with_stop(Some(stop)).unwrap_or(false)
-                && !stop.load(Ordering::Relaxed)
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(PHONE_PWA_QUEUE_CAPACITY);
+        let rx = Mutex::new(rx);
+        thread::scope(|scope| {
+            let mut spawned = 0usize;
+            for idx in 0..PHONE_PWA_WORKER_COUNT {
+                let rx_ref = &rx;
+                match thread::Builder::new()
+                    .name(format!("fw-phone-pwa-w{idx}"))
+                    .spawn_scoped(scope, move || self.worker_loop(rx_ref, stop))
+                {
+                    Ok(_) => spawned += 1,
+                    Err(e) => {
+                        eprintln!("fw-daemon: phone_pwa worker spawn error: {e}");
+                        break;
+                    }
+                }
+            }
+            while !stop.load(Ordering::Relaxed) {
+                let Some((stream, peer)) = self.accept_next() else {
+                    if !stop.load(Ordering::Relaxed) {
+                        thread::sleep(ACCEPT_POLL_INTERVAL);
+                    }
+                    continue;
+                };
+                if validate_peer_addr(peer, self.config.is_remote_active()).is_err() {
+                    // Fail closed before reading headers or occupying a worker slot.
+                    reject_nonblocking(stream, 403, "peer_not_allowed");
+                    continue;
+                }
+                if spawned == 0 {
+                    self.serve_accepted(stream, Some(stop));
+                    continue;
+                }
+                self.queued_connections.fetch_add(1, Ordering::AcqRel);
+                if let Err(err) = tx.try_send(stream) {
+                    self.queued_connections.fetch_sub(1, Ordering::AcqRel);
+                    match err {
+                        mpsc::TrySendError::Full(stream)
+                        | mpsc::TrySendError::Disconnected(stream) => {
+                            reject_nonblocking(stream, 503, "server_busy");
+                        }
+                    }
+                }
+            }
+            drop(tx);
+        });
+        self.queued_connections.store(0, Ordering::Release);
+    }
+
+    fn worker_loop(&self, rx: &Mutex<mpsc::Receiver<TcpStream>>, stop: &AtomicBool) {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let job = {
+                let guard = rx.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.recv()
+            };
+            let Ok(stream) = job else {
+                break;
+            };
+            self.active_workers.fetch_add(1, Ordering::AcqRel);
+            self.queued_connections.fetch_sub(1, Ordering::AcqRel);
+            let _active_guard = ActiveWorkerGuard(&self.active_workers);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.serve_accepted(stream, Some(stop));
+            }))
+            .is_err()
             {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
+                eprintln!("fw-daemon: phone_pwa worker panicked; continuing");
             }
         }
     }
 
-    fn serve_one_with_stop(&self, stop: Option<&AtomicBool>) -> io::Result<bool> {
-        let (stream, peer) = match self.listener.accept() {
-            Ok(pair) => pair,
+    fn accept_next(&self) -> Option<(TcpStream, SocketAddr)> {
+        match self.listener.accept() {
+            Ok(pair) => Some(pair),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -352,28 +443,33 @@ impl PhonePwaServer {
                         | io::ErrorKind::ConnectionAborted
                 ) =>
             {
-                return Ok(false);
+                None
             }
             Err(e) => {
                 eprintln!("fw-daemon: phone_pwa accept error: {e}");
-                return Ok(false);
+                None
             }
+        }
+    }
+
+    fn serve_one_with_stop(&self, stop: Option<&AtomicBool>) -> io::Result<bool> {
+        let Some((stream, peer)) = self.accept_next() else {
+            return Ok(false);
         };
         self.serve_stream(stream, peer, stop);
         Ok(true)
     }
 
-    fn serve_stream(&self, mut stream: TcpStream, peer: SocketAddr, stop: Option<&AtomicBool>) {
+    fn serve_stream(&self, stream: TcpStream, peer: SocketAddr, stop: Option<&AtomicBool>) {
         if validate_peer_addr(peer, self.config.is_remote_active()).is_err() {
             // Fail closed before reading any headers from a disallowed peer.
-            if stream.set_nonblocking(false).is_ok()
-                && stream.set_write_timeout(Some(IO_DEADLINE)).is_ok()
-            {
-                let resp = error_response(403, "peer_not_allowed", None);
-                let _ = stream.write_all(&resp.to_bytes());
-            }
+            reject_nonblocking(stream, 403, "peer_not_allowed");
             return;
         }
+        self.serve_accepted(stream, stop);
+    }
+
+    fn serve_accepted(&self, mut stream: TcpStream, stop: Option<&AtomicBool>) {
         if stream.set_nonblocking(false).is_err() {
             return;
         }
