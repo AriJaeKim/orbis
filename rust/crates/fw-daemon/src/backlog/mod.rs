@@ -24,6 +24,8 @@ mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod hardening_tests;
 pub(crate) use routes::{respond, save_prompt};
 pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
@@ -235,8 +237,10 @@ impl Ledger {
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // Distrust the stored schema before anything reads it.
         conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
+             PRAGMA recursive_triggers=ON;",
         )?;
         schema::initialize(&conn)?;
         Ok(Self(conn, None))
@@ -267,6 +271,9 @@ impl Ledger {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        conn.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA query_only=ON;",
+        )?;
         Ok(conn)
     }
     pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
@@ -592,6 +599,8 @@ fn merge_with_intake(
 
 pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome {
     crate::db_maintenance::maintain_with_opener(dir, "backlog.sqlite3", |path, flags| {
-        Connection::open_with_flags(path, flags)
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(conn)
     })
 }

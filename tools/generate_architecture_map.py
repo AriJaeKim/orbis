@@ -294,7 +294,7 @@ they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the sam
 
 Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs`.
 `state_dir` paths are relative to the daemon state directory. External paths use roots such as
-`<parent>`, `<fw>`, `<skill>`, `<spill-dir>`, `<home>` or a configured cleanup `<pool>`.
+`<parent>`, `<fw>`, `<skill>`, `<spill-dir>`, `<home>`, `<t3>` or a configured cleanup `<pool>`.
 Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
 `rust/store-policy/legacy.json`.

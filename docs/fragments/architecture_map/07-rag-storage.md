@@ -2,7 +2,7 @@
 
 Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs`.
 `state_dir` paths are relative to the daemon state directory. External paths use roots such as
-`<parent>`, `<fw>`, `<skill>`, `<spill-dir>`, `<home>` or a configured cleanup `<pool>`.
+`<parent>`, `<fw>`, `<skill>`, `<spill-dir>`, `<home>`, `<t3>` or a configured cleanup `<pool>`.
 Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
 `rust/store-policy/legacy.json`.
@@ -29,6 +29,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `<secret-spool>/fw-secret-*.tmp` | external | ExternalText | `secrets_prompt::spool` |
 | `<skill>/config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
 | `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |
+| `<t3>/userdata/statev2.sqlite` | external | ProjectionReadOnly | `t3_state_db` |
 | `ESTOP` | state_dir | CanonicalJson | `estop` |
 | `account-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `active-slot.json` | state_dir | CanonicalJson | `service::slots` |

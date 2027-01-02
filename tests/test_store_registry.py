@@ -335,6 +335,8 @@ class StoreRegistry(unittest.TestCase):
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
+            # Owned by T3 Code, outside the state directory. Only ever read.
+            ("t3_state_db", "<t3>/userdata/statev2.sqlite", "ProjectionReadOnly", "t3_state_db"),
             # Written on first host key, pin, or replay record only.
             ("peer_identity_host_key", "peer_identity/host_key.json", "CanonicalJson", "peer_identity::keys"),
             ("peer_identity_host_key_lock", "peer_identity/host_key.json.lock", "LockOrLog", "peer_identity::keys"),
