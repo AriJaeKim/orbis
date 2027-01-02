@@ -1,6 +1,7 @@
 import { backoffDelayMs } from "./connectionRuntime";
 import {
   DaemonEventStreamClosed,
+  isMonotonicSequencedCursor,
   isRecoveryControl,
   parseDaemonSseFrame,
   subscribeDaemonEvents,
@@ -26,13 +27,15 @@ export function processSseBatch(
   requestedCursor: string | null,
   currentCursor: string | null,
   isActive: () => boolean,
-  options: Pick<DaemonEventStreamOptions, "onEvent" | "onError">,
+  options: Pick<DaemonEventStreamOptions, "onEvent" | "onError" | "onCursor">,
   advanceOnlyWhenApplied: boolean,
   onCursor?: (cursor: string | null) => void,
 ): BatchProcessOutcome {
-  let cursor = advanceOnlyWhenApplied ? currentCursor : (res.last_event_id || currentCursor);
+  // Only inspected frames move the cursor. `res.last_event_id` echoes the last raw frame id without validating it.
+  let cursor = currentCursor;
   const updateCursor = (next: string | null) => {
     cursor = next;
+    options.onCursor?.(next);
     onCursor?.(next);
   };
   let delivered = false;
@@ -72,10 +75,16 @@ export function processSseBatch(
         return { cursor, delivered, needsSnapshot, recovery: decoded };
       }
       needsSnapshot = true;
-    } else if (!advanceOnlyWhenApplied && frame.id) {
+    } else if (!advanceOnlyWhenApplied && decoded !== null && frame.id) {
       updateCursor(frame.id);
     }
-    if (decoded === null) continue;
+    if (decoded === null) {
+      if (isMonotonicSequencedCursor(cursor, frame.id)) {
+        updateCursor(frame.id);
+        delivered = true;
+      }
+      continue;
+    }
     options.onEvent(decoded);
     if (advanceOnlyWhenApplied && !isRecovery && frame.id) updateCursor(frame.id);
     delivered = true;

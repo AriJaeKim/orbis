@@ -18,24 +18,26 @@ import {
   listDaemonDelegates,
   sendDaemonHarnessPrompt,
   sendDaemonWebPrompt,
-  triageDaemonError,
   type AppendThreadMessageRequest,
   type AppendThreadMessageResponse,
   type CreateDelegateRequest,
   type CreateDelegateResponse,
   type CreateThreadRequest,
   type DaemonDelegateRun,
-  type DaemonErrorTriage,
   type DaemonLiveEvent,
-  type DaemonNextAction,
-  type DaemonThreadMessage,
   type DaemonThreadRecord,
   type DaemonThreadSummary,
-  type DelegateState,
   type HarnessPromptRequest,
   type HarnessPromptResponse,
 } from "./daemonApi";
 import type { DashboardSnapshot } from "./types";
+import {
+  deriveNextLocalReading,
+  latestReading,
+  normalizeDelegateState,
+  type LocalReadingState,
+} from "./prompterLocalReading";
+export * from "./prompterLocalReading";
 
 import { DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, prompterStateFromSnapshot } from "./prompterVisibility";
 export * from "./prompterVisibility";
@@ -59,6 +61,8 @@ export interface DaemonWorkspaceState {
   activePromptIds?: readonly string[];
   /** Local requests can start before SSE connects and settle after a server finish. */
   localPromptCount?: number;
+  /** Latest `local_reading_updated` observation (ESTOP and quota reading updates). */
+  localReading?: LocalReadingState;
   sseStatus: SseConnectionState;
   lastEventId: string | null;
   error: string | null;
@@ -145,42 +149,20 @@ export function prompterStateFromThread(
   live: boolean,
   activeThread: DaemonThreadRecord | null,
   promptInFlight: boolean = false,
+  localReading?: LocalReadingState,
 ): OrchestratorState {
-  const base = prompterStateFromSnapshot(snap, live);
+  const base = prompterStateFromSnapshot(latestReading(snap, localReading?.snapshot), live);
   const model = activeThread?.model && activeThread.model.trim().length > 0
     ? activeThread.model
     : base.model;
   const status = !live
     ? "idle"
-    : promptInFlight
-      ? "running"
-      : base.status;
+    : localReading?.estopActive === true
+      ? "blocked"
+      : promptInFlight
+        ? "running"
+        : base.status;
   return { status, model };
-}
-
-function normalizeDelegateState(raw: string): DelegateState {
-  switch (raw.trim().toLowerCase()) {
-    case "starting":
-      return "starting";
-    case "working":
-    case "running":
-      return "working";
-    case "blocked":
-      return "blocked";
-    case "no_change":
-      return "no_change";
-    case "continued":
-      return "continued";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "cancelled":
-    case "canceled":
-      return "cancelled";
-    default:
-      return "working";
-  }
 }
 
 /** Pure reducer applying a typed `DaemonLiveEvent` from `startDaemonEventStream` onto workspace state. */
@@ -251,11 +233,17 @@ export function applyDaemonLiveEvent(
     case "stream_reset":
     case "lagged":
       // A lost finish or restarted daemon can otherwise pin the UI in Running.
+      // Streamed readings may predate the gap, so the polled snapshot takes over again.
       return { ...state, ...connection, lastEventId: eventId, activePromptIds: [],
-        promptInFlight: Boolean(state.localPromptCount) };
+        promptInFlight: Boolean(state.localPromptCount), localReading: undefined };
     case "heartbeat":
-    case "local_reading_updated":
       return { ...state, ...connection };
+    case "local_reading_updated":
+      return {
+        ...state,
+        ...connection,
+        localReading: deriveNextLocalReading(state.localReading, event),
+      };
   }
 }
 
@@ -483,17 +471,3 @@ export async function sendPromptToDaemonThread(
 
   return { accepted: true, thread, reply };
 }
-
-export function formatDaemonError(err: unknown, fallback: string): string {
-  if (err && typeof err === "object" && ("code" in err || "next_action" in err || "daemon_code" in err)) {
-    return triageDaemonError(err, fallback).guidance;
-  }
-  if (typeof err === "string" && err.trim().length > 0) return err;
-  if (err && typeof err === "object" && "message" in err && typeof (err as { message: unknown }).message === "string") {
-    const msg = (err as { message: string }).message.trim();
-    if (msg.length > 0) return msg;
-  }
-  return fallback;
-}
-
-export { triageDaemonError, type DaemonErrorTriage, type DaemonNextAction, type DaemonThreadMessage };

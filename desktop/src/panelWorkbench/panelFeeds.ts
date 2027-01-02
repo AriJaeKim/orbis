@@ -34,11 +34,21 @@ const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklo
 const stamped = (route: string) =>
   !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
+let statusGetInFlight: Promise<Json> | null = null;
+
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
-  if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
-  }
-  return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
+  // Concurrent status reads share one request. Every other call goes out on its own.
+  const shared = method === "GET" && route === V1_ROUTES.getStatus && body === undefined;
+  if (shared && statusGetInFlight !== null) return statusGetInFlight;
+  const request = shouldUseBrowserDaemonTransport(isLiveTauri())
+    ? browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) })
+    : invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
+  if (!shared) return request;
+  const run = request.finally(() => {
+    if (statusGetInFlight === run) statusGetInFlight = null;
+  });
+  statusGetInFlight = run;
+  return run;
 }
 
 export const loadRagFeed = async () => mapRagContents(await apiJson("GET", V1_ROUTES.getRagContents));

@@ -36,6 +36,7 @@ import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-p
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import type { CreatedProjectPayload } from "./components/project-create";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
+import { refreshLocalEstop } from "./components/settings-shell/LocalEstop";
 import { startDaemonEventChannelStream } from "./daemonEventChannel";
 import { KeepAlive } from "./KeepAlive";
 import {
@@ -143,10 +144,18 @@ export function App(
   } = usePersistedDaemonLists(describeCreatedProject, browserDaemonSeen);
 
   const daemon = useDaemonConnection(browserDaemonSeen);
-  const { mounted, snap, source, providers, pacing, busy, now, setNow, cachedSnapshotAtMs, connStatus, refresh } = daemon;
+  const {
+    mounted, snap, source, liveStatus, initialCycleSettled, providers, pacing,
+    busy, now, setNow, cachedSnapshotAtMs, connStatus, refresh,
+  } = daemon;
   // eslint-disable-next-line no-restricted-syntax -- visible-page clock that re-renders countdowns.
   useEffect(() => startVisibleInterval(() => setNow(Date.now()), TICK_MS), []);
-  const { livePanels, licenseSnapshot, importLicense } = useReleasePanels(releasePanels, now);
+  const { livePanels, licenseSnapshot, importLicense } = useReleasePanels(
+    releasePanels,
+    now,
+    liveStatus,
+    initialCycleSettled,
+  );
 
   const live = prompterLive(source, connStatus);
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
@@ -191,10 +200,19 @@ export function App(
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
 
   const pages = useThreadPages(model, live);
-  const stream = useDaemonEventStream(model, pages, live, (handlers) => startDaemonEventChannelStream({
-    lastEventId: model.lastEventIdRef.current,
-    ...handlers,
-  }));
+  const stream = useDaemonEventStream(
+    model,
+    pages,
+    live,
+    (handlers) => startDaemonEventChannelStream({
+      lastEventId: model.lastEventIdRef.current,
+      ...handlers,
+    }),
+    () => {
+      refreshLocalEstop();
+      void refresh();
+    },
+  );
   const { streamPaused, delegateError, delegatesReady } = stream;
   const actions = useThreadActions({
     model, pages, live, mounted, composer, openChat: () => setPrompter(openPrompter()), inspectSubagent,

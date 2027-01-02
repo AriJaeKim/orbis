@@ -46,14 +46,45 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   return args === undefined ? invoke<T>(command) : invoke<T>(command, args);
 }
 
+let liveViewInFlight: Promise<DaemonLiveView> | null = null;
+let orbisSnapshotInFlight: Promise<unknown> | null = null;
+
+function singleFlight<T>(
+  get: () => Promise<T> | null,
+  set: (next: Promise<T> | null) => void,
+  load: () => Promise<T>,
+): Promise<T> {
+  const existing = get();
+  if (existing !== null) return existing;
+  const run = load().finally(() => {
+    if (get() === run) set(null);
+  });
+  set(run);
+  return run;
+}
+
 async function liveViewCall(): Promise<DaemonLiveView> {
-  if (isLiveTauri()) {
-    return invoke<DaemonLiveView>("get_daemon_live_view");
-  }
-  if (isBrowserHostedOrigin() && await probeBrowserDaemon()) {
-    return browserGetDaemonLiveView();
-  }
-  throw OFFLINE;
+  return singleFlight(
+    () => liveViewInFlight,
+    (next) => { liveViewInFlight = next; },
+    async () => {
+      if (isLiveTauri()) {
+        return invoke<DaemonLiveView>("get_daemon_live_view");
+      }
+      if (isBrowserHostedOrigin() && await probeBrowserDaemon()) {
+        return browserGetDaemonLiveView();
+      }
+      throw OFFLINE;
+    },
+  );
+}
+
+function orbisSnapshotCall(): Promise<unknown> {
+  return singleFlight(
+    () => orbisSnapshotInFlight,
+    (next) => { orbisSnapshotInFlight = next; },
+    () => call<unknown>("get_orbis_snapshot"),
+  );
 }
 
 async function providersCall(): Promise<ProviderConfig> {
@@ -116,7 +147,7 @@ export const api = {
   importLicense: (licenseJson: string) => call<unknown>("import_license_json", { licenseJson }),
   tokenEconomics: () => call<TokenEconomicsCardProps["payload"]>("get_token_economics"),
   /// The daemon's redacted v1/status object; map it with `orbisFromStatus` before display.
-  orbisSnapshot: () => call<unknown>("get_orbis_snapshot"),
+  orbisSnapshot: () => orbisSnapshotCall(),
 };
 
 /// Daemon v1/license statuses the card can show; anything else (e.g. `missing`) means no installed license.

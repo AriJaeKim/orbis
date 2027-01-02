@@ -150,10 +150,44 @@ export function parseSseWireChunk(raw: string): { frames: SseWireFrame[]; rest: 
 // Match the native header limit and the daemon's epoch-u64 format. Legacy bare
 // sequence numbers always fail the epoch check, so cannot be recovery points.
 const MAX_LAST_EVENT_ID_LEN = 128;
+
+export interface ParsedSequencedCursor {
+  epoch: string | null;
+  seq: bigint;
+}
+
+export function parseSequencedCursor(value: unknown): ParsedSequencedCursor | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_LAST_EVENT_ID_LEN) {
+    return null;
+  }
+  const match = /^(?:([a-zA-Z0-9]+)-)?([0-9]+)$/.exec(value);
+  if (!match) return null;
+  const seq = BigInt(match[2]);
+  if (seq > 0xffff_ffff_ffff_ffffn) return null;
+  return { epoch: match[1] ?? null, seq };
+}
+
+/**
+ * True when `nextId` is a valid `<epoch>-<u64>` or `<u64>` SSE cursor that strictly
+ * advances `currentCursor` without downgrading an epoch-qualified cursor to a bare integer.
+ */
+export function isMonotonicSequencedCursor(
+  currentCursor: string | null,
+  nextId: string | null,
+): nextId is string {
+  const next = parseSequencedCursor(nextId);
+  if (!next) return false;
+  if (!currentCursor) return true;
+  const current = parseSequencedCursor(currentCursor);
+  if (!current) return true;
+  if (current.epoch !== null && next.epoch === null) return false;
+  if (current.epoch === next.epoch) return next.seq > current.seq;
+  return true;
+}
+
 function recoveryCursor(value: unknown): string | null {
-  if (typeof value !== "string" || value.length > MAX_LAST_EVENT_ID_LEN) return null;
-  const match = /^[a-zA-Z0-9]+-([0-9]+)$/.exec(value);
-  return match && BigInt(match[1]) <= 0xffff_ffff_ffff_ffffn ? value : null;
+  const parsed = parseSequencedCursor(value);
+  return parsed && parsed.epoch !== null ? (value as string) : null;
 }
 
 export function isRecoveryControl(name: string | null): boolean {
@@ -288,6 +322,8 @@ export interface DaemonEventStreamOptions {
   timeoutMs?: number;
   poll?: (options: PollDaemonEventsOptions) => Promise<SsePollResult>;
   onEvent: (event: ParsedSseEvent) => void;
+  /** Invoked whenever the stream advances or resets its tracked `Last-Event-ID` cursor. */
+  onCursor?: (cursor: string | null) => void;
   /** Once after a successful poll containing one or more resets. Failed polls refresh via onError. */
   onResnapshot?: () => void;
   /** Only a final, undelivered recovery is attached to the close error. */

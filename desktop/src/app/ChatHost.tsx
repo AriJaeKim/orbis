@@ -100,7 +100,13 @@ export function ChatHost({
             <OrchestratorPage
               syncDelegation={live}
               routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
-              state={prompterStateFromThread(snapshot, live, activeThread, workspace.promptInFlight)}
+              state={prompterStateFromThread(
+                snapshot,
+                live,
+                activeThread,
+                workspace.promptInFlight,
+                workspace.localReading,
+              )}
               entries={entries}
               onSaveEffort={live ? (id, effort) => handleChangeThread(id, { type: "update", patch: { effort } }) : undefined}
               onSendPrompt={onSendPrompt}
