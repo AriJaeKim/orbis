@@ -670,3 +670,28 @@ test('M-02: a read or send that straddles a reconnect cannot release the hold ea
   draft.dispose();
   lifecycle.dispose();
 });
+
+test('M-02: ESTOP seen by a read that straddles a reconnect still wipes the typed secret', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { f, c, lifecycle, move, draft } = await lifecycleFixture();
+  const request = f.transport.request;
+  let open = () => {};
+  let gate: Promise<void> | undefined = new Promise(resolve => { open = resolve; });
+  f.transport.request = async (...args) => { const wait = gate; const result = request(...args); await wait; return result; };
+
+  f.stopped = true;
+  const stale = c.refresh(); // Reads ESTOP active, then stays in flight across the reconnect.
+  move(true, 'connecting');
+  move(true, 'live');
+  f.stopped = false; // ESTOP clears before the replacement read.
+  gate = undefined;
+  assert.equal(draft.hasValue(), true);
+  open();
+  await stale;
+  await settle();
+  assert.equal(c.snapshot().stopped, false);
+  assert.equal(c.snapshot().held, false);
+  assert.equal(draft.hasValue(), false, 'a confirmed ESTOP must wipe even when its read is discarded');
+  draft.dispose();
+  lifecycle.dispose();
+});

@@ -254,6 +254,10 @@ export class ApprovalController {
       guarded(this.client.list(signal)), guarded(this.client.secrets(signal)), guarded(this.client.stopped(signal)),
     ]);
     if (epoch !== this.state.epoch) return;
+    const errors = [list, secrets, stop].flatMap(r => r.status === 'rejected' ? [issue(r.reason)] : []);
+    const stopped = errors.includes('replies_stopped') || (stop.status === 'fulfilled' && stop.value);
+    // A confirmed ESTOP wipes drafts even when the rest of this read is discarded as stale.
+    if (stopped) this.wipes.forEach(fn => fn());
     // The connection dropped during this read. Discard it and read again once it is back.
     if (link !== this.link) {
       this.update({ loading: false });
@@ -264,10 +268,8 @@ export class ApprovalController {
     const t3 = data?.t3;
     const section = t3?.status === 'ok' ? undefined : !t3 || t3.status === 'unavailable'
       ? 't3_unavailable' : t3.status;
-    const errors = [list, secrets, stop].flatMap(r => r.status === 'rejected' ? [issue(r.reason)] : []);
     const blocked = errors.find(sessionIssue) ?? (section === 'needs_enrollment' ? section : undefined);
-    const stopped = errors.includes('replies_stopped') || (stop.status === 'fulfilled' && stop.value);
-    if (blocked || stopped) this.wipes.forEach(fn => fn());
+    if (blocked) this.wipes.forEach(fn => fn());
     this.update({
       loading: false, held: false, pending: data?.pending,
       cards: t3?.status === 'ok' && !blocked ? t3.items : [], truncated: !section && t3?.truncated,
