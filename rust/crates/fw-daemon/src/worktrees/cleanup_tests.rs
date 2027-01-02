@@ -849,3 +849,135 @@ fn pending_continued_handover_excludes_worktree_from_idle_cleanup() {
     assert_eq!(prune(&service, false).skipped_active, 1);
     assert!(path.exists());
 }
+
+fn multi_repo_fixture(prefix: &str) -> (TempGitFixture, PathBuf, WorktreeService) {
+    let f = TempGitFixture::new(prefix);
+    let repo_b = f.base.join("repo-b");
+    fs::create_dir_all(&repo_b).unwrap();
+    run_test_git(&repo_b, &["init", "-b", "main"]);
+    run_test_git(&repo_b, &["config", "user.email", "test@example.com"]);
+    run_test_git(&repo_b, &["config", "user.name", "Test User"]);
+    fs::write(repo_b.join("README.md"), "repo b\n").unwrap();
+    run_test_git(&repo_b, &["add", "README.md"]);
+    run_test_git(&repo_b, &["commit", "-m", "initial commit"]);
+    for repo in [&f.repo, &repo_b] {
+        run_test_git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+    let svc = WorktreeService::with_allowed_repos(
+        &f.worktree_root,
+        vec![f.repo.clone(), repo_b.clone()],
+        Some(f.repo.clone()),
+    )
+    .unwrap();
+    (f, repo_b, svc)
+}
+
+fn age_all_repos(s: &WorktreeService) {
+    age(s.worktree_root());
+    for repo in s.project_paths() {
+        let admin = repo.join(".git/worktrees");
+        if admin.exists() {
+            age(&admin);
+        }
+    }
+}
+
+#[test]
+fn batch_prune_hoists_registry_reads_across_repos_and_preserves_decisions() {
+    let (f, repo_b, svc) = multi_repo_fixture("fw-cleanup-batch-hoist");
+    let wt_a1 = svc.create("wt_a1", "feat/a1", None, Some(&f.repo)).unwrap();
+    let wt_a2 = svc.create("wt_a2", "feat/a2", None, Some(&f.repo)).unwrap();
+    let wt_b1 = svc.create("wt_b1", "feat/b1", None, Some(&repo_b)).unwrap();
+    let wt_b2 = svc.create("wt_b2", "feat/b2", None, Some(&repo_b)).unwrap();
+    let wt_b3 = svc.create("wt_b3", "feat/b3", None, Some(&repo_b)).unwrap();
+    fs::write(Path::new(&wt_a2.path).join("dirty.txt"), "dirty").unwrap();
+    run_test_git(Path::new(&wt_b2.path), &["commit", "--allow-empty", "-m", "unpushed"]);
+    let (orphan_empty, orphan_dirty) = (f.worktree_root.join("orphan_empty"), f.worktree_root.join("orphan_dirty"));
+    fs::create_dir(&orphan_empty).unwrap();
+    fs::create_dir(&orphan_dirty).unwrap();
+    fs::write(orphan_dirty.join("keep.txt"), "keep").unwrap();
+    let _hold = GLOBAL_COORDINATOR.reserve(Path::new(&wt_b3.path), ReservationKind::Delegate);
+
+    for dry_run in [true, false] {
+        age_all_repos(&svc);
+        WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
+        let out = svc.prune(Request { dry_run, min_idle_secs: Some(60) }).unwrap();
+        assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 2);
+        assert_eq!(out.candidates, ["orphan_empty", "wt_a1", "wt_b1"]);
+        assert_eq!(
+            (out.removed_count, out.skipped_dirty, out.skipped_unpushed, out.skipped_active),
+            (if dry_run { 0 } else { 3 }, 2, 1, 1)
+        );
+    }
+    assert!(!Path::new(&wt_a1.path).exists() && !Path::new(&wt_b1.path).exists() && !orphan_empty.exists());
+    assert!(Path::new(&wt_a2.path).exists() && Path::new(&wt_b2.path).exists() && Path::new(&wt_b3.path).exists());
+    assert!(orphan_dirty.join("keep.txt").is_file());
+}
+
+#[test]
+fn batch_registry_cache_invalidates_on_concurrent_external_create_and_remove() {
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            AFTER_PRUNE_CANDIDATE_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let (f, repo_b, svc) = multi_repo_fixture("fw-cleanup-batch-invalidation");
+    for (id, br, repo) in [
+        ("wt_1", "feat/1", &f.repo),
+        ("wt_2", "feat/2", &repo_b),
+        ("wt_3", "feat/3", &f.repo),
+        ("wt_4", "feat/4", &repo_b),
+    ] {
+        svc.create(id, br, None, Some(repo)).unwrap();
+    }
+    age_all_repos(&svc);
+
+    let (svc_hook, repo_b_hook, _reset) = (svc.clone(), repo_b.clone(), HookReset);
+    AFTER_PRUNE_CANDIDATE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |id: &str| {
+            let (svc_bg, repo_bg) = (svc_hook.clone(), repo_b_hook.clone());
+            if id == "wt_1" {
+                std::thread::spawn(move || svc_bg.create("wt_ext", "feat/ext", None, Some(&repo_bg)).unwrap())
+                    .join().unwrap();
+            } else if id == "wt_2" {
+                std::thread::spawn(move || svc_bg.remove("wt_ext", true).unwrap()).join().unwrap();
+            }
+        }));
+    });
+
+    WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
+    let summary = svc.prune(Request { dry_run: false, min_idle_secs: Some(60) }).unwrap();
+    // 2 initial + 2 after external create + 2 after external remove; wt_4 reuses wt_3's warm cache.
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 6);
+    assert_eq!(summary.removed_count, 4);
+    for id in ["wt_1", "wt_2", "wt_3", "wt_4"] {
+        assert!(!f.worktree_root.join(id).exists(), "{id} should be pruned");
+    }
+
+    // Direct ownership reload + in-flight mutation check.
+    let mut cache = BatchRegistryCache::default();
+    let target_key = key(&f.worktree_root.join("wt_new")).unwrap();
+    WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
+    assert_eq!(cache.owner_for(&svc, &target_key).unwrap(), None);
+    assert_eq!(cache.owner_for(&svc, &target_key).unwrap(), None);
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 2);
+
+    let (svc_bg, repo_bg) = (svc.clone(), repo_b.clone());
+    std::thread::spawn(move || svc_bg.create("wt_new", "feat/new", None, Some(&repo_bg)).unwrap())
+        .join().unwrap();
+    let canonical_repo_b = fs::canonicalize(&repo_b).unwrap();
+    assert_eq!(cache.owner_for(&svc, &target_key).unwrap(), Some(canonical_repo_b.clone()));
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 4);
+
+    let in_flight = diff::DiffCacheMutation::begin(&svc.diff_cache);
+    assert_eq!(cache.owner_for(&svc, &target_key).unwrap(), Some(canonical_repo_b));
+    assert!(cache.snapshot.is_none());
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 6);
+    drop(in_flight);
+
+    let svc_bg = svc.clone();
+    std::thread::spawn(move || svc_bg.remove("wt_new", true).unwrap()).join().unwrap();
+    assert_eq!(cache.owner_for(&svc, &target_key).unwrap(), None);
+    assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 8);
+}

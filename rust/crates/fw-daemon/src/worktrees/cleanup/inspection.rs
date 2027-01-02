@@ -1,19 +1,118 @@
+#[cfg(test)]
+type PruneCandidateHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook invoked after each inspected candidate in `WorktreeService::prune`.
+    static AFTER_PRUNE_CANDIDATE_HOOK: std::cell::RefCell<Option<PruneCandidateHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RegistryOwner {
+    Unique(PathBuf),
+    Ambiguous,
+}
+
+#[derive(Debug)]
+struct BatchRegistrySnapshot {
+    revision: u64,
+    entries: std::collections::HashMap<PathBuf, RegistryOwner>,
+}
+
+/// Per-batch worktree registry cache scoped to a single `prune()` sweep.
+///
+/// Tracks `DiffCache::revision()` alongside local self-mutations so self-quarantines
+/// keep the cache warm across a `BATCH = 64` sweep while any concurrent external
+/// `create`/`remove` invalidates and reloads the registry cleanly.
+#[derive(Default, Debug)]
+struct BatchRegistryCache {
+    snapshot: Option<BatchRegistrySnapshot>,
+}
+
+impl BatchRegistryCache {
+    fn owner_for(
+        &mut self,
+        service: &WorktreeService,
+        target_key: &Path,
+    ) -> Result<Option<PathBuf>, WorktreeError> {
+        let current_rev = service.diff_cache_revision();
+        if let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| current_rev == Some(snapshot.revision))
+        {
+            return Self::lookup(&snapshot.entries, target_key);
+        }
+
+        self.snapshot = None;
+        let (entries, stable_rev) = service.load_registry_snapshot()?;
+        let outcome = Self::lookup(&entries, target_key);
+        if let Some(revision) = stable_rev {
+            self.snapshot = Some(BatchRegistrySnapshot { revision, entries });
+        }
+        outcome
+    }
+
+    fn lookup(
+        entries: &std::collections::HashMap<PathBuf, RegistryOwner>,
+        target_key: &Path,
+    ) -> Result<Option<PathBuf>, WorktreeError> {
+        match entries.get(target_key) {
+            Some(RegistryOwner::Unique(repo)) => Ok(Some(repo.clone())),
+            Some(RegistryOwner::Ambiguous) => Err(conflict()),
+            None => Ok(None),
+        }
+    }
+
+    fn note_self_mutation_unchanged(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.revision = snapshot.revision.wrapping_add(1);
+        }
+    }
+
+    fn note_self_removed(&mut self, removed_key: &Path) {
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        match snapshot.entries.get(removed_key) {
+            Some(RegistryOwner::Ambiguous) => {
+                self.snapshot = None;
+            }
+            Some(RegistryOwner::Unique(_)) => {
+                snapshot.entries.remove(removed_key);
+                snapshot.revision = snapshot.revision.wrapping_add(1);
+            }
+            None => {
+                snapshot.revision = snapshot.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.snapshot = None;
+    }
+}
+
 impl WorktreeService {
-    fn inspect(
+    fn diff_cache_revision(&self) -> Option<u64> {
+        self.diff_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.revision())
+    }
+
+    fn load_registry_snapshot(
         &self,
-        root: &Path,
-        id: &str,
-        ttl: Duration,
-        s: &mut Summary,
-    ) -> Result<(), WorktreeError> {
-        let target = root.join(id);
-        verify_direct_child(root, &target, id)?;
-        let identity = Directory::capture(&target)?;
-        let target_key = key(&target).ok_or_else(conflict)?;
-        let mut owner = None;
+    ) -> Result<(std::collections::HashMap<PathBuf, RegistryOwner>, Option<u64>), WorktreeError>
+    {
+        let rev_before = self.diff_cache_revision();
+        let mut entries = std::collections::HashMap::new();
         for repo in self.project_paths() {
-            verify_repo_root(repo, self.git_timeout())?;
-            let registry = read_worktree_registry(repo, self.git_timeout())?;
+            let timeout = remaining(self.git_timeout())?;
+            verify_repo_root(repo, timeout)?;
+            let timeout = remaining(self.git_timeout())?;
+            let registry = read_worktree_registry(repo, timeout)?;
             if registry.stdout_truncated {
                 return Err(conflict());
             }
@@ -21,16 +120,38 @@ impl WorktreeService {
                 .into_iter()
                 .enumerate()
             {
-                if key(&path).ok_or_else(conflict)? == target_key {
-                    if idx == 0 || owner.is_some() {
-                        return Err(conflict());
-                    }
-                    owner = Some(repo);
+                let entry_key = key(&path).ok_or_else(conflict)?;
+                if idx == 0 {
+                    entries.insert(entry_key, RegistryOwner::Ambiguous);
+                } else {
+                    entries
+                        .entry(entry_key)
+                        .and_modify(|existing| *existing = RegistryOwner::Ambiguous)
+                        .or_insert_with(|| RegistryOwner::Unique(repo.clone()));
                 }
             }
         }
+        let rev_after = self.diff_cache_revision();
+        let stable_rev = rev_before.filter(|&before| rev_after == Some(before));
+        Ok((entries, stable_rev))
+    }
+
+    fn inspect(
+        &self,
+        root: &Path,
+        id: &str,
+        ttl: Duration,
+        s: &mut Summary,
+        batch_registry: &mut BatchRegistryCache,
+    ) -> Result<(), WorktreeError> {
+        let target = root.join(id);
+        verify_direct_child(root, &target, id)?;
+        let identity = Directory::capture(&target)?;
+        let target_key = key(&target).ok_or_else(conflict)?;
+        let owner = batch_registry.owner_for(self, &target_key)?;
         let repo = owner
-            .or_else(|| self.project_paths().first())
+            .as_deref()
+            .or_else(|| self.project_paths().first().map(PathBuf::as_path))
             .ok_or_else(conflict)?;
         with_lifecycle_workspace(repo, &target, self.bridge_db.as_deref(), || {
             let mut metadata = None;
@@ -40,7 +161,8 @@ impl WorktreeService {
             {
                 return Ok(());
             }
-            verify_direct_child(root, &fs::canonicalize(&target)?, id)?;
+            let canonical_target = fs::canonicalize(&target)?;
+            verify_direct_child(root, &canonical_target, id)?;
             if owner.is_none() {
                 if fs::read_dir(&target)?.next().is_some() {
                     s.skipped_dirty += 1;
@@ -48,7 +170,18 @@ impl WorktreeService {
                 }
             } else {
                 let timeout = self.git_timeout();
-                let dir = resolve_registered_worktree_git_dir(repo, &target, timeout)?;
+                if canonical_target == repo {
+                    return Err(conflict());
+                }
+                let dir = match registered_worktree_metadata(repo, &canonical_target, timeout) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        if matches!(err, WorktreeError::NotFound(_)) {
+                            batch_registry.invalidate();
+                        }
+                        return Err(err);
+                    }
+                };
                 verify_registration(&target, &dir)?;
                 if !idle(&dir, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
                     return Err(conflict());
@@ -110,20 +243,39 @@ impl WorktreeService {
             if s.dry_run {
                 self.while_idle(&[&target], || remaining(ttl))?;
             } else {
+                let mut mutate_or_tamper = false;
                 let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
-                let pending = self.while_idle(&[&target], || {
+                let pending = match self.while_idle(&[&target], || {
                     remaining(ttl)?;
-                    if let Some((admin, _)) = &metadata {
-                        verify_registration(&target, admin)?;
+                    if let Some((admin, _)) = &metadata
+                        && let Err(err) = verify_registration(&target, admin)
+                    {
+                        mutate_or_tamper = true;
+                        return Err(err);
                     }
+                    mutate_or_tamper = true;
                     quarantine(root, &target, id, metadata, &identity)
-                })?;
+                }) {
+                    Ok(pending) => pending,
+                    Err(err) => {
+                        if mutate_or_tamper {
+                            batch_registry.invalidate();
+                        } else {
+                            batch_registry.note_self_mutation_unchanged();
+                        }
+                        return Err(err);
+                    }
+                };
                 // Keep the quarantine guard and workspace leases through unregister,
                 // but let unrelated sessions use the store during the file walk.
                 if let Some((record, _guard)) = pending {
                     release_cargo_target_slot(root, id, Some(&target));
-                    resume_quarantine(root, &record)?;
+                    if let Err(err) = resume_quarantine(root, &record) {
+                        batch_registry.invalidate();
+                        return Err(err);
+                    }
                 }
+                batch_registry.note_self_removed(&target_key);
                 s.removed_count += 1;
             }
             s.candidates.push(id.into());

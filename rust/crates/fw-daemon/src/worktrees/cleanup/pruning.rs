@@ -205,6 +205,7 @@ impl WorktreeService {
         let offset = ids.partition_point(|id| id <= &*cursor);
         ids.rotate_left(offset);
 
+        let mut batch_registry = BatchRegistryCache::default();
         for id in ids.into_iter().take(BATCH) {
             if remaining(ttl).is_err() {
                 break;
@@ -215,9 +216,24 @@ impl WorktreeService {
             // The cursor mutex covers both fresh and interrupted deletions.
             if id.starts_with(QUARANTINE_PREFIX) {
                 let outcome = if let Some((repo, ticket)) = tickets.get(&id) {
-                    self.recover_ticket(&root, &id, repo, ticket, ttl, req.dry_run)
+                    self.recover_ticket(
+                        &root,
+                        &id,
+                        repo,
+                        ticket,
+                        ttl,
+                        req.dry_run,
+                        &mut batch_registry,
+                    )
                 } else {
-                    self.recover(&root, &id, records.get(&id), ttl, req.dry_run)
+                    self.recover(
+                        &root,
+                        &id,
+                        records.get(&id),
+                        ttl,
+                        req.dry_run,
+                        &mut batch_registry,
+                    )
                 };
                 match outcome {
                     Ok(true) => {
@@ -236,12 +252,18 @@ impl WorktreeService {
             if !idle(&target, ttl, 0, &mut { MAX_REMOVE_WALK_ENTRIES }) {
                 continue;
             }
-            let outcome = self.inspect(&root, &id, ttl, &mut result);
+            let outcome = self.inspect(&root, &id, ttl, &mut result, &mut batch_registry);
             match outcome {
                 Err(WorktreeError::Conflict(_)) => result.skipped_active += 1,
                 Err(_) => result.skipped_unknown += 1,
                 Ok(()) => {}
             }
+            #[cfg(test)]
+            AFTER_PRUNE_CANDIDATE_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook(&id);
+                }
+            });
         }
         result.last_run_ms = chrono::Utc::now().timestamp_millis();
         if let Some(rt) = c.runtime.get().filter(|rt| !rt.shared) {
@@ -366,6 +388,10 @@ impl WorktreeService {
         }
         Ok(tickets)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batch registry cache threaded through ticket recovery"
+    )]
     fn recover_ticket(
         &self,
         root: &Path,
@@ -374,6 +400,7 @@ impl WorktreeService {
         ticket: &Path,
         ttl: Duration,
         dry_run: bool,
+        batch_registry: &mut BatchRegistryCache,
     ) -> Result<bool, WorktreeError> {
         use crate::workspace_lease::{GLOBAL_COORDINATOR, ReservationKind};
         if self.cleanup.shared() {
@@ -403,7 +430,7 @@ impl WorktreeService {
             }
             return Ok(false);
         }
-        let finish = || -> Result<bool, WorktreeError> {
+        let mut finish = || -> Result<bool, WorktreeError> {
             let _h = GLOBAL_COORDINATOR
                 .reserve_paths(&[&hidden], ReservationKind::Restore, true)
                 .ok_or_else(conflict)?;
@@ -428,7 +455,20 @@ impl WorktreeService {
                 let _pin = record.pin_hidden()?;
             }
             let _mutation = admin_same.then(|| diff::DiffCacheMutation::begin(&self.diff_cache));
-            drain_graveyard_ticket(root, &record, ticket, !admin_same)?;
+            let drained = drain_graveyard_ticket(root, &record, ticket, !admin_same);
+            if admin_same {
+                match &drained {
+                    Ok(()) => {
+                        if let Some(removed_key) = key(&record.original) {
+                            batch_registry.note_self_removed(&removed_key);
+                        } else {
+                            batch_registry.invalidate();
+                        }
+                    }
+                    Err(_) => batch_registry.invalidate(),
+                }
+            }
+            drained?;
             if admin_same {
                 release_cargo_target_slot(root, id, Some(&record.original));
             }
@@ -447,6 +487,7 @@ impl WorktreeService {
         registration: Option<&(&Path, PathBuf)>,
         ttl: Duration,
         dry_run: bool,
+        batch_registry: &mut BatchRegistryCache,
     ) -> Result<bool, WorktreeError> {
         if self.cleanup.shared() {
             return Err(conflict());
@@ -493,7 +534,19 @@ impl WorktreeService {
             } else {
                 let _mutation = diff::DiffCacheMutation::begin(&self.diff_cache);
                 release_cargo_target_slot(root, id, Some(original));
-                resume_quarantine(root, &record)?;
+                match resume_quarantine(root, &record) {
+                    Ok(()) => {
+                        if let Some(removed_key) = key(original) {
+                            batch_registry.note_self_removed(&removed_key);
+                        } else {
+                            batch_registry.invalidate();
+                        }
+                    }
+                    Err(err) => {
+                        batch_registry.invalidate();
+                        return Err(err);
+                    }
+                }
             }
             Ok(true)
         })
