@@ -82,7 +82,7 @@ fn outbound_cache_caps_at_max_and_evicts_lru_and_rekey_replaces_in_place() {
     let key_a = "11".repeat(KEY_ID_DIGEST_BYTES);
     let key_b = "22".repeat(KEY_ID_DIGEST_BYTES);
     let make_head = |key: &str, idx: usize| {
-        let id = format!("{PREFIX}{key}.{:032x}", idx);
+        let id = format!("{PREFIX}{key}.{idx:032x}");
         (format!("HTTP/1.1 200 OK\r\n{HEADER}: {id}\r\n\r\n").into_bytes(), id)
     };
     let now = 10_000;
