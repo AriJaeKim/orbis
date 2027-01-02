@@ -63,19 +63,27 @@ fn is_contained_in_allowed_dirs(
 }
 
 fn validate_direct_executable_safety(path: &Path) -> Result<(), CustomScriptsError> {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let lower_ext = ext.to_ascii_lowercase();
-        if FORBIDDEN_SHELL_EXTENSIONS.contains(&lower_ext.as_str()) {
-            return Err(CustomScriptsError::PathForbidden(
-                "shell_script_extension_forbidden",
-            ));
+    if let Some(name) = crate::subprocess_runner::normalized_win32_file_name(path) {
+        let normalized = Path::new(name);
+        if let Some(ext) = normalized.extension().and_then(|e| e.to_str()) {
+            let lower_ext = ext.to_ascii_lowercase();
+            if FORBIDDEN_SHELL_EXTENSIONS.contains(&lower_ext.as_str()) {
+                return Err(CustomScriptsError::PathForbidden(
+                    "shell_script_extension_forbidden",
+                ));
+            }
+        }
+        if let Some(stem) = normalized.file_stem().and_then(|s| s.to_str()) {
+            let lower_stem = stem.to_ascii_lowercase();
+            if FORBIDDEN_SHELL_PROGRAMS.contains(&lower_stem.as_str()) {
+                return Err(CustomScriptsError::PathForbidden("shell_binary_forbidden"));
+            }
         }
     }
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        let lower_stem = stem.to_ascii_lowercase();
-        if FORBIDDEN_SHELL_PROGRAMS.contains(&lower_stem.as_str()) {
-            return Err(CustomScriptsError::PathForbidden("shell_binary_forbidden"));
-        }
+    if crate::subprocess_runner::has_invalid_win32_path_component(path) {
+        return Err(CustomScriptsError::PathForbidden(
+            "invalid_win32_path_component",
+        ));
     }
     Ok(())
 }
@@ -137,6 +145,7 @@ fn resolve_and_validate_script_path(
     }
 
     if invocation == InvocationMethod::Direct {
+        validate_direct_executable_safety(&candidate)?;
         validate_direct_executable_safety(&normalized)?;
     }
 

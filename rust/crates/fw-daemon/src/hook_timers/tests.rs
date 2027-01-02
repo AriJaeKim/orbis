@@ -812,16 +812,6 @@ fn run_queued_after_failed_tick_skips_backoff() {
 #[test]
 fn rejects_windows_trailing_dot_space_and_ads_commands() {
     let dir = temp_root("fw-hook-timers-win32-bypass");
-    let cases = [
-        dir.join("cmd.exe.").to_string_lossy().into_owned(),
-        dir.join("test.bat.").to_string_lossy().into_owned(),
-        dir.join("pwsh.exe. ").to_string_lossy().into_owned(),
-        dir.join("tool.exe ").to_string_lossy().into_owned(),
-        dir.join("dir.").join("tool.exe").to_string_lossy().into_owned(),
-        dir.join("dir ").join("tool.exe").to_string_lossy().into_owned(),
-        dir.join("tool.exe::$DATA").to_string_lossy().into_owned(),
-        dir.join("tool.exe:stream").to_string_lossy().into_owned(),
-    ];
 
     assert!(is_forbidden_shell_program(&dir.join("cmd.exe.")));
     assert!(is_forbidden_shell_program(&dir.join("pwsh.exe. ")));
@@ -829,6 +819,16 @@ fn rejects_windows_trailing_dot_space_and_ads_commands() {
     assert!(is_forbidden_hook_script(&dir.join("test.ps1. ")));
     #[cfg(windows)]
     {
+        let cases = [
+            dir.join("cmd.exe.").to_string_lossy().into_owned(),
+            dir.join("test.bat.").to_string_lossy().into_owned(),
+            dir.join("pwsh.exe. ").to_string_lossy().into_owned(),
+            dir.join("tool.exe ").to_string_lossy().into_owned(),
+            dir.join("dir.").join("tool.exe").to_string_lossy().into_owned(),
+            dir.join("dir ").join("tool.exe").to_string_lossy().into_owned(),
+            dir.join("tool.exe::$DATA").to_string_lossy().into_owned(),
+            dir.join("tool.exe:stream").to_string_lossy().into_owned(),
+        ];
         assert!(is_forbidden_hook_script(&dir.join("test.bat::$DATA")));
         assert!(is_forbidden_shell_program(&dir.join("cmd.exe::$DATA")));
         for bad in &cases {

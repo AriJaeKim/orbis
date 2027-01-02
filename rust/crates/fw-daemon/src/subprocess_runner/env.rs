@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 /// Provider-specific environment variables allowed through `env_clear()` for a single
@@ -138,7 +138,7 @@ pub(super) fn normalized_plan_env(
 #[cfg(windows)]
 pub(crate) fn has_invalid_win32_path_component(path: &Path) -> bool {
     path.components().any(|component| match component {
-        Component::Normal(part) => {
+        std::path::Component::Normal(part) => {
             let bytes = part.as_encoded_bytes();
             bytes.contains(&b':') || bytes.ends_with(b".") || bytes.ends_with(b" ")
         }

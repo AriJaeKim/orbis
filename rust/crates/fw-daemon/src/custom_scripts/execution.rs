@@ -258,9 +258,13 @@ fn enforcement(
     if record.permissions.read_only_fs && !cfg!(windows) && !by_runtime {
         unenforced.push("filesystem".to_owned());
     }
+    let has_node_perm = runtime_flags.iter().any(|flag| flag == "--permission");
+    let has_wildcard_read = runtime_flags
+        .iter()
+        .any(|flag| flag == "--allow-fs-read=*");
     if record.invocation == InvocationMethod::Node
         && record.permissions.read_only_fs
-        && runtime_flags.iter().any(|flag| flag == "--allow-fs-read=*")
+        && (!has_node_perm || has_wildcard_read)
     {
         unenforced.push("filesystem_read".to_owned());
     }
