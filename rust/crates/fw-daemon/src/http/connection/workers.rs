@@ -4,6 +4,10 @@ use super::*;
 /// The admission slots one web prompt holds until its worker ends.
 pub(super) type PromptSlots = (ActiveSlotGuard, Option<crate::storage::FileLock>);
 
+fn take_stream(slot: &std::sync::Mutex<Option<crate::tls::HttpStream>>) -> Option<crate::tls::HttpStream> {
+    crate::concurrency::lock_unpoisoned(slot).take()
+}
+
 /// A verification job with the permit and reservation that keep its worktree in place.
 pub(super) type ReservedVerify = (
     VerifyJob,
@@ -141,7 +145,7 @@ impl LoopbackServer {
             let socket = Arc::new(std::sync::Mutex::new(Some(stream)));
             let early = socket.clone();
             web_host_owned.accept_prompt = Some(Arc::new(move |response| {
-                if let Some(mut stream) = early.lock().unwrap().take() {
+                if let Some(mut stream) = take_stream(&early) {
                     write_response(&mut stream, response);
                 }
             }));
@@ -170,7 +174,7 @@ impl LoopbackServer {
                 }
                 Err(err_resp) => err_resp,
             };
-            if let Some(mut stream) = socket.lock().unwrap().take() {
+            if let Some(mut stream) = take_stream(&socket) {
                 write_response(&mut stream, response);
             }
         }).is_err() {
@@ -370,5 +374,31 @@ pub(super) fn serve_verify(
         let service = worktrees.expect("verified worktree service");
         let response = verify_response(job, service);
         write_response(&mut stream, response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn take_stream_recovers_from_poisoned_socket_mutex() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let accepted = listener.accept().unwrap().0;
+        let slot = std::sync::Mutex::new(Some(crate::tls::HttpStream::from(accepted)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = crate::concurrency::lock_unpoisoned(&slot);
+            panic!("poison early prompt socket");
+        }));
+        assert!(slot.is_poisoned());
+        let mut stream = take_stream(&slot).expect("stream recovered after poison");
+        assert!(take_stream(&slot).is_none());
+        write_response(&mut stream, json_response(200, &json!({"ok": true})));
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
     }
 }

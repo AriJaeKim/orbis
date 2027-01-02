@@ -118,10 +118,7 @@ impl ClientConfigCache {
         if let Some(config) = slot.get() {
             return Ok(Arc::clone(config));
         }
-        let _guard = self
-            .init_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::concurrency::lock_unpoisoned(&self.init_lock);
         if let Some(config) = slot.get() {
             return Ok(Arc::clone(config));
         }
@@ -415,7 +412,7 @@ impl HttpStream {
         // A complete frame may already be in either plaintext buffer. Never hold
         // the TLS mutex across the socket wait or consume bytes here.
         if let Some(tls) = &self.tls {
-            let mut guard = tls.lock().unwrap();
+            let mut guard = crate::concurrency::lock_unpoisoned(tls);
             if !guard.buffer().is_empty()
                 || !matches!(guard.get_mut().conn.reader().into_first_chunk(),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -429,14 +426,14 @@ impl HttpStream {
     pub(crate) fn peek(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &self.tls {
             None => self.transport.receive(|socket| socket.peek(out)),
-            Some(tls) => tls.lock().unwrap().fill_buf()?.read(out),
+            Some(tls) => crate::concurrency::lock_unpoisoned(tls).fill_buf()?.read(out),
         }
     }
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         if how != Shutdown::Read
             && let Some(tls) = &self.tls
         {
-            let mut guard = tls.lock().unwrap();
+            let mut guard = crate::concurrency::lock_unpoisoned(tls);
             guard.get_mut().conn.send_close_notify();
             guard.get_mut().flush()?;
         }
@@ -444,7 +441,7 @@ impl HttpStream {
     }
     fn with_active_socket<T>(&self, f: impl FnOnce(&TcpStream) -> T) -> T {
         match &self.tls {
-            Some(tls) => f(&tls.lock().unwrap().get_ref().sock.socket),
+            Some(tls) => f(&crate::concurrency::lock_unpoisoned(tls).get_ref().sock.socket),
             None => f(&self.transport.socket),
         }
     }
@@ -459,7 +456,7 @@ impl HttpStream {
     pub(crate) fn set_read_deadline(&mut self, until: Instant, idle: Duration) -> io::Result<()> {
         let limit = ReadLimit { until, idle };
         if let Some(tls) = &self.tls {
-            let mut guard = tls.lock().unwrap();
+            let mut guard = crate::concurrency::lock_unpoisoned(tls);
             let sock = &mut guard.get_mut().sock;
             sock.limit = Some(limit);
             #[cfg(windows)]
@@ -473,7 +470,7 @@ impl HttpStream {
     }
     pub(crate) fn clear_read_deadline(&mut self) {
         if let Some(tls) = &self.tls {
-            let mut guard = tls.lock().unwrap();
+            let mut guard = crate::concurrency::lock_unpoisoned(tls);
             guard.get_mut().sock.limit = None;
             let _ = guard.get_ref().sock.socket.set_read_timeout(None);
         } else {
@@ -494,7 +491,7 @@ impl HttpStream {
 impl Read for HttpStream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match &self.tls {
-            Some(tls) => tls.lock().unwrap().read(b),
+            Some(tls) => crate::concurrency::lock_unpoisoned(tls).read(b),
             None => self.transport.read(b),
         }
     }
@@ -502,13 +499,13 @@ impl Read for HttpStream {
 impl Write for HttpStream {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match &self.tls {
-            Some(tls) => tls.lock().unwrap().get_mut().write(b),
+            Some(tls) => crate::concurrency::lock_unpoisoned(tls).get_mut().write(b),
             None => self.transport.write(b),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &self.tls {
-            Some(tls) => tls.lock().unwrap().get_mut().flush(),
+            Some(tls) => crate::concurrency::lock_unpoisoned(tls).get_mut().flush(),
             None => self.transport.flush(),
         }
     }
@@ -647,40 +644,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tls_socket_options_mutate_deadline_socket_and_clear_read_timeout() {
+    fn loopback_tls_pair() -> (HttpStream, StreamOwned<rustls::ClientConnection, TcpStream>) {
         let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = id.cert.der().clone();
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
-        let tls_listener = Listener::bind(
-            0,
-            vec![cert],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-        tls_listener.socket.set_nonblocking(false).unwrap();
-        let addr = tls_listener.socket.local_addr().unwrap();
-
-        let client_config = Mode::HybridPreferred.client(roots).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into();
+        let listener = Listener::bind(0, vec![cert], key).unwrap();
+        listener.socket.set_nonblocking(false).unwrap();
+        let addr = listener.socket.local_addr().unwrap();
+        let cfg = Mode::HybridPreferred.client(roots).unwrap();
         let client_thread = std::thread::spawn(move || {
             let sock = TcpStream::connect(addr).unwrap();
-            let conn = rustls::ClientConnection::new(
-                client_config.into(),
-                "localhost".try_into().unwrap(),
-            )
-            .unwrap();
+            let conn = rustls::ClientConnection::new(cfg.into(), "localhost".try_into().unwrap()).unwrap();
             let mut client = StreamOwned::new(conn, sock);
             client.write_all(b"ping").unwrap();
             client.flush().unwrap();
             client
         });
+        let (accepted, _) = listener.socket.accept().unwrap();
+        let server = listener.handshake(accepted, Mode::HybridPreferred, Duration::from_secs(5)).unwrap();
+        (server, client_thread.join().unwrap())
+    }
 
-        let (accepted, _) = tls_listener.socket.accept().unwrap();
-        let mut server = tls_listener
-            .handshake(accepted, Mode::HybridPreferred, Duration::from_secs(5))
-            .unwrap();
-        let mut client = client_thread.join().unwrap();
+    #[test]
+    fn tls_socket_options_mutate_deadline_socket_and_clear_read_timeout() {
+        let (mut server, mut client) = loopback_tls_pair();
 
         // Drain the client's initial ping so the TLS record buffer is empty.
         let mut ping = [0u8; 4];
@@ -746,6 +735,35 @@ mod tests {
         let mut pong = [0u8; 4];
         server.read_exact(&mut pong).unwrap();
         assert_eq!(&pong, b"pong");
+    }
+
+    #[test]
+    fn http_stream_recovers_from_poisoned_tls_mutex() {
+        let (mut server, mut client) = loopback_tls_pair();
+        let tls = server.tls.as_ref().unwrap().clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = crate::concurrency::lock_unpoisoned(&tls);
+            panic!("poison tls mutex");
+        }));
+        assert!(tls.is_poisoned());
+        let wake = crate::socket_wake::SocketWake::new().unwrap();
+        server.set_write_timeout(None).unwrap();
+        server.set_nodelay(true).unwrap();
+        server.set_read_deadline(Instant::now() + Duration::from_millis(500), Duration::from_millis(120)).unwrap();
+        server.clear_read_deadline();
+        server.set_nonblocking(true).unwrap();
+        let mut ping = [0u8; 4];
+        server.set_nonblocking(false).unwrap();
+        assert!(server.wait_readable(&wake, Duration::from_millis(500)).unwrap());
+        assert_eq!(server.peek(&mut [0u8; 1]).unwrap(), 1);
+        server.read_exact(&mut ping).unwrap();
+        assert_eq!(&ping, b"ping");
+        server.write_all(b"ok").unwrap();
+        server.flush().unwrap();
+        server.shutdown(Shutdown::Both).unwrap();
+        let mut ack = [0u8; 2];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ok");
     }
 
     #[test]

@@ -13,8 +13,13 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
+
+/// Acquires a mutex, recovering the inner value if a previous holder panicked.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A FIFO lock per key. Acquiring a key you already hold blocks indefinitely.
 /// FIFO order starts when each caller registers under the slot mutex.
@@ -38,7 +43,7 @@ impl<K: Clone + Eq + Hash> KeyedLock<K> {
     pub fn lock(&self, key: K) -> KeyedLockGuard<'_, K> {
         use std::collections::hash_map::Entry;
 
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = lock_unpoisoned(&self.slots);
         let receiver = match slots.entry(key.clone()) {
             Entry::Vacant(slot) => {
                 slot.insert(VecDeque::new());
@@ -58,7 +63,7 @@ impl<K: Clone + Eq + Hash> KeyedLock<K> {
     }
 
     fn try_lock(&self, key: K) -> Option<KeyedLockGuard<'_, K>> {
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = lock_unpoisoned(&self.slots);
         let std::collections::hash_map::Entry::Vacant(slot) = slots.entry(key.clone()) else {
             return None;
         };
@@ -68,7 +73,7 @@ impl<K: Clone + Eq + Hash> KeyedLock<K> {
 
     /// Returns the held keys, including keys with callers waiting.
     pub fn active_keys(&self) -> Vec<K> {
-        self.slots.lock().unwrap().keys().cloned().collect()
+        lock_unpoisoned(&self.slots).keys().cloned().collect()
     }
 }
 
@@ -81,7 +86,7 @@ pub struct KeyedLockGuard<'a, K: Eq + Hash> {
 
 impl<K: Eq + Hash> Drop for KeyedLockGuard<'_, K> {
     fn drop(&mut self) {
-        let mut slots = self.lock.slots.lock().unwrap();
+        let mut slots = lock_unpoisoned(&self.lock.slots);
         let waiters = slots.get_mut(&self.key).expect("the guard owns a slot");
         if let Some(waiter) = waiters.pop_front() {
             waiter.send(()).expect("a registered waiter is listening");
@@ -191,7 +196,7 @@ impl<Q: WorkQueue> Worker<Q> {
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            let mut state = worker.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&worker.state);
             loop {
                 if let Some((key, value)) = state.queue.pop() {
                     state.active = Some(key.clone());
@@ -208,7 +213,7 @@ impl<Q: WorkQueue> Worker<Q> {
                             true
                         }
                     };
-                    state = worker.state.lock().unwrap();
+                    state = lock_unpoisoned(&worker.state);
                     state.failures = state.failures.saturating_add(usize::from(failed));
                     state.queue.complete(key);
                     state.active = None;
@@ -218,7 +223,10 @@ impl<Q: WorkQueue> Worker<Q> {
                 if state.closed {
                     return;
                 }
-                state = worker.changed.wait(state).unwrap();
+                state = worker
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         })?;
         Ok(Self {
@@ -231,8 +239,8 @@ impl<Q: WorkQueue> Worker<Q> {
         let WorkerShared { state, changed } = &*self.shared;
         drop(
             changed
-                .wait_while(state.lock().unwrap(), |state| pending(state))
-                .unwrap(),
+                .wait_while(lock_unpoisoned(state), |state| pending(state))
+                .unwrap_or_else(PoisonError::into_inner),
         );
     }
 
@@ -241,7 +249,7 @@ impl<Q: WorkQueue> Worker<Q> {
     }
 
     fn failure_count(&self) -> usize {
-        self.shared.state.lock().unwrap().failures
+        lock_unpoisoned(&self.shared.state).failures
     }
 
     fn shutdown(&mut self) -> thread::Result<()> {
@@ -249,7 +257,7 @@ impl<Q: WorkQueue> Worker<Q> {
             return Ok(());
         };
         let WorkerShared { state, changed } = &*self.shared;
-        state.lock().unwrap().closed = true;
+        lock_unpoisoned(state).closed = true;
         changed.notify_all();
         // A callback can indirectly drop the last owner. It cannot join itself.
         if worker.thread().id() == thread::current().id() {
@@ -303,7 +311,7 @@ impl<T: Send + 'static> DrainableWorker<T> {
 
     pub fn enqueue(&self, item: T) -> Result<(), EnqueueError<T>> {
         let WorkerShared { state, changed } = &*self.worker.shared;
-        let mut state = state.lock().unwrap();
+        let mut state = lock_unpoisoned(state);
         if state.closed {
             return Err(EnqueueError::Closed(item));
         }
@@ -381,7 +389,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: Send + 'static> KeyedCoalescingWo
 
     pub fn enqueue(&self, key: K, value: V) -> Result<(), EnqueueError<(K, V)>> {
         let WorkerShared { state, changed } = &*self.worker.shared;
-        let mut state = state.lock().unwrap();
+        let mut state = lock_unpoisoned(state);
         if state.closed {
             return Err(EnqueueError::Closed((key, value)));
         }
@@ -734,5 +742,59 @@ mod tests {
         drop(worker);
         assert_eq!(seen.recv_timeout(WAIT).unwrap(), BUSY);
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn keyed_lock_and_drop_recover_from_poisoned_slots() {
+        let lock = KeyedLock::new();
+        let (entered, observed) = mpsc::channel();
+        thread::scope(|scope| {
+            let held = lock.lock(BUSY);
+            scope.spawn(|| {
+                let _g = lock.lock(BUSY);
+                entered.send(BUSY).unwrap();
+            });
+            let deadline = Instant::now() + WAIT;
+            while lock_unpoisoned(&lock.slots)[BUSY].is_empty() {
+                assert!(Instant::now() < deadline, "waiter did not register");
+                thread::yield_now();
+            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = lock_unpoisoned(&lock.slots);
+                panic!("poison keyed lock");
+            }));
+            assert!(lock.slots.is_poisoned());
+            assert!(catch_unwind(AssertUnwindSafe(|| drop(held))).is_ok());
+            assert_eq!(observed.recv_timeout(WAIT).unwrap(), BUSY);
+        });
+        assert!(lock.active_keys().is_empty());
+        assert!(lock.try_lock(OTHER).is_some());
+    }
+
+    #[test]
+    fn workers_recover_from_poisoned_state_including_drop() {
+        let (tx, rx) = mpsc::channel();
+        let drainable =
+            DrainableWorker::new(NonZeroUsize::MIN, move |v| tx.send(v)).unwrap();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock_unpoisoned(&drainable.worker.shared.state);
+            panic!("poison worker state");
+        }));
+        assert!(drainable.worker.shared.state.is_poisoned());
+        assert_eq!(drainable.failure_count(), 0);
+        drainable.enqueue(BUSY).unwrap();
+        drainable.drain();
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), BUSY);
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(drainable))).is_ok());
+        let (ktx, krx) = mpsc::channel();
+        let coalescing = KeyedCoalescingWorker::new(move |&k, v| ktx.send((k, v))).unwrap();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock_unpoisoned(&coalescing.worker.shared.state);
+            panic!("poison coalescing state");
+        }));
+        coalescing.enqueue(BUSY, 1).unwrap();
+        coalescing.drain_key(&BUSY);
+        assert_eq!(krx.recv_timeout(WAIT).unwrap(), (BUSY, 1));
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(coalescing))).is_ok());
     }
 }
