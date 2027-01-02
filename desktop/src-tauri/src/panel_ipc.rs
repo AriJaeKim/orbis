@@ -137,6 +137,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/health", true),
     ("GET", "/v1/doctor", true),
     ("POST", "/v1/diagnostics/export", true),
+    ("GET", "/v1/telemetry/resources", true),
     ("GET", "/v1/token-economics", true),
     ("POST", "/v1/worktrees/prune", false),
     ("GET", "/v1/file-policy", false),

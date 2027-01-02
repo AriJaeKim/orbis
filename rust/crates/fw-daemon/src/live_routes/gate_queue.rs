@@ -350,6 +350,12 @@ pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQue
     }
 }
 
+/// Returns `true` when `<daemon_dir>/gates/` reports an active CORE verification wave.
+pub(crate) fn gate_queue_wave_active(daemon_dir: &Path) -> bool {
+    let summary = read_gate_queue_summary(daemon_dir, Utc::now());
+    summary.available && (summary.core_workers > 0 || !summary.running.is_empty())
+}
+
 /// Read `<daemon_dir>/team_gate.json` fail-closed (bounded 64 KiB, no reparse/symlink).
 ///
 /// Returns `None` (`null` over JSON) when absent, redirected, oversized, or corrupt, and when

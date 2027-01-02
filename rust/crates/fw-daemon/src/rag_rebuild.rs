@@ -82,9 +82,14 @@ pub(crate) fn respond(
         let policy = policy.cloned();
         let fw_dir = live.rag_root().map(Path::to_owned);
         let state = Arc::clone(&live.rebuild);
+        let wave_guard = live
+            .resource_telemetry
+            .as_ref()
+            .map(|telemetry| telemetry.inhibit_wave());
         let worker = std::thread::Builder::new()
             .name("rag-rebuild".into())
             .spawn(move || {
+                let _wave_guard = wave_guard;
                 let result = std::panic::catch_unwind(|| {
                     rebuild(&path, policy.as_ref(), fw_dir.as_deref(), request.reindex)
                 })

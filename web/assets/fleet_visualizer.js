@@ -396,7 +396,14 @@
 
   /* ═════════ Graph Charts (live SVG sparkline / area charts) ═════════ */
   function sparkSvg(values, color, fmt) {
-    const pts = values.map((v, i) => ({ i, v })).filter((p) => num(p.v) != null);
+    const segs = [];
+    let cur = [];
+    values.forEach((v, i) => {
+      if (num(v) != null) { cur.push({ i, v }); }
+      else if (cur.length) { segs.push(cur); cur = []; }
+    });
+    if (cur.length) segs.push(cur);
+    const pts = segs.flat();
     if (!pts.length) return '<div class="fwx-chart-empty">No data yet</div>';
     const W = 320, H = 90, P = 6;
     const vs = pts.map((p) => p.v);
@@ -405,8 +412,15 @@
     const n = Math.max(1, values.length - 1);
     const X = (i) => P + (W - 2 * P) * (values.length === 1 ? 0.5 : i / n);
     const Y = (v) => H - P - (H - 2 * P) * ((v - lo) / (hi - lo));
-    const line = pts.map((p, k) => (k ? "L" : "M") + X(p.i).toFixed(1) + " " + Y(p.v).toFixed(1)).join(" ");
-    const area = line + " L" + X(pts[pts.length - 1].i).toFixed(1) + " " + (H - P) + " L" + X(pts[0].i).toFixed(1) + " " + (H - P) + " Z";
+    const line = segs
+      .map((seg) => seg.map((p, k) => (k ? "L" : "M") + X(p.i).toFixed(1) + " " + Y(p.v).toFixed(1)).join(" "))
+      .join(" ");
+    const area = segs
+      .map((seg) => {
+        const top = seg.map((p, k) => (k ? "L" : "M") + X(p.i).toFixed(1) + " " + Y(p.v).toFixed(1)).join(" ");
+        return top + " L" + X(seg[seg.length - 1].i).toFixed(1) + " " + (H - P) + " L" + X(seg[0].i).toFixed(1) + " " + (H - P) + " Z";
+      })
+      .join(" ");
     const last = pts[pts.length - 1];
     return '<svg class="fwx-spark" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" role="img" aria-label="' + esc("range " + fmt(lo) + " to " + fmt(hi)) + '">' +
       '<path d="' + area + '" fill="' + color + '" fill-opacity="0.18"></path><path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="2" vector-effect="non-scaling-stroke"></path>' +

@@ -23,7 +23,7 @@ describe("Settings directory", () => {
     expect(WORKBENCH_GROUPS.map(g => g.label)).toEqual([
       "General", "Appearance", "Providers", "Routing", "Agents", "Safety & Hooks", "Integrations", "Devices", "System",
     ]);
-    expect(nav.getAllByRole("button")).toHaveLength(27);
+    expect(nav.getAllByRole("button")).toHaveLength(28);
     const select = nav.getByRole("combobox");
     for (const group of WORKBENCH_GROUPS) {
       fireEvent.change(select, { target: { value: group.id } });
@@ -36,7 +36,7 @@ describe("Settings directory", () => {
     expect(nav.getAllByRole("button")).toHaveLength(1);
     expect(nav.getByRole("button", { name: "Context window" })).toBeTruthy();
     fireEvent.keyDown(input, { key: "Escape" });
-    expect(nav.getAllByRole("button")).toHaveLength(27);
+    expect(nav.getAllByRole("button")).toHaveLength(28);
   });
 });
 

@@ -131,8 +131,24 @@ test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embe
 
 test("renders live telemetry, wake, prs, delegates, experiments, reviews, and diagnostics", async () => {
   const { monitor, api, calls, win } = mountPanels((url, method) => {
-    if (url === "/v1/telemetry/resources") {
-      return { status: 200, body: { samples: [{ sampled_at_ms: 1700000000000, pid: 4242, cpu_percent: 12.5, resident_bytes: 104857600 }] } };
+  if (url === "/v1/telemetry/resources") {
+      return {
+        status: 200,
+        body: {
+          wave_inhibit: true,
+          sensors: {
+            cpu: { state: "fresh", value: 22.5 },
+            ram: { state: "stale", value: 64.0 },
+            disk: { state: "uncertain", value: null },
+            gpu: { state: "unknown", value: null }
+          },
+          samples: [
+            { sampled_at_ms: 1700000000000, pid: 4242, cpu_percent: 10.0, resident_bytes: 104857600 },
+            { sampled_at_ms: 1700000005000, pid: 4242, cpu_percent: null, resident_bytes: 104857600 },
+            { sampled_at_ms: 1700000010000, pid: 4242, cpu_percent: 12.5, resident_bytes: 104857600 }
+          ]
+        }
+      };
     }
     if (url === "/v1/wake/status") {
       return {
@@ -245,7 +261,10 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   });
 
   await api.refreshAll();
-  assert.match(allText(findNode(monitor, n => n.id === "fwOpsTelemetry")), /12\.5%.*100\.0 MiB.*4242/);
+  const telPanel = findNode(monitor, n => n.id === "fwOpsTelemetry");
+  assert.match(allText(telPanel), /WAVE INHIBIT.*CPU 22\.5% FRESH · RAM 64% STALE · DISK UNCERTAIN · GPU UNKNOWN.*12\.5%.*100\.0 MiB.*4242/);
+  const sparkPath = findNode(telPanel, n => n.id === "fwOpsTelemetrySparkPath");
+  assert.ok(sparkPath && (sparkPath.d.match(/M/g) || []).length === 2, "NaN gap must split SVG path into 2 M segments");
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsWake")), /Router: running.*seq 9.*Hold: N/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsPrs")), /AriJaeKim\/orbis #77/);
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsDelegates")), /del_1 · codex · running/);
