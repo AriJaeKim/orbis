@@ -556,6 +556,101 @@
     }
 
     #[test]
+    fn git_route_never_runs_submodule_filters_despite_gitmodules_ignore_none() {
+        let base = make_temp_dir("git-submodule-filter");
+        let dir = base.join("repo");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        init_git(&sub);
+        fs::write(sub.join(".gitattributes"), "*.txt filter=subevil\n").unwrap();
+        fs::write(sub.join("data.txt"), "payload\n").unwrap();
+        assert!(run_git(&sub, &["add", "."]).status.success());
+        assert!(run_git(&sub, &["commit", "-m", "sub"]).status.success());
+        init_git(&dir);
+        let modules = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n";
+        fs::write(dir.join(".gitmodules"), modules).unwrap();
+        assert!(run_git(&dir, &["add", ".gitmodules", "sub"]).status.success());
+        assert!(run_git(&dir, &["commit", "-m", "super"]).status.success());
+
+        let marker = base.join("submodule_filter_pwned.txt");
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        let fire = format!("sh -c 'echo pwned > \"{marker_posix}\"; cat'");
+        assert!(run_git(&sub, &["config", "filter.subevil.clean", &fire]).status.success());
+        // Same size, new content: comparing the submodule work tree needs the clean filter.
+        fs::write(sub.join("data.txt"), "payloaD\n").unwrap();
+
+        assert_eq!(git_response(&dir)["ok"], true);
+        assert!(!marker.exists(), "submodule filters must never execute");
+
+        // Control: raw git status honors `ignore = none` and fires the filter.
+        let _ = run_git(&dir, &["status", "--porcelain=v1"]);
+        assert!(marker.exists(), "fixture filter should fire without --ignore-submodules=all");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_route_rejects_unlistable_filter_config() {
+        let dir = make_temp_dir("git-filter-limit");
+        init_git(&dir);
+        let cfg_path = dir.join(".git/config");
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        for i in 0..65 {
+            cfg.push_str(&format!("\n[filter \"d{i}\"]\n\tclean = cat\n"));
+        }
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let resp = git_raw_response(&dir);
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8_lossy(&resp.body).contains("git_filter_blocked"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch directory holding a committed `victim` repository to borrow from.
+    fn base_with_victim(name: &str) -> std::path::PathBuf {
+        let base = make_temp_dir(name);
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        init_git(&victim);
+        fs::write(victim.join("secret.txt"), "victim\n").unwrap();
+        assert!(run_git(&victim, &["add", "secret.txt"]).status.success());
+        assert!(run_git(&victim, &["commit", "-m", "victim commit"]).status.success());
+        base
+    }
+
+    fn assert_borrow_blocked(dir: &Path) {
+        let resp = git_raw_response(dir);
+        assert_eq!(resp.status, 403, "{}", dir.display());
+        assert!(String::from_utf8_lossy(&resp.body).contains("symlink_blocked"));
+        assert!(super::super::run_git_bounded(dir, &["rev-parse", "--verify", "HEAD"]).is_none());
+    }
+
+    #[test]
+    fn git_route_rejects_out_of_root_commondir_in_a_dot_git_directory() {
+        let base = base_with_victim("git-commondir");
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        init_git(&plain);
+        fs::write(plain.join(".git/commondir"), "../../victim/.git\n").unwrap();
+        assert_borrow_blocked(&plain);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A forged in-root admin directory with a self-made backlink and an outside `commondir`.
+    #[test]
+    fn git_route_rejects_forged_gitdir_with_out_of_root_commondir() {
+        let base = base_with_victim("git-forged-gitdir");
+        let forged = base.join("forged");
+        let admin = forged.join(".admin");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(forged.join(".git"), "gitdir: .admin\n").unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        fs::write(admin.join("gitdir"), "../.git\n").unwrap();
+        fs::write(admin.join("commondir"), "../../victim/.git\n").unwrap();
+        assert_borrow_blocked(&forged);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn git_route_rejects_redirected_dot_git_and_allows_linked_worktree() {
         let base = make_temp_dir("git-redirect");
         let victim = base.join("victim");

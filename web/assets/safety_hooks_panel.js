@@ -37,13 +37,12 @@
   async function apiJson(fetchFn, method, url, body, extraHeaders) {
     const opts = { method, credentials: "same-origin", redirect: "error", cache: "no-store" };
     const headers = Object.assign({}, extraHeaders || {});
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
-    }
+    if (body !== undefined) Object.assign(headers, { "Content-Type": "application/json" }), opts.body = JSON.stringify(body);
     if (Object.keys(headers).length) opts.headers = headers;
+    // Script and timer writes are bearer-only, so they go through the connected private bearer.
+    const send = (method !== "GET" && /^\/v1\/(?:custom-scripts|hook-timers)(?:\/|$)/.test(url) && globalThis.fwPrivateFetch) || fetchFn;
     let res;
-    try { res = await fetchFn(url, opts); }
+    try { res = await send(url, opts); }
     catch (err) { return { ok: false, status: 0, error: (err && err.message) || "network_error", data: null }; }
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }

@@ -415,9 +415,11 @@ pub(crate) fn respond_git(
         GIT_COMMAND_TIMEOUT,
     ) {
         Ok(()) => {}
-        Err(crate::worktrees::WorktreeError::ForbiddenPath(_)) => {
-            return error(403, "git_filter_blocked");
-        }
+        // Filters that cannot all be listed and disabled block the read.
+        Err(
+            crate::worktrees::WorktreeError::ForbiddenPath(_)
+            | crate::worktrees::WorktreeError::LimitExceeded(_),
+        ) => return error(403, "git_filter_blocked"),
         Err(_) => return unavailable(),
     }
 
@@ -425,7 +427,9 @@ pub(crate) fn respond_git(
         &git_dir,
         &canonical_root,
         &drivers,
-        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
+        // The flag overrides `.gitmodules` `ignore = none`: a submodule's own filters must not run.
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all",
+            "--ignore-submodules=all"],
     ) else {
         return unavailable();
     };

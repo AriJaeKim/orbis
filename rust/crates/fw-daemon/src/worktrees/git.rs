@@ -270,7 +270,7 @@ fn map_reparse_err(label: &str, err: io::Error) -> WorktreeError {
     }
 }
 
-fn validate_dot_git_pointer(
+pub(super) fn validate_dot_git_pointer(
     base: &Path,
     ptr_file: &Path,
     prefix: Option<&str>,
@@ -325,7 +325,13 @@ fn validate_dot_git_pointer(
         {
             return Err(forbidden("git pointer contains interior parent traversal"));
         }
-        resolved_base.join(rel)
+        // A Windows `\\?\` base takes no `/` or `.` segments, so push the names one by one.
+        let mut joined = resolved_base.to_path_buf();
+        joined.extend(
+            rel.components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_))),
+        );
+        joined
     } else {
         if path
             .components()
@@ -369,16 +375,17 @@ fn validate_dot_git_no_reparse(repo_dir: &Path) -> Result<Option<(PathBuf, bool)
             ".git is a symlink or reparse point".into(),
         ));
     }
-    if meta.is_dir() {
+    let (git_dir, is_gitfile) = if meta.is_dir() {
         verify_dir_no_reparse(&dot_git).map_err(|err| map_reparse_err(".git dir", err))?;
-        return Ok(Some((fs::canonicalize(&dot_git)?, false)));
-    }
-    if !meta.is_file() {
+        (fs::canonicalize(&dot_git)?, false)
+    } else if meta.is_file() {
+        let target = validate_dot_git_pointer(repo_dir, &dot_git, Some("gitdir:"))?;
+        (target, true)
+    } else {
         return Err(WorktreeError::ForbiddenPath(
             ".git is not a regular file or directory".into(),
         ));
-    }
-    let git_dir = validate_dot_git_pointer(repo_dir, &dot_git, Some("gitdir:"))?;
+    };
     let common_ptr = git_dir.join("commondir");
     match fs::symlink_metadata(&common_ptr) {
         Ok(cmeta) => {
@@ -387,23 +394,30 @@ fn validate_dot_git_no_reparse(repo_dir: &Path) -> Result<Option<(PathBuf, bool)
                     "commondir is redirected or not a regular file".into(),
                 ));
             }
-            validate_dot_git_pointer(&git_dir, &common_ptr, None)?;
+            let common_dir = validate_dot_git_pointer(&git_dir, &common_ptr, None)?;
+            // Linked worktrees (gitfiles) are checked for ownership by the caller; a `.git`
+            // directory has no reason to borrow config from outside its repository.
+            if !is_gitfile && !common_dir.starts_with(fs::canonicalize(repo_dir)?) {
+                return Err(WorktreeError::ForbiddenPath(
+                    "commondir of a .git directory points outside the repository".into(),
+                ));
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(WorktreeError::Io(err)),
     }
-    Ok(Some((git_dir, true)))
+    Ok(Some((git_dir, is_gitfile)))
 }
 
 /// Validates a workspace root's `.git` metadata before running read-only Git commands.
 /// Returns `Ok(None)` when the root has no `.git` marker, and `Err(ForbiddenPath(_))` when
-/// `.git`, `gitdir:`, or `commondir` is redirected or points outside without a linked
-/// worktree backlink.
+/// `.git`, `gitdir:`, or `commondir` is redirected, or the git or common directory lies
+/// outside the root and the git directory is not this root's linked-worktree admin directory.
 pub(crate) fn validate_workspace_git_dir(
     root_dir: &Path,
     timeout: Duration,
 ) -> Result<Option<PathBuf>, WorktreeError> {
-    let Some((git_dir, is_gitfile)) = validate_dot_git_no_reparse(root_dir)? else {
+    let Some((git_dir, _)) = validate_dot_git_no_reparse(root_dir)? else {
         return Ok(None);
     };
     let resolved_git_dir = resolve_repo_git_dir(root_dir, "--absolute-git-dir", timeout)?;
@@ -413,14 +427,16 @@ pub(crate) fn validate_workspace_git_dir(
             "resolved git dir does not match .git marker".into(),
         ));
     }
-    if is_gitfile {
-        let canonical_root = fs::canonicalize(root_dir)?;
-        if !git_dir.starts_with(&canonical_root) || !common_dir.starts_with(&canonical_root) {
-            super::cleanup::verify_backlink(&canonical_root, &git_dir).map_err(|_| {
-                WorktreeError::ForbiddenPath(
-                    "gitdir redirect outside workspace root is not a linked worktree".into(),
-                )
-            })?;
+    let canonical_root = fs::canonicalize(root_dir)?;
+    if !git_dir.starts_with(&canonical_root) || !common_dir.starts_with(&canonical_root) {
+        // The backlink alone is forgeable, so the admin directory must also sit in the
+        // common directory's `worktrees/`.
+        let owned = common_dir != git_dir
+            && git_dir.parent() == Some(common_dir.join("worktrees").as_path());
+        if !owned || super::cleanup::verify_backlink(&canonical_root, &git_dir).is_err() {
+            return Err(WorktreeError::ForbiddenPath(
+                "gitdir redirect outside workspace root is not a linked worktree".into(),
+            ));
         }
     }
     Ok(Some(git_dir))
