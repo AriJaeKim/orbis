@@ -512,7 +512,7 @@ impl Scanner {
         }
     }
 
-    fn reuse_cached(&mut self, cutoff: f64, since: SystemTime, events: Events) -> Events {
+    fn reuse_cached(&mut self, cutoff: f64, since: SystemTime, events: Events) -> Option<Events> {
         let expired = events.partition_point(|(at, _)| *at < cutoff);
         let events = if expired == 0 {
             events
@@ -524,11 +524,32 @@ impl Scanner {
         };
         // A full walk skips transcripts last modified before the cutoff. One still holding
         // records stays, so the next full walk sees it go and rebuilds the aggregate.
+        // Evicting an entry with compacted dedup IDs can expose duplicates in newer
+        // transcripts, so invalidate the cached aggregate and fall back to a rebuild.
+        let mut evicted_dedupe = false;
         self.files.retain(|_, state| {
-            state.modified >= since || !state.records.is_empty() || !state.partial.is_empty()
+            let had_dedupe = !state.pruned_ids.is_empty() || state.pruned_none_id;
+            if state.modified < since && expired == 0 {
+                state.prune_before(cutoff);
+            }
+            let keep =
+                state.modified >= since || !state.records.is_empty() || !state.partial.is_empty();
+            if !keep
+                && (had_dedupe
+                    || !state.pruned_ids.is_empty()
+                    || state.pruned_none_id
+                    || state.identity.is_none())
+            {
+                evicted_dedupe = true;
+            }
+            keep
         });
+        if evicted_dedupe {
+            self.events = None;
+            return None;
+        }
         self.events = Some((cutoff, Arc::clone(&events)));
-        events
+        Some(events)
     }
 
     /// `(unix seconds, weighted tokens)` of every counted message at or after
@@ -568,7 +589,9 @@ impl Scanner {
                             && since_cached <= cutoff
                         {
                             let events = Arc::clone(events);
-                            return Ok(self.reuse_cached(cutoff, since, events));
+                            if let Some(reused) = self.reuse_cached(cutoff, since, events) {
+                                return Ok(reused);
+                            }
                         }
                     }
                     Some(Ok(true)) => {}
@@ -644,8 +667,9 @@ impl Scanner {
         if !changed && previous.is_empty()
             && let Some((since_cached, events)) = prior
             && since_cached <= cutoff
+            && let Some(reused) = self.reuse_cached(cutoff, since, events)
         {
-            return Ok(self.reuse_cached(cutoff, since, events));
+            return Ok(reused);
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
         let mut events = Vec::new();

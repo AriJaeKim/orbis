@@ -217,3 +217,134 @@ fn root_replaced_during_scan_returns_no_events_and_keeps_no_cache() {
     drop(scan);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn evicting_expired_entry_with_compacted_dedupe_rebuilds_aggregate() {
+    let base = temp_root("fw-tokens-evict-dedupe");
+    let root = base.join("projects");
+    fs::create_dir_all(root.join("proj-a")).unwrap();
+    fs::create_dir_all(root.join("proj-b")).unwrap();
+
+    let old_mtime = UNIX_EPOCH + Duration::from_secs(T0 as u64 + 10);
+    let new_mtime = UNIX_EPOCH + Duration::from_secs(T0 as u64 + 100);
+    let anon = |at: &str, input: u64| {
+        json!({
+            "type": "assistant",
+            "timestamp": at,
+            "message": {
+                "model": "claude-opus-5-5",
+                "usage": {"input_tokens": input}
+            }
+        })
+        .to_string()
+            + "\n"
+    };
+
+    // s1 precedes s2 lexicographically, so s1 claims "dup" and None at cutoff T0 + 5s.
+    let s1 = root.join("proj-a").join("s1.jsonl");
+    let s2 = root.join("proj-b").join("s2.jsonl");
+    fs::write(
+        &s1,
+        [
+            row("dup", "2026-12-04T22:00:01Z", 100),
+            anon("2026-12-04T22:00:02Z", 150),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&s1)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+
+    fs::write(
+        &s2,
+        [
+            row("dup", "2026-12-04T22:00:30Z", 555),
+            anon("2026-12-04T22:00:31Z", 333),
+            row("new", "2026-12-04T22:00:35Z", 20),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&s2)
+        .unwrap()
+        .set_modified(new_mtime)
+        .unwrap();
+
+    let mut scan = Scanner::new(root.clone());
+    assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
+    assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
+    let steady = scan.full_scans;
+    assert_eq!(scan.load(T0 + 5.0).unwrap().as_ref(), [(T0 + 35.0, 20.0)]);
+    #[cfg(windows)]
+    assert_eq!(scan.full_scans, steady);
+    assert!(scan.files[&s1].records.is_empty());
+    assert_eq!(scan.files[&s1].pruned_ids.len(), 1);
+    assert!(scan.files[&s1].pruned_none_id);
+
+    // Advancing cutoff past s1's mtime evicts s1 without any file change on disk;
+    // the rebuilt aggregate must un-deduplicate s2 and match a fresh full scan.
+    let after = scan.load(T0 + 20.0).unwrap();
+    let cold = Scanner::new(root).load(T0 + 20.0).unwrap();
+    assert!(!scan.files.contains_key(&s1));
+    assert_eq!(
+        after.as_ref(),
+        [(T0 + 30.0, 555.0), (T0 + 31.0, 333.0), (T0 + 35.0, 20.0)]
+    );
+    assert_eq!(after, cold);
+    #[cfg(windows)]
+    assert_eq!(scan.full_scans, steady + 1);
+    assert_eq!(scan.load(T0 + 20.0).unwrap(), cold);
+    #[cfg(windows)]
+    assert_eq!(scan.full_scans, steady + 1);
+
+    // Also cover an expired entry whose only compacted dedup state is pruned_none_id.
+    let base_none = temp_root("fw-tokens-evict-none-id");
+    let root_none = base_none.join("projects");
+    fs::create_dir_all(root_none.join("proj-a")).unwrap();
+    fs::create_dir_all(root_none.join("proj-b")).unwrap();
+    let n1 = root_none.join("proj-a").join("s1.jsonl");
+    let n2 = root_none.join("proj-b").join("s2.jsonl");
+    fs::write(&n1, anon("2026-12-04T22:00:02Z", 150)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&n1)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    fs::write(&n2, anon("2026-12-04T22:00:31Z", 333)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&n2)
+        .unwrap()
+        .set_modified(new_mtime)
+        .unwrap();
+
+    let mut scan_none = Scanner::new(root_none.clone());
+    assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
+    assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
+    let steady_none = scan_none.full_scans;
+    assert!(scan_none.load(T0 + 5.0).unwrap().is_empty());
+    #[cfg(windows)]
+    assert_eq!(scan_none.full_scans, steady_none);
+    assert!(scan_none.files[&n1].pruned_ids.is_empty());
+    assert!(scan_none.files[&n1].pruned_none_id);
+
+    let after_none = scan_none.load(T0 + 20.0).unwrap();
+    let cold_none = Scanner::new(root_none).load(T0 + 20.0).unwrap();
+    assert!(!scan_none.files.contains_key(&n1));
+    assert_eq!(after_none.as_ref(), [(T0 + 31.0, 333.0)]);
+    assert_eq!(after_none, cold_none);
+    #[cfg(windows)]
+    assert_eq!(scan_none.full_scans, steady_none + 1);
+
+    drop(scan);
+    drop(scan_none);
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base_none);
+}
