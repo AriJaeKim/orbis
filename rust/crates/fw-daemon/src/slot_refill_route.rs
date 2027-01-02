@@ -519,6 +519,41 @@ mod tests {
     }
 
     #[test]
+    fn host_decision_model_setting_does_not_reach_refill_tests() {
+        if std::env::var_os("FW_TEST_REFILL_HOST_MODEL").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("FW_TEST_REFILL_HOST_MODEL", "1")
+                .env("FW_DECISION_MODEL_DIR", "host-model-that-must-not-load")
+                .env_remove("FW_TEST_GLICLASS_CONFIGURED")
+                .env_remove("FW_EVAL_GLICLASS_ONNX")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = crate::storage::tests::TempDir::new("refill-host-model");
+        crate::backlog::Ledger::open(root.path()).unwrap();
+        let store = AutoPolicyStore::new(root.path());
+        let policy = AutoPolicy::default();
+        let item = ("id", "revision", "docs");
+        let expected = Classifications::default().classify(&mut 1, item, &policy, &store).unwrap();
+        // A configured model would give each instance its own cache namespace.
+        let cached = Classifications::default().classify(&mut 0, item, &policy, &store);
+        assert_eq!(cached, Some(expected));
+        #[cfg(feature = "onnx-decision")]
+        assert_eq!(
+            store.model.get().expect("classification consults the model").availability(),
+            Err("model_not_configured")
+        );
+    }
+
+    #[test]
     fn slot_refill_retries_unavailable_prediction_on_next_tick() {
         let root = crate::storage::tests::TempDir::new("refill-retry");
         let store = AutoPolicyStore::new(root.path());

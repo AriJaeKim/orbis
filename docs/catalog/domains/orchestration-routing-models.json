@@ -41,7 +41,11 @@
         ],
         [
           "rust/crates/fw-daemon/src/auto_policy/classification.rs",
-          "get_or_init(OnnxGliClassClassifier::configured)"
+          "get_or_init(crate::decision_model::load_model)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/decision_model/mod.rs",
+          "pub(crate) fn load_model() -> OnnxGliClassClassifier {\n    match model_dir() {\n        Some(_) => OnnxGliClassClassifier::configured(),"
         ],
         [
           "rust/crates/fw-daemon/src/auto_policy/classification.rs",

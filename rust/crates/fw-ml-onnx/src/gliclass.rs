@@ -77,7 +77,7 @@ impl OnnxGliClassClassifier {
     /// FW_DECISION_TOKENIZER_SHA256; malformed pins fail closed.
     pub fn configured() -> Self {
         let Some(dir) = std::env::var_os("FW_DECISION_MODEL_DIR").filter(|d| !d.is_empty()) else {
-            return Self(Err("model_not_configured"));
+            return Self::not_configured();
         };
         let (Ok(model_pin), Ok(tokenizer_pin)) = (
             optional_sha256_env(DECISION_MODEL_SHA256_ENV),
@@ -86,6 +86,11 @@ impl OnnxGliClassClassifier {
             return Self(Err("model_or_runtime_unavailable"));
         };
         Self::load(Path::new(&dir), model_pin, tokenizer_pin)
+    }
+
+    /// The classifier that abstains because no model directory applies.
+    pub fn not_configured() -> Self {
+        Self(Err("model_not_configured"))
     }
 
     pub fn load(

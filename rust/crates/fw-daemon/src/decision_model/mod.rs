@@ -72,6 +72,31 @@ pub trait DecisionClassifier {
         policy: &DecisionPolicy,
     ) -> Result<Vec<Decision>, &'static str>;
 }
+/// The host's model directory setting. Unit tests ignore it unless they opt in.
+pub(crate) fn model_dir() -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if !test_opted_into_model() {
+        return None;
+    }
+    std::env::var_os("FW_DECISION_MODEL_DIR")
+}
+
+/// Set by a model test on its own child process, or by `tools/eval_gliclass.py`.
+#[cfg(test)]
+fn test_opted_into_model() -> bool {
+    ["FW_TEST_GLICLASS_CONFIGURED", "FW_EVAL_GLICLASS_ONNX"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+#[cfg(feature = "onnx-decision")]
+pub(crate) fn load_model() -> OnnxGliClassClassifier {
+    match model_dir() {
+        Some(_) => OnnxGliClassClassifier::configured(),
+        None => OnnxGliClassClassifier::not_configured(),
+    }
+}
+
 struct Prediction {
     label: String,
     confidence: Option<f64>,

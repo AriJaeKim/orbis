@@ -266,34 +266,40 @@ impl FileState {
     /// Evict records strictly older than `cutoff` into compact ID-only dedup state
     /// so long-lived transcripts do not retain full `Record` entries in RAM.
     fn prune_before(&mut self, cutoff: f64) {
-        let mut write = 0usize;
-        for read in 0..self.records.len() {
-            let record = self.records[read];
-            if record.at_opt().is_some_and(|at| at < cutoff) {
-                match record.id {
-                    Some(id) => {
-                        if self.pruned_ids.len() == MAX_PRUNED_IDS {
-                            // Force a full parse before this file can participate
-                            // in any future aggregate. Drop the allocation too.
-                            self.identity = None;
-                            self.pruned_ids = HashSet::new();
-                            self.records = Vec::new();
-                            return;
+        let mut overflow = false;
+        'outer: for list in [&mut self.records, &mut self.partial] {
+            let mut write = 0usize;
+            for read in 0..list.len() {
+                let record = list[read];
+                if record.at_opt().is_some_and(|at| at < cutoff) {
+                    match record.id {
+                        Some(_) if self.pruned_ids.len() == MAX_PRUNED_IDS => {
+                            overflow = true;
+                            break 'outer;
                         }
-                        self.pruned_ids.insert(id);
+                        Some(id) => {
+                            self.pruned_ids.insert(id);
+                        }
+                        None => self.pruned_none_id = true,
                     }
-                    None => self.pruned_none_id = true,
+                } else {
+                    list[write] = record;
+                    write += 1;
                 }
-            } else {
-                self.records[write] = record;
-                write += 1;
+            }
+            if write < list.len() {
+                list.truncate(write);
+                if list.capacity() > 1024 && list.capacity() > write * 4 {
+                    list.shrink_to_fit();
+                }
             }
         }
-        if write < self.records.len() {
-            self.records.truncate(write);
-            if self.records.capacity() > 1024 && self.records.capacity() > write * 4 {
-                self.records.shrink_to_fit();
-            }
+        if overflow {
+            self.identity = None;
+            self.pruned_ids = HashSet::new();
+            self.records = Vec::new();
+            self.partial = Vec::new();
+            return;
         }
         self.pruned_before = Some(self.pruned_before.map_or(cutoff, |prev| prev.max(cutoff)));
     }
@@ -512,7 +518,7 @@ impl Scanner {
         }
     }
 
-    fn reuse_cached(&mut self, cutoff: f64, events: Events) -> Events {
+    fn reuse_cached(&mut self, cutoff: f64, since: SystemTime, events: Events) -> Option<Events> {
         let expired = events.partition_point(|(at, _)| *at < cutoff);
         let events = if expired == 0 {
             events
@@ -522,8 +528,34 @@ impl Scanner {
             }
             Events::from(&events[expired..])
         };
+        // A full walk skips transcripts last modified before the cutoff. One still holding
+        // records stays, so the next full walk sees it go and rebuilds the aggregate.
+        // Evicting an entry with compacted dedup IDs can expose duplicates in newer
+        // transcripts, so invalidate the cached aggregate and fall back to a rebuild.
+        let mut evicted_dedupe = false;
+        self.files.retain(|_, state| {
+            let had_dedupe = !state.pruned_ids.is_empty() || state.pruned_none_id;
+            if state.modified < since && expired == 0 {
+                state.prune_before(cutoff);
+            }
+            let keep =
+                state.modified >= since || !state.records.is_empty() || !state.partial.is_empty();
+            if !keep
+                && (had_dedupe
+                    || !state.pruned_ids.is_empty()
+                    || state.pruned_none_id
+                    || state.identity.is_none())
+            {
+                evicted_dedupe = true;
+            }
+            keep
+        });
+        if evicted_dedupe {
+            self.events = None;
+            return None;
+        }
         self.events = Some((cutoff, Arc::clone(&events)));
-        events
+        Some(events)
     }
 
     /// `(unix seconds, weighted tokens)` of every counted message at or after
@@ -563,7 +595,9 @@ impl Scanner {
                             && since_cached <= cutoff
                         {
                             let events = Arc::clone(events);
-                            return Ok(self.reuse_cached(cutoff, events));
+                            if let Some(reused) = self.reuse_cached(cutoff, since, events) {
+                                return Ok(reused);
+                            }
                         }
                     }
                     Some(Ok(true)) => {}
@@ -637,10 +671,11 @@ impl Scanner {
             self.watch = Some(ws);
         }
         if !changed && previous.is_empty()
-            && let Some((since, events)) = prior
-            && since <= cutoff
+            && let Some((since_cached, events)) = prior
+            && since_cached <= cutoff
+            && let Some(reused) = self.reuse_cached(cutoff, since, events)
         {
-            return Ok(self.reuse_cached(cutoff, events));
+            return Ok(reused);
         }
         let mut seen: HashSet<Option<NonZeroU128>> = HashSet::new();
         let mut events = Vec::new();
