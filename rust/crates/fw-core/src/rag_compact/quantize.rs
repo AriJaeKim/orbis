@@ -2,12 +2,12 @@
 
 use super::{
     FLOAT_COMPONENT_BYTES, MAX_DIMENSIONS, NEXT_INDEX_ID, QUANT_COMPONENT_BYTES, QUANT_MAX_F32,
-    RagCompactError, SCALE_BYTES, check_dimensions,
+    RagCompactError, SCALE_BYTES, binary_sign::BinarySignSidecar, check_dimensions,
     simd::{cosine_from_parts, dot_and_norm_sq, dot_only},
 };
 use pulp::Arch;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::{OnceLock, atomic::Ordering as AtomicOrdering};
 
 /// Validates `values`, appends their quantized levels to `out` and returns the step size.
 ///
@@ -125,6 +125,7 @@ pub struct QuantizedIndex {
     pub(super) scales: Vec<f32>,
     pub(super) codes: Vec<i8>,
     pub(super) row_norms_sq: Vec<i32>,
+    pub(super) sign_sidecar_cache: OnceLock<Option<BinarySignSidecar>>,
 }
 
 impl Clone for QuantizedIndex {
@@ -136,6 +137,7 @@ impl Clone for QuantizedIndex {
             scales: self.scales.clone(),
             codes: self.codes.clone(),
             row_norms_sq: self.row_norms_sq.clone(),
+            sign_sidecar_cache: OnceLock::new(),
         }
     }
 }
@@ -159,6 +161,7 @@ impl QuantizedIndex {
             scales: Vec::new(),
             codes: Vec::new(),
             row_norms_sq: Vec::new(),
+            sign_sidecar_cache: OnceLock::new(),
         })
     }
 
@@ -201,6 +204,7 @@ impl QuantizedIndex {
         self.scales.clear();
         self.codes.clear();
         self.row_norms_sq.clear();
+        self.sign_sidecar_cache.take();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -216,6 +220,7 @@ impl QuantizedIndex {
         self.scales.push(scale);
         let row = &self.codes[self.codes.len() - self.dimensions..];
         self.row_norms_sq.push(dot_only(Arch::new(), row, row));
+        self.sign_sidecar_cache.take();
         self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
     }
@@ -239,6 +244,7 @@ impl QuantizedIndex {
             .push(dot_only(Arch::new(), levels, levels));
         self.codes.extend_from_slice(levels);
         self.scales.push(scale);
+        self.sign_sidecar_cache.take();
         self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
     }
@@ -306,6 +312,7 @@ impl QuantizedIndex {
         self.scales.shrink_to_fit();
         self.codes.shrink_to_fit();
         self.row_norms_sq.shrink_to_fit();
+        self.sign_sidecar_cache.take();
         self.version = self.version.wrapping_add(1);
         Ok(())
     }

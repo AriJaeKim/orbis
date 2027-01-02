@@ -75,7 +75,20 @@ impl QuantizedIndex {
     /// Builds an optional 384-d mean-centered 1-bit sign sidecar (`6 x u64` = 48 bytes/row).
     /// Returns `None` when the index is empty or its width differs from [`SIGN_DIMS`].
     pub fn binary_sign_sidecar(&self) -> Option<BinarySignSidecar> {
-        BinarySignSidecar::from_index(self)
+        self.cached_binary_sign_sidecar().cloned()
+    }
+
+    /// Returns a borrowed reference to the cached 384-d mean-centered [`BinarySignSidecar`]
+    /// for this index generation, building it at most once until the index is mutated.
+    pub fn cached_binary_sign_sidecar(&self) -> Option<&BinarySignSidecar> {
+        self.sign_sidecar_cache
+            .get_or_init(|| BinarySignSidecar::from_index(self))
+            .as_ref()
+    }
+
+    /// True when the 384-d sign sidecar cache has already been initialized for this generation.
+    pub fn has_cached_binary_sign_sidecar(&self) -> bool {
+        self.sign_sidecar_cache.get().is_some()
     }
 
     /// Two-phase search using an optional 384-d mean-centered [`BinarySignSidecar`] ahead of

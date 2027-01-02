@@ -27,6 +27,14 @@ const MEAN_BYTES: usize = SIGN_DIMS * size_of::<f32>();
 const FINGERPRINT_OFFSET: usize = STORE_MAGIC.len() + size_of::<u32>() * 2 + size_of::<u64>();
 const HEADER_BYTES: usize = FINGERPRINT_OFFSET + FINGERPRINT_BYTES;
 
+#[cfg(test)]
+static SIDECAR_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn sidecar_build_count() -> usize {
+    SIDECAR_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn fingerprint_f32_rows(rows: &[&[f32]]) -> [u8; FINGERPRINT_BYTES] {
     let mut hasher = Sha256::new();
     hasher.update(b"ORBSIGN1-F32-v2");
@@ -199,6 +207,8 @@ impl BinarySignSidecar {
     ///
     /// Returns `None` when `index` is empty or `index.dimensions() != SIGN_DIMS`.
     pub fn from_index(index: &QuantizedIndex) -> Option<Self> {
+        #[cfg(test)]
+        SIDECAR_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if index.dimensions() != SIGN_DIMS || index.is_empty() {
             return None;
         }

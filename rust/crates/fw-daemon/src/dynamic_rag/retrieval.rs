@@ -99,9 +99,9 @@ impl CompactQuery {
         let found = if self.index.dimensions() == fw_core::rag_compact::SIGN_DIMS
             && fw_core::rag_mrl_funnel::funnel_applies(&self.index, limit)
         {
-            let sidecar = self.index.binary_sign_sidecar();
+            let sidecar = self.index.cached_binary_sign_sidecar();
             self.index.search_with_sign_filter(
-                sidecar.as_ref(),
+                sidecar,
                 &self.embedding,
                 limit,
                 fw_core::rag_mrl_funnel::DEFAULT_MRL_OVERSAMPLE_FACTOR,

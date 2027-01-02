@@ -456,3 +456,86 @@ fn compact_query_uses_384d_sign_filter_above_threshold() {
     assert_eq!(hits[0].path_or_id, "best");
     assert!((hits[0].score - 1.0).abs() < 1e-3);
 }
+
+#[test]
+fn compact_query_reuses_cached_384d_sign_sidecar_across_repeated_queries() {
+    use fw_core::rag_compact::{QuantizedIndex, QuantizedVector, SIGN_DIMS};
+    use fw_core::rag_mrl_funnel::MIN_FUNNEL_ROWS;
+
+    let mut index = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    let mut rows = Vec::with_capacity(MIN_FUNNEL_ROWS);
+    for n in 0..MIN_FUNNEL_ROWS {
+        let mut v = vec![5.0_f32; SIGN_DIMS];
+        if n == 0 {
+            v[0] = 6.0;
+            v[1] = 6.0;
+            rows.push(candidate("best-0"));
+        } else if n == 1 {
+            v[2] = 6.0;
+            v[3] = 6.0;
+            rows.push(candidate("best-1"));
+        } else {
+            v[n % SIGN_DIMS] = 4.5;
+            v[(n * 7) % SIGN_DIMS] = 5.4;
+            rows.push(candidate(&format!("row-{n:03}")));
+        }
+        index.push(&v).unwrap();
+    }
+
+    struct SharedIndexProvider {
+        index: Arc<QuantizedIndex>,
+        rows: Arc<[RagHitItem]>,
+    }
+
+    impl RagVectorProvider for SharedIndexProvider {
+        fn query(&self, text: &str, _: Option<&str>, _: bool) -> Option<CompactQuery> {
+            let mut query_vec = vec![5.0_f32; SIGN_DIMS];
+            if text == "second" {
+                query_vec[2] = 6.0;
+                query_vec[3] = 6.0;
+            } else {
+                query_vec[0] = 6.0;
+                query_vec[1] = 6.0;
+            }
+            Some(CompactQuery {
+                embedding: QuantizedVector::quantize(&query_vec).unwrap(),
+                index: Arc::clone(&self.index),
+                rows: Arc::clone(&self.rows),
+            })
+        }
+    }
+
+    let provider = SharedIndexProvider {
+        index: Arc::new(index),
+        rows: rows.into(),
+    };
+    assert!(
+        !provider.index.has_cached_binary_sign_sidecar(),
+        "sidecar cache must start uninitialized before the first query"
+    );
+
+    let VectorSearch::Hits(first_hits) = provider.search("first", None, false, 3) else {
+        panic!("expected first query hits");
+    };
+    assert_eq!(first_hits[0].path_or_id, "best-0");
+    let first_ptr = provider
+        .index
+        .cached_binary_sign_sidecar()
+        .expect("sidecar populated on first query") as *const _;
+
+    for q in ["second", "first", "second"] {
+        let VectorSearch::Hits(hits) = provider.search(q, None, false, 3) else {
+            panic!("expected repeated query hits");
+        };
+        let expected = if q == "second" { "best-1" } else { "best-0" };
+        assert_eq!(hits[0].path_or_id, expected);
+        let ptr = provider
+            .index
+            .cached_binary_sign_sidecar()
+            .expect("sidecar stays cached") as *const _;
+        assert_eq!(
+            ptr, first_ptr,
+            "repeated queries must reuse the exact same cached sidecar allocation without rebuilding"
+        );
+    }
+}

@@ -394,6 +394,63 @@ pub fn gamma_dispatch(flag: bool) -> bool {
     }
 
     #[test]
+    fn sweep_policy_digest_includes_document_version_and_forces_git_fast_path_rediscovery() {
+        let fx = AutoFixture::new("git-doc-version-digest");
+        let policy = crate::rag_indexer::purge::Policy::load(&fx.store).unwrap();
+        let v1_digest = super::super::sweep_policy_digest(&policy, 1);
+        let v2_digest = super::super::sweep_policy_digest(&policy, 2);
+        let current_digest =
+            super::super::sweep_policy_digest(&policy, crate::rag_indexer::documents::VERSION);
+        assert_ne!(v1_digest, v2_digest);
+        assert_eq!(current_digest, v2_digest);
+
+        let git = |args: &[&str]| {
+            assert!(run_git(&fx.root, args).is_some(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Orbis Test"]);
+        fs::write(fx.root.join("guide.md"), "# Guide\nquasaranchor body\n").unwrap();
+        git(&["add", "guide.md"]);
+        git(&["commit", "-m", "initial doc"]);
+
+        assert_eq!(fx.sync().unwrap().files_updated, 1);
+
+        // Simulate an index last swept under documents::VERSION = 1 with pre-v2 body chunks.
+        let db = fx.symbols_db();
+        db.execute("UPDATE fw_doc_files SET version = 1", []).unwrap();
+        db.execute("UPDATE fw_doc_fts SET body = 'quasaranchor body'", [])
+            .unwrap();
+        db.execute(
+            "UPDATE rag_repo_git_state SET policy_digest = ?1 WHERE repo = 'demo'",
+            [&v1_digest],
+        )
+        .unwrap();
+        drop(db);
+
+        // Unchanged Git HEAD + old v1 policy digest must bypass Git fast path and re-index to v2.
+        let second = fx.sync().unwrap();
+        assert_eq!(second.files_updated, 1);
+
+        let db = fx.symbols_db();
+        let (doc_ver, fts_body, saved_digest): (i64, String, String) = db
+            .query_row(
+                "SELECT d.version, f.body, g.policy_digest
+                 FROM fw_doc_files d, fw_doc_fts f, rag_repo_git_state g
+                 WHERE d.repo = 'demo' AND g.repo = 'demo' LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(doc_ver, crate::rag_indexer::documents::VERSION);
+        assert!(
+            fts_body.starts_with("[demo | guide.md |"),
+            "expected v2 context header in FTS body, got {fts_body:?}"
+        );
+        assert_eq!(saved_digest, current_digest);
+    }
+
+    #[test]
     fn sweep_and_rebuild_project_identical_symbols_fts_columns() {
         let fx = AutoFixture::new("fts-column-parity");
         fs::write(

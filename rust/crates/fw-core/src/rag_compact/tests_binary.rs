@@ -704,3 +704,40 @@ fn binary_sign_sidecar_rejects_wrong_row_count_before_decoding_or_allocating() {
     legacy_v1[8..12].copy_from_slice(&1_u32.to_le_bytes());
     assert!(BinarySignSidecar::load_for_index(Some(&legacy_v1), &index).is_none());
 }
+
+#[test]
+fn cached_binary_sign_sidecar_builds_once_and_invalidates_on_mutation() {
+    let mut rng = TestRng(0xCA00_C4C4_E384_0001);
+    let mut index = QuantizedIndex::new(SIGN_DIMS).unwrap();
+    for _ in 0..16 {
+        index.push(&rng.vector(SIGN_DIMS)).unwrap();
+    }
+    assert!(!index.has_cached_binary_sign_sidecar());
+    let before = binary_sign::sidecar_build_count();
+    let p1 = index.cached_binary_sign_sidecar().unwrap() as *const BinarySignSidecar;
+    let after_first = binary_sign::sidecar_build_count();
+    assert!(after_first > before);
+    assert!(index.has_cached_binary_sign_sidecar());
+
+    // Repeated accesses return the exact same cached sidecar with zero extra builds.
+    let after_before_repeat = binary_sign::sidecar_build_count();
+    let p2 = index.cached_binary_sign_sidecar().unwrap() as *const BinarySignSidecar;
+    let _owned = index.binary_sign_sidecar().unwrap();
+    assert_eq!(p1, p2);
+    assert_eq!(binary_sign::sidecar_build_count(), after_before_repeat);
+
+    // Every mutating operation invalidates the cached sidecar so stale generation state never leaks.
+    index.push(&rng.vector(SIGN_DIMS)).unwrap();
+    assert!(!index.has_cached_binary_sign_sidecar());
+    let rebuilt = index.cached_binary_sign_sidecar().unwrap();
+    assert_eq!(rebuilt.len(), 17);
+    assert!(rebuilt.matches_index(&index));
+
+    index.retain_rows(&[0, 2, 4, 6]).unwrap();
+    assert!(!index.has_cached_binary_sign_sidecar());
+    assert_eq!(index.cached_binary_sign_sidecar().unwrap().len(), 4);
+
+    index.clear();
+    assert!(!index.has_cached_binary_sign_sidecar());
+    assert!(index.cached_binary_sign_sidecar().is_none());
+}
