@@ -3,7 +3,6 @@
 
 import { normalizeColabStatus, type ColabStatusSnapshot } from "../colab-controls/colabControlsApi";
 import type { OrbisFlowSnapshot } from "../orbis-flowchart/orbisFlowchartState";
-import { browserDaemonFetchJson } from "../../browserDaemonTransport";
 import { fetchFleetPeers, type FleetPeersResponse } from "../../daemonApi";
 import { countdown, paceOf, pct, PACE_LABEL, UNAVAILABLE, UNKNOWN } from "../../format";
 import { V1_ROUTES } from "../../generated/v1-client";
@@ -367,20 +366,14 @@ export interface LoadHomeSignalsEnv {
 
 export async function loadHomeCockpitSignals(env: LoadHomeSignalsEnv): Promise<HomeCockpitSignals> {
   if (!env.live) return { ...EMPTY_HOME_SIGNALS };
-  const useBrowserDirect = env.isBrowserDaemon && !env.isTauri;
+  const useDaemonSupplement = env.isTauri || env.isBrowserDaemon;
   const [doctorRes, peersRes, approvalsRes, liveRes, colabRes, localLlmRes] = await Promise.allSettled([
     apiJson("GET", V1_ROUTES.getDoctor),
     fetchFleetPeers(),
     loadApprovals(),
-    useBrowserDirect
-      ? browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getLive, requireSchemaVersion: false })
-      : Promise.resolve(null),
-    useBrowserDirect
-      ? browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getColabStatus, requireSchemaVersion: false })
-      : Promise.resolve(null),
-    useBrowserDirect
-      ? browserDaemonFetchJson({ method: "GET", path: V1_ROUTES.getLocalLlmStatus, requireSchemaVersion: false })
-      : Promise.resolve(null),
+    useDaemonSupplement ? apiJson("GET", V1_ROUTES.getLive) : Promise.resolve(null),
+    useDaemonSupplement ? apiJson("GET", V1_ROUTES.getColabStatus) : Promise.resolve(null),
+    useDaemonSupplement ? apiJson("GET", V1_ROUTES.getLocalLlmStatus) : Promise.resolve(null),
   ]);
 
   const doctor = doctorRes.status === "fulfilled" ? parseDoctorLoad(doctorRes.value) : null;

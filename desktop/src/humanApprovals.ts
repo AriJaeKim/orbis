@@ -188,6 +188,21 @@ function requireSecret(id: string) {
 const send = (call: () => Promise<unknown>, path: string, body: object) =>
   isLiveTauri() ? native(call) : hosted("POST", path, body);
 
+const logoutListeners = new Set<() => void>();
+
+export function subscribeOwnerLogout(listener: () => void): () => void {
+  logoutListeners.add(listener);
+  return () => {
+    logoutListeners.delete(listener);
+  };
+}
+
+function notifyOwnerLogout(): void {
+  for (const listener of [...logoutListeners]) {
+    listener();
+  }
+}
+
 export const ownerApi: OwnerApi = {
   async signIn(username, password) {
     const raw = await send(() => invoke("owner_login", { username, password }), V1_ROUTES.postAuthLogin,
@@ -195,7 +210,11 @@ export const ownerApi: OwnerApi = {
     if (!isObj(raw) || raw.authenticated !== true) throw badReply();
   },
   async signOut() {
-    await send(() => invoke("owner_logout", {}), V1_ROUTES.postAuthLogout, {});
+    try {
+      await send(() => invoke("owner_logout", {}), V1_ROUTES.postAuthLogout, {});
+    } finally {
+      notifyOwnerLogout();
+    }
   },
   async t3Requests() {
     return parseT3Section(isLiveTauri() ? await native(() => invoke("owner_list_approvals")) : await hosted("GET", V1_ROUTES.getApprovals));

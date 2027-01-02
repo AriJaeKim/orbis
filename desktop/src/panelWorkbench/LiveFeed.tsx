@@ -51,6 +51,8 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
   useEffect(() => {
     let alive = true;
     let inFlight = false;
+    let deferredWhileHidden = false;
+    let pendingVisibleRefresh = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let isManualRefresh = attempt > 0;
     if (prevLoadRef.current !== load) {
@@ -74,10 +76,12 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     };
     async function refresh() {
       if (!alive || inFlight) return;
-      if (pollMs && !isManualRefresh && isPageHidden()) {
+      if (!isManualRefresh && isPageHidden()) {
+        deferredWhileHidden = true;
         clearPollTimer();
         return;
       }
+      deferredWhileHidden = false;
       inFlight = true;
       clearPollTimer();
       try {
@@ -111,25 +115,35 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
       } finally {
         inFlight = false;
       }
+      if (pendingVisibleRefresh && alive && !isPageHidden()) {
+        pendingVisibleRefresh = false;
+        void refresh();
+        return;
+      }
       scheduleNext();
     }
     const onVisibilityChange = () => {
-      if (!alive || !pollMs) return;
+      if (!alive) return;
       if (isPageHidden()) {
+        pendingVisibleRefresh = false;
         clearPollTimer();
-      } else if (!inFlight) {
-        void refresh();
+      } else if (pollMs || deferredWhileHidden) {
+        if (inFlight) {
+          pendingVisibleRefresh = true;
+        } else {
+          void refresh();
+        }
       }
     };
     if (!pollMs) setState(lastReading(load, revisionRef.current, refreshRevRef.current));
-    if (pollMs && typeof document !== "undefined") {
+    if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
     void refresh();
     return () => {
       alive = false;
       clearPollTimer();
-      if (pollMs && typeof document !== "undefined") {
+      if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };

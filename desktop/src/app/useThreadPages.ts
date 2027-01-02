@@ -8,7 +8,7 @@ import { formatDaemonError } from "../prompterShell";
 import { applyHistoryPage, coalesceSnapshots } from "../workspaceSnapshots";
 import type { WorkspaceModel } from "./useWorkspaceHistory";
 
-export function useThreadPages(model: WorkspaceModel, live: boolean) {
+export function useThreadPages(model: WorkspaceModel, live: boolean, open = true) {
   const {
     workspace, setHistory, setThreadPageById, deltas, workspaceRef,
     threadPageGenerationRef, nextThreadPageGeneration, clearPageLoading,
@@ -39,12 +39,12 @@ export function useThreadPages(model: WorkspaceModel, live: boolean) {
     }
   }, [nextThreadPageGeneration, setThreadPageById]);
 
-  // Scope queued completions to this selection. Leaving and returning to the same
-  // thread must not revive a request from the previous visit.
+  // Scope queued completions to this selection while the chat drawer is open.
+  // A closed drawer defers the 768 KiB page read until opened.
   useLayoutEffect(() => {
     const id = workspace.selectedThreadId;
     setPageError(null);
-    if (!id || !live || (!isLiveTauri() && !isBrowserDaemonActive())) return;
+    if (!open || !id || !live || (!isLiveTauri() && !isBrowserDaemonActive())) return;
     let active = true;
     requestLatest.current = coalesceSnapshots(() => refreshSelectedPage(id), () => active);
     return () => {
@@ -52,13 +52,14 @@ export function useThreadPages(model: WorkspaceModel, live: boolean) {
       requestLatest.current = null;
       clearPageLoading(id, nextThreadPageGeneration(id));
     };
-  }, [workspace.selectedThreadId, live, refreshSelectedPage, nextThreadPageGeneration, clearPageLoading]);
+  }, [open, workspace.selectedThreadId, live, refreshSelectedPage, nextThreadPageGeneration, clearPageLoading]);
 
-  // Cold start, explicit selection, archive/delete fallback and replay recovery.
-  // eslint-disable-next-line no-restricted-syntax -- requests the selected page from the daemon.
+  // Cold start (once opened), explicit selection, archive/delete fallback and replay recovery.
+  // eslint-disable-next-line no-restricted-syntax -- requests the selected page from the daemon while chat is open.
   useEffect(() => {
+    if (!open) return;
     void requestLatest.current?.();
-  }, [live, workspace.selectedThreadId, snapshotRevision]);
+  }, [open, live, workspace.selectedThreadId, snapshotRevision]);
 
   return { editsDuringScan, requestLatest, setSnapshotRevision, pageError, refreshSelectedPage };
 }

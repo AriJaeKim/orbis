@@ -532,7 +532,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("hydrates the active page before opening the drawer, keeps history across a partial reset and isolates delegate errors", async () => {
+  it("defers the active page until opening the drawer, keeps history across a partial reset and isolates delegate errors", async () => {
     const host = makeThread({ id: "thr-active", title: "Active host" });
     const other = makeThread({ id: "thr-other", title: "Inactive host" });
     const latest = { id: "last", role: "assistant", content: "Latest text", created_at: host.updated_at };
@@ -560,9 +560,10 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       }
     });
     render(<App />);
-    await waitFor(() => expect(pages).toEqual([host.id]));
+    await waitFor(() => { expect(scans).toBe(1); expect(pages).toEqual([]); });
     fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
     expect(await screen.findByText("Latest text")).toBeTruthy();
+    expect(pages).toEqual([host.id]);
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     expect(await screen.findByText("Earlier text")).toBeTruthy();
     reset({ frames: [{ id: "10", event: "stream_reset", data: JSON.stringify({ reason: "replay_gap" }) }],

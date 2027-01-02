@@ -1,11 +1,20 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
 import { projectFromDaemon, ROUTE_PROJECTS } from "./daemonPersistence";
-import { V1_CLIENT } from "./generated/v1-client";
 import { getBrowserStorage } from "./lib/guardsAndStorage";
 import type { CreatedProjectPayload } from "./components/project-create";
+import {
+  createProjectMemory,
+  DEFAULT_PROJECT_MEMORY_CATEGORY,
+  deleteProjectMemory,
+  formatProjectMemoryError,
+  listProjectMemory,
+  PROJECT_MEMORY_CATEGORIES,
+  type ProjectMemoryCategory,
+  type ProjectMemoryEntry,
+} from "./projectMemoryClient";
 
 export const DESTINATIONS = [
   { id: "home", label: "Now" }, { id: "chats", label: "Chat" },
@@ -160,34 +169,176 @@ export function ScopedProject({ id, live, threads, onOpen }: {
   onOpen: (id: string) => void;
 }) {
   const [detail, setDetail] = useState<ReturnType<typeof projectDetails>>();
-  const [memory, setMemory] = useState<string[]>();
+  const [memories, setMemories] = useState<ProjectMemoryEntry[] | null>(null);
+  const [memoryKey, setMemoryKey] = useState("");
+  const [memoryCategory, setMemoryCategory] = useState<ProjectMemoryCategory>(DEFAULT_PROJECT_MEMORY_CATEGORY);
+  const [memoryContent, setMemoryContent] = useState("");
+  const [memoryPinned, setMemoryPinned] = useState(false);
+  const [savingMemory, setSavingMemory] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const activeScopeRef = useRef({ id, live, mounted: true });
+  activeScopeRef.current = { id, live, mounted: true };
+
   // eslint-disable-next-line no-restricted-syntax -- scoped reads stop publishing when the selected project unmounts.
   useEffect(() => {
-    if (!live) return;
+    activeScopeRef.current = { id, live, mounted: true };
+    if (!live) {
+      setDetail(undefined);
+      setMemories(null);
+      setMemoryError(null);
+      return () => { activeScopeRef.current.mounted = false; };
+    }
     let current = true;
+    setMemories(null);
+    setMemoryError(null);
     void readProjects().then(projects => {
       const selected = projects.find(row => row.project.id === id);
       if (current) setDetail(selected && projectDetails(selected.record));
     }, () => { if (current) setDetail(undefined); });
-    // Native IPC exposes global agent files only. Never substitute one of those
-    // for the project memory endpoint or send a native request through a browser.
-    if (!isLiveTauri()) {
-      void V1_CLIENT.getProjectsProjectIdMemory((method, path) =>
-        browserDaemonFetchJson({ method, path, requireSchemaVersion: false }), id).then(reply => {
-        if (current && Array.isArray(reply.memories)) {
-          setMemory(labels(reply.memories.filter(row => row?.project_id === id), ["content"]));
-        }
-      }, () => { if (current) setMemory(undefined); });
-    }
-    return () => { current = false; };
+    void listProjectMemory(id).then(entries => {
+      if (current) setMemories(entries);
+    }, () => { if (current) setMemories(null); });
+    return () => {
+      current = false;
+      activeScopeRef.current.mounted = false;
+    };
   }, [id, live]);
+
+  const handleSaveMemory = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!live || savingMemory) return;
+    const scopeId = id;
+    setSavingMemory(true);
+    setMemoryError(null);
+    try {
+      const created = await createProjectMemory(scopeId, {
+        key: memoryKey,
+        category: memoryCategory,
+        content: memoryContent,
+        pinned: memoryPinned,
+      });
+      if (!activeScopeRef.current.mounted || activeScopeRef.current.id !== scopeId) return;
+      setMemories(prev => {
+        const rest = (prev ?? []).filter(item => item.id !== created.id);
+        return created.pinned ? [created, ...rest] : [...rest, created];
+      });
+      setMemoryKey("");
+      setMemoryContent("");
+      setMemoryPinned(false);
+    } catch (err) {
+      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+        setMemoryError(formatProjectMemoryError(err, "Unable to save project memory."));
+      }
+    } finally {
+      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+        setSavingMemory(false);
+      }
+    }
+  };
+
+  const handleDeleteMemory = async (memoryId: string) => {
+    if (!live || deletingIds.has(memoryId)) return;
+    const scopeId = id;
+    setDeletingIds(prev => new Set(prev).add(memoryId));
+    setMemoryError(null);
+    try {
+      await deleteProjectMemory(scopeId, memoryId);
+      if (!activeScopeRef.current.mounted || activeScopeRef.current.id !== scopeId) return;
+      setMemories(prev => (prev ? prev.filter(item => item.id !== memoryId) : prev));
+    } catch (err) {
+      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+        setMemoryError(formatProjectMemoryError(err, "Unable to delete project memory."));
+      }
+    } finally {
+      if (activeScopeRef.current.mounted && activeScopeRef.current.id === scopeId) {
+        setDeletingIds(prev => {
+          const next = new Set(prev);
+          next.delete(memoryId);
+          return next;
+        });
+      }
+    }
+  };
+
   const lanes = threads.filter(thread => thread.project_id === id && !thread.archived);
   return <section aria-label="Project details" className="stack">
     {live && detail ? Object.entries(detail).map(([label, rows]) =>
       <div key={label}><h2>{label}</h2>{rows.length ? rows.map((text, i) => <p key={i}>{text}</p>) : "None"}</div>
     ) : <p>Project details unavailable</p>}
-    <div><h2>Memory</h2>{isLiveTauri() ? "Available in Web Work" :
-      live && memory ? memory.length ? memory.map((text, i) => <p key={i}>{text}</p>) : "None" : "Unknown"}</div>
+    <div className="stack" data-testid="scoped-project-memory">
+      <h2>Memory</h2>
+      {live && memories !== null ? (
+        memories.length > 0 ? (
+          <ul className="stack" aria-label="Project memory entries">
+            {memories.map(entry => (
+              <li key={entry.id} data-memory-id={entry.id}>
+                <div>
+                  <strong>{entry.key}</strong> · <span>{entry.category}</span>
+                  {entry.pinned ? " · Pinned" : ""}
+                </div>
+                <p>{entry.content}</p>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={deletingIds.has(entry.id) || savingMemory}
+                  aria-label={`Delete memory ${entry.key}`}
+                  onClick={() => void handleDeleteMemory(entry.id)}
+                >
+                  {deletingIds.has(entry.id) ? "Deleting…" : "Delete"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : "None"
+      ) : "Unknown"}
+      {live && (
+        <form className="stack" aria-label="Add project memory" onSubmit={event => void handleSaveMemory(event)}>
+          <div className="head-actions">
+            <input
+              type="text"
+              aria-label="Memory key"
+              placeholder="Memory key"
+              value={memoryKey}
+              disabled={savingMemory}
+              onChange={event => setMemoryKey(event.currentTarget.value)}
+            />
+            <select
+              aria-label="Memory category"
+              value={memoryCategory}
+              disabled={savingMemory}
+              onChange={event => setMemoryCategory(event.currentTarget.value as ProjectMemoryCategory)}
+            >
+              {PROJECT_MEMORY_CATEGORIES.map(cat => <option key={cat} value={cat}>{cat}</option>)}
+            </select>
+            <label>
+              <input
+                type="checkbox"
+                aria-label="Pin memory"
+                checked={memoryPinned}
+                disabled={savingMemory}
+                onChange={event => setMemoryPinned(event.currentTarget.checked)}
+              />{" "}
+              Pinned
+            </label>
+          </div>
+          <textarea
+            aria-label="Memory content"
+            placeholder="Memory content"
+            rows={2}
+            value={memoryContent}
+            disabled={savingMemory}
+            onChange={event => setMemoryContent(event.currentTarget.value)}
+          />
+          {memoryError && <p role="alert">{memoryError}</p>}
+          <div className="head-actions">
+            <button type="submit" className="btn" disabled={savingMemory}>
+              {savingMemory ? "Saving…" : "Save memory"}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
     <div><h2>Project lanes</h2>{lanes.length ? lanes.map(thread =>
       <button className="btn" type="button" key={thread.id} onClick={() => onOpen(thread.id)}>{thread.title}</button>
     ) : "No loaded threads"}</div>

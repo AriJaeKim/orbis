@@ -2,8 +2,8 @@
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { browserDaemonFetchJson } from "../../browserDaemonTransport";
 import { V1_ROUTES } from "../../generated/v1-client";
+import { apiJson } from "../../panelWorkbench/panelFeeds";
 import { readCss } from "../../__tests__/readCss";
 import { DEMO_PROVIDERS, DEMO_SNAPSHOT } from "../../demo";
 import type { DashboardSnapshot } from "../../types";
@@ -29,11 +29,16 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("../../panelWorkbench/panelFeeds", () => ({
-  apiJson: async () => ({ memory: { used_percent: 62 } }),
+  apiJson: vi.fn(async (_method: string, route: string) => {
+    if (route === V1_ROUTES.getDoctor) return { memory: { used_percent: 62 } };
+    if (route === V1_ROUTES.getLive) return { hardware: { cpu_pct: 37 } };
+    if (route === V1_ROUTES.getColabStatus) return { status: "running", gpu_tier: "a100" };
+    if (route === V1_ROUTES.getLocalLlmStatus) return { status: "healthy", model_name: "bonsai-8b" };
+    return null;
+  }),
   loadApprovals: async () => [{ state: "waiting_for_input" }, { state: "approved" }],
 }));
 vi.mock("../../daemonApi", () => ({ fetchFleetPeers: async () => null }));
-vi.mock("../../browserDaemonTransport", () => ({ browserDaemonFetchJson: vi.fn() }));
 
 const ZERO_METRIC = /(>|\s)0(\.0)?(%|M| GB)?</;
 
@@ -194,25 +199,37 @@ describe("HomeCockpit pure parsers (fail-closed, never fake 0)", () => {
     });
   });
 
-  it("loads live Tauri signals without direct browser requests", async () => {
+  it("loads live Tauri signals including supplemental live, Colab, and local LLM routes via apiJson", async () => {
     const result = await loadHomeCockpitSignals({ live: true, isTauri: true, isBrowserDaemon: false });
-    expect(browserDaemonFetchJson).not.toHaveBeenCalled();
+    expect(vi.mocked(apiJson).mock.calls.map(([, route]) => route)).toEqual([
+      V1_ROUTES.getDoctor,
+      V1_ROUTES.getLive,
+      V1_ROUTES.getColabStatus,
+      V1_ROUTES.getLocalLlmStatus,
+    ]);
     expect(result).toMatchObject({
-      doctor: { ramPct: 62 }, pendingApprovals: 1, liveSupplement: null, colab: null, localLlm: null,
+      doctor: { ramPct: 62 },
+      pendingApprovals: 1,
+      liveSupplement: { cpuPct: 37 },
+      colab: { status: "running", gpu_tier: "a100" },
+      localLlm: { state: "ready", modelName: "bonsai-8b" },
     });
   });
 
-  it("loads live browser signals from the supplemental daemon routes", async () => {
-    vi.mocked(browserDaemonFetchJson)
-      .mockResolvedValueOnce({ hardware: { cpu_pct: 37 } })
-      .mockResolvedValueOnce({ status: "running" })
-      .mockResolvedValueOnce({ status: "healthy" });
+  it("loads live browser signals from the supplemental daemon routes via apiJson", async () => {
     const result = await loadHomeCockpitSignals({ live: true, isTauri: false, isBrowserDaemon: true });
-    expect(vi.mocked(browserDaemonFetchJson).mock.calls.map(([request]) => request.path))
-      .toEqual([V1_ROUTES.getLive, V1_ROUTES.getColabStatus, V1_ROUTES.getLocalLlmStatus]);
+    expect(vi.mocked(apiJson).mock.calls.map(([, route]) => route)).toEqual([
+      V1_ROUTES.getDoctor,
+      V1_ROUTES.getLive,
+      V1_ROUTES.getColabStatus,
+      V1_ROUTES.getLocalLlmStatus,
+    ]);
     expect(result).toMatchObject({
-      doctor: { ramPct: 62 }, pendingApprovals: 1, liveSupplement: { cpuPct: 37 },
-      colab: { status: "running" }, localLlm: { state: "ready" },
+      doctor: { ramPct: 62 },
+      pendingApprovals: 1,
+      liveSupplement: { cpuPct: 37 },
+      colab: { status: "running", gpu_tier: "a100" },
+      localLlm: { state: "ready", modelName: "bonsai-8b" },
     });
   });
 

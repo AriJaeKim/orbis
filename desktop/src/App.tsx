@@ -24,6 +24,7 @@ import { useWorkspaceHistory } from "./app/useWorkspaceHistory";
 import { WorkView } from "./app/WorkView";
 import { ShellReportsLoads } from "./Banners";
 import { isBrowserDaemonActive } from "./browserDaemonTransport";
+import { interactionStore } from "./components/approval-inbox/useInteractions";
 import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
 import {
   loadHomeCockpitSignals,
@@ -75,7 +76,7 @@ import {
 } from "./routeRegistry";
 import type { FleetSettingsSectionId } from "./settings/FleetSettingsView";
 import { MODE_LABELS } from "./shellState";
-import { startVisibleInterval } from "./useIdlePreload";
+import { startVisibleInterval, usePageHidden } from "./useIdlePreload";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 
 export type View = Route;
@@ -158,10 +159,24 @@ export function App(
   );
 
   const live = prompterLive(source, connStatus);
+  const pageHidden = usePageHidden();
+  const wasLiveRef = useRef(false);
+  // eslint-disable-next-line no-restricted-syntax -- syncs owner interaction store across daemon offline/online and tray-hide transitions.
+  useEffect(() => {
+    if (isLiveTauri() && pageHidden) {
+      interactionStore.clearSession("owner_session_required");
+    }
+    if (wasLiveRef.current && !live) {
+      interactionStore.syncOnline(false);
+    } else if (!wasLiveRef.current && live) {
+      interactionStore.syncOnline(true);
+    }
+    wasLiveRef.current = live;
+  }, [live, pageHidden]);
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
   // eslint-disable-next-line no-restricted-syntax -- reads Home signals from the daemon on the shell clock.
   useEffect(() => { // Refresh read-only Home cockpit signals on the shell's visible clock when Home is active.
-    if (!live || view !== "overview" || prompter.open) {
+    if (!live || view !== "overview" || prompter.open || pageHidden) {
       if (!live) {
         homeRequest.current = null;
         setHomeSignals(null);
@@ -199,7 +214,7 @@ export function App(
   // eslint-disable-next-line no-restricted-syntax -- reloads the daemon-saved lists when the connection comes up.
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
 
-  const pages = useThreadPages(model, live);
+  const pages = useThreadPages(model, live, prompter.open);
   const stream = useDaemonEventStream(
     model,
     pages,
