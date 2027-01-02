@@ -28,7 +28,7 @@ fn place_with_saved_pacing(provider: &str, pacing: Value, now: DateTime<Utc>) ->
     let response = match place_delegate(
         &serde_json::to_vec(&input).unwrap(),
         &svc,
-        &Snapshot { status: &status, providers: &json!({}) },
+        &Snapshot { status: &status.into(), providers: &json!({}) },
         Some(&toggles),
         Some(&AutoPolicyStore::new(dir.path())),
         BalanceContext { live: Some(&delegate_guards::healthy()), ..Default::default() },
@@ -100,7 +100,7 @@ fn delegate_placement_allows_gemini_helium_and_honors_ml_isolation_toggle() {
         "antigravity": {"enabled": true}
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -228,7 +228,7 @@ fn auto_delegate_placement_honors_disabled_ml_isolation_even_without_toggle_arg(
         "codex": {"enabled": false},
         "antigravity": {"enabled": false}
     });
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let raw = serde_json::to_vec(&json!({
         "parent_thread_id": "main-console",
         "provider": "auto",

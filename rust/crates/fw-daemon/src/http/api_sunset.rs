@@ -193,7 +193,7 @@ mod tests {
     fn routed(path: &str) -> Response {
         let empty = json!({});
         let snap = Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         route(
@@ -330,7 +330,7 @@ mod tests {
     fn served_socket_responses_carry_sunset_headers_only_for_api_paths() {
         let empty = json!({});
         let snap = Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         let fetch = |path: &str| {

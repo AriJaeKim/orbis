@@ -122,7 +122,7 @@ fn healthy_context(
                 "claude": {"enabled": true, "available": true, "auth_ok": true},
                 "codex": {"enabled": true, "available": true, "auth_ok": true},
             }
-        }),
+        }).into(),
         providers: json!({
             "antigravity": {"enabled": true},
             "claude": {"enabled": true},
@@ -258,7 +258,7 @@ fn http_wake_inbox_route_surfaces_all_36_prod_schema_account_events() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     for _ in 0..100 {
@@ -605,7 +605,7 @@ fn loopback_server_tick_spawns_background_drain_and_marks_applied() {
     });
     let providers = json!({"antigravity": {"enabled": true}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 

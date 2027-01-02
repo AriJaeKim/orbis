@@ -14,7 +14,7 @@ fn request(root: &Path, method: &str, id: &str, route: &str, body: &str, status:
     );
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let r = route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&auth), Utc::now());
@@ -292,7 +292,7 @@ fn request_with_policy(
         body.len()
     );
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let r = route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&auth), Utc::now());
     assert_eq!(r.status, status, "{method} {path} {body}: {}", String::from_utf8_lossy(&r.body));
     serde_json::from_slice(&r.body).unwrap()

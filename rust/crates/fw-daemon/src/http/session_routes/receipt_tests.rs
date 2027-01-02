@@ -25,7 +25,7 @@ fn post(svc: &SessionService, request: Value, status: u16) -> Value {
     let empty = json!({});
     let response = route_with_sessions(
         raw.as_bytes(),
-        &Snapshot { status: &empty, providers: &empty },
+        &Snapshot { status: &empty.clone().into(), providers: &empty },
         Some(svc),
         Some(&BearerToken::new(TOKEN).unwrap()),
         Utc::now(),

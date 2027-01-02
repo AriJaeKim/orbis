@@ -257,7 +257,7 @@ fn server_drain_reads_the_watch_config_outside_the_thread_store() {
         "antigravity": {"enabled": true, "available": true, "auth_ok": true}
     }});
     let providers = json!({"antigravity": {"enabled": true}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     assert!(server.tick_account_watch_drain(
         &AccountWatchDrainer::new(), &snap, &svc, Some(&fw), now(),
     ));

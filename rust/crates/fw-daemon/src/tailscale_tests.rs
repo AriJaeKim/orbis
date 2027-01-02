@@ -282,7 +282,7 @@ fn connected_without_serve_reports_pairing_url_and_serve_guidance() {
 fn http_routes_validate_port_and_path_query_params() {
     let (st, pr) = empty_snapshot();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let token = BearerToken::new(TEST_TOKEN).expect("token");
@@ -355,7 +355,7 @@ fn http_routes_validate_port_and_path_query_params() {
 fn http_routes_enforce_auth_and_methods() {
     let (st, pr) = empty_snapshot();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let token = BearerToken::new(TEST_TOKEN).expect("token");

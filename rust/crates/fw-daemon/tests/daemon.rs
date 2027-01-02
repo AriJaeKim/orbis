@@ -633,7 +633,7 @@ fn opt_in_http_api_serves_loopback_with_private_bearer_token_status_revalidation
         // Advance the snapshot by request count so scheduling cannot change the validator.
         for pct in [7, 7, 8] {
             let snapshot = Snapshot {
-                status: &json!({"weekly_pct": pct}),
+                status: &json!({"weekly_pct": pct}).into(),
                 providers: &Value::Null,
             };
             until(|| server.serve_one(&snapshot).unwrap());

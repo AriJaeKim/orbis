@@ -120,7 +120,7 @@ fn cli_history_formatting_bounds_turns_and_injects_into_all_cli_runners() {
     let cfg = WebHostConfig::new().with_prompt_executor(exec);
     let (empty_status, empty_providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &empty_status,
+        status: &empty_status.into(),
         providers: &empty_providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -196,7 +196,7 @@ fn cli_orbis_delegation_context_respects_delegate_mode_and_max_agents() {
     let cfg = WebHostConfig::new().with_prompt_executor(exec);
     let (empty_status, empty_providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &empty_status,
+        status: &empty_status.into(),
         providers: &empty_providers,
     };
 

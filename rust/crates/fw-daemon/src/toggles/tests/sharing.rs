@@ -26,7 +26,7 @@ fn patch_toggles_persists_share_tailscale_local_llms_across_v1_and_api_routes() 
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -130,7 +130,7 @@ fn patch_api_toggles_updates_fleet_sharing_matrix_clears_overrides_and_syncs() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -260,7 +260,7 @@ fn patch_toggles_rejects_invalid_peer_ids_and_excess_peers() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();

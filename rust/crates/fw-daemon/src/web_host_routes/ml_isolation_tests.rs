@@ -9,7 +9,7 @@ fn ml_isolation_auto_prompt_models_paths_and_vision_retries() {
         "bonsai": {"enabled": false}
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     for (prompt, path, image, high) in [
@@ -71,7 +71,7 @@ fn ml_isolation_auto_prompt_models_paths_and_vision_retries() {
 fn ml_isolation_explicit_prompt_preserves_paths_and_history() {
     let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
     let providers = json!({"claude": {"enabled": true}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
     for field in [
@@ -117,7 +117,7 @@ fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
     let store = AdHocStore::new(&dir);
     let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
     let providers = json!({"claude": {"enabled": true}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {
@@ -222,7 +222,7 @@ fn ml_isolation_interactive_pins_preserve_model_on_prompt_and_restore() {
                 .with_prompt_executor(exec.clone());
             cfg.interactive_browser = true;
             let snap = Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({(provider):{"enabled":true,"models":[model]},
                     "antigravity":{"enabled":true,"models":["gemini-helium"]}}),
             };
@@ -269,7 +269,7 @@ fn ml_isolation_rejected_claude_turn_does_not_poison_next_send() {
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude": {"enabled": true, "models": ["claude-sonnet-4-5"]}}),
     };
     let send = |prompt: &str| {
@@ -311,7 +311,7 @@ fn ml_isolation_recorded_auto_routes_before_history_and_ignores_passive_threads(
         let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
             .with_prompt_executor(exec.clone());
         let snap = Snapshot {
-            status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+            status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})).into(),
             providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
                 "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
         };
@@ -346,7 +346,7 @@ fn ml_isolation_inline_auto_rechecks_active_clear_on_second_turn() {
     let store = Arc::new(Mutex::new(store));
     let cfg = WebHostConfig::new().with_prompt_threads(store.clone()).with_prompt_executor(exec.clone());
     let snap = Snapshot {
-        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})).into(),
         providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
             "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
     };
@@ -389,7 +389,7 @@ fn recorded_restore_trims_optional_turns_after_image_reservation() {
     let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
         .with_prompt_executor(exec.clone()).with_uploads_dir(root.path());
     let snap = Snapshot {
-        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})).into(),
         providers: &json!({"codex":{"enabled":true}}),
     };
     let body = json!({"prompt":"Continue","thread_id":id,"record_in_thread":true,
@@ -434,7 +434,7 @@ fn ml_isolation_inline_auto_promotes_retained_pin_before_recording() {
     let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
         .with_prompt_executor(exec.clone());
     let snap = Snapshot {
-        status: &quota_status_with_meters(60., 60., 5., 5., 40., 40., json!({})),
+        status: &quota_status_with_meters(60., 60., 5., 5., 40., 40., json!({})).into(),
         providers: &json!({"codex":{"enabled":true},"claude":{"enabled":false},"antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
     };
     let body = json!({"prompt":"Continue","thread_id":id,"provider":"auto",
@@ -486,7 +486,7 @@ fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
     let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
         .with_prompt_executor(exec.clone());
     let snap = Snapshot {
-        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})).into(),
         providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":true}}),
     };
     let mut cfg = cfg;
@@ -559,7 +559,7 @@ fn ml_flagged_thread_allows_gemini_helium_and_honors_disabled_isolation_toggle()
         .with_prompt_executor(exec);
     cfg.task_routing_toggles = Some(toggles.clone());
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({
             "antigravity": {"enabled": true, "models": ["gemini-helium"]},
             "claude": {"enabled": true, "models": ["claude-opus-5-5"]},
@@ -673,7 +673,7 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
         "claude": {"enabled": true}, "codex": {"enabled": true},
         "antigravity": {"enabled": true}, "bonsai": {"enabled": false}
     });
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.clone().into(), providers: &providers };
 
     // 1. Auto prompt with explicit model=gemini-helium keeps gemini-helium on ML prompts.
     let auto_body = json!({"provider": "auto", "model": "gemini-helium", "prompt": "Review Qwen embeddings"});
@@ -726,7 +726,7 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
     let fb_res = auto_fallback::dispatch_auto(
         &fb_exec, &initial, None,
         auto_fallback::AutoFallbackContext {
-            restore: None, status: status.clone(), providers: providers.clone(),
+            restore: None, status: status.clone().into(), providers: providers.clone(),
             policy: ml_policy.clone(), cloud_risk: RiskLevel::Medium, has_image: false,
             local_auto_fallback: false, scheduled_auto: false, requested_model: None,
             task_rule: Some(helium_rule), toggles: None, thread_effort: None, now: fixed_now(),
@@ -771,7 +771,7 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
     auto_fallback::dispatch_auto(
         &disabled_exec, &sol_req, None,
         auto_fallback::AutoFallbackContext {
-            restore: None, status, providers, policy: disabled_policy,
+            restore: None, status: status.into(), providers, policy: disabled_policy,
             cloud_risk: RiskLevel::Medium, has_image: false, local_auto_fallback: false,
             scheduled_auto: false, requested_model: Some("gpt-6.2-sol".into()),
             task_rule: None, toggles: None, thread_effort: None, now: fixed_now(),

@@ -148,7 +148,7 @@ fn html_preview_route_requires_auth_and_validates_raw_documents() {
     let bearer = BearerToken::new(token).unwrap();
     let empty = json!({});
     let snapshot = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let request = |body: &[u8], declared_len, auth| {

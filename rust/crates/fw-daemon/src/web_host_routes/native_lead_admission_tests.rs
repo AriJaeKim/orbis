@@ -37,7 +37,7 @@ fn native_lead_uses_project_policy_and_the_existing_transcript() {
             &mut req,
             Some("chat"),
             &Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             },
             PromptServices {
@@ -117,7 +117,7 @@ fn schedule_console_inherited_route_honors_toggle_hold_burn_and_corrupt_toggles(
             &mut req,
             Some("chat"),
             &Snapshot {
-                status,
+                status: &status.clone().into(),
                 providers: &json!({"codex": {"enabled": true}}),
             },
             PromptServices {
@@ -221,7 +221,7 @@ fn schedule_console_inherited_route_honors_toggle_hold_burn_and_corrupt_toggles(
         &mut pinned_req,
         Some("chat"),
         &Snapshot {
-            status: &live_status,
+            status: &live_status.clone().into(),
             providers: &live_providers,
         },
         PromptServices {
@@ -254,7 +254,7 @@ fn schedule_console_inherited_route_honors_toggle_hold_burn_and_corrupt_toggles(
         &mut orch_req,
         Some("chat"),
         &Snapshot {
-            status: &live_status,
+            status: &live_status.into(),
             providers: &live_providers,
         },
         PromptServices {
@@ -338,7 +338,7 @@ fn native_lead_held_prompt_recovery_retains_lead_assignment() {
             &mut req,
             Some("chat"),
             &Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             },
             PromptServices {
@@ -378,7 +378,7 @@ fn native_lead_held_prompt_recovery_retains_lead_assignment() {
         &mut sched_req,
         Some("chat"),
         &Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({}),
         },
         PromptServices {

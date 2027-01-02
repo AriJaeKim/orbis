@@ -84,7 +84,7 @@ mod t3_chat_pagination {
             route_with_live_services(
                 &get(path, &(auth(&format!("Bearer {TOKEN}")) + extra)),
                 &Snapshot {
-                    status: &st,
+                    status: &st.into(),
                     providers: &p,
                 },
                 Some(&self.live),
@@ -722,7 +722,7 @@ mod t3_chat_pagination {
         let st = t3_quota_status(NOW);
         let p = providers();
         let snap = Snapshot {
-            status: &st,
+            status: &st.into(),
             providers: &p,
         };
         let token = bearer();

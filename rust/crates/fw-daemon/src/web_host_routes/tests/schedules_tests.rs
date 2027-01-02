@@ -205,7 +205,7 @@ fn project_feed_records_turn_with_selected_model() {
     let auth = format!("Authorization: Bearer {token_value}\r\n");
     let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
     let snap = Snapshot {
-        status: &quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
+        status: &quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})).into(),
         providers: &providers,
     };
     let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
@@ -236,7 +236,7 @@ fn project_feed_records_turn_with_selected_model() {
     assert_eq!(result.status, 200, "{:?}", result.body);
     assert_eq!(exec.calls.lock().unwrap().last().unwrap().1.as_deref(), Some("claude-sonnet-4-5"));
     std::fs::write(&path, br#"[{"id":"demo","providers":["codex"]}]"#).unwrap();
-    let blocked = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":false}}) };
+    let blocked = Snapshot { status: &json!({}).into(), providers: &json!({"codex":{"enabled":false}}) };
     let result = route_with_web_host(&raw, &blocked, &config, Some(&token), fixed_now());
     assert_eq!(result.status, 503);
     assert_eq!(exec.calls.lock().unwrap().len(), 2);
@@ -249,7 +249,7 @@ fn project_feed_records_turn_with_selected_model() {
     assert_eq!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
     std::fs::write(&path, br#"[{"id":"demo","target":null}]"#).unwrap();
     let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
-    let auto = Snapshot { status: &status, providers: &providers };
+    let auto = Snapshot { status: &status.into(), providers: &providers };
     let mut auto_request = payload;
     auto_request["provider"] = json!("auto");
     let auto_raw = http_post("/v1/prompt", auto_request.to_string().as_bytes(), &auth);
@@ -270,7 +270,7 @@ fn scheduled_pins_enforce_admission_and_canonical_project_assignment() {
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
             "provider":provider,"model":model});
         let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
-        route_with_web_host(&raw, &Snapshot { status: &status, providers: &providers }, &config, None, fixed_now())
+        route_with_web_host(&raw, &Snapshot { status: &status.into(), providers: &providers }, &config, None, fixed_now())
     };
     for result in [
         run("Codex", "", json!({"provider_pacing_modes":{"codex":"hold"}})),
@@ -306,7 +306,7 @@ fn project_with_multiple_providers_honors_permitted_request_and_rejects_unassign
     let providers = json!({
         "claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}
     });
-    let snap = Snapshot { status: &json!({}), providers: &providers };
+    let snap = Snapshot { status: &json!({}).into(), providers: &providers };
     std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude","codex"]}]"#).unwrap();
     let run = |provider: &str| {
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,"provider":provider});
@@ -335,7 +335,7 @@ fn whitespace_padded_project_cannot_bypass_assigned_providers() {
     let token = BearerToken::new(token_value).unwrap();
     let auth = format!("Authorization: Bearer {token_value}\r\n");
     let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"gemini":{"enabled":true}});
-    let snap = Snapshot { status: &json!({}), providers: &providers };
+    let snap = Snapshot { status: &json!({}).into(), providers: &providers };
     std::fs::write(root.join("projects.json"), br#"[{"id":"demo","providers":["claude"]}]"#).unwrap();
     for project in ["demo", " demo ", "\tdemo\n"] {
         let payload = json!({"prompt":"ping","project":project,"provider":"gemini"});
@@ -393,7 +393,7 @@ fn post_api_prompt_ignores_display_label_resolved_model_in_auto() {
             "bonsai": { "enabled": false }
         });
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let payload = serde_json::to_vec(&json!({
@@ -506,7 +506,7 @@ fn retry_trace_detail_never_contains_raw_stderr() {
 #[test]
 fn post_api_prompt_backend_error_reports_sanitized_reason_without_leaking_stderr() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(FailingPromptExecutor {
         error: PromptError::Backend("cli_failed: token=sk-live-SECRET path /home/example (exit 1, authentication)".into()),
         calls: Mutex::new(0),
@@ -580,7 +580,7 @@ fn assert_auto_retries_cloud_cli(primary: fn() -> Result<String, PromptError>) {
         StubHealthProbe { healthy_urls: [LOCAL_URL.to_owned()].into_iter().collect() },
     ))));
     let cfg = WebHostConfig::new().with_prompt_executor(Arc::new(executor));
-    let snap = Snapshot { status: &Value::Null, providers: &Value::Null };
+    let snap = Snapshot { status: &Value::Null.into(), providers: &Value::Null };
     let payload = serde_json::to_vec(&json!({
         "prompt": "Generate the sound of a cat meowing",
         "provider": "auto",
@@ -629,7 +629,7 @@ fn schedule_admission_checks_mixed_case_pin_against_canonical_profile() {
     providers["antigravity"] = json!({"enabled":true, "models":["Gemini-Helium"]});
     let mut policy = AutoRoutePolicy::default();
     let admit = |policy: &AutoRoutePolicy| schedule_runner::admission::admit_pin(
-        &Snapshot { status: &status, providers: &providers },
+        &Snapshot { status: &status.clone().into(), providers: &providers },
         "agy", Some("Gemini-Helium"), Some("high"), policy, None, false,
         Default::default(), false, None, fixed_now(),
     );

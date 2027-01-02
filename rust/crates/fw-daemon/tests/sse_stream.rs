@@ -32,7 +32,7 @@ fn spawn_server_pump(server: Arc<LoopbackServer>, stop: Arc<AtomicBool>) -> thre
         let providers =
             json!({"anthropic": {"api_key_env": "ANTHROPIC_API_KEY", "api_key_present": true}});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         while !stop.load(Ordering::Acquire) {

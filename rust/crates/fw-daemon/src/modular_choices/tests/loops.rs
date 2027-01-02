@@ -6,7 +6,7 @@ fn http_loops_catalog_and_toggle_routes_enforce_contracts() {
     let store = ModularChoicesStore::new(&dir);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -252,7 +252,7 @@ fn loop_polymath_investigation_is_listed_opt_in_and_toggles_over_http() {
     let store = ModularChoicesStore::new(&dir);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -375,7 +375,7 @@ fn loopback_server_with_rw_options_serves_modular_choices_end_to_end() {
     let addr = server.local_addr().unwrap();
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
 
@@ -428,7 +428,7 @@ fn catalog_commands_are_disjoint_and_run_only_on_an_executing_scheduler() {
         .with_schedules(access.clone());
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let post = |payload: &[u8]| {

@@ -368,7 +368,7 @@ mod tests {
             return respond_fleet_peers(&head, None, Some(live));
         }
         let snapshot = Snapshot {
-            status: &json!({"ok":true}),
+            status: &json!({"ok":true}).into(),
             providers: &json!({"data":"x".repeat(1024)}),
         };
         respond_live(

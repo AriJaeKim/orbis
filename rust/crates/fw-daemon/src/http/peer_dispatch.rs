@@ -488,7 +488,7 @@ mod tests {
         server.tls = Some(listener);
         let server = Arc::new(server);
         let empty = json!({});
-        let snap = fw_http_proto::Snapshot { status: &empty, providers: &empty };
+        let snap = fw_http_proto::Snapshot { status: &empty.clone().into(), providers: &empty };
         let _dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
         let client = crate::tls::Mode::default().client(roots).unwrap();
         tailnet_dispatch::TEST_CLIENT.set(Some(Arc::new(client)));

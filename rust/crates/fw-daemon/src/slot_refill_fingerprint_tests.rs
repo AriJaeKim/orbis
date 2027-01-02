@@ -52,7 +52,7 @@ impl Fixture {
     fn tick(&mut self, ram: f64) -> Value {
         tick(
             &mut self.rt,
-            &self.status,
+            &self.status.clone().into(),
             Some(epoch_now()),
             || Some(0),
             Some(&self.svc),
@@ -163,7 +163,7 @@ fn classification_miss_does_not_wait_for_a_held_backlog_writer() {
     // transaction competes for the intentionally held lock.
     tick(
         &mut f.rt,
-        &f.status,
+        &f.status.clone().into(),
         Some(epoch_now()),
         || Some(0),
         None,

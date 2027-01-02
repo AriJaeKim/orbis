@@ -25,7 +25,7 @@ fn peer_wire(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8]) -> 
     let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     socket.write_all(raw).unwrap();
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     assert!(server.serve_one_with_sessions(&snap, Some(svc)).unwrap());
     let mut wire = Vec::new();
     socket.read_to_end(&mut wire).unwrap();
@@ -444,7 +444,7 @@ fn peer_require_closes_remote_and_forwarded_bearer_bypass() {
     let local_req = get("/v1/status", &mesh.owner);
     assert_eq!(mesh.send(&local_req), (200, String::new()));
     let toggles = ToggleStore::new(&mesh.root);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let pipe = |raw: &[u8]| route_full(
         raw, &snap,
         RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
@@ -525,7 +525,7 @@ fn peer_require_closes_remote_and_forwarded_bearer_bypass() {
 fn peer_guard_runs_before_estop_and_skips_recording_on_auth_exempt_routes() {
     let mesh = PeerMesh::new();
     let toggles = ToggleStore::new(&mesh.root);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let pipe = |raw: &[u8]| route_full(
         raw, &snap,
         RouteServices { toggles: Some(&toggles), web_host: Some(&mesh.server.web_host), ..Default::default() },
@@ -589,7 +589,7 @@ fn peer_verify_is_remote_or_forwarded_covers_non_loopback_host() {
     let mesh = PeerMesh::new();
     mesh.set_mode("require");
     let toggles = ToggleStore::new(&mesh.root);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let tcp_fwd = format!(
         "GET /v1/status HTTP/1.1\r\nHost: box.tail1234.ts.net:8444\r\n{}\r\n",
         mesh.owner
@@ -612,7 +612,7 @@ fn peer_require_blocks_unsigned_remote_bearer_on_pairing_routes() {
     let mesh = PeerMesh::new();
     mesh.set_mode("require");
     let toggles = ToggleStore::new(&mesh.root);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let pipe = |raw: &[u8]| {
         let res = route_full(
             raw,
@@ -691,7 +691,7 @@ fn peer_require_exempts_cookie_with_scoped_browser_bearer_only() {
 
     let toggles = ToggleStore::new(&mesh.root);
     let rag_policy = RagPolicyStore::new(&mesh.root);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let pipe = |raw: &[u8]| {
         let res = route_full(
             raw,

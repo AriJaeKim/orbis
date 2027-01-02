@@ -40,7 +40,7 @@ fn recorded_project_auto_enforces_worker_cap_but_explicit_send_survives() {
             route_with_web_host(
                 &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
                 &Snapshot {
-                    status,
+                    status: &status.clone().into(),
                     providers: &providers,
                 },
                 &cfg,
@@ -91,7 +91,7 @@ fn saved_bonsai_auto(prompt: &str, record: bool) -> Value {
     let providers = json!({"codex":{"enabled":true}, "bonsai":{"enabled":true},
         "claude":{"enabled":false}, "antigravity":{"enabled":false}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = json!({"provider":"auto", "thread_id":"local-chat", "log_in_thread":!record, "record_in_thread":record, "prompt":prompt});
@@ -169,7 +169,7 @@ fn saved_cloud_route_obeys_configured_task_pin() {
         route_with_web_host(
             &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
             &Snapshot {
-                status: &status,
+                status: &status.clone().into(),
                 providers: &providers,
             },
             &cfg,
@@ -241,7 +241,7 @@ fn default_task_rules_keep_saved_models_on_auto() {
             let response = route_with_web_host(
                 &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
                 &Snapshot {
-                    status: &status,
+                    status: &status.clone().into(),
                     providers: &providers,
                 },
                 &cfg,
@@ -284,7 +284,7 @@ fn check_saved_route_pacing(mode: &str) {
     let response = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &status,
+            status: &status.clone().into(),
             providers: &providers,
         },
         &cfg,
@@ -345,7 +345,7 @@ fn native_pin_survives_task_toggles_and_resumes_after_quota_reset() {
         "five_hour":{"pct":100,"resets_at_epoch":reset.timestamp()}}}});
     let providers = json!({"claude":{"enabled":true}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &providers,
     };
     let body = json!({"thread_id":"chat","record_in_thread":true,"prompt":"Continue"});
@@ -413,7 +413,7 @@ fn prompt_history(store: ThreadStore, body: Value) -> Vec<ChatMessage> {
     let response = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         },
         &cfg,
@@ -498,7 +498,7 @@ fn recorded_auto_ml_title_excludes_claude_with_empty_history() {
     let res = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &status,
+            status: &status.clone().into(),
             providers: &providers,
         },
         &cfg,
@@ -522,7 +522,7 @@ fn recorded_auto_ml_title_excludes_claude_with_empty_history() {
             "",
         ),
         &Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         },
         &cfg,
@@ -583,7 +583,7 @@ fn explicit_auto_effort_receives_configured_task_effort_on_saved_route() {
     let res = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         },
         &cfg,
@@ -708,7 +708,7 @@ fn custom_core_model_with_auto_provider_is_not_overwritten_by_saved_thread_model
     let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
     let providers = json!({"claude":{"enabled":true},"gemini":{"enabled":true}});
     let body = json!({"core_id":"user-review","prompt":"Review this","provider":"auto","thread_id":"chat","log_in_thread":true});
-    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status.into(), providers: &providers }, &cfg, None, fixed_now());
     assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
     let sent = exec.recorded.lock().unwrap().pop().unwrap();
     assert_eq!(sent.provider, "gemini");
@@ -739,7 +739,7 @@ fn explicit_auto_or_empty_model_receives_configured_task_model_on_saved_provider
         let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
         let providers = json!({"claude":{"enabled":true},"gemini":{"enabled":true}});
         let body = json!({"prompt":"Summarize links","provider":"auto","model":raw_model,"effort":"auto","thread_id":"chat","log_in_thread":true});
-        let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+        let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status.into(), providers: &providers }, &cfg, None, fixed_now());
         assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
         let sent = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!(sent.provider, "claude");
@@ -767,7 +767,7 @@ fn recorded_ml_title_blocks_custom_core_claude_override_with_omitted_provider() 
     let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
     let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true}});
     let body = json!({"core_id":"user-review","prompt":"Continue","thread_id":"chat","record_in_thread":true});
-    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status.into(), providers: &providers }, &cfg, None, fixed_now());
     assert_eq!(res.status, 409, "unexpected body: {}", parse_json_body(&res));
     assert_eq!(parse_json_body(&res)["error"]["code"], "claude_ml_context_excluded");
     assert!(exec.recorded.lock().unwrap().is_empty());
@@ -787,7 +787,7 @@ fn scheduled_auto_inherited_claude_route_uses_ml_model_for_ml_titled_thread() {
     let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
     let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true}});
     let body = json!({"prompt":"Continue","thread_id":"chat","record_in_thread":true});
-    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status.into(), providers: &providers }, &cfg, None, fixed_now());
     assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
     let calls = exec.recorded.lock().unwrap();
     // The thread's saved model is not approved for ML work, so it must never run.

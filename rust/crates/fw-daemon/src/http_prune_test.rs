@@ -66,7 +66,7 @@ fn worktree_prune_worker_is_bounded_and_delete_resolves_id() {
             .unwrap();
         client.write_all(raw).unwrap();
         let snap = Snapshot {
-            status: &status(),
+            status: &status().into(),
             providers: &providers(),
         };
         assert!(

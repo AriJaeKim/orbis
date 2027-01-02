@@ -32,7 +32,7 @@ fn recorded_ml_pin_requires_browser_cookie_without_worker_identity() {
         let svc = SessionService::without_runner(store);
         let web = WebHostConfig::new().with_prompt_executor(
             std::sync::Arc::new(StubPromptExecutor::new("ok")));
-        let snap = Snapshot { status: &json!({}), providers: &json!({
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({
             "codex":{"enabled":true}, "antigravity":{"enabled":true}
         }) };
         let body = json!({"thread_id":"chat","record_in_thread":true,"provider":provider,

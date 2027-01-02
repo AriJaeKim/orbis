@@ -739,7 +739,7 @@ fn projects_browser_loopback() {
     let active = running.clone();
     let worker = thread::spawn(move || {
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({"codex":{"enabled":true,"models":["example-model"]}}),
         };
         let deadline = Instant::now() + Duration::from_secs(90);

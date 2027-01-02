@@ -460,6 +460,8 @@ where
     let path = dir.join("status.json");
     let mut status = load_status(&path, options);
     let startup_prec = super::status::record_startup_context_precedence(dir, site.skill_dir, log, &mut status).to_status_json();
+    // Request threads and workers share this document instead of copying it.
+    let mut status = Arc::new(status);
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,
@@ -665,7 +667,7 @@ impl WatchTicks<'_> {
     /// for the whole call, which also covers the account watch drain.
     fn spawn_due(
         &self,
-        status: &Value,
+        status: &Arc<Value>,
         options: &Options,
         sessions: Option<&Arc<SessionService>>,
         http: Option<&Arc<LoopbackServer>>,

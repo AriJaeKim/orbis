@@ -107,7 +107,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
     });
     let providers = json!({"codex": {"enabled": true, "models": ["gpt-6.3-astra"]}});
     let exhausted_snap = Snapshot {
-        status: &exhausted_status,
+        status: &exhausted_status.clone().into(),
         providers: &providers,
     };
 
@@ -153,7 +153,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
         fw_dir: None,
         auto_policy: None,
         provider_eval: None,
-        status: exhausted_status.clone(),
+        status: exhausted_status.into(),
         providers: providers.clone(),
         now: now(),
     };
@@ -172,7 +172,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
         }
     });
     let recovered_snap = Snapshot {
-        status: &recovered_status,
+        status: &recovered_status.clone().into(),
         providers: &providers,
     };
     let (dequeued, prompt_lock) = web
@@ -208,7 +208,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
         vec![("dextune", "id-held-2".into(), "After recovery", "https://x.com/dextune/status/502".into())],
     );
     let recovered_ctx = DrainContext {
-        status: recovered_status,
+        status: recovered_status.into(),
         now: after_reset,
         ..drain_ctx
     };

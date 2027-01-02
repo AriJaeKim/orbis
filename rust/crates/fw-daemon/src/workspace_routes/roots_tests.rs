@@ -19,7 +19,7 @@ fn from_config_loads_explicit_roots_or_safe_default() {
     assert!(roots_empty.is_empty());
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let token = "workspace-secret-token-1234567890abcdef";
@@ -53,7 +53,7 @@ fn from_config_loads_explicit_roots_or_safe_default() {
     let web_host = WebHostConfig::new().with_web_ui_index_path(&ui_html);
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let tok_str = "workspace-secret-token-1234567890abcdef";
@@ -95,7 +95,7 @@ fn git_worktree_dot_git_file_is_omitted_and_blocked() {
     roots.insert("wt", dir.clone());
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let tok_str = "workspace-secret-token-1234567890abcdef";

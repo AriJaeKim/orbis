@@ -535,7 +535,7 @@ mod schedule_compute_tests {
         let auto = |pct: f64, providers: &Value, toggles: Option<&ToggleState>, orchestrator| {
             let status = quota_status_with_meters(pct, pct, 84.0, 84.0, 20.0, 20.0, json!({}));
             schedule_runner::admission::auto_cli(
-                &status, providers, toggles, false, None, orchestrator, fixed_now(),
+                &status.into(), providers, toggles, false, None, orchestrator, fixed_now(),
                 &AutoRoutePolicy::default(),
             )
             .map(|route| (route.provider, route.model))
@@ -571,7 +571,7 @@ mod schedule_compute_tests {
             );
             let before = decision.clone();
             schedule_runner::admission::step_down_auto(
-                &mut decision, &Snapshot { status: &status, providers: &providers }, toggles,
+                &mut decision, &Snapshot { status: &status.into(), providers: &providers }, toggles,
                 &AutoRoutePolicy::default(), false, fixed_now(),
             );
             (decision != before, decision.allowed, decision.reason)
@@ -592,7 +592,7 @@ mod schedule_compute_tests {
         let admit = |pct: f64, model, context, toggles: &ToggleState, orchestrator| {
             let status = quota_status_with_meters(pct, pct, 20.0, 20.0, 20.0, 20.0, json!({}));
             schedule_runner::admission::admit_pin(
-                &Snapshot { status: &status, providers: &providers },
+                &Snapshot { status: &status.into(), providers: &providers },
                 "claude", model, None, &AutoRoutePolicy::default(), Some(toggles), false,
                 context, orchestrator, None, fixed_now(),
             )
@@ -685,7 +685,7 @@ mod schedule_compute_tests {
         toggles.providers.entry("claude".into()).or_default().step_down_enabled = true;
         let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"antigravity":{"enabled":false}});
         let status = quota_status_with_meters(83.0, 83.0, 20.0, 20.0, 20.0, 20.0, json!({}));
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.clone().into(), providers: &providers };
         let haiku = "claude-haiku-5-5";
         // Every Claude model the step-down leaves in an Auto decision, and the admitted pin.
         let claude_models = |score: f64| {

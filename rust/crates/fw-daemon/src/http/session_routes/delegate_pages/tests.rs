@@ -19,7 +19,7 @@ fn get(svc: &SessionService, path: &str) -> Response {
     route_with_sessions(
         raw.as_bytes(),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         Some(svc),

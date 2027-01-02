@@ -112,7 +112,7 @@ fn dashboard_snapshot_interleaved_heartbeat_has_zero_torn_reads() {
     while !client.is_finished() && Instant::now() < deadline {
         let st = make_status(generation);
         let snap = Snapshot {
-            status: &st,
+            status: &st.into(),
             providers: &p,
         };
         if server.serve_one(&snap).unwrap() {

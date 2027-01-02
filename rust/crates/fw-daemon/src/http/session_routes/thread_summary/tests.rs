@@ -10,7 +10,7 @@ fn send(svc: &SessionService, path: &str, headers: &str) -> Response {
     route_with_sessions(
         raw.as_bytes(),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         Some(svc),

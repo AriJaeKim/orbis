@@ -43,7 +43,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -216,7 +216,7 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -468,7 +468,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
 
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let server = LoopbackServer::bind(0, Some(bearer()))

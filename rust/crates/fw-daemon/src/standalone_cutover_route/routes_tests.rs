@@ -16,7 +16,7 @@ fn http_routes_enforce_auth_methods_and_cache_control() {
     let status = fresh_snapshot(now);
     let providers_val = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers_val,
     };
     let paths = StandaloneCutoverPaths {

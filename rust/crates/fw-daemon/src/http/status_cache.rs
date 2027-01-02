@@ -170,7 +170,7 @@ mod tests {
     fn wire_matches_uncached_json_and_reuses_each_coding() {
         let status = json!({"data":"x".repeat(4096),"nested":{"api_key":"hidden","meter":12}});
         let snap = Snapshot {
-            status: &status,
+            status: &status.clone().into(),
             providers: &Value::Null,
         };
         let env = RuntimeEnvironment::Production;

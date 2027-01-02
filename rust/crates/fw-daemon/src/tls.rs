@@ -616,7 +616,7 @@ mod tests {
                 Ok(response)
             });
             let snap = Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             };
             assert!(server.serve_one(&snap)?);

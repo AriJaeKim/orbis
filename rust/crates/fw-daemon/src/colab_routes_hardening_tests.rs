@@ -107,7 +107,7 @@ fn post_clear_lock(
 ) -> (u16, Value) {
     let (s, p) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = BearerToken::new(TOKEN).expect("token");

@@ -14,7 +14,7 @@ fn image_attachment_decode_and_safe_save_accepts_png_jpeg_and_rejects_unsafe_inp
         .with_uploads_dir(&dir);
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -244,7 +244,7 @@ fn loopback_server_persists_over_64kib_image_attachment_and_forwards_to_cli() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -294,7 +294,7 @@ fn upload_route_then_prompt_references_upload_id_and_transcribe_fails_closed() {
         .with_uploads_dir(dir.clone());
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let json_body = |raw: &str| -> Value {
@@ -369,7 +369,7 @@ fn media_and_document_attachments_decode_save_append_and_fail_closed() {
         .with_uploads_dir(&dir);
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -599,7 +599,7 @@ fn loopback_server_persists_12mib_video_attachment_within_24mib_body_cap() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -673,7 +673,7 @@ fn post_v1_prompt_routes_to_prompt_executor_and_requires_auth() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -749,7 +749,7 @@ fn prompt_provider_selection_routes_raw_media_past_local_models() {
         let status = quota_status_with_meters(10., 10., 20., 20., 80., 80., json!({}));
         let providers = json!({"claude":{"enabled":false},"codex":{"enabled":true},
             "antigravity":{"enabled":false},"bonsai":{"enabled":true},"qwen4":{"enabled":true}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
         let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
         let calls = exec.calls.lock().unwrap();

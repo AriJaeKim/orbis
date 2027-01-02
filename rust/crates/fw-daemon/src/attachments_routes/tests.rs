@@ -8,7 +8,7 @@ fn attachments_raw_http_and_json_share_storage_and_validation() {
     let token = "0123456789abcdef0123456789abcdef";
     let key = BearerToken::new(token).unwrap();
     let snap = Snapshot {
-        status: &serde_json::Value::Null,
+        status: &serde_json::Value::Null.into(),
         providers: &serde_json::Value::Null,
     };
     let send = |query: &str, mime: &str, data: &[u8]| {
@@ -196,7 +196,7 @@ fn attachments_raw_http_accepts_full_video_and_audio_limits() {
     let web = crate::web_host_routes::WebHostConfig::new().with_uploads_dir(dir.path());
     let token = "0123456789abcdef0123456789abcdef";
     let key = BearerToken::new(token).unwrap();
-    let snap = Snapshot { status: &serde_json::Value::Null, providers: &serde_json::Value::Null };
+    let snap = Snapshot { status: &serde_json::Value::Null.into(), providers: &serde_json::Value::Null };
     for (mime, prefix, len) in [
         ("video/mp4", b"\0\0\0\x10ftypisom".as_slice(), 64 << 20),
         ("audio/ogg", b"OggS", 32 << 20),

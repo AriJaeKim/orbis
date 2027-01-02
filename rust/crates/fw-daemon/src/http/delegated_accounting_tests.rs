@@ -44,7 +44,7 @@ fn delegated_turn_is_not_accounted_and_keeps_the_thread_baseline() {
                 input.to_string().as_bytes(),
             ),
             &Snapshot {
-                status: &dispatch_status(20., 40., 10.),
+                status: &dispatch_status(20., 40., 10.).into(),
                 providers: &json!({}),
             },
             RouteServices {

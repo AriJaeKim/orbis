@@ -3,7 +3,7 @@ fn analytics_routes_require_bearer_and_serve_scorecard_exports_and_digest() {
     let dir = crate::storage::tests::TempDir::new("analytics-http");
     let choices = ModularChoicesStore::new(dir.path());
     let (status, providers) = (status(), providers());
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let request = |path, header: &str| {
         route_with_modular_choices(&get(path, header), &snap, Some(&choices), Some(&bearer()), Utc::now())
     };

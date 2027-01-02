@@ -153,7 +153,12 @@ impl LoopbackServer {
         }
         self
     }
+    /// The heartbeat's background refresh, limited so that an idle daemon does not probe every beat.
+    pub(crate) fn tick_token_economics(&self) {
+        self.token_economics.heartbeat_refresh(std::time::Instant::now());
+    }
     /// Trigger an asynchronous background refresh of the token economics cache.
+    #[cfg(test)]
     pub(crate) fn refresh_token_economics(&self) {
         self.token_economics.trigger_refresh();
     }
@@ -466,7 +471,7 @@ impl LoopbackServer {
         let config = self.web_host.clone()
             .with_prompt_threads(store)
             .with_prompt_wake_inbox(sessions.wake_inbox());
-        let status = snap.status.clone();
+        let status = Arc::clone(snap.status);
         let providers = snap.providers.clone();
         let recovery = held.clone();
         let restart = self.restart_control();

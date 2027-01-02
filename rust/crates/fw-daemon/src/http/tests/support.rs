@@ -20,7 +20,7 @@ fn send(raw: &[u8]) -> Response {
     route(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
     )
@@ -41,7 +41,7 @@ fn send_auth(raw: &[u8]) -> Response {
     route_with_auth(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         Some(&bearer()),
@@ -76,7 +76,7 @@ fn ready_at(st: &Value, raw: &[u8], token: Option<&BearerToken>) -> Response {
     route_at(
         raw,
         &Snapshot {
-            status: st,
+            status: &st.clone().into(),
             providers: &p,
         },
         token,
@@ -126,7 +126,7 @@ fn send_session(svc: Option<&SessionService>, raw: &[u8]) -> Response {
     route_with_sessions(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         svc,
@@ -145,7 +145,7 @@ fn send_worktree(wt: Option<&WorktreeService>, raw: &[u8]) -> Response {
     route_with_services(
         raw,
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         None,
@@ -190,7 +190,7 @@ fn send_dispatch(st: &Value, prov: &Value, raw: &[u8]) -> Response {
     route_full(
         raw,
         &Snapshot {
-            status: st,
+            status: &st.clone().into(),
             providers: prov,
         },
         RouteServices {

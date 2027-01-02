@@ -17,7 +17,7 @@ fn trace_history_routes_read_delete_and_bound_stored_traces() {
         });
     }
     let snapshot = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &json!({}),
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));

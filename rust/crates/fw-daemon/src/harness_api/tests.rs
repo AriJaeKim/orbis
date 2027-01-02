@@ -227,7 +227,7 @@ fn spawn_daemon(config: HarnessConfig, token: Option<&str>, attach: bool) -> Dae
         let (status, providers) = (json!({}), json!({}));
         while !halt.load(Ordering::Acquire) {
             let snap = Snapshot {
-                status: &status,
+                status: &status.clone().into(),
                 providers: &providers,
             };
             if !server.serve_one(&snap).unwrap_or(false) {
@@ -694,7 +694,7 @@ fn post_with_sessions(
 ) -> Response {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

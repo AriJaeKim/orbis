@@ -88,7 +88,7 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
 
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -239,7 +239,7 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
         .with_collab_md_path(&collab_path);
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = BearerToken::new(TOKEN).unwrap();
@@ -351,7 +351,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let status = json!({"ok": true});
     let providers = json!({"claude": {"weekly_pct": 25}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -503,7 +503,7 @@ fn identical_concurrent_live_misses_run_probes_once() {
         for _ in 0..4 {
             scope.spawn(|| {
                 let snap = Snapshot {
-                    status: &json!({"ok":true}),
+                    status: &json!({"ok":true}).into(),
                     providers: &json!({}),
                 };
                 barrier.wait();
@@ -583,7 +583,7 @@ fn exercise_inflight_live_request(invalidate: bool) {
         json!({"padding":"x".repeat(services::MAX_LIVE_SNAPSHOT_CACHE_BYTES)})
     };
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &Value::Null,
     };
     let token = BearerToken::new(TOKEN).unwrap();

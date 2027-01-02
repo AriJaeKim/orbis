@@ -14,7 +14,7 @@ mod desktop_settings_tests {
         route_full(
             &json_request(method, path, hdr, data),
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {

@@ -10,7 +10,7 @@ fn http_route_enforces_bearer_auth_methods_and_round_trip() {
     let status = json!({"ok": true});
     let providers = json!({"providers": []});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let now = sample_now();
@@ -133,7 +133,7 @@ fn http_get_include_dod_profiles_loads_skill_dir_overrides() {
     let status = json!({"ok": true});
     let providers = json!({"providers": []});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let now = sample_now();

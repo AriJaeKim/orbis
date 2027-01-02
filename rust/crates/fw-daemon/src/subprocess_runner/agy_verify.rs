@@ -1,8 +1,8 @@
 //! Whether an `agy` binary accepts delegate runs, remembered per build. Request handlers ask
 //! this synchronously, so it must not start the CLI on every call.
 use crate::gemini::{Cli, Identity, SystemCli};
+use hashlink::LinkedHashMap;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -12,6 +12,8 @@ use std::{
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a timed-out or failed check counts as unverified before it runs again.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Builds remembered at once. Updates and per-version install paths would otherwise pile up.
+const MAX_ENTRIES: usize = 32;
 
 static CACHE: LazyLock<VerifyCache> = LazyLock::new(VerifyCache::default);
 
@@ -41,8 +43,9 @@ struct Entry {
     retry_at: Option<Instant>,
 }
 
+/// Least recently asked about first.
 #[derive(Default)]
-struct VerifyCache(Mutex<HashMap<PathBuf, Entry>>);
+struct VerifyCache(Mutex<LinkedHashMap<PathBuf, Entry>>);
 
 impl VerifyCache {
     /// The lock is held through `probe`, so concurrent callers share one run.
@@ -56,7 +59,7 @@ impl VerifyCache {
         let Some(id) = Identity::of(exe) else {
             return false;
         };
-        if let Some(entry) = entries.get(exe)
+        if let Some(entry) = entries.to_back(exe)
             && entry.id == id
             && entry.retry_at.is_none_or(|at| clock() < at)
         {
@@ -78,6 +81,9 @@ impl VerifyCache {
                 retry_at,
             },
         );
+        while entries.len() > MAX_ENTRIES {
+            entries.pop_front();
+        }
         verified
     }
 }
@@ -182,6 +188,38 @@ mod tests {
             }
         });
         assert_eq!(*runs.lock().unwrap(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_least_recently_asked_build_is_forgotten_at_the_cap() {
+        let dir = temp_root("fw-agy-verify-cap");
+        let exes: Vec<PathBuf> = (0..=MAX_ENTRIES)
+            .map(|n| {
+                let exe = dir.join(format!("agy-{n}.exe"));
+                fs::write(&exe, b"one").unwrap();
+                exe
+            })
+            .collect();
+        let (cache, runs) = (VerifyCache::default(), Cell::new(0));
+        let check = |n: usize| {
+            cache.check(&exes[n], Instant::now, |_| {
+                runs.set(runs.get() + 1);
+                Some(true)
+            })
+        };
+        for n in 0..MAX_ENTRIES {
+            assert!(check(n));
+        }
+        // Asking about the oldest again makes the second oldest next to go.
+        assert!(check(0) && check(MAX_ENTRIES));
+        assert_eq!(runs.get(), MAX_ENTRIES + 1);
+        assert_eq!(cache.0.lock().unwrap().len(), MAX_ENTRIES);
+        assert!(check(0));
+        assert_eq!(runs.get(), MAX_ENTRIES + 1);
+        assert!(check(1));
+        assert_eq!(runs.get(), MAX_ENTRIES + 2);
+        assert_eq!(cache.0.lock().unwrap().len(), MAX_ENTRIES);
         fs::remove_dir_all(dir).unwrap();
     }
 }

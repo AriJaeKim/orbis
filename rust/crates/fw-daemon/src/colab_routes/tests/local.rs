@@ -35,7 +35,7 @@ fn post_local_start(ctrl: &Arc<dyn ColabController>) -> Response {
             "{}",
         ),
         &Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         },
         Some(ctrl),
@@ -648,7 +648,7 @@ fn verify_only_requires_fresh_idle_evidence_and_never_stops() {
                     body,
                 ),
                 &Snapshot {
-                    status: &s,
+                    status: &s.clone().into(),
                     providers: &p,
                 },
                 Some(&ctrl),

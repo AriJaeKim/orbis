@@ -176,10 +176,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
         if let Some(state) = &toggle_state {
-            pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, state);
+            pacing_status = std::sync::Arc::new(crate::dispatch_eval::usage::routing_status(snap.status, state));
         } else {
-            pacing_status = snap.status.clone();
-            if let Some(status) = pacing_status.as_object_mut() {
+            pacing_status = std::sync::Arc::new(Value::clone(snap.status));
+            if let Some(status) = std::sync::Arc::make_mut(&mut pacing_status).as_object_mut() {
                 status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
             }
         }

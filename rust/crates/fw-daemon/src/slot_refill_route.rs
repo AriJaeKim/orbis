@@ -163,7 +163,7 @@ pub(super) struct Routes<'a> {
     policy: std::cell::OnceCell<Option<AutoPolicy>>,
     toggles: &'a ToggleState,
     /// Live status with the saved pacing modes and caps applied.
-    status: Value,
+    status: std::sync::Arc<Value>,
     pub providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
@@ -233,6 +233,7 @@ impl<'a> Routes<'a> {
     ) -> Self {
         let mut status = status.clone();
         crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, config, toggles);
+        let status = std::sync::Arc::new(status);
         Self {
             store,
             cursor: None,

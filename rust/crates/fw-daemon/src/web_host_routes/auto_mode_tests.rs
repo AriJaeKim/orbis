@@ -25,7 +25,7 @@ mod auto_mode_tests {
     fn agy_prompt_mode_is_independent_of_provider_auto_and_output_format() {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let exec = Arc::new(StubPromptExecutor::new("ok"));
@@ -75,7 +75,7 @@ mod auto_mode_tests {
             .with_prompt_executor(exec.clone());
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let body = json!({"prompt":"Summarize changes","provider":"antigravity","mode":"auto"});
@@ -114,7 +114,7 @@ mod auto_mode_tests {
             .with_prompt_threads(Arc::new(Mutex::new(store)))
             .with_prompt_executor(exec.clone());
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         for (limit, read_only, expected, skip) in [
             // The value every thread starts with is not a user's choice.
             ("supervised", false, AgyMode::Auto, true),
@@ -227,7 +227,7 @@ mod auto_mode_tests {
         let mut runner = StdCliPromptRunner::new();
         runner.managed_policy_path = policy.clone();
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         use PermissionMode::{Auto, FullAccess, Supervised};
         for (unattended, thread, managed, mode, expected, skip) in [
             (true, FullAccess, None, None, AgyMode::AcceptEdits, true),
@@ -283,7 +283,7 @@ mod auto_mode_tests {
             let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
             providers[provider] = json!({"enabled":true});
             let snap = Snapshot {
-                status: &status,
+                status: &status.into(),
                 providers: &providers,
             };
             let mut body =
@@ -337,7 +337,7 @@ mod auto_mode_tests {
             let providers = json!({"claude":{"enabled":false},"codex":{"enabled":scheduled},
                 "antigravity":{"enabled":false},"bonsai":{"enabled":true}});
             let snap = Snapshot {
-                status: &status,
+                status: &status.into(),
                 providers: &providers,
             };
             let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
@@ -519,7 +519,7 @@ mod auto_replay {
         let now = fixed_now();
         AutoFallbackContext {
             restore: None,
-            status: quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
+            status: quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})).into(),
             providers: json!({"claude":{"enabled":false}, "codex":{"enabled":codex},
                 "antigravity":{"enabled":false}, "bonsai":{"enabled":false}}),
             policy: AutoRoutePolicy::from_stores(None, None, "Summarize changes", &[], now),
@@ -564,7 +564,7 @@ mod auto_replay {
         let mut ctx = context(true);
         ctx.local_auto_fallback = false;
         ctx.providers["claude"]["enabled"] = json!(true);
-        ctx.status = snapshot(ctx.now, 47.0);
+        ctx.status = snapshot(ctx.now, 47.0).into();
         ctx.task_rule = crate::auto_task_routing::default_rules().into_iter()
             .find(|rule| rule.tier == crate::auto_task_routing::TaskTier::Standard);
         assert!(ctx.task_rule.is_some());
@@ -751,7 +751,7 @@ mod auto_replay {
             .with_prompt_threads(store.clone())
             .with_prompt_executor(exec.clone());
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
 
         for (mode, expected_agy, expected_skip) in [
             (PermissionMode::Supervised, AgyMode::Plan, false),

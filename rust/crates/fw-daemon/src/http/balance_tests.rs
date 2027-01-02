@@ -15,7 +15,7 @@ fn balance_request(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8
         .unwrap();
     socket.write_all(raw).unwrap();
     let snap = Snapshot {
-        status: &live_delegate_status(),
+        status: &live_delegate_status().into(),
         providers: &providers(),
     };
     assert!(server.serve_one_with_sessions(&snap, Some(svc)).unwrap());
@@ -257,7 +257,7 @@ fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
             input.to_string().as_bytes(),
             &svc,
             &Snapshot {
-                status: &dispatch_status(30., 30., 30.),
+                status: &dispatch_status(30., 30., 30.).into(),
                 providers: &providers(),
             },
             None,
@@ -333,7 +333,7 @@ fn assert_ranked_replay(target: Option<&str>, configured: bool, sampled: bool) {
     }
     let send = |input: &serde_json::Value| {
         let result = place_delegate(input.to_string().as_bytes(), &svc,
-            &Snapshot { status: &dispatch_status(45., 20., 60.), providers: &json!({}) },
+            &Snapshot { status: &dispatch_status(45., 20., 60.).into(), providers: &json!({}) },
             Some(&toggles), Some(&policy), BalanceContext {
                 authenticated: true, balancer: Some(&balancer), live: Some(&live),
                 telemetry: sampled.then_some(&telemetry), ..Default::default()
@@ -415,7 +415,7 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
                 input.to_string().as_bytes(),
                 &svc,
                 &Snapshot {
-                    status: &dispatch_status(45., 20., 60.),
+                    status: &dispatch_status(45., 20., 60.).into(),
                     providers: &json!({}),
                 },
                 Some(&toggles),
@@ -724,7 +724,7 @@ fn balance_tests_portable_prompt_and_schedule_offload_obey_sharing_and_saturatio
         let live = delegate_guards::sample(Some(ram), Some(200.), Some(0));
         let telemetry = ResourceTelemetry::with_host_sample_for_test(ram, cpu);
         let result = place_delegate(input.to_string().as_bytes(), &svc,
-            &Snapshot { status: &dispatch_status(45.,20.,60.), providers: &json!({}) },
+            &Snapshot { status: &dispatch_status(45.,20.,60.).into(), providers: &json!({}) },
             Some(&toggles), Some(&policy), BalanceContext {
                 authenticated:true, balancer:Some(&balancer), portable:Some(cap),
                 live:Some(&live), telemetry:Some(&telemetry), ..Default::default()
@@ -779,7 +779,7 @@ fn balance_tests_prompt_auto_uses_link_then_local_only_with_capacity() {
         status["meters"]["codex"]["five_hour"]["pct"] = json!(10.);
         status["meters"]["gemini"]["primary"]["pct"] = json!(65.);
         route_full(&post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), body.to_string().as_bytes()),
-            &Snapshot {status:&status, providers:&json!({})},
+            &Snapshot {status:&status.clone().into(), providers:&json!({})},
             RouteServices {
                 sessions:Some(&svc), web_host:Some(&web), toggles:Some(&toggles),
                 auto_policy:Some(&policy), live_services:Some(&delegate_guards::healthy()),

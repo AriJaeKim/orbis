@@ -37,7 +37,7 @@ mod project_memory {
                 route(
                     &req,
                     &Snapshot {
-                        status: &status(),
+                        status: &status().into(),
                         providers: &providers()
                     }
                 )
@@ -271,7 +271,7 @@ mod project_memory {
             route_full(
                 &json_request(method, path, &auth(&format!("Bearer {TOKEN}")), &bytes),
                 &Snapshot {
-                    status: &status(),
+                    status: &status().into(),
                     providers: &providers(),
                 },
                 RouteServices {

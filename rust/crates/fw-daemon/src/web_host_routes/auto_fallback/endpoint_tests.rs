@@ -36,7 +36,7 @@ fn send(cfg: &WebHostConfig, provider: &str, model: Option<&str>) -> Response {
     let status = if cfg.scheduled_turn || cfg.schedule_auto {
         quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}))
     } else { json!({}) };
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let body = json!({"prompt":"next","thread_id":ID,"record_in_thread":true,"provider":provider,"model":model});
     respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(cfg), fixed_now())
 }
@@ -337,7 +337,7 @@ fn pinned_quota_fallback_inherits_ml_before_first_selection_and_confirms_only_su
         cfg.schedule_pinned_quota_fallback = true;
         let providers = json!({"codex":{"enabled":true},"claude":{"enabled":true},"antigravity":{"enabled":true}});
         let status = quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}));
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let input = json!({"prompt":"next","thread_id":ID,"record_in_thread":true,
             "provider":"agy","model":"gemini-4-neon"});
         let response = respond_api_prompt(None, input.to_string().as_bytes(), &snap, Some(&cfg), fixed_now());
@@ -768,7 +768,7 @@ fn auto_and_scheduled_auto_undersized_cloud_primary_fail_over_to_larger_peer() {
         }
         let exec = Arc::new(CloudOnly { first: first.clone(), calls: Mutex::default() });
         cfg = cfg.with_prompt_executor(exec.clone());
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let prompt = if scheduled { "next" } else { "deploy production release" };
         let body = json!({"prompt":prompt,"thread_id":ID,"record_in_thread":true,"provider":"auto"});
         let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), fixed_now());

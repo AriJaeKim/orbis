@@ -344,7 +344,7 @@ fn settings_and_targeted_stop_over_authenticated_routes() {
     let ctrl: Arc<dyn ColabController> = c;
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let send = |method, path, body| {

@@ -198,6 +198,7 @@ impl PromptExecutorScheduleDispatcher {
             toggle_unavailable,
         )
         .unwrap_or(status);
+        let status = std::sync::Arc::new(status);
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
         let mut last = None;
         // A Settings default is preferred only while eligible. Explicit pins bypass Auto.

@@ -37,7 +37,7 @@ fn check_concurrent_placements(staggered: bool) {
             input.to_string().as_bytes(),
             &svc,
             &Snapshot {
-                status: &status,
+                status: &status.clone().into(),
                 providers: &providers,
             },
             None,

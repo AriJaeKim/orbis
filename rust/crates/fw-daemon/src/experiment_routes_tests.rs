@@ -27,7 +27,7 @@ fn send(
     let token = BearerToken::new(TOKEN).unwrap();
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let resp = route_with_live_services(raw.as_bytes(), &snap, Some(services), Some(&token), now());
@@ -237,7 +237,7 @@ fn experiment_routes_reject_cookie_mutations_and_unconfigured_bearer_before_body
     use crate::web_host_routes::WebHostConfig;
     let token = BearerToken::new(TOKEN).unwrap();
     let snap = Snapshot {
-        status: &Value::Null,
+        status: &Value::Null.into(),
         providers: &Value::Null,
     };
     let host =

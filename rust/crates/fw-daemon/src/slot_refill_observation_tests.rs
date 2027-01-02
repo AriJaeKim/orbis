@@ -185,7 +185,7 @@ fn meter_hold_at(sample: usize) {
     held["meters"]["codex"]["hold"] = json!(true);
     let updates = runtime.meters.clone();
     let mut samples = 0;
-    super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || {
+    super::super::tick(&mut runtime, &normal().into(), Some(epoch_now()), || {
         samples += 1;
         if samples == sample { updates.publish(&held, Some(epoch_now())); }
         Some(0)
@@ -258,7 +258,7 @@ fn slot_refill_disabled_skips_heavy_work_only_when_no_outstanding_work_exists() 
     let mut ram_samples = 0;
     let out = live::tick(
         &mut runtime,
-        &normal(),
+        &normal().into(),
         Some(epoch_now()),
         || Some(0),
         Some(&svc),
@@ -284,7 +284,7 @@ fn slot_refill_disabled_skips_heavy_work_only_when_no_outstanding_work_exists() 
     drop(ticket);
     let out = live::tick(
         &mut runtime,
-        &normal(),
+        &normal().into(),
         Some(epoch_now()),
         || Some(0),
         Some(&svc),

@@ -740,7 +740,7 @@ mod tests {
             serde_json::from_slice::<Value>(&response.body).unwrap()
         };
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({}),
         };
         let response = crate::http::route_with_web_host(

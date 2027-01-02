@@ -8,7 +8,7 @@ fn tick(
     sessions: Option<&crate::runner::SessionService>,
     ram: impl FnMut() -> Option<f64>,
 ) -> io::Result<Outcome> {
-    super::tick(&mut SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(dir)), status, observed, prompts, sessions, ram)
+    super::tick(&mut SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(dir)), &status.clone().into(), observed, prompts, sessions, ram)
 }
 
 #[path = "slot_refill_admission_tests.rs"]

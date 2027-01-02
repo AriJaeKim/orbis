@@ -64,7 +64,7 @@ fn interactive_admission_fails_closed_when_reconciliation_ack_persistence_fails(
     });
     let providers = json!({"antigravity": {"enabled": true}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = serde_json::to_vec(&json!({
@@ -194,7 +194,7 @@ fn drain_claim_and_thread_read_failure_maintain_acyclic_lock_order() {
         fw_dir: None,
         auto_policy: None,
         provider_eval: None,
-        status: json!({"meters": {"antigravity": {"enabled": true, "available": true, "auth_ok": true}}}),
+        status: json!({"meters": {"antigravity": {"enabled": true, "available": true, "auth_ok": true}}}).into(),
         providers: json!({"antigravity": {"enabled": true}}),
         now: now(),
     };
@@ -501,7 +501,7 @@ fn auto_routing_detects_older_ml_account_watch_behind_newer_delegate_completions
         "bonsai": {"enabled": false},
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = serde_json::to_vec(&json!({

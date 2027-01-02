@@ -112,8 +112,8 @@ impl Fixture {
             telemetry: None,
         });
         ctx.now = Utc::now();
-        ctx.status["snapshot_at"] = json!(ctx.now);
-        for meter in ctx.status["meters"].as_object_mut().unwrap().values_mut() {
+        std::sync::Arc::make_mut(&mut ctx.status)["snapshot_at"] = json!(ctx.now);
+        for meter in std::sync::Arc::make_mut(&mut ctx.status)["meters"].as_object_mut().unwrap().values_mut() {
             meter["as_of"] = json!(ctx.now);
             meter["ok"] = json!(true);
             meter["five_hour"] = json!({"pct":10,"window_min":300});
@@ -454,7 +454,7 @@ fn staggered_worker_must_start_before_ack_and_failed_start_can_retry() {
     let mut f = Fixture::new("auto", "auto", true);
     for other in ["antigravity", "claude"] {
         f.ctx.providers[other]["enabled"] = json!(false);
-        f.ctx.status["meters"][other]["enabled"] = json!(false);
+        std::sync::Arc::make_mut(&mut f.ctx.status)["meters"][other]["enabled"] = json!(false);
     }
     f.launch.stagger.store(2400, Ordering::Relaxed);
     f.queue(1);
@@ -584,7 +584,7 @@ fn pins_and_opt_out_keep_the_inline_route() {
         let mut f = Fixture::new(provider, model, always_delegate);
         // Scheduled Claude turns require a higher ceiling than this fixture permits.
         f.ctx.providers["claude"]["enabled"] = json!(false);
-        f.ctx.status["meters"]["claude"]["enabled"] = json!(false);
+        std::sync::Arc::make_mut(&mut f.ctx.status)["meters"]["claude"]["enabled"] = json!(false);
         f.queue(1);
         assert_eq!(
             f.drain(&AccountWatchDrainer::new()),

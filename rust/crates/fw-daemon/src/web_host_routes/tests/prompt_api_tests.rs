@@ -12,7 +12,7 @@ fn custom_core_dispatch_uses_saved_rules_and_target() {
     std::fs::write(root.join("custom-cores.json"), json!([core]).to_string()).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
@@ -52,7 +52,7 @@ fn custom_core_dispatch_uses_saved_rules_and_target() {
 #[test]
 fn post_api_prompt_keeps_codex_api_billing_explicit() {
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new().with_prompt_executor(executor.clone());
     for (provider, expected) in [
@@ -72,7 +72,7 @@ fn post_api_prompt_keeps_codex_api_billing_explicit() {
 #[test]
 fn prompt_only_bills_the_selected_t3_api_instance() {
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let mut cfg = WebHostConfig::new().with_prompt_executor(executor);
     cfg.t3_quota = crate::t3_quota::T3QuotaConfig::from_config(&json!({
@@ -90,7 +90,7 @@ fn prompt_only_bills_the_selected_t3_api_instance() {
 fn post_api_prompt_happy_path_and_denylist_rejection() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let executor = Arc::new(StubPromptExecutor::new("hello from rust daemon"));
@@ -298,7 +298,7 @@ fn explicit_claude_mode_above_the_managed_ceiling_is_refused() {
 #[test]
 fn post_api_prompt_enforces_managed_policy_runtime_mode_ceiling_on_permission_mode() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let policy = unique_temp_policy_path("route");
     write_ceiling_policy(&policy, "approval-required");
@@ -356,7 +356,7 @@ fn post_api_prompt_enforces_managed_policy_runtime_mode_ceiling_on_permission_mo
 #[test]
 fn post_api_prompt_ignores_permission_mode_for_non_claude_providers_under_ceiling() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let policy = unique_temp_policy_path("non-claude");
     write_ceiling_policy(&policy, "approval-required");
@@ -392,7 +392,7 @@ fn post_api_prompt_ignores_permission_mode_for_non_claude_providers_under_ceilin
 #[test]
 fn post_api_prompt_validates_permission_mode_before_ad_hoc_and_backlog_branches() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_managed_policy_path(unique_temp_policy_path("adhoc"))
@@ -425,7 +425,7 @@ fn post_api_prompt_validates_permission_mode_before_ad_hoc_and_backlog_branches(
 #[test]
 fn post_api_prompt_validates_and_forwards_permission_mode() {
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_managed_policy_path(unique_temp_policy_path("none"))
@@ -466,7 +466,7 @@ fn post_api_prompt_validates_and_forwards_permission_mode() {
 fn managed_and_per_model_burn_filter_auto_candidates_before_execution() {
     let status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
     let providers = json!({"bonsai":{"enabled":false}});
-    let snap = Snapshot { status:&status, providers:&providers };
+    let snap = Snapshot { status:&status.into(), providers:&providers };
     let executor = Arc::new(StubPromptExecutor::new("ok"));
     let policy = unique_temp_policy_path("auto-provider");
     let mut cfg = WebHostConfig::new()
@@ -510,7 +510,7 @@ fn post_api_prompt_auto_routing_skips_capped_and_held_providers_without_blind_fa
         json!({ "claude": "hold" }),
     );
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -542,7 +542,7 @@ fn post_api_prompt_auto_routing_skips_capped_and_held_providers_without_blind_fa
         json!({ "codex": "hold" }),
     );
     let blocked_snap = Snapshot {
-        status: &all_blocked_status,
+        status: &all_blocked_status.into(),
         providers: &providers,
     };
     let resp = route_with_web_host(
@@ -563,7 +563,7 @@ fn post_api_prompt_auto_routing_skips_capped_and_held_providers_without_blind_fa
 fn post_api_prompt_rejects_oversized_body_over_64kib() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let executor = Arc::new(StubPromptExecutor::new("unreachable"));
@@ -592,7 +592,7 @@ fn post_api_prompt_rejects_oversized_body_over_64kib() {
 fn get_api_thread_output_validates_id_and_redacts_messages() {
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let reader = Arc::new(StubThreadReader::with_messages(vec![

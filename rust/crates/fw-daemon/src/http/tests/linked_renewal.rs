@@ -19,7 +19,7 @@ fn linked_computer_renews_after_long_absence_and_stops_when_revoked_over_tls() {
     let mut mesh = PeerMesh::new();
     let (port, client) = listen_tls(&mut mesh.server);
     let server = Arc::new(mesh.server);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
     tailnet_dispatch::TEST_CLIENT.set(Some(client));
     tailnet_dispatch::TEST_CLIENT_KEEP.set(true);
@@ -129,7 +129,7 @@ fn a_401_after_a_renewal_keeps_the_link_and_reconcile_renews_over_tls() {
         "shared_project_ids":["shared"], "peers":{(SENDER_ID):{"services":true}}}})).unwrap(), 1).unwrap();
     let (port, client) = listen_tls(&mut mesh.server);
     let server = Arc::new(mesh.server);
-    let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+    let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
     let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
     tailnet_dispatch::TEST_CLIENT.set(Some(client));
     tailnet_dispatch::TEST_CLIENT_KEEP.set(true);

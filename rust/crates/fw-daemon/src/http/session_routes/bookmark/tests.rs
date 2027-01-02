@@ -12,7 +12,7 @@ fn request(root: &Path, method: &str, id: &str, route: &str, body: &str, status:
     );
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let r = route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&auth), Utc::now());
@@ -127,7 +127,7 @@ fn context_actions_require_auth_and_a_safe_handoff_source() {
     let root = dir.path();
     let svc = SessionService::without_runner(ThreadStore::open(root).unwrap());
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let body = r#"{"action":"clear_and_restore"}"#;
     for id in ["main-console", "t3%3Amcp%3A1"] {
         let raw = format!("POST /v1/threads/{id}/context HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());

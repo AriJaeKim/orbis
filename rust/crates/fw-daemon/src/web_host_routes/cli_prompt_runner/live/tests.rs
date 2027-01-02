@@ -174,7 +174,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
     let scope = Scope::enter(Some(&cfg), None, req.prompt_id.clone(), &req.prompt);
     let context = AutoFallbackContext {
         restore: None,
-        status: json!({}),
+        status: json!({}).into(),
         providers: json!({}),
         policy: AutoRoutePolicy::from_stores(None, None, "summarize this", &[], now),
         cloud_risk: RiskLevel::Medium,

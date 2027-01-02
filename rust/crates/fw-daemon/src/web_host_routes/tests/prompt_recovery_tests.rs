@@ -59,13 +59,13 @@ fn usage_limit_tick_resumes_recorded_prompt_once_after_reset() {
     let status = status_at(reset);
     let expired = status_at(now - chrono::Duration::seconds(1));
     let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.clone().into(), providers: &providers };
     for (id, status) in [("limited", &status), ("expired", &expired), ("superseded", &status)] {
         let body = json!({"prompt":"original task","thread_id":id,"record_in_thread":true});
         let request = http_post("/v1/prompt", body.to_string().as_bytes(),
             "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n");
         let response = route_with_web_host(
-            &request, &Snapshot { status, providers: &providers }, &web, Some(&token), now,
+            &request, &Snapshot { status: &status.clone().into(), providers: &providers }, &web, Some(&token), now,
         );
         assert_eq!(response.status, 503);
         assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "quota_exhausted");
@@ -112,7 +112,7 @@ fn context_policy_off_recorded_prompt_accepts_large_manual_handoff() {
         .with_prompt_executor(executor.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     for prompt in ["next", "again"] {
@@ -156,7 +156,7 @@ fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup(
         .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
         .with_prompt_executor(executor.clone());
     let providers = json!({"codex":{"enabled":true,"models":[crate::dispatch_eval::ASTRA_MODEL]}});
-    let snap = Snapshot { status: &json!({}), providers: &providers };
+    let snap = Snapshot { status: &json!({}).into(), providers: &providers };
     for prompt in ["next", "again"] {
         let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
         let request = http_post(V1_PROMPT_PATH, body.to_string().as_bytes(), "");
@@ -218,7 +218,7 @@ fn thread_interrupt_is_authenticated_and_scoped_to_the_active_prompt() {
     let auth = format!("Authorization: Bearer {token_value}\r\n");
     let status = json!({});
     let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let run = |request: &[u8]| route_with_web_host(request, &snap, &config, Some(&token), fixed_now());
     let prompt = http_post("/v1/prompt",
         br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true}"#,

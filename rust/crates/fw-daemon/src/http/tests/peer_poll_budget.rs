@@ -9,7 +9,7 @@ fn begin(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8]) -> TcpS
     socket.set_read_timeout(Some(WAIT)).unwrap();
     socket.write_all(raw).unwrap();
     let snap = Snapshot {
-        status: &live_delegate_status(),
+        status: &live_delegate_status().into(),
         providers: &providers(),
     };
     assert!(server.serve_one_with_sessions(&snap, Some(svc)).unwrap());

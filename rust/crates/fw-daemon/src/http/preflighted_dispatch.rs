@@ -162,20 +162,21 @@ pub(super) fn respond_preflighted(
             Ok(state) => state,
             Err(_) => return error(503, "pacing_settings_unavailable"),
         };
-        pacing_status = snap.status.clone();
-        crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, &state);
+        pacing_status = Arc::new(Value::clone(snap.status));
+        let pacing = Arc::make_mut(&mut pacing_status);
+        crate::dispatch_eval::overlay_pre_reset_burn_windows(pacing, &state);
         crate::runtime::overlay_persisted_pacing_modes(
-            &mut pacing_status,
+            pacing,
             &Value::Null,
             Some(&state),
         );
         if matches!(res, Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate) {
-            pacing_status["burn_plan"] = crate::slot_refill_publisher::live::burn::published(
-                store.state_dir(), &pacing_status, snap.providers, &state, now,
+            pacing["burn_plan"] = crate::slot_refill_publisher::live::burn::published(
+                store.state_dir(), pacing, snap.providers, &state, now,
             );
         }
         if matches!(res, Resource::Pacing | Resource::DashboardSnapshot) {
-            crate::dispatch_eval::usage::overlay(&mut pacing_status, snap.providers, &state, now);
+            crate::dispatch_eval::usage::overlay(pacing, snap.providers, &state, now);
         }
         pacing_snapshot = Snapshot {
             status: &pacing_status,

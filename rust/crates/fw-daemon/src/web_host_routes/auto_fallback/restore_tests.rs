@@ -611,7 +611,7 @@ fn explicit_local_auto_model_checks_real_endpoint_before_receipt() {
         vec![LoopbackPromptEndpoint::new("bonsai", "http://127.0.0.1:8089", model)], Arc::new(runner),
     );
     let cfg = cfg.with_prompt_executor(Arc::new(exec));
-    let snap = Snapshot { status: &json!({}), providers: &json!({"bonsai":{"enabled":true}}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({"bonsai":{"enabled":true}}) };
     let body = json!({"prompt":"next","thread_id":id,"record_in_thread":true,"provider":"bonsai"});
     let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
     assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));

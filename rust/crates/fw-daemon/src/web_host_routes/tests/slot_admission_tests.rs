@@ -114,7 +114,7 @@ fn single_slot_local_and_colab_fail_fast_auto_skip_status_and_raii_release() {
     let providers_t1 = cloud_providers.clone();
     let t1 = thread::spawn(move || {
         let snap = Snapshot {
-            status: &status_t1,
+            status: &status_t1.clone().into(),
             providers: &providers_t1,
         };
         let body = serde_json::to_vec(&json!({"prompt": "first local", "provider": "local"})).unwrap();
@@ -123,7 +123,7 @@ fn single_slot_local_and_colab_fail_fast_auto_skip_status_and_raii_release() {
     local_entered.recv_timeout(Duration::from_secs(3)).expect("t1 should enter local server");
 
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.clone().into(),
         providers: &cloud_providers,
     };
 
@@ -153,11 +153,11 @@ fn single_slot_local_and_colab_fail_fast_auto_skip_status_and_raii_release() {
 
     // 4. Concurrent "auto" request while Local is busy skips Local and routes to Colab (t2 holds Colab slot).
     let cfg_t2 = cfg.clone();
-    let status_t2 = cloud_status.clone();
+    let status_t2 = cloud_status;
     let providers_t2 = cloud_providers.clone();
     let t2 = thread::spawn(move || {
         let snap = Snapshot {
-            status: &status_t2,
+            status: &status_t2.clone().into(),
             providers: &providers_t2,
         };
         let body = serde_json::to_vec(&json!({"prompt": "Summarize this note", "provider": "auto"})).unwrap();
@@ -327,7 +327,7 @@ fn scheduled_run_shares_single_slot_with_prompt_and_status() {
         json!({ "claude": "hold" }),
     );
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
 
@@ -470,7 +470,7 @@ fn auto_mode_local_model_hint_falls_back_when_local_slot_busy() {
     let providers_t1 = cloud_providers.clone();
     let t1 = thread::spawn(move || {
         let snap = Snapshot {
-            status: &status_t1,
+            status: &status_t1.clone().into(),
             providers: &providers_t1,
         };
         let body = serde_json::to_vec(&json!({"prompt": "occupy local", "provider": "qwen4"})).unwrap();
@@ -488,7 +488,7 @@ fn auto_mode_local_model_hint_falls_back_when_local_slot_busy() {
     let providers_t2 = cloud_providers.clone();
     let t2 = thread::spawn(move || {
         let snap = Snapshot {
-            status: &status_t2,
+            status: &status_t2.clone().into(),
             providers: &providers_t2,
         };
         let body = serde_json::to_vec(&json!({
@@ -506,7 +506,7 @@ fn auto_mode_local_model_hint_falls_back_when_local_slot_busy() {
     // 3. While BOTH local and Colab are occupied, `provider: "auto"` (and omitted provider)
     //    with the same local model hint falls through to Cloud instead of 429 provider_busy.
     let cloud_snap = Snapshot {
-        status: &cloud_status,
+        status: &cloud_status.into(),
         providers: &cloud_providers,
     };
     let auto_hint_body = serde_json::to_vec(&json!({

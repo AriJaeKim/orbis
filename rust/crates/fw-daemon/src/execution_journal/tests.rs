@@ -109,7 +109,7 @@ fn durable_prompt_retries_reuse_root_and_reject_conflicts() {
             .with_prompt_executor(executor.clone());
         let empty = serde_json::json!({});
         let snap = crate::http::Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         };
         let body = serde_json::json!({"provider":"codex","model":"gpt-example","prompt":text,"client_request_id":key});

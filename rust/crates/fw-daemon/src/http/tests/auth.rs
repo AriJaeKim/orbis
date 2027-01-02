@@ -152,7 +152,7 @@ fn dashboard_cookie_mutations_require_same_origin() {
     live.coach = Some(Arc::new(crate::runtime::coach::Runner::new(&root, &root)));
     let token = bearer();
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let send = |raw: Vec<u8>| {
@@ -220,7 +220,7 @@ fn agent_rules_requires_api_bearer_or_scoped_file_session_and_origin() {
     let token = bearer();
     let web = WebHostConfig::new().with_web_ui_index_path("index.html");
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let send = |method, headers: &str, configured: bool| {
@@ -288,7 +288,7 @@ fn dashboard_cookie_authenticates_automation_and_coach_routes() {
     let scripts = CustomScriptsStore::new(&root);
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let token = bearer();
@@ -415,7 +415,7 @@ fn threads_route_respects_bearer_and_web_host_cookie_auth() {
     let tok = bearer();
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
 

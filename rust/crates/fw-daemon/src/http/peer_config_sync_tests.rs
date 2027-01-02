@@ -100,7 +100,7 @@
         };
         mesh.server.tls = Some(listener);
         let server = Arc::new(mesh.server);
-        let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
+        let snap = Snapshot { status: &live_delegate_status().into(), providers: &providers() };
         let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
         let client = crate::tls::Mode::default().client(roots).unwrap();
         crate::tailnet_dispatch::TEST_CLIENT.set(Some(Arc::new(client)));
@@ -178,7 +178,7 @@
             );
             route_full(
                 raw.as_bytes(),
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 RouteServices { schedules: Some(&access), ..Default::default() },
                 Some(&token),
                 &T3QuotaConfig::default(),
@@ -238,7 +238,7 @@
             req.extend_from_slice(&payload);
             route_full(
                 &req,
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 RouteServices { toggles: Some(&toggles), ..Default::default() },
                 Some(&token),
                 &T3QuotaConfig::default(),
@@ -345,7 +345,7 @@
             req.extend_from_slice(&payload);
             route_full(
                 &req,
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 RouteServices { toggles: Some(&toggles), ..Default::default() },
                 Some(&token),
                 &T3QuotaConfig::default(),

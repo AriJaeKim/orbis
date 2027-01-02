@@ -73,7 +73,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
         let token = BearerToken::new(secret).unwrap();
         let status_val = json!({});
         let snap = Snapshot {
-            status: &status_val,
+            status: &status_val.clone().into(),
             providers: &status_val,
         };
         let server = LoopbackServer::bind(0, Some(token))
@@ -210,7 +210,7 @@ fn propose_fails_closed_on_sqlite_store_without_shadowing_or_creating_json() {
     let token = BearerToken::new(secret).unwrap();
     let status_val = json!({});
     let snap = Snapshot {
-        status: &status_val,
+        status: &status_val.clone().into(),
         providers: &status_val,
     };
     let propose_body = json!({
@@ -388,7 +388,7 @@ fn sqlite_missing_events_table_fails_closed_with_503() {
         let token = BearerToken::new(secret).unwrap();
         let status_val = json!({});
         let snap = Snapshot {
-            status: &status_val,
+            status: &status_val.clone().into(),
             providers: &status_val,
         };
         let server = LoopbackServer::bind(0, Some(token))

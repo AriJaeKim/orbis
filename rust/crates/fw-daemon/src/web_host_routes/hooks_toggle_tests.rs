@@ -309,7 +309,7 @@ fn request(
         body.len()
     );
     let snap = Snapshot {
-        status: &Value::Null,
+        status: &Value::Null.into(),
         providers: &Value::Null,
     };
     let token = configured.then(|| BearerToken::new(TEST_TOKEN).unwrap());

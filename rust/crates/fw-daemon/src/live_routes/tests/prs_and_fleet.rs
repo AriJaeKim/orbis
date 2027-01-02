@@ -146,7 +146,7 @@ fn pr_snapshot_backend_handles_injected_cache_file_ttl_and_unavailable() {
     let token = BearerToken::new(TOKEN).unwrap();
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -491,7 +491,7 @@ fn fleet_peers_route_exposes_share_toggle_and_enforces_auth_and_methods() {
     let store = ToggleStore::new(&root);
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -679,7 +679,7 @@ fn per_peer_local_llms_override_disables_probing_for_single_peer_only() {
     let store = ToggleStore::new(&root);
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

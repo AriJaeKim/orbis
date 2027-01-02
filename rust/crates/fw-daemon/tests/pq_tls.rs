@@ -106,7 +106,7 @@ fn authenticated_policy_persists_and_plain_http_is_unknown() {
     let secret = "0123456789abcdef0123456789abcdef";
     let bearer = BearerToken::new(secret).unwrap();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({}),
     };
     let post = |auth: &str, mode: &str| {

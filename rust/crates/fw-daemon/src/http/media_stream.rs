@@ -177,7 +177,7 @@ mod tests {
         let _dispatch = server
             .start_dispatch(
                 &Snapshot {
-                    status: &empty,
+                    status: &empty.clone().into(),
                     providers: &empty,
                 },
                 None,

@@ -17,7 +17,7 @@ fn http_loopback_enforces_auth_methods_filters_missing_corrupt_and_reparse() {
     let wrong_secret = "fedcba9876543210fedcba9876543210";
     let status_val = json!({});
     let snap = Snapshot {
-        status: &status_val,
+        status: &status_val.clone().into(),
         providers: &status_val,
     };
 

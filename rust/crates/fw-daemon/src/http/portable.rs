@@ -249,7 +249,7 @@ fn slot_refill_portable_review_pins_one_link_and_never_falls_back_locally() {
     let status = json!({"snapshot_at":now,"meters":{"codex":{"ok":true,"stale":false,
         "as_of":now,"five_hour":{"pct":20.0},"weekly":{"pct":25.0}}}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &json!({}),
     };
     for (id, node) in [

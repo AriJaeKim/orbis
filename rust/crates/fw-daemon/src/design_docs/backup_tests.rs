@@ -27,7 +27,7 @@ fn loopback_server_round_trip_backup_conflict_oversized_and_reparse() {
         });
         let (s, p) = empty_snap();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         };
         let mut served = false;

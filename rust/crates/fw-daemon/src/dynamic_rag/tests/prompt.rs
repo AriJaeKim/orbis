@@ -69,7 +69,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
     let status = json!({"meters": {"claude": {"weekly_pct": 10.0, "five_hour_pct": 5.0}}});
     let providers = json!({"providers": [{"id": "claude", "enabled": true}]});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -236,7 +236,7 @@ fn frozen_context_default_makes_no_calls_and_explicit_hits_only_change_tail() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     for (index, chunk) in ["never retrieved", "first chunk", "second chunk"]

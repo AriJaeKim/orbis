@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn bearer_required_and_read_only() {
         let snap = Snapshot {
-            status: &json!({}),
+            status: &json!({}).into(),
             providers: &json!({}),
         };
         let token = "a".repeat(48);

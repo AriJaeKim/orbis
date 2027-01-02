@@ -45,21 +45,30 @@ impl Heartbeat<'_> {
     pub(super) fn sample(
         &self,
         poll: &mut impl FnMut() -> io::Result<Value>,
-        status: &mut Value,
+        shared: &mut Arc<Value>,
     ) -> Reading {
         let options = self.site.options;
         let started = Instant::now();
         let observed_at = crate::clock::epoch_now();
         let sample = poll();
         let valid = matches!(sample, Ok(Value::Object(_)));
-        match sample {
+        // A good sample replaces the document. Otherwise the previous one is copied once,
+        // because its readers still hold it.
+        let status = match sample {
             Ok(Value::Object(mut s)) => {
                 s.entry("error").or_insert(Value::Null);
-                *status = Value::Object(s);
+                *shared = Arc::new(Value::Object(s));
+                Arc::make_mut(shared)
             }
-            Ok(_) => status["error"] = json!("invalid poll snapshot"),
-            Err(e) => status["error"] = json!(e.to_string()),
-        }
+            failed => {
+                let status = Arc::make_mut(shared);
+                status["error"] = match failed {
+                    Ok(_) => json!("invalid poll snapshot"),
+                    Err(e) => json!(e.to_string()),
+                };
+                status
+            }
+        };
         // Heartbeat updated_at also advances on errors. Never renew refill
         // evidence from a failed poll or from the previous on-disk status.
         let observed_at = poll_observation(status, valid, observed_at);
@@ -91,9 +100,9 @@ impl Heartbeat<'_> {
     pub(super) fn publish(
         &self,
         reading: &Reading,
-        status: &Value,
+        status: &Arc<Value>,
         telemetry: Option<&mut Recorder>,
-        to_dispatch: impl FnOnce(&Value),
+        to_dispatch: impl FnOnce(&Arc<Value>),
     ) {
         let Site { dir, options, .. } = self.site;
         if let Some(store) = telemetry {
@@ -105,7 +114,7 @@ impl Heartbeat<'_> {
         }
         to_dispatch(status);
         if let Some(server) = self.http {
-            crate::estop::publish_reading(dir, server.event_bus(), status.clone());
+            crate::estop::publish_reading(dir, server.event_bus(), Value::clone(status));
             if !options.shared_state
                 && options.usage_limit_recovery
                 && let Some(sessions) = self.sessions
@@ -117,7 +126,7 @@ impl Heartbeat<'_> {
                     Utc::now(),
                 );
             }
-            server.refresh_token_economics();
+            server.tick_token_economics();
         }
     }
 }

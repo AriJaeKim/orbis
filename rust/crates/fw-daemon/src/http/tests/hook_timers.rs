@@ -27,7 +27,7 @@ fn hook_timers_http_crud_auth_logs_and_validation() {
     let st = status();
     let prov = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let now = at(NOW);
@@ -234,7 +234,7 @@ fn preflight_rejection_with_unread_body_delivers_response_without_reset() {
     let addr = server.local_addr().unwrap();
     let (st, prov) = (status(), providers());
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -344,7 +344,7 @@ fn active_connection_cap_sheds_overflow_but_keeps_health_unstarved() {
     let addr = server.local_addr().unwrap();
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
 
@@ -385,7 +385,7 @@ fn active_connection_cap_sheds_overflow_but_keeps_health_unstarved() {
 fn preview_and_device_routes_enforce_auth_and_validation() {
     let (s, p) = (status(), providers());
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let tok = bearer();

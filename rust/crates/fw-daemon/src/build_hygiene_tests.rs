@@ -31,7 +31,7 @@ fn send(dir: &Path, method: &str, route: &str, body: Value, auth: bool, status: 
         if payload.is_empty() { "\r\n" } else { &payload }
     );
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({}),
     };
     let res = route_with_live_services(

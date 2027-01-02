@@ -543,7 +543,7 @@ fn failed_events_only_put_blocks_get_until_recovery() {
             scope.spawn(move || {
                 let token = BearerToken::new(TOKEN).unwrap();
                 let snap = Snapshot {
-                    status: &json!({"snapshot_at":"2026-12-21T10:00:00Z"}),
+                    status: &json!({"snapshot_at":"2026-12-21T10:00:00Z"}).into(),
                     providers: &json!({}),
                 };
                 let raw = format!(

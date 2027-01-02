@@ -91,7 +91,7 @@ impl RecordedProject {
                 input.to_string().as_bytes(),
             ),
             &Snapshot {
-                status,
+                status: &status.clone().into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -472,7 +472,7 @@ fn balance_tests_auto_clear_stays_pending_through_refusal_and_remote_placement()
     let id = "main-console";
     let key = crate::threads::ThreadKey::parse(id).unwrap();
     trigger_next_auto_clear(&svc, id);
-    let snap = Snapshot { status: &dispatch_status(20., 40., 10.), providers: &json!({}) };
+    let snap = Snapshot { status: &dispatch_status(20., 40., 10.).into(), providers: &json!({}) };
     let task = "Summarize the notes";
     let request = json!({"provider":"auto","thread_id":id,"record_in_thread":true,"prompt":task});
     // The generated snapshot contains a session label and requires confirmation.
@@ -590,7 +590,7 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
         "ollama": {"enabled": false}, "colab": {"enabled": false}
     });
     let status = dispatch_status(10., 95., 95.);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let send = |prompt: &str, delegate_mode: Option<&str>, history: Value| {
         let mut payload = json!({
             "provider": "auto", "thread_id": id, "log_in_thread": true,
@@ -687,7 +687,7 @@ fn explicit_claude_rejects_truncated_browser_snapshot_with_tail_ml_marker() {
         .with_prompt_executor(Arc::new(StaticOkReply("ok")));
     let providers = json!({"claude": {"enabled": true}});
     let status = dispatch_status(10., 10., 10.);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let resp = route_full(
         &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "provider": "claude", "thread_id": id, "log_in_thread": true,
@@ -737,7 +737,7 @@ fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
     let web = WebHostConfig::new().with_prompt_threads(handle).with_prompt_executor(exec.clone());
     let providers = json!({"claude": {"enabled": true}, "codex": {"enabled": true}});
     let status = dispatch_status(10., 10., 10.);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let resp = route_full(
         &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "provider": "auto", "thread_id": id, "log_in_thread": true, "prompt": "Continue",
@@ -786,7 +786,7 @@ fn auto_project_selection_respects_worker_cap_for_members_and_leads() {
         &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "provider": "auto", "thread_id": tid, "log_in_thread": true, "prompt": "Continue"
         }).to_string().as_bytes()),
-        &Snapshot { status, providers: &providers },
+        &Snapshot { status: &status.clone().into(), providers: &providers },
         RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
         Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
     );

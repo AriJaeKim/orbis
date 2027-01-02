@@ -141,7 +141,7 @@ fn adhoc_and_backlog_routes_are_strictly_decoupled_and_auth_gated() {
     let st = status();
     let prov = providers();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let hdr = format!("Authorization: Bearer {TOKEN}\r\n");
@@ -285,7 +285,7 @@ fn adhoc_v1_and_api_routes_crud_round_trip_and_surface_errors() {
     let web_host = WebHostConfig::new().with_prompt_executor(std::sync::Arc::new(QuickExecutor));
     let (st, prov) = (status(), providers());
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &prov,
     };
     let hdr = format!("Authorization: Bearer {TOKEN}\r\n");

@@ -48,7 +48,7 @@ fn identical_wake_crashes_halt_on_fourth_restart() {
         fw_dir: None,
         auto_policy: None,
         provider_eval: None,
-        status: json!({"meters":{"claude":{"enabled":true,"available":true,"auth_ok":true}}}),
+        status: json!({"meters":{"claude":{"enabled":true,"available":true,"auth_ok":true}}}).into(),
         providers: json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
         now: Utc::now(),
     };
@@ -150,7 +150,7 @@ fn recorded_dispatch_binds_the_persisted_thread_to_loopback() {
     let windows = Arc::new(Windows::default());
     let cfg = cfg.with_prompt_executor(windows.clone());
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let threads = cfg.prompt_threads.as_ref().unwrap();
@@ -173,7 +173,7 @@ fn recorded_dispatch_binds_the_persisted_thread_to_loopback() {
 fn prompt_completion_confirms_model_without_inventing_usage() {
     let (_root, cfg, _) = fixture();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let body = json!({"prompt":"hello","thread_id":ID,"record_in_thread":true});
@@ -190,7 +190,7 @@ fn prompt_completion_confirms_model_without_inventing_usage() {
 fn only_authenticated_raw_user_field_is_captured() {
     let (root, mut cfg, _) = fixture();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let store=crate::project_memory::Store::new(root.path());
@@ -225,7 +225,7 @@ fn failed_run_write_preserves_steers_history_and_existing_upload_then_retries_on
         .unwrap()
         .0;
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let body = json!({
@@ -311,7 +311,7 @@ fn interrupted_after_recording_replays_without_duplicate_history() {
     let (root, cfg, _) = fixture();
     let cfg = cfg.with_prompt_executor(Arc::new(InterruptBeforeSubmission));
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let dir = root.path().join("uploads");
@@ -343,7 +343,7 @@ fn refused_loopback_restores_steer_and_staged_upload_for_retry() {
     let cfg = cfg.with_prompt_executor(Arc::new(exec));
     let now = Utc::now();
     let steer = cfg.prompt_steer_queue.enqueue(ID, "keep this", now).unwrap().0;
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let body = json!({"prompt":"go", "thread_id":ID, "provider":"qwen4",
         "client_request_id":"refused", "attachments":[{"data_url":"data:text/plain;base64,dGVzdA=="}]
     }).to_string();
@@ -369,7 +369,7 @@ fn admission_rejection_restores_steers_and_discards_only_staged_uploads() {
     let expected: Vec<_> = (0..MAX_QUEUED_STEERS).map(|_| {
         queue.enqueue(ID, &"x".repeat(MAX_STEER_MESSAGE_BYTES), now).unwrap().0
     }).collect();
-    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
     let body = json!({"prompt":"go", "thread_id":ID, "provider":"claude",
         "client_request_id":"oversized", "attachments":[{"data_url":url}]}).to_string();
     let send = || respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), now);

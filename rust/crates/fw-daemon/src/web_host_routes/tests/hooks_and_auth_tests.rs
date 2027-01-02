@@ -76,7 +76,7 @@ fn hooks_toggle_edit_routes_check_cookie_origin_and_use_distinct_roots() {
     let server = LoopbackServer::bind(0, Some(token)).unwrap()
         .with_rw_options(daemon.clone(), skill.to_owned())
         .with_web_ui_index_path(skill.join("index.html"));
-    let snap = Snapshot { status: &Value::Null, providers: &Value::Null };
+    let snap = Snapshot { status: &Value::Null.into(), providers: &Value::Null };
     for (path, body, status) in [
         (API_HOOKS_CONFIG_PATH, r#"{"hook":"rag_inject","config":{"enabled":true}}"#, "200 OK"),
         (API_HOOKS_CUSTOM_PATH, r#"{"name":"My hook","trigger":"Stop","command":"check"}"#, "201 Created"),
@@ -102,7 +102,7 @@ fn post_api_hooks_toggle_validates_authenticates_and_persists_atomically() {
         .with_rw_options(dir.clone(), dir.clone());
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -224,7 +224,7 @@ fn production_and_staging_share_a_browser_without_sharing_cookies() {
     fs::write(&index, "Welcome").unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let server = |env, secret| {
@@ -309,7 +309,7 @@ fn check_browser_auth(environment: RuntimeEnvironment, name: &str, other: &str) 
         .with_rw_options(dir.clone(), dir.clone())
         .with_web_ui_index_path(index);
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let send = |req: Vec<u8>| send_loopback_request(&server, &snap, &req);
     let status = |headers: &str| send(http_get("/v1/auth/status", headers));
     assert!(status("").contains(r#""enabled":false"#));
@@ -407,7 +407,7 @@ fn loopback_server_web_host_session_cookie_auth_end_to_end() {
     let status = json!({});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 

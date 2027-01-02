@@ -23,7 +23,7 @@ fn project_rules_require_confirmation_before_auto_delegate_creation() {
         route_full(
             &raw,
             &Snapshot {
-                status: &dispatch_status(15.0, 20.0, 10.0),
+                status: &dispatch_status(15.0, 20.0, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -91,7 +91,7 @@ fn auto_delegate_live_guards_prevent_creation() {
         route_full(
             &raw,
             &Snapshot {
-                status: &dispatch_status(15.0, 20.0, 10.0),
+                status: &dispatch_status(15.0, 20.0, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -144,7 +144,7 @@ fn dispatch_eval_unpinned_local_respects_catalog_and_disabled_rows() {
     let rule = crate::auto_task_routing::default_rules().remove(0);
     let status = json!({});
     let select = |providers: &Value| dispatch_evaluate::preferred_loopback(
-        &svc, &Snapshot { status: &status, providers }, &policy, &rule,
+        &svc, &Snapshot { status: &status.clone().into(), providers }, &policy, &rule,
         Some(40.), at(NOW), false, |_| true,
     ).map(|(_, _, model)| model);
     let model = select(&json!({})).unwrap();
@@ -166,7 +166,7 @@ fn dispatch_eval_local_pin_requires_the_exact_live_text_endpoint() {
     rule.model = "bonsai-2.5-27b".into();
     let status = json!({});
     let select = |providers: &Value| dispatch_evaluate::preferred_loopback(
-        &svc, &Snapshot { status: &status, providers }, &policy, &rule,
+        &svc, &Snapshot { status: &status.clone().into(), providers }, &policy, &rule,
         Some(40.), at(NOW), false, |_| true,
     ).map(|(name, _, model)| (name, model));
     assert_eq!(select(&json!({})), Some(("bonsai", rule.model.clone())));
@@ -252,7 +252,7 @@ fn preferred_auto_delegates_try_mesh_then_text_endpoints_then_cloud() {
             &svc,
             // The simulated peer offers only Codex. Give Codex the most headroom.
             &Snapshot {
-                status: &dispatch_status(45.0, 20.0, 60.0),
+                status: &dispatch_status(45.0, 20.0, 60.0).into(),
                 providers: &json!({}),
             },
             Some(&store),
@@ -328,7 +328,7 @@ fn auto_delegate_uses_persisted_task_model_and_effort_without_upgrading() {
         route_full(
             &post("/v1/delegates", &hdr, payload.as_bytes()),
             &Snapshot {
-                status: &dispatch_status(15.0, quota, 10.0),
+                status: &dispatch_status(15.0, quota, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -390,7 +390,7 @@ fn auto_policy_breaker_blocks_delegates_until_successful_session_clear() {
         route_full(
             &post(path, &hdr, payload.to_string().as_bytes()),
             &Snapshot {
-                status: &dispatch_status(15.0, 20.0, 10.0),
+                status: &dispatch_status(15.0, 20.0, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {

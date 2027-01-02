@@ -64,7 +64,7 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
 
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
@@ -477,7 +477,7 @@ return {'ran': True}"#,
         crate::http::route_with_toggles_and_live(
             &req,
             &Snapshot {
-                status: &json!({}),
+                status: &json!({}).into(),
                 providers: &json!({}),
             },
             None,
@@ -571,7 +571,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
     if create_sqlite_fixture(&db_path, sql) {
         let (status, providers) = (json!({"ok": true}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let tok = BearerToken::new(TOKEN).unwrap();
@@ -599,7 +599,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
     let empty_fw = crate::storage::tests::temp_root("fw-live-coach-missing");
     let (status, providers) = (json!({"ok": true}), json!({}));
     let snap_missing = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok_missing = BearerToken::new(TOKEN).unwrap();
@@ -661,7 +661,7 @@ fn live_route_includes_33_plus_live_lessons_without_truncation() {
     if create_sqlite_fixture(&db_path, &sql) {
         let (status, providers) = (json!({"ok": true}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let tok = BearerToken::new(TOKEN).unwrap();
@@ -695,7 +695,7 @@ fn rag_collections_authenticates_and_persists_project_settings() {
     let fw_dir = crate::storage::tests::temp_root("fw-vector-route");
     let services = LiveServices::new().with_fw_dir(&fw_dir);
     let (status, providers) = (json!({}), json!({}));
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let token = BearerToken::new(TOKEN).unwrap();
     let route = |raw: Vec<u8>| {
         route_with_live_services(&raw, &snap, Some(&services), Some(&token), Utc::now())
@@ -760,7 +760,7 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
     {
         let (status, providers) = (json!({"ok": true}), json!({}));
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers,
         };
         let tok = BearerToken::new(TOKEN).unwrap();
@@ -923,7 +923,7 @@ d.close()
     // HTTP route /v1/rag/probe wired to LocalRagBackend returns real hits.
     let (status, providers) = (json!({}), json!({}));
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();

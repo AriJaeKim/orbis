@@ -391,7 +391,7 @@ fn assert_auto_web_and_detached_category(
     });
     let providers = json!({"codex": {"enabled": true}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let config = WebHostConfig::new().with_prompt_executor(Arc::new(Echo));

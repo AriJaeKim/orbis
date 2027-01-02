@@ -45,7 +45,7 @@ fn context_policy_http_validates_and_persists_across_restart() {
                 server
                     .serve_one_with_sessions(
                         &Snapshot {
-                            status: &s,
+                            status: &s.into(),
                             providers: &p
                         },
                         Some(&svc)

@@ -120,7 +120,7 @@ mod schedule_admission_tests {
             for (name, model) in [("antigravity_claude", "claude-opus-5-5"),
                 ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
                 let result = schedule_runner::admission::admit_pin(
-                    &Snapshot { status: &status, providers: &providers }, name, Some(model), None,
+                    &Snapshot { status: &status.clone().into(), providers: &providers }, name, Some(model), None,
                     &policy, store.load().ok().as_ref(), phase == "corrupt", ComputeContext::default(), false, None, fixed_now());
                 if phase == "off" {
                     result.unwrap();
@@ -183,7 +183,7 @@ mod schedule_admission_tests {
             // Orchestrators bypass holds and saved caps, but still need usable quota.
             let allowed = matches!(case, "hold" | "saved_cap");
             let pin = schedule_runner::admission::admit_pin(
-                &Snapshot { status: &status, providers: &providers },
+                &Snapshot { status: &status.clone().into(), providers: &providers },
                 "codex",
                 None,
                 None,
@@ -220,7 +220,7 @@ mod schedule_admission_tests {
         providers["codex"]["models"] = json!([ASTRA_MODEL]);
         providers["antigravity"] = json!({"enabled":true});
         let admit = |provider, model, level| schedule_runner::admission::admit_pin(
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             provider, Some(model), level, &AutoRoutePolicy::default(), None, false,
             ComputeContext::default(), false, None, fixed_now(),
         );
@@ -240,7 +240,7 @@ mod schedule_admission_tests {
     fn blind_pin_uses_the_selected_reviewer_family() {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             "claude", None, None, &AutoRoutePolicy::default(), None, false,
             ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
             false, None, fixed_now(),
@@ -291,7 +291,7 @@ mod schedule_admission_tests {
         providers["antigravity"] = json!({"enabled":false});
         let payload = json!({"thread_id":thread.id,"prompt":"ping","record_in_thread":true});
         let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
-        let response = route_with_web_host(&raw, &Snapshot { status:&status, providers:&providers },
+        let response = route_with_web_host(&raw, &Snapshot { status:&status.into(), providers:&providers },
             &cfg, None, fixed_now());
         assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
         assert_eq!(exec.calls.lock().unwrap()[0].0, "codex");
@@ -454,7 +454,7 @@ mod schedule_admission_tests {
         // Status itself has no hold, but toggles.json holds codex -> admit_pin must reject.
         assert_eq!(
             schedule_runner::admission::admit_pin(
-                &Snapshot { status: &status, providers: &providers },
+                &Snapshot { status: &status.clone().into(), providers: &providers },
                 "codex",
                 None,
                 None,
@@ -509,7 +509,7 @@ mod schedule_admission_tests {
             .unwrap();
         let burn_state = toggles.load().unwrap();
         schedule_runner::admission::admit_pin(
-            &Snapshot { status: &stale_held, providers: &providers },
+            &Snapshot { status: &stale_held.clone().into(), providers: &providers },
             "codex",
             None,
             None,
@@ -536,7 +536,7 @@ mod schedule_admission_tests {
             "resets_at": (fixed_now() + chrono::Duration::hours(48)).to_rfc3339()
         });
         let without_window = schedule_runner::admission::auto_cli(
-            &pace_status,
+            &pace_status.clone().into(),
             &providers,
             None,
             false,
@@ -561,7 +561,7 @@ mod schedule_admission_tests {
             .unwrap();
         let window_state = toggles.load().unwrap();
         let with_window = schedule_runner::admission::auto_cli(
-            &pace_status,
+            &pace_status.clone().into(),
             &providers,
             Some(&window_state),
             false,
@@ -622,7 +622,7 @@ mod schedule_admission_tests {
         let raw = http_post("/v1/prompt", payload.to_string().as_bytes(), "");
         let resp = route_with_web_host(
             &raw,
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.into(), providers: &providers },
             &cfg,
             None,
             fixed_now(),
@@ -684,7 +684,7 @@ mod schedule_admission_tests {
         // 4. Helper-level parity: non-orchestrator fails closed; orchestrator stays exempt.
         assert_eq!(
             schedule_runner::admission::admit_pin(
-                &Snapshot { status: &status, providers: &providers },
+                &Snapshot { status: &status.clone().into(), providers: &providers },
                 "codex",
                 None,
                 None,
@@ -700,7 +700,7 @@ mod schedule_admission_tests {
             "scheduled_thread_provider_unavailable"
         );
         schedule_runner::admission::admit_pin(
-            &Snapshot { status: &status, providers: &providers },
+            &Snapshot { status: &status.clone().into(), providers: &providers },
             "codex",
             None,
             None,
@@ -714,7 +714,7 @@ mod schedule_admission_tests {
         )
         .expect("orchestrator remains exempt when toggles.json is corrupt");
         assert!(schedule_runner::admission::auto_cli(
-            &status,
+            &status.clone().into(),
             &providers,
             None,
             true,
@@ -724,7 +724,7 @@ mod schedule_admission_tests {
             &AutoRoutePolicy::default(),
         ).is_none());
         assert!(schedule_runner::admission::auto_cli(
-            &status,
+            &status.into(),
             &providers,
             None,
             true,
@@ -789,7 +789,7 @@ fn scheduled_auto_fallback_only_reselects_on_pre_execution_failure() {
         let status = quota_status_with_meters(10., 10., 20., 20., 80., 80., json!({}));
         let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},
             "antigravity":{"enabled":false},"bonsai":{"enabled":false}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
         let payload = br#"{"prompt":"Summarize changes","provider":"auto"}"#;
         let resp = route_with_web_host(&http_post("/v1/prompt", payload, ""), &snap, &cfg, None, fixed_now());
         let calls = exec.calls.lock().unwrap();

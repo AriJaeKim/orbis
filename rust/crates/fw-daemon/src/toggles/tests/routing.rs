@@ -8,7 +8,7 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol", "shared-id"]});
     providers["claude"] = json!({"models":["Shared-ID", "claude-sonnet-5-5", "Vendor/Model@v2"]});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let tok = bearer();
@@ -144,7 +144,7 @@ fn default_schedule_provider_and_model_legacy_load_set_clear_and_routes() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -277,7 +277,7 @@ fn default_schedule_settings_reject_oversized_and_invalid_strings() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();

@@ -6,7 +6,7 @@ fn ml_dispatch_allows_current_models_and_rejects_legacy_claude() {
         route_full(
             &post(path, &hdr, task.to_string().as_bytes()),
             &Snapshot {
-                status: &dispatch_status(1., 20., 40.),
+                status: &dispatch_status(1., 20., 40.).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -145,7 +145,7 @@ fn read_only_prompt_never_drops_pins_or_falls_through_to_inline() {
                 payload.to_string().as_bytes(),
             ),
             &Snapshot {
-                status: &dispatch_status(40., 10., 20.),
+                status: &dispatch_status(40., 10., 20.).into(),
                 providers: &json!({"codex":{"enabled":true}}),
             },
             RouteServices {
@@ -228,7 +228,7 @@ fn read_only_console_never_retries_a_failed_loopback_on_cloud() {
         None,
         br#"{"prompt":"Summarize the notes","read_only":true}"#,
         &Snapshot {
-            status: &dispatch_status(40., 10., 20.),
+            status: &dispatch_status(40., 10., 20.).into(),
             providers: &json!({"codex":{"enabled":true}}),
         },
         Some(&web),
@@ -330,7 +330,7 @@ fn check_text_only_routing(open_prs: usize, clear: bool) {
             server
                 .serve_one_with_services(
                     &Snapshot {
-                        status: &status,
+                        status: &status.clone().into(),
                         providers: &json!({})
                     },
                     Some(svc.clone()),

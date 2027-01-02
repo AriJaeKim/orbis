@@ -211,7 +211,7 @@ mod tests {
             route_with_workspace_roots_and_web_host(
                 raw.as_bytes(),
                 &Snapshot {
-                    status: &empty,
+                    status: &empty.clone().into(),
                     providers: &empty,
                 },
                 Some(&roots),

@@ -531,7 +531,7 @@ mod estop_tests {
     fn estop_refuses_ad_hoc_detached_before_any_record_or_execution() {
         let dir = crate::storage::tests::TempDir::new("adhoc-estop");
         let store = AdHocStore::new(dir.path());
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         let req = serde_json::from_value(json!({"prompt": "go"})).unwrap();
         crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
         let result = store.spawn_detached(req, &snap, None, None, None, Utc::now());
@@ -568,7 +568,7 @@ mod estop_tests {
             tmp.path(), tmp.path().join("toggles.json"), Arc::new(crate::colab_routes::StdColabProcessRunner),
         ));
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         let request = |path: &str| format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: 0\r\n\r\n"
         );
@@ -612,7 +612,7 @@ mod estop_tests {
         let now = Utc::now();
         crate::estop::engage(dir.path(), None, now).unwrap();
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         let body = r#"{"provider":"anthropic","model":"claude-sonnet-4","skip":false}"#;
         let raw = format!("POST /v1/providers/eval HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert_error(route_with_provider_eval(raw.as_bytes(), &snap, Some(&store), Some(&token), now),
@@ -626,7 +626,7 @@ mod estop_tests {
         let live = crate::live_routes::LiveServices::new().with_daemon_dir(tmp.path())
             .with_snapshot_cache_ttl(std::time::Duration::from_secs(60));
         let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
-        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let snap = Snapshot { status: &json!({}).into(), providers: &json!({}) };
         let request = |method: &str, path: &str| {
             let raw = format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: 0\r\n\r\n"
@@ -658,7 +658,7 @@ mod estop_tests {
             );
             route_full(
                 raw.as_bytes(),
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 RouteServices { live_services: Some(&live), schedules: Some(&schedules), ..Default::default() },
                 Some(&BearerToken::new(token).unwrap()),
                 &T3QuotaConfig::default(),
@@ -746,7 +746,7 @@ mod estop_tests {
             );
             route_with_live_services(
                 raw.as_bytes(),
-                &Snapshot { status: &json!({}), providers: &json!({}) },
+                &Snapshot { status: &json!({}).into(), providers: &json!({}) },
                 Some(&live),
                 Some(&BearerToken::new(token).unwrap()),
                 Utc::now(),

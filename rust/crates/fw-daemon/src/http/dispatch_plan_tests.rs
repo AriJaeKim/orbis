@@ -113,7 +113,7 @@ fn dispatch_eval_and_auto_delegate_check_every_risk_text_source() {
         route_full(
             &post(path, &hdr, task.to_string().as_bytes()),
             &Snapshot {
-                status: &dispatch_status(70.0, 40.0, 10.0),
+                status: &dispatch_status(70.0, 40.0, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -177,7 +177,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
         route_full(
             &post(path, &hdr, input.to_string().as_bytes()),
             &Snapshot {
-                status: &dispatch_status(70.0, 40.0, 10.0),
+                status: &dispatch_status(70.0, 40.0, 10.0).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -419,7 +419,7 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
         route_full(
             raw,
             &Snapshot {
-                status: &dispatch_status(40., 10., 20.),
+                status: &dispatch_status(40., 10., 20.).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -570,7 +570,7 @@ fn check_text_endpoints(rules: Option<Vec<crate::auto_task_routing::AutoRoutingR
                     input.to_string().as_bytes(),
                 ),
                 &Snapshot {
-                    status: &dispatch_status(5., 20., 40.),
+                    status: &dispatch_status(5., 20., 40.).into(),
                     providers: &json!({}),
                 },
                 RouteServices {

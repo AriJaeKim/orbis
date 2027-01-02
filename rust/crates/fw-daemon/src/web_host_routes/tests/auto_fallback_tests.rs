@@ -26,7 +26,7 @@ fn post_api_prompt_auto_falls_back_to_candidate_two_and_records_trace() {
         "bonsai": { "enabled": false }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -106,7 +106,7 @@ fn post_api_prompt_auto_caps_attempts_and_respects_hold_and_burn_mode() {
         "bonsai": { "enabled": false }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -143,7 +143,7 @@ fn post_api_prompt_auto_caps_attempts_and_respects_hold_and_burn_mode() {
     let cap_cfg = WebHostConfig::new().with_prompt_executor(cap_exec.clone());
     let cap_status = quota_status_with_meters(10.0, 10.0, 20.0, 20.0, 30.0, 30.0, json!({}));
     let cap_snap = Snapshot {
-        status: &cap_status,
+        status: &cap_status.into(),
         providers: &providers,
     };
     let cap_payload = serde_json::to_vec(&json!({
@@ -185,7 +185,7 @@ fn post_api_prompt_auto_image_falls_back_only_to_vision_cloud_and_fails_closed()
         "bonsai": { "enabled": true }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -253,7 +253,7 @@ fn post_api_prompt_explicit_provider_fails_closed_without_fallback() {
         "bonsai": { "enabled": false }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let payload = serde_json::to_vec(&json!({
@@ -310,7 +310,7 @@ fn post_api_prompt_attaches_redacted_bounded_rag_trace_to_response_trace_and_his
         "codex": { "enabled": true }
     });
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 

@@ -153,7 +153,7 @@
         let updater = Arc::new(RepoUpdater::with_transport(&state_dir, transport.clone()));
         let (s, l) = snap_values();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &l,
         };
 
@@ -213,7 +213,7 @@
         updater.set_rollback_sha(Some(rollback)).unwrap();
         let (s, l) = snap_values();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &l,
         };
 
@@ -319,7 +319,7 @@
         let updater = Arc::new(RepoUpdater::with_transport(&state_dir, transport.clone()));
         let (s, l) = snap_values();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &l,
         };
 

@@ -647,7 +647,7 @@
             None,
             br#"{"thread_id":"shared-work","prompt":"collide","record_in_thread":true}"#,
             &Snapshot {
-                status: &status_json,
+                status: &status_json.into(),
                 providers: &providers_json,
             },
             Some(&dev_interactive),
@@ -768,7 +768,7 @@
             None,
             br#"{"thread_id":"main-console","prompt":"Generate me a cat","record_in_thread":true}"#,
             &Snapshot {
-                status: &status_json,
+                status: &status_json.into(),
                 providers: &providers_json,
             },
             Some(&interactive_web),

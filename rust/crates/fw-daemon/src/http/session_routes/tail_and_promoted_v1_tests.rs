@@ -65,7 +65,7 @@ fn v1_thread_output_and_tail_read_from_thread_store_tail_page() {
     let svc = SessionService::with_optional_runner(store, None);
     let tok = BearerToken::new(TOK).unwrap();
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
 
     let out_res = route_with_sessions(
         &authed_get("/v1/thread-output?id=thr_tail_http"),
@@ -106,7 +106,7 @@ fn typed_tool_output_requires_auth_and_existing_project_membership() {
     let token = BearerToken::new(TOK).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let post = |project: &str, role: &str, auth: bool| {
@@ -151,7 +151,7 @@ fn tool_output_keeps_a_valid_call_id_and_rejects_a_malformed_one() {
     let token = BearerToken::new(TOK).unwrap();
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     let post = |id: Value| {
@@ -243,7 +243,7 @@ fn v1_thread_get_includes_parent_delegates_only() {
     let svc = SessionService::with_optional_runner(store, None);
     let tok = BearerToken::new(TOK).unwrap();
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
 
     for path in ["/v1/threads/thr_parent", "/v1/threads/thr_parent?max_bytes=4096"] {
         let res = route_with_sessions(&authed_get(path), &snap, Some(&svc), Some(&tok), now);
@@ -314,7 +314,7 @@ fn get_thread_bounds_default_and_paged_tail() {
     let svc = SessionService::with_optional_runner(store, None);
     let tok = BearerToken::new(TOK).unwrap();
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
 
     // Paged GET /v1/threads/{id}?max_bytes=... uses bounded tail seek without full load.
     let paged_res = route_with_sessions(

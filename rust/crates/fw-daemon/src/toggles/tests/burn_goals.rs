@@ -6,7 +6,7 @@ fn burn_goals_crud_legacy_load_and_partial_toggle() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();
@@ -111,7 +111,7 @@ fn burn_goals_validation_rejects_invalid_inputs_and_corrupt_disk() {
     let store = ToggleStore::new(&root);
     let (st, pr) = snap_values();
     let snap = Snapshot {
-        status: &st,
+        status: &st.into(),
         providers: &pr,
     };
     let tok = bearer();

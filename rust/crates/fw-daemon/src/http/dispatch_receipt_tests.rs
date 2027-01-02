@@ -57,7 +57,7 @@ fn dispatch_eval_guards_match_auto_and_local_preference() {
         route_full(
             &post(path, &hdr, input.to_string().as_bytes()),
             &Snapshot {
-                status: &status,
+                status: &status.clone().into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -142,7 +142,7 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile_during_estop() {
         route_full(
             &post("/v1/dispatch/t3", &hdr, request.to_string().as_bytes()),
             &Snapshot {
-                status: &dispatch_status(50., 10., 70.),
+                status: &dispatch_status(50., 10., 70.).into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -261,7 +261,7 @@ fn concurrent_prepares(mode: Option<&str>, weekly_reset: Option<&str>) {
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let send = |request: Value| body(&route_full(
         &post("/v1/dispatch/t3", &hdr, request.to_string().as_bytes()),
-        &Snapshot { status: &status, providers: &json!({}) },
+        &Snapshot { status: &status.clone().into(), providers: &json!({}) },
         RouteServices {
             sessions: Some(&svc),
             toggles: Some(&toggles),
@@ -323,7 +323,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
                 task.to_string().as_bytes(),
             ),
             &Snapshot {
-                status: &status,
+                status: &status.clone().into(),
                 providers: &json!({}),
             },
             RouteServices {
@@ -410,7 +410,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
     );
     let denied = body(&dispatch_evaluate::respond_dispatch_evaluate(
         &parse_head(&raw).unwrap(),
-        &Snapshot { status: &status, providers: &json!({}) },
+        &Snapshot { status: &status.clone().into(), providers: &json!({}) },
         now,
         None,
         Some(&store),
@@ -518,7 +518,7 @@ fn guarded_dispatch(path: &str, guards: Value, ram: f64, cpu: Option<f64>, link:
     }
     let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(ram, cpu);
     let status = dispatch_status(50., 10., 70.);
-    let snap = Snapshot { status: &status, providers: &json!({}) };
+    let snap = Snapshot { status: &status.into(), providers: &json!({}) };
     let live = delegate_guards::sample(Some(ram), Some(200.), Some(0));
     if path == "/v1/delegates" {
         // The server places delegates itself, with this context, before the shared router.

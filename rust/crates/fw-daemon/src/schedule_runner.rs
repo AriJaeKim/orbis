@@ -213,7 +213,7 @@ impl PromptExecutorScheduleDispatcher {
                     toggle_unavailable,
                 )
                 .unwrap_or(status);
-                (status, providers)
+                (std::sync::Arc::new(status), providers)
             })
         } else {
             None

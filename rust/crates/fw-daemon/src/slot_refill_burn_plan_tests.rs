@@ -439,7 +439,7 @@ fn slot_refill_final_meter_drift_holds_only_the_changed_provider() {
         for i in 0..3 { queue_item(&dir, "orbis", i); }
         let updates = rt.meters.clone();
         let mut calls = 0;
-        tick(&mut rt, &status, Some(epoch_now()), || {
+        tick(&mut rt, &status.clone().into(), Some(epoch_now()), || {
             calls += 1;
             // Initial occupancy, then claim and locked admission for each launch.
             if calls == if mixed { 5 } else { 3 } {
@@ -584,7 +584,7 @@ fn slot_refill_refusal_recovers_while_web_prompt_is_active() {
         queue_item(&dir, "orbis", i);
     }
     let tick_with_prompt = |rt: &mut SlotRefillRuntime, status: &Value| -> Value {
-        tick(rt, status, Some(epoch_now()), || Some(1), Some(&svc), || Some(40.0)).unwrap();
+        tick(rt, &status.clone().into(), Some(epoch_now()), || Some(1), Some(&svc), || Some(40.0)).unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         doc["summary"].clone()
     };

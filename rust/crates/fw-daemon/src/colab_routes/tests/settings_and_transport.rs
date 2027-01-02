@@ -4,7 +4,7 @@ use super::*;
 fn patch_settings_toggles_always_active_fail_closed() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
@@ -85,7 +85,7 @@ fn patch_settings_toggles_always_active_fail_closed() {
 fn patch_settings_validates_and_updates_daily_cu_cap() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
@@ -205,7 +205,7 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
 fn auth_and_method_checks_fail_closed() {
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();
@@ -297,7 +297,7 @@ fn loopback_server_serves_patch_and_post_colab_routes_over_tcp() {
         });
         let (s, p) = empty_snap();
         let snap = Snapshot {
-            status: &s,
+            status: &s.into(),
             providers: &p,
         };
         let mut served = false;
@@ -350,7 +350,7 @@ fn gpu_tier_g4_and_h100_serde_and_start_requests_work() {
 
     let (s, p) = empty_snap();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &p,
     };
     let mock = MockColabController::stopped_with_headroom();

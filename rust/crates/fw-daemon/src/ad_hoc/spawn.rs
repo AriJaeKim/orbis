@@ -145,9 +145,9 @@ impl AdHocStore {
         }
         let toggle_state = toggle_state.ok().flatten();
         let pacing_status = match &toggle_state {
-            Some(state) if is_auto => std::borrow::Cow::Owned(
+            Some(state) if is_auto => std::borrow::Cow::Owned(std::sync::Arc::new(
                 crate::dispatch_eval::usage::routing_status(snap.status, state),
-            ),
+            )),
             _ => std::borrow::Cow::Borrowed(snap.status),
         };
         let providers = snap.providers;

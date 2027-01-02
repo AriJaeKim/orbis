@@ -3,7 +3,7 @@ fn route_pipeline_host_memory_overrides_snapshot() {
     let mut status = dispatch_status(10.0, 10.0, 10.0);
     status["host"] = json!({"memory":{"used_percent":35.0}});
     let snap = Snapshot {
-        status: &status,
+        status: &status.clone().into(),
         providers: &json!({}),
     };
     let raw = post(
@@ -56,7 +56,7 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     let toggles = ToggleStore::new(&root);
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let send = |raw: &[u8]| {
@@ -170,7 +170,7 @@ fn route_pipeline_peers_and_balance_use_configured_services() {
     let telemetry =
         crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0);
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let token = bearer();
@@ -213,7 +213,7 @@ fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
     let toggles = ToggleStore::new(&root);
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let token = bearer();
@@ -294,7 +294,7 @@ fn route_pipeline_peers_list_answers_while_discovery_is_blocked() {
     live.daemon_dir = Some(root.clone());
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     let snap = Snapshot {
-        status: &status(),
+        status: &status().into(),
         providers: &providers(),
     };
     let begun = std::time::Instant::now();
@@ -343,7 +343,7 @@ fn project_pool_routes_report_budgets_and_hold_paused_projects() {
     let send = |raw: &[u8]| {
         let response = route_full(
             raw,
-            &Snapshot { status: &live_delegate_status(), providers: &providers() },
+            &Snapshot { status: &live_delegate_status().into(), providers: &providers() },
             RouteServices {
                 sessions: Some(&svc),
                 toggles: Some(&toggles),

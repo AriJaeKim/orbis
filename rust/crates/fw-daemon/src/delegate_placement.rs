@@ -261,7 +261,7 @@ fn place_admitted_delegate(
     let toggle_state = delegate_guards::placement_settings(
         toggles, svc, ml || input.provider == "auto",
     )?;
-    let pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, &toggle_state);
+    let pacing_status = std::sync::Arc::new(crate::dispatch_eval::usage::routing_status(snap.status, &toggle_state));
     let snap = &Snapshot { status: &pacing_status, providers: snap.providers };
     let ml_isolation = toggle_state.safety_guardrails.claude_ml_context_isolation;
     if ml_isolation && task.excludes_claude_target(&input.provider, input.model.as_deref()) { return Err(error(409, "claude_ml_context_excluded")); }

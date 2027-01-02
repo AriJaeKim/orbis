@@ -133,7 +133,7 @@
         let status = fresh_snapshot(now);
         let providers_val = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers_val,
         };
         let paths = StandaloneCutoverPaths {
@@ -211,7 +211,7 @@
         let status = fresh_snapshot(now);
         let providers_val = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers_val,
         };
         let paths = StandaloneCutoverPaths {
@@ -294,7 +294,7 @@
         let status = fresh_snapshot(now);
         let providers_val = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers_val,
         };
         let paths = StandaloneCutoverPaths {
@@ -347,7 +347,7 @@
         let empty_status = json!({});
         let providers_val = json!({});
         let snap = Snapshot {
-            status: &empty_status,
+            status: &empty_status.into(),
             providers: &providers_val,
         };
         let paths = StandaloneCutoverPaths {
@@ -390,7 +390,7 @@
         // Stale heartbeat + missing web UI file fails closed as blocked.
         let stale = stale_snapshot(now);
         let stale_snap = Snapshot {
-            status: &stale,
+            status: &stale.into(),
             providers: &providers_val,
         };
         let stale_paths = StandaloneCutoverPaths {
@@ -424,7 +424,7 @@
         let status = fresh_snapshot(now);
         let providers_val = json!({});
         let snap = Snapshot {
-            status: &status,
+            status: &status.into(),
             providers: &providers_val,
         };
 

@@ -39,7 +39,7 @@ fn project_ownership_survives_bridge_changes_and_both_deletion_directions() {
         let response = route_full(
             &json_request(method, path, &auth(&format!("Bearer {TOKEN}")), &bytes),
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -128,7 +128,7 @@ fn project_rules_and_project_crud_auth_and_persistence() {
         route_full(
             &json_request(method, path, authorization, &bytes),
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -313,7 +313,7 @@ fn rag_policy_post_saves_atomically_and_rejects_invalid_sources_without_changes(
         route_full(
             raw,
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -414,7 +414,7 @@ fn projects_respect_file_visibility() {
         route_full(
             raw,
             &Snapshot {
-                status: &status(),
+                status: &status().into(),
                 providers: &providers(),
             },
             RouteServices {
@@ -455,7 +455,7 @@ fn projects_reject_redirected_parent() {
     let response = route_with_design_docs(
         &get("/v1/projects", &auth(&format!("Bearer {TOKEN}"))),
         &Snapshot {
-            status: &status(),
+            status: &status().into(),
             providers: &providers(),
         },
         Some(&docs),

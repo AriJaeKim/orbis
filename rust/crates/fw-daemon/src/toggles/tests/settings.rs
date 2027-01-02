@@ -5,7 +5,7 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
     let store = ToggleStore::new(temp_root("dashboard-engine"));
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let send = |body: &Value| {
@@ -95,7 +95,7 @@ fn slot_refill_burn_min_streams_http_round_trips_and_validates() {
     let store = ToggleStore::new(temp_root("dashboard-engine-burn-min"));
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let send = |body: &Value| {
@@ -291,7 +291,7 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
     let body = json!({"maximize_usage": settings, "expected_maximize_usage": null}).to_string();
     let (status, providers) = snap_values();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let bearer = bearer();
@@ -325,7 +325,7 @@ fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
     let read = |path: &str, status: &Value| {
         let providers = json!({});
         let snap = Snapshot {
-            status,
+            status: &status.clone().into(),
             providers: &providers,
         };
         let request = req_bytes("GET", path, &auth_hdr(), b"");
@@ -365,7 +365,7 @@ fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
 fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_values() {
     let store = ToggleStore::new(temp_root("project-pool-settings"));
     let (status, providers) = snap_values();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let send = |refill: Value| {
         let bytes = json!({"engine_settings":{
             "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
@@ -430,7 +430,7 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
 fn project_pool_patch_preserves_saved_refill_mode_when_older_client_omits_it() {
     let store = ToggleStore::new(temp_root("project-pool-refill-mode-compat"));
     let (status, providers) = snap_values();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
     let patch = |pools: Value| {
         let bytes = json!({"engine_settings":{
             "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",

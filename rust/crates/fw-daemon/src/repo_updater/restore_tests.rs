@@ -17,7 +17,7 @@ fn remove_restore_idempotency_body_validation_and_pending_journal_rollback_sha()
     let updater_no_install = Arc::new(RepoUpdater::with_transport(&state_dir, transport.clone()));
     let (s, l) = snap_values();
     let snap = Snapshot {
-        status: &s,
+        status: &s.into(),
         providers: &l,
     };
 
@@ -305,7 +305,7 @@ fn loopback_server_with_rw_options_wires_install_dir_for_rollback_binary_sha256(
         bytes
     });
     let (s, l) = snap_values();
-    let snap = Snapshot { status: &s, providers: &l };
+    let snap = Snapshot { status: &s.into(), providers: &l };
     let until = Instant::now() + Duration::from_secs(2);
     while !client.is_finished() && Instant::now() < until {
         server.serve_one(&snap).unwrap();

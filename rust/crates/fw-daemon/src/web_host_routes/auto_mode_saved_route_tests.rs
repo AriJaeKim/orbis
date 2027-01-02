@@ -26,7 +26,7 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.clone().into(), providers: &providers };
 
     // 1. Composer on Auto honors saved agy / gemini-helium (not gemini-4-neon).
     let body = json!({
@@ -65,7 +65,7 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
     let mut disabled_providers = providers.clone();
     disabled_providers["antigravity"]["enabled"] = json!(false);
     let disabled_snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &disabled_providers,
     };
     let resp = route_with_web_host(
@@ -145,7 +145,7 @@ fn auto_prompt_never_bypasses_ml_target_policy_with_saved_route() {
         .with_prompt_executor(exec.clone());
     cfg.interactive_browser = true;
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
 
     for (id, prompt) in [
         ("agy-helium", "Continue"),
@@ -195,7 +195,7 @@ fn auto_prompt_rejects_denylisted_saved_model_with_400() {
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = json!({
@@ -247,7 +247,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &held_status,
+            status: &held_status.clone().into(),
             providers: &providers,
         },
         &cfg,
@@ -269,7 +269,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
-            status: &base_status,
+            status: &base_status.clone().into(),
             providers: &providers,
         },
         &corrupt_cfg,
@@ -295,7 +295,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
         let resp = route_with_web_host(
             &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
             &Snapshot {
-                status: &capped_status,
+                status: &capped_status.into(),
                 providers: &providers,
             },
             &cfg,
@@ -329,7 +329,7 @@ fn auto_prompt_agy_vision_retains_saved_target_and_respects_executor_vision() {
     let store = Arc::new(Mutex::new(store));
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let body = json!({
@@ -427,7 +427,7 @@ fn auto_prompt_respects_project_lead_control_and_thread_project_assignment() {
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -493,7 +493,7 @@ fn auto_prompt_persisted_thread_project_overrides_conflicting_request_project() 
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -567,7 +567,7 @@ fn auto_prompt_project_controlled_lead_applies_non_first_target_provider_model_a
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
 
@@ -628,7 +628,7 @@ fn auto_prompt_fails_closed_on_ambiguous_lead_and_corrupt_native_thread() {
         .with_prompt_threads(Arc::new(Mutex::new(store)))
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let snap = Snapshot { status: &status, providers: &providers };
+    let snap = Snapshot { status: &status.into(), providers: &providers };
 
     // Ambiguous lead appointment and corrupt native thread state fail closed (no fallback to req.project).
     for id in ["conflict-chat", "corrupt-chat"] {
@@ -684,7 +684,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     let claude_only = json!({"claude": {"enabled": true}, "codex": {"enabled": false}, "antigravity": {"enabled": false}});
     let post = |tid: &str, provs: &Value| route_with_web_host(
         &http_post("/v1/prompt", json!({"thread_id": tid, "log_in_thread": true, "provider": "auto", "prompt": "Continue"}).to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: provs }, &cfg, None, fixed_now(),
+        &Snapshot { status: &status.clone().into(), providers: provs }, &cfg, None, fixed_now(),
     );
 
     // 1. Even when Claude has lowest usage, neutral follow-up on Auto ML thread picks an ML target.
@@ -748,7 +748,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     });
     let resp = route_with_web_host(
         &http_post("/v1/prompt", browser_body.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+        &Snapshot { status: &status.clone().into(), providers: &claude_only }, &cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let req = exec.recorded.lock().unwrap().pop().unwrap();
@@ -773,7 +773,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     });
     let resp = route_with_web_host(
         &http_post("/v1/prompt", forged_ml.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+        &Snapshot { status: &status.clone().into(), providers: &claude_only }, &cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let call = exec.recorded.lock().unwrap().pop().unwrap();
@@ -792,7 +792,7 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     });
     let resp = route_with_web_host(
         &http_post("/v1/prompt", dup_copy.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+        &Snapshot { status: &status.clone().into(), providers: &claude_only }, &cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let call = exec.recorded.lock().unwrap().pop().unwrap();

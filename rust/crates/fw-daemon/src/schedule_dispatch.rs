@@ -47,7 +47,7 @@ fn dashboard_views_keep_peer_scopes_separate() {
         );
         route_full(
             raw.as_bytes(),
-            &Snapshot { status: &json!({}), providers: &json!({}) },
+            &Snapshot { status: &json!({}).into(), providers: &json!({}) },
             RouteServices { workload_balancer: Some(&balancer), ..Default::default() },
             Some(&token), &T3QuotaConfig::default(), Utc::now(),
         )

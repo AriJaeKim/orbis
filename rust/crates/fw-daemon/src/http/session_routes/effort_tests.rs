@@ -13,7 +13,7 @@ fn send(root: &Path, method: &str, target: &str, body: &Value) -> (u16, Value) {
         body.len()
     );
     let empty = json!({});
-    let snap = Snapshot { status: &empty, providers: &empty };
+    let snap = Snapshot { status: &empty.clone().into(), providers: &empty };
     let r = route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&auth), Utc::now());
     (r.status, serde_json::from_slice(&r.body).unwrap())
 }

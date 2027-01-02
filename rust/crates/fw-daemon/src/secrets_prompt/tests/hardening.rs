@@ -11,7 +11,7 @@ fn post(store: &SecretPromptStore, path: &str, body: &str) -> Response {
     route_with_secrets_prompt(
         &auth_post(path, body),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         store,

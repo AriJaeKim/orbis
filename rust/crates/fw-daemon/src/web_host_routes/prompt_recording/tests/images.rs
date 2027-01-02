@@ -11,7 +11,7 @@ fn accepted_images_survive_readback_restart_and_replay_with_original_text() {
     let first = old.file_name().unwrap().to_str().unwrap();
     let text = "  compare these\nplease  ";
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let body = json!({
@@ -95,7 +95,7 @@ fn accepted_images_survive_readback_restart_and_replay_with_original_text() {
 fn rejected_upload_after_inline_image_leaves_no_recording_or_staged_files() {
     let (root, cfg, executor) = fixture();
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({}).into(),
         providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
     };
     let body = json!({

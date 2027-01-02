@@ -5,7 +5,7 @@ fn settings_api_persists_connector_events_and_webhook_delivers_only_to_opted_in(
     let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
     let providers = json!({});
     let snap = Snapshot {
-        status: &status,
+        status: &status.into(),
         providers: &providers,
     };
     let choices = ModularChoicesStore::new(&dir);

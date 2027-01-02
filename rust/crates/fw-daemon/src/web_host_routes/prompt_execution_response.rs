@@ -466,7 +466,7 @@ mod tests {
             .with_timezone(&Utc);
         let status = json!({});
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
 
         for (label, archive, expect_remaining) in [
             ("failed-persist", true, 1usize),
@@ -538,7 +538,7 @@ mod tests {
             .with_timezone(&Utc);
         let status = json!({});
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
-        let snap = Snapshot { status: &status, providers: &providers };
+        let snap = Snapshot { status: &status.into(), providers: &providers };
 
         struct EvidenceThenPass(Mutex<usize>);
         impl PromptExecutor for EvidenceThenPass {

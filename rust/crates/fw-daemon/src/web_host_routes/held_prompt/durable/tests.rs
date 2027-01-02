@@ -85,7 +85,7 @@ impl Fixture {
 
 fn with_snapshot<T>(run: impl FnOnce(&Snapshot<'_>) -> T) -> T {
     let providers = json!({"codex":{"enabled":true,"models":["gpt-5.4"]}});
-    run(&Snapshot { status: &json!({}), providers: &providers })
+    run(&Snapshot { status: &json!({}).into(), providers: &providers })
 }
 
 fn view(cfg: &WebHostConfig, at: i64) -> Option<crate::provider_outage::View> {

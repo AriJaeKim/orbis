@@ -54,7 +54,7 @@ impl LoopbackServer {
             fw_dir: fw_dir.map(std::path::Path::to_path_buf),
             auto_policy: self.auto_policy.clone(),
             provider_eval: self.provider_eval.clone(),
-            status: snap.status.clone(),
+            status: Arc::clone(snap.status),
             providers: snap.providers.clone(),
             now,
         };

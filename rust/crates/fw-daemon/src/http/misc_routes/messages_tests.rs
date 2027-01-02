@@ -36,7 +36,7 @@ fn send_http(
     raw.push_str(body);
     let empty = json!({});
     let snap = Snapshot {
-        status: &empty,
+        status: &empty.clone().into(),
         providers: &empty,
     };
     route_with_sessions(raw.as_bytes(), &snap, Some(svc), Some(&auth), now)
@@ -63,7 +63,7 @@ fn console_http(
     route_full(
         raw.as_bytes(),
         &Snapshot {
-            status: &empty,
+            status: &empty.clone().into(),
             providers: &empty,
         },
         RouteServices {

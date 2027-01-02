@@ -103,7 +103,7 @@ fn every_outcome_keeps_the_ids_and_no_payload() {
             None,
             body.to_string().as_bytes(),
             &Snapshot {
-                status: &empty,
+                status: &empty.into(),
                 providers: &providers,
             },
             Some(&config),

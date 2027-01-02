@@ -523,3 +523,36 @@ fn validated_calls_without_writes_keep_savings_without_rates() {
     bucket["calls"] = json!([bucket["totals"]]);
     assert_eq!(project_fixture(&summary).unwrap()["net_cache_savings_usd"], 3.0);
 }
+
+#[test]
+fn the_heartbeat_waits_for_its_cadence_but_an_on_demand_refresh_does_not() {
+    use std::time::{Duration, Instant};
+    let dir = storage::tests::temp_root("fw-token-economics-gate");
+    let path = dir.join("summary.json");
+    let valid = serde_json::to_vec(&summary_fixture()).unwrap();
+    fs::write(&path, &valid).unwrap();
+    let cache = TokenEconomicsCache::spawn(Some(path.clone()), None);
+    // The summary sits in the state directory here, so no watch is armed on any platform.
+    cache.set_pr_dir(&dir, |_| Vec::new());
+    let available = || {
+        cache.wait_for_idle();
+        cache.snapshot()["available"] == true
+    };
+    assert!(available());
+
+    let start = Instant::now();
+    assert!(cache.heartbeat_refresh(start));
+    assert!(available());
+    fs::write(&path, b"{corrupt").unwrap();
+    assert!(!cache.heartbeat_refresh(start + Duration::from_secs(1)));
+    assert!(available(), "a gated beat does not probe");
+    cache.trigger_refresh();
+    assert!(!available(), "an on-demand refresh probes at once");
+
+    fs::write(&path, &valid).unwrap();
+    assert!(cache.heartbeat_refresh(start + Duration::from_secs(61)));
+    assert!(available());
+
+    drop(cache);
+    fs::remove_dir_all(dir).unwrap();
+}
