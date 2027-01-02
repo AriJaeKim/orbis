@@ -34,6 +34,12 @@ impl Default for SubthreadQuery {
     }
 }
 
+fn parse_ascii_usize(value: &str) -> Option<usize> {
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse::<usize>().ok())
+        .flatten()
+}
+
 pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPageQuery>, &'static str> {
     let query = query.unwrap_or_default();
     if query == "full=1" { return Ok(None); }
@@ -50,7 +56,7 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
             "include_delegates" if value == "0" && include_delegates => include_delegates = false,
             "include_delegates" => return Err("invalid_query_parameter"),
             "max_bytes" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
+                let parsed = parse_ascii_usize(value).ok_or("invalid_thread_page_limit")?;
                 if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
                     return Err("invalid_thread_page_limit");
                 }
@@ -61,7 +67,7 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
                 }
             }
             "subthreads_limit" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_subthreads_limit")?;
+                let parsed = parse_ascii_usize(value).ok_or("invalid_subthreads_limit")?;
                 if !(1..=MAX_SUBTHREADS).contains(&parsed) || subthreads_limit.replace(parsed).is_some() {
                     return Err("invalid_subthreads_limit");
                 }
@@ -107,7 +113,7 @@ pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<St
         let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
         match key {
             "max_bytes" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
+                let parsed = parse_ascii_usize(value).ok_or("invalid_thread_page_limit")?;
                 if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
                     return Err("invalid_thread_page_limit");
                 }
@@ -158,7 +164,7 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
                 }
             }
             "max_bytes" => {
-                let bytes = value.parse::<usize>().map_err(|_| "invalid_max_bytes")?;
+                let bytes = parse_ascii_usize(value).ok_or("invalid_max_bytes")?;
                 if bytes == 0 || result.max_bytes.replace(bytes).is_some() {
                     return Err("invalid_max_bytes");
                 }
@@ -189,7 +195,7 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
                 }
             }
             "limit" => {
-                let parsed = value.parse::<usize>().map_err(|_| "invalid_limit")?;
+                let parsed = parse_ascii_usize(value).ok_or("invalid_limit")?;
                 if !(1..=1000).contains(&parsed) || result.limit.replace(parsed).is_some() {
                     return Err("invalid_limit");
                 }
@@ -337,4 +343,127 @@ pub(super) fn thread_page_from_tail(
         "older_cursor": older_cursor,
         "has_more": page.has_more,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_queries_reject_signed_zero_overflow_and_duplicate_numeric_params() {
+        let over_page = THREAD_PAGE_MAX_BYTES + 1;
+        for q in [
+            "max_bytes=+10",
+            "max_bytes=0",
+            "max_bytes=99999999999999999999999999",
+            "max_bytes=10&max_bytes=20",
+            "subthreads_limit=+2",
+            "subthreads_limit=0",
+            "subthreads_limit=101",
+            "subthreads_limit=2&subthreads_limit=3",
+            "noequals",
+        ] {
+            assert!(thread_page_query(Some(q)).is_err(), "page: {q}");
+        }
+        assert_eq!(
+            thread_page_query(Some(&format!("max_bytes={over_page}"))).err(),
+            Some("invalid_thread_page_limit")
+        );
+        assert_eq!(
+            thread_tail_query(Some("max_bytes=+64")).err(),
+            Some("invalid_thread_page_limit")
+        );
+        assert_eq!(
+            thread_tail_query(Some("before_id=bad/id")).err(),
+            Some("invalid_thread_page_cursor")
+        );
+        for q in [
+            "max_bytes=+10",
+            "max_bytes=0",
+            "limit=+5",
+            "limit=0",
+            "limit=1001",
+            "limit=1&limit=2",
+            "archived=yes",
+            "view=compact",
+            "view=summary&view=full",
+            "include_children=0",
+        ] {
+            assert!(threads_list_query(Some(q)).is_err(), "list: {q}");
+        }
+    }
+
+    #[test]
+    fn thread_page_query_and_threads_list_query_enforce_mode_combinations() {
+        for q in [
+            "preview=1&max_bytes=10",
+            "include_delegates=0",
+            "include_delegates=0&preview=1&cursor=abc",
+            "include_delegates=0&cursor=abc&subthreads_limit=5",
+        ] {
+            assert_eq!(
+                thread_page_query(Some(q)).err(),
+                Some("invalid_query_parameter"),
+                "{q}"
+            );
+        }
+        for q in [
+            "view=full&include_children=1",
+            "view=full&max_bytes=100",
+        ] {
+            assert_eq!(
+                threads_list_query(Some(q)).err(),
+                Some("invalid_query_parameter"),
+                "{q}"
+            );
+        }
+        assert_eq!(
+            threads_list_query(Some("view=full&cursor=abc")).err(),
+            Some("invalid_thread_list_cursor")
+        );
+        let parsed = schedules_list_query(Some("category=autopilot&compact=1")).unwrap();
+        assert_eq!(parsed.category, Some(ScheduleCategory::Autopilot));
+        assert!(parsed.compact);
+        assert_eq!(
+            schedules_list_query(Some("category=unknown")).err(),
+            Some("invalid_category")
+        );
+        assert_eq!(
+            schedules_list_query(Some("compact=1&compact=0")).err(),
+            Some("duplicate_query_parameter")
+        );
+    }
+
+    #[test]
+    fn decode_thread_page_cursor_rejects_odd_hex_mismatch_and_invalid_before_id() {
+        for bad in ["a", "zz", &hex_encode(b"{not-json")] {
+            assert_eq!(decode_thread_page_cursor("t1", bad).unwrap_err().status, 400);
+        }
+        let extra = hex_encode(
+            br#"{"thread_id":"t1","clear_generation":"","before_id":"m1","extra":1}"#,
+        );
+        assert_eq!(decode_thread_page_cursor("t1", &extra).unwrap_err().status, 400);
+
+        let wrong_thread = hex_encode(
+            br#"{"thread_id":"other","clear_generation":"","before_id":"m1"}"#,
+        );
+        let err = decode_thread_page_cursor("t1", &wrong_thread).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert!(String::from_utf8_lossy(&err.body).contains("cursor_thread_mismatch"));
+
+        let bad_msg = hex_encode(
+            br#"{"thread_id":"t1","clear_generation":"","before_id":"../escape"}"#,
+        );
+        let err = decode_thread_page_cursor("t1", &bad_msg).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert!(String::from_utf8_lossy(&err.body).contains("cursor_expired"));
+
+        let valid = hex_encode(
+            br#"{"thread_id":"t1","clear_generation":"g1","before_id":"msg-1"}"#,
+        );
+        let decoded = decode_thread_page_cursor("t1", &valid).unwrap();
+        assert_eq!(decoded.thread_id, "t1");
+        assert_eq!(decoded.clear_generation, "g1");
+        assert_eq!(decoded.before_id, "msg-1");
+    }
 }

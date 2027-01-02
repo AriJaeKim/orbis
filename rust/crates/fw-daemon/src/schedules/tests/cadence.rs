@@ -379,3 +379,93 @@ fn daily_cron_matches_fw_core_scheduler_utc_occurrence_and_skip() {
     assert!(evaluate_due_with_skip(&job, 1, secs(tomorrow), &mut state));
     assert_eq!(request_skip_next(&mut state, 1, tomorrow), SkipNextOutcome::AlreadyClaimed);
 }
+
+#[test]
+fn cron_rejects_signed_empty_and_malformed_field_syntax() {
+    for expr in [
+        "",
+        "   ",
+        "+0 +9 * * *",
+        "*/+5 * * * *",
+        "+1-5 * * * *",
+        "1-+5 * * * *",
+        "1,,2 * * * *",
+        ",1 * * * *",
+        "1, * * * *",
+        "1/2/3 * * * *",
+        "1-2-3 * * * *",
+        "0 0 * * * *",
+    ] {
+        assert!(ParsedCron::parse(expr).is_err(), "{expr:?}");
+    }
+    assert!(super::super::cron::daily_job("+0 +9 * * *").is_none());
+}
+
+#[test]
+fn cron_interval_overflow_and_bounds_fail_closed() {
+    use super::super::cron::compute_next_run_ms;
+    assert!(
+        compute_next_run_ms(
+            &ScheduleCadence::Interval {
+                interval_secs: MIN_INTERVAL_SECS - 1
+            },
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        compute_next_run_ms(
+            &ScheduleCadence::Interval {
+                interval_secs: MAX_INTERVAL_SECS + 1
+            },
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        compute_next_run_ms(
+            &ScheduleCadence::Interval {
+                interval_secs: MIN_INTERVAL_SECS
+            },
+            i64::MAX
+        )
+        .is_err()
+    );
+    let cron = ParsedCron::parse("* * * * *").unwrap();
+    assert!(cron.next_after_ms(i64::MAX).is_err());
+}
+
+#[test]
+fn schedules_validation_rejects_invalid_labels_ids_efforts_and_routing_combos() {
+    use super::super::validation::{
+        validate_optional_id, validate_reasoning_effort, validate_requested_status,
+        validate_short_label,
+    };
+    assert!(validate_short_label("   ", "name", 16).is_err());
+    assert!(validate_short_label(&"a".repeat(17), "name", 16).is_err());
+    assert!(validate_short_label("bad\x7flabel", "name", 16).is_err());
+    assert_eq!(validate_short_label("  ok  ", "name", 16).unwrap(), "ok");
+
+    assert_eq!(validate_optional_id(Some("  ".into()), "id").unwrap(), None);
+    assert!(validate_optional_id(Some("../bad".into()), "id").is_err());
+    assert!(validate_optional_id(Some("a b".into()), "id").is_err());
+    assert!(validate_optional_id(Some("x".repeat(129)), "id").is_err());
+
+    assert_eq!(validate_reasoning_effort(Some("  XHigh ".into())).unwrap(), Some("xhigh".into()));
+    assert_eq!(validate_reasoning_effort(Some("".into())).unwrap(), None);
+    assert!(validate_reasoning_effort(Some("extreme".into())).is_err());
+    assert!(validate_requested_status(&ScheduleStatus::Completed).is_err());
+    assert!(validate_requested_status(&ScheduleStatus::Active).is_ok());
+
+    let store = ScheduleStore::in_memory();
+    let mut bad_route = sample_req(ScheduleCadence::Interval { interval_secs: 60 });
+    bad_route.route = RunRoute::WorkThread;
+    assert!(store.create(bad_route, 0).is_err());
+
+    let mut bad_backlog = sample_req(ScheduleCadence::Interval { interval_secs: 60 });
+    bad_backlog.route = RunRoute::Backlog;
+    bad_backlog.execution_mode = ExecutionMode::Delegate;
+    bad_backlog.target_thread_id = None;
+    bad_backlog.backlog_repo = None;
+    assert!(store.create(bad_backlog, 0).is_err());
+}

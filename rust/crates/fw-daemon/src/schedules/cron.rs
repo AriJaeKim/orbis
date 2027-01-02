@@ -15,6 +15,12 @@ struct CronField {
     min: u32,
 }
 
+fn parse_ascii_u32(raw: &str) -> Option<u32> {
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u32>().ok())
+        .flatten()
+}
+
 impl CronField {
     fn parse(raw: &str, min: u32, max: u32) -> Result<Self, ScheduleError> {
         let trimmed = raw.trim();
@@ -33,7 +39,7 @@ impl CronField {
             }
             let (range_part, step) = match part.split_once('/') {
                 Some((lhs, rhs)) => {
-                    let s: u32 = rhs.parse().map_err(|_| {
+                    let s: u32 = parse_ascii_u32(rhs).ok_or_else(|| {
                         ScheduleError::invalid_input(format!("invalid cron step: {part}"))
                     })?;
                     if s == 0 || s > max.max(1) {
@@ -49,10 +55,10 @@ impl CronField {
             let (start, end) = if range_part == "*" {
                 (min, max)
             } else if let Some((a, b)) = range_part.split_once('-') {
-                let s: u32 = a.parse().map_err(|_| {
+                let s: u32 = parse_ascii_u32(a).ok_or_else(|| {
                     ScheduleError::invalid_input(format!("invalid cron range start: {part}"))
                 })?;
-                let e: u32 = b.parse().map_err(|_| {
+                let e: u32 = parse_ascii_u32(b).ok_or_else(|| {
                     ScheduleError::invalid_input(format!("invalid cron range end: {part}"))
                 })?;
                 if s < min || e > max || s > e {
@@ -62,7 +68,7 @@ impl CronField {
                 }
                 (s, e)
             } else {
-                let v: u32 = range_part.parse().map_err(|_| {
+                let v: u32 = parse_ascii_u32(range_part).ok_or_else(|| {
                     ScheduleError::invalid_input(format!("invalid cron value: {part}"))
                 })?;
                 if v < min || v > max {
@@ -192,8 +198,8 @@ impl ParsedCron {
 /// A plain `M H * * *` expression as a core daily job. Any other form is `None`.
 pub(super) fn daily_job(expression: &str) -> Option<ScheduledJob> {
     let mut fields = expression.split_ascii_whitespace();
-    let minute = fields.next()?.parse().ok().filter(|minute| *minute < 60)?;
-    let hour = fields.next()?.parse().ok().filter(|hour| *hour < 24)?;
+    let minute = u8::try_from(parse_ascii_u32(fields.next()?)?).ok().filter(|minute| *minute < 60)?;
+    let hour = u8::try_from(parse_ascii_u32(fields.next()?)?).ok().filter(|hour| *hour < 24)?;
     fields.eq(["*"; 3]).then(|| ScheduledJob {
         id: String::new(),
         title: String::new(),

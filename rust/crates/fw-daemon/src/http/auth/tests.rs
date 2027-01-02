@@ -375,3 +375,74 @@ fn logout_revokes_one_persistent_session_and_reset_revokes_the_rest() {
     assert!(set_cookie(&reset).ends_with("; Secure; Max-Age=0"));
     assert!(!active(&root, &second, now));
 }
+
+#[test]
+fn auth_preflight_rejects_wrong_method_query_oversized_body_and_scoped_bearer() {
+    let token = BearerToken::new(&"k".repeat(64)).unwrap();
+    let scoped = token
+        .mint_scoped(&[fw_contract::capabilities::TokenScope::UiRead], 600, START)
+        .unwrap();
+    let cases = [
+        (format!("POST {STATUS} HTTP/1.1\r\nHost: localhost\r\n\r\n"), 405),
+        (format!("GET {LOGIN} HTTP/1.1\r\nHost: localhost\r\n\r\n"), 405),
+        (format!("GET {STATUS}?a=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"), 400),
+        (
+            format!("GET {STATUS} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx"),
+            413,
+        ),
+        (
+            format!(
+                "POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                MAX_BODY + 1,
+                "x".repeat(MAX_BODY as usize + 1)
+            ),
+            413,
+        ),
+        (
+            format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nab"),
+            400,
+        ),
+        (
+            format!("GET {STATUS} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n", *scoped),
+            403,
+        ),
+    ];
+    for (raw, expected) in cases {
+        let resp = respond(raw.as_bytes(), None, "local", START, false, Production, Some(&token));
+        assert_eq!(resp.status, expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn auth_post_rejects_missing_non_json_or_duplicate_content_type_and_bad_origin() {
+    let root = crate::storage::tests::temp_root("auth-ct-origin");
+    auth_store::init(&root, "owner", "test").unwrap();
+    let body = r#"{"username":"owner","password":"test"}"#;
+    let cases = [
+        (
+            format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            400,
+        ),
+        (
+            format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            400,
+        ),
+        (
+            format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            400,
+        ),
+        (
+            format!("POST {LOGIN} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            403,
+        ),
+    ];
+    for (raw, expected) in cases {
+        let resp = respond(raw.as_bytes(), Some(&root), "local", START, false, Production, None);
+        assert_eq!(resp.status, expected, "{raw:?}");
+    }
+    let logout = format!("POST {LOGOUT} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(
+        respond(logout.as_bytes(), Some(&root), "local", START, false, Production, None).status,
+        200
+    );
+}

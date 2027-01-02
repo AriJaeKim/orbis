@@ -297,3 +297,73 @@ fn target_symlink_or_reparse_point_is_rejected() {
     );
     assert_eq!(fs::read(target).unwrap(), b"{}");
 }
+
+#[test]
+fn claude_inspect_rejects_signed_or_out_of_range_auto_and_token_strings() {
+    let home = TempDir::new("token-efficiency-claude-parse");
+    let path = home.path().join(".claude/settings.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (raw, expected) in [
+        ("auto:+5", json!("invalid")),
+        ("auto:101", json!("invalid")),
+        ("auto:255", json!("invalid")),
+        ("auto:", json!("invalid")),
+        ("PRIVATE-TOKEN", json!("invalid")),
+        ("auto:0", json!("auto:0")),
+        ("auto:100", json!("auto:100")),
+    ] {
+        fs::write(
+            &path,
+            json!({"env":{"ENABLE_TOOL_SEARCH":raw,"MAX_MCP_OUTPUT_TOKENS":"+12000","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"-500"}}).to_string(),
+        )
+        .unwrap();
+        let status = call(&home, Status, Value::Null, 200);
+        let current = &status["providers"][0]["current"];
+        assert_eq!(current["enable_tool_search"], expected, "{raw}");
+        assert_eq!(current["max_mcp_output_tokens"], json!("invalid"));
+        assert_eq!(current["auto_compact_window"], json!("invalid"));
+    }
+    fs::write(
+        &path,
+        json!({"env":{"ENABLE_TOOL_SEARCH":"auto","MAX_MCP_OUTPUT_TOKENS":"12000","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"175000"}}).to_string(),
+    )
+    .unwrap();
+    let status = call(&home, Status, Value::Null, 200);
+    let current = &status["providers"][0]["current"];
+    assert_eq!(current["enable_tool_search"], json!("auto"));
+    assert_eq!(current["max_mcp_output_tokens"], json!(12000));
+    assert_eq!(current["auto_compact_window"], json!(175000));
+}
+
+#[test]
+fn codex_inspect_redacts_invalid_effort_and_rejects_non_value_items() {
+    let home = TempDir::new("token-efficiency-codex-parse");
+    let path = home.path().join(".codex/config.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "model_reasoning_effort = 'PRIVATE_EFFORT'\ntool_output_token_limit = 'not-an-int'\n",
+    )
+    .unwrap();
+    let status = call(&home, Status, Value::Null, 200);
+    let current = &status["providers"][1]["current"];
+    assert_eq!(current["model_reasoning_effort"], json!("invalid"));
+    assert_eq!(current["tool_output_token_limit"], json!("invalid"));
+
+    for bad in [
+        b"model_reasoning_effort = ['high']\n".as_slice(),
+        b"model_reasoning_effort = { level = 'high' }\n".as_slice(),
+        &[0xff, 0xfe],
+    ] {
+        fs::write(&path, bad).unwrap();
+        let status = call(&home, Status, Value::Null, 200);
+        assert_eq!(status["providers"][1]["error"], json!("config_unavailable"));
+        call(
+            &home,
+            Apply,
+            json!({"providers":["codex"],"dry_run":false}),
+            409,
+        );
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
+}

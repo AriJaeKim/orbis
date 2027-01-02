@@ -447,3 +447,63 @@ fn create_routes_accept_only_safe_client_request_ids() {
     }
     check(&delegate, &schedule, None, false);
 }
+
+#[test]
+fn query_byte_options_and_worktree_remove_force_reject_malformed_queries() {
+    assert!(matches!(query_byte_options(None, 1024, false), Ok((None, None))));
+    assert!(matches!(query_byte_options(Some(""), 1024, true), Ok((None, None))));
+    assert!(matches!(query_byte_options(Some("max_bytes=512"), 1024, false), Ok((Some(512), None))));
+    for (query, allow_cursor, expected) in [
+        ("max_bytes=+10", false, "invalid_max_bytes"),
+        ("max_bytes=0", false, "invalid_max_bytes"),
+        ("max_bytes=1025", false, "invalid_max_bytes"),
+        ("max_bytes=10&max_bytes=20", false, "duplicate_query_parameter"),
+        ("cursor=0", false, "unknown_query_parameter"),
+        ("badpair", true, "invalid_query"),
+        ("foo=1", true, "unknown_query_parameter"),
+    ] {
+        assert_eq!(
+            query_byte_options(Some(query), 1024, allow_cursor).err(),
+            Some(expected),
+            "{query}"
+        );
+    }
+    assert_eq!(worktree_remove_force(None), Ok(false));
+    assert_eq!(worktree_remove_force(Some("force=true")), Ok(true));
+    assert_eq!(worktree_remove_force(Some("force=false")), Ok(false));
+    for (query, expected) in [
+        ("force=1", "invalid_force_parameter"),
+        ("force=true&force=false", "duplicate_query_parameter"),
+        ("other=true", "unknown_query_parameter"),
+        ("force", "invalid_query"),
+    ] {
+        assert_eq!(worktree_remove_force(Some(query)).err(), Some(expected), "{query}");
+    }
+}
+
+#[test]
+fn message_response_view_and_map_worktree_error_boundaries() {
+    let bad_view = br#"{"role":"user","content":"hi","response_view":"compact"}"#;
+    assert_eq!(parse_json_body::<CreateMessageBody>(bad_view).err().unwrap().status, 400);
+    let bad_trace = br#"{"role":"assistant","content":"hi","metadata":{"rag_trace":{},"attachment":"x"}}"#;
+    assert_eq!(parse_json_body::<CreateMessageBody>(bad_trace).err().unwrap().status, 400);
+
+    let secret = "PRIVATE_PATH_OR_SECRET";
+    let cases = [
+        (WorktreeError::IgnoredUntrackedFiles { count: 3 }, 409),
+        (WorktreeError::IgnoredInventoryIncomplete, 409),
+        (WorktreeError::InvalidInput(secret.into()), 400),
+        (WorktreeError::ForbiddenPath(secret.into()), 403),
+        (WorktreeError::NotFound(secret.into()), 404),
+        (WorktreeError::AlreadyExists(secret.into()), 409),
+        (WorktreeError::TimedOut(secret.into()), 504),
+        (WorktreeError::LimitExceeded(secret.into()), 502),
+        (WorktreeError::GitFailed { code: Some(128), message: secret.into() }, 502),
+        (WorktreeError::Io(std::io::Error::other(secret)), 500),
+    ];
+    for (err, expected_status) in cases {
+        let resp = map_worktree_error(err);
+        assert_eq!(resp.status, expected_status);
+        assert!(!String::from_utf8_lossy(&resp.body).contains(secret));
+    }
+}
