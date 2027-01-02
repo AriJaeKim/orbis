@@ -62,6 +62,7 @@ pub struct Span {
 pub struct Store {
     db: Connection,
     pending: Vec<Span>,
+    estimated_rows: i64,
 }
 
 /// Hands heartbeats to a writer thread, so a slow or locked database never delays one.
@@ -171,15 +172,18 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        sqlite_pool::configure(&db, sqlite_pool::MIN_BUSY_TIMEOUT, Durability::Full)?;
+        sqlite_pool::configure(&db, sqlite_pool::MIN_BUSY_TIMEOUT, Durability::Relaxed)?;
         sqlite_pool::enable_wal(&db, sqlite_pool::MIN_BUSY_TIMEOUT)?;
         let mut store = Self {
             db,
             pending: Vec::with_capacity(CAPACITY),
+            estimated_rows: 0,
         };
         let tx = sqlite_pool::write_transaction(&mut store.db, 0)?;
         tx.execute_batch(SCHEMA)?;
+        let estimated_rows: i64 = tx.query_row("SELECT count(*) FROM spans", [], |r| r.get(0))?;
         tx.commit()?;
+        store.estimated_rows = estimated_rows;
         Ok(store)
     }
 
@@ -202,8 +206,9 @@ impl Store {
         }
         let tx = sqlite_pool::write_transaction(&mut self.db, 0)?;
         let mut buckets = BTreeSet::new();
+        let mut inserted: i64 = 0;
         {
-            let mut insert = tx.prepare(
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO spans VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trace,id) DO NOTHING",
             )?;
             for s in &self.pending {
@@ -213,7 +218,7 @@ impl Store {
                     Operation::Meter => "meter",
                     Operation::Model => "model",
                 };
-                insert.execute(params![
+                inserted += insert.execute(params![
                     s.trace,
                     s.id,
                     s.parent,
@@ -224,33 +229,47 @@ impl Store {
                     s.duration_ms,
                     s.failed,
                     s.tokens
-                ])?;
+                ])? as i64;
                 buckets.insert(s.start_ms / BUCKET_MS * BUCKET_MS);
             }
         }
         // Keep 24h relative to the earlier of wall-clock now and the newest event
         // so a single future-dated clock glitch can never permanently prune later spans.
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let latest: i64 = tx.query_row("SELECT max(start_ms) FROM spans", [], |r| r.get(0))?;
+        let latest: i64 = tx
+            .prepare_cached("SELECT max(start_ms) FROM spans")?
+            .query_row([], |r| r.get(0))?;
         let anchor = latest.min(now_ms);
         let cutoff = anchor / BUCKET_MS * BUCKET_MS - DAY_MS + BUCKET_MS;
-        tx.execute("DELETE FROM spans WHERE start_ms < ?", [cutoff])?;
-        tx.execute("DELETE FROM rollups WHERE bucket_ms < ?", [cutoff])?;
-        {
-            let mut prune = tx.prepare(
-                "DELETE FROM spans WHERE (start_ms,rowid) <=
-                (SELECT start_ms,rowid FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT 1 OFFSET ?1)
-                RETURNING start_ms/10000*10000",
-            )?;
-            for bucket in prune.query_map([MAX_SPANS], |r| r.get::<_, i64>(0))? {
-                buckets.insert(bucket?);
+        let expired = tx
+            .prepare_cached("DELETE FROM spans WHERE start_ms < ?")?
+            .execute([cutoff])? as i64;
+        tx.prepare_cached("DELETE FROM rollups WHERE bucket_ms < ?")?
+            .execute([cutoff])?;
+        let mut next_rows = self
+            .estimated_rows
+            .saturating_add(inserted)
+            .saturating_sub(expired);
+        if next_rows > MAX_SPANS {
+            let mut pruned: i64 = 0;
+            {
+                let mut prune = tx.prepare_cached(
+                    "DELETE FROM spans WHERE (start_ms,rowid) <=
+                    (SELECT start_ms,rowid FROM spans ORDER BY start_ms DESC,rowid DESC LIMIT 1 OFFSET ?1)
+                    RETURNING start_ms/10000*10000",
+                )?;
+                for bucket in prune.query_map([MAX_SPANS], |r| r.get::<_, i64>(0))? {
+                    buckets.insert(bucket?);
+                    pruned += 1;
+                }
             }
+            next_rows = next_rows.saturating_sub(pruned).min(MAX_SPANS);
         }
         // Both statements must be finalized before the commit.
         {
-            let mut clear = tx.prepare("DELETE FROM rollups WHERE bucket_ms=?")?;
+            let mut clear = tx.prepare_cached("DELETE FROM rollups WHERE bucket_ms=?")?;
             // Nearest-rank percentiles. Use inclusive upper bound to avoid overflow.
-            let mut refresh = tx.prepare(
+            let mut refresh = tx.prepare_cached(
                 "INSERT INTO rollups
                 SELECT ?1,op,provider,count(*),sum(failed),
                   max(duration_ms) FILTER (WHERE rank=(n+1)/2),
@@ -268,6 +287,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.estimated_rows = next_rows;
         self.pending.clear();
         Ok(())
     }
@@ -298,6 +318,7 @@ mod tests {
         Store {
             db,
             pending: Vec::new(),
+            estimated_rows: 0,
         }
     }
 
@@ -314,6 +335,7 @@ mod tests {
              INSERT INTO spans SELECT 42,i,NULL,'poll',7,2,9999,1,0,3 FROM n",
             [MAX_SPANS - 2],
         ).unwrap();
+        s.estimated_rows = count(&s, "spans");
         for id in MAX_SPANS - 1..=MAX_SPANS + 2 {
             let mut event = span(id);
             event.start_ms = 10000;
@@ -551,5 +573,77 @@ mod tests {
             .query_row("SELECT count(*) FROM spans WHERE id = 2", [], |r| r.get(0))
             .unwrap();
         assert_eq!(normal_present, 1);
+    }
+
+    #[test]
+    fn relaxed_durability_and_estimated_rows_gate_offset_prune() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+
+        let dir = crate::storage::tests::TempDir::new("fw-trace-perf16");
+        let mut s = Store::open(dir.path()).unwrap();
+        let sync_mode: i64 = s
+            .db
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 1, "expected WAL Durability::Relaxed (NORMAL=1)");
+        assert_eq!(s.estimated_rows, 0);
+
+        let traced = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&traced);
+        s.db.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |ev: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = ev {
+                    writer.lock().unwrap().push(sql.to_owned());
+                }
+            }),
+        )
+        .unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for id in 1..=3 {
+            s.record(Span {
+                start_ms: now_ms,
+                ..span(id)
+            })
+            .unwrap();
+            s.flush().unwrap();
+        }
+        assert_eq!(s.estimated_rows, 3);
+        assert!(
+            traced.lock().unwrap().iter().all(|sql| !sql.contains("OFFSET")),
+            "OFFSET prune must not run while estimated_rows <= MAX_SPANS"
+        );
+
+        // Duplicate insert must not inflate estimated_rows.
+        s.record(Span {
+            start_ms: now_ms,
+            ..span(1)
+        })
+        .unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.estimated_rows, 3);
+
+        // Rollback must not mutate estimated_rows.
+        s.db.execute_batch(
+            "CREATE TRIGGER fail_est BEFORE INSERT ON rollups BEGIN SELECT RAISE(ABORT,'boom'); END;",
+        )
+        .unwrap();
+        s.record(Span {
+            start_ms: now_ms,
+            ..span(4)
+        })
+        .unwrap();
+        assert!(s.flush().is_err());
+        assert_eq!(s.estimated_rows, 3);
+        s.db.execute_batch("DROP TRIGGER fail_est").unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.estimated_rows, 4);
+
+        // Reopening initializes estimated_rows from persisted rows.
+        drop(s);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.estimated_rows, 4);
     }
 }

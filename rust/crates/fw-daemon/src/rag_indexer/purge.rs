@@ -65,6 +65,8 @@ impl<'a> Policy<'a> {
     }
 }
 
+const DELETE_BATCH_SIZE: usize = 200;
+
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
     // Queue only changed files. prune_vectors rechecks shared and restored digests.
     tx.prepare_cached("INSERT OR IGNORE INTO rag_pending_vector_purge(project,digest)
@@ -84,6 +86,84 @@ pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) 
     if edges {
         tx.prepare_cached("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
             .execute([repo, file])?;
+    }
+    Ok(())
+}
+
+/// Remove multiple `(repo, file)` entries and their native doc projections in
+/// bounded SQLite batches so multi-file sweeps avoid per-file delete storms.
+pub(super) fn remove_many(
+    tx: &Transaction<'_>,
+    pairs: &[(&str, &str)],
+    edges: bool,
+) -> rusqlite::Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    if pairs.len() == 1 {
+        return remove(tx, pairs[0].0, pairs[0].1, edges);
+    }
+    let md_pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .copied()
+        .filter(|(_, file)| language(Path::new(file)) == Some("markdown"))
+        .collect();
+    if !md_pairs.is_empty() && tx.table_exists(None, "fw_doc_files")? {
+        super::documents::remove_many(tx, &md_pairs)?;
+    }
+    for chunk in pairs.chunks(DELETE_BATCH_SIZE) {
+        let values = std::iter::repeat_n("(?,?)", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let args = || rusqlite::params_from_iter(chunk.iter().flat_map(|(r, f)| [*r, *f]));
+        tx.execute(
+            &format!(
+                "WITH wanted(repo,file) AS (VALUES {values})
+                 INSERT OR IGNORE INTO rag_pending_vector_purge(project,digest)
+                 SELECT s.repo,s.embed_digest FROM symbols s
+                 JOIN wanted w ON s.repo COLLATE BINARY=w.repo AND s.file COLLATE BINARY=w.file
+                 WHERE s.embed_digest<>''"
+            ),
+            args(),
+        )?;
+        tx.execute(
+            &format!(
+                "WITH wanted(repo,file) AS (VALUES {values})
+                 DELETE FROM symbols_fts WHERE rowid IN (
+                     SELECT s.id FROM symbols s
+                     JOIN wanted w ON s.repo COLLATE BINARY=w.repo AND s.file COLLATE BINARY=w.file)"
+            ),
+            args(),
+        )?;
+        tx.execute(
+            &format!(
+                "WITH wanted(repo,file) AS (VALUES {values})
+                 DELETE FROM symbols WHERE rowid IN (
+                     SELECT s.rowid FROM symbols s
+                     JOIN wanted w ON s.repo COLLATE BINARY=w.repo AND s.file COLLATE BINARY=w.file)"
+            ),
+            args(),
+        )?;
+        tx.execute(
+            &format!(
+                "WITH wanted(repo,file) AS (VALUES {values})
+                 DELETE FROM files WHERE rowid IN (
+                     SELECT f.rowid FROM files f
+                     JOIN wanted w ON f.repo COLLATE BINARY=w.repo AND f.file COLLATE BINARY=w.file)"
+            ),
+            args(),
+        )?;
+        if edges {
+            tx.execute(
+                &format!(
+                    "WITH wanted(repo,file) AS (VALUES {values})
+                     DELETE FROM edges WHERE rowid IN (
+                         SELECT e.rowid FROM edges e
+                         JOIN wanted w ON e.repo COLLATE BINARY=w.repo AND e.caller_file COLLATE BINARY=w.file)"
+                ),
+                args(),
+            )?;
+        }
     }
     Ok(())
 }
@@ -108,10 +188,14 @@ pub(super) fn unregistered(tx: &Transaction<'_>, edges: bool) -> Result<(usize, 
          DELETE FROM rag_pending_doc_purge WHERE repo IN (SELECT name FROM repos);",
     )?;
     let mut remember = tx.prepare("INSERT OR IGNORE INTO rag_pending_doc_purge VALUES(?)")?;
-    for (repo, file) in &files {
+    for (repo, _) in &files {
         remember.execute([repo])?;
-        remove(tx, repo, file, edges)?;
     }
+    let pairs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(repo, file)| (repo.as_str(), file.as_str()))
+        .collect();
+    remove_many(tx, &pairs, edges)?;
     let removed = tx
         .prepare("SELECT repo FROM rag_pending_doc_purge LIMIT ?")?
         .query_map([(MAX_ENTRIES + 1) as i64], |r| r.get(0))?

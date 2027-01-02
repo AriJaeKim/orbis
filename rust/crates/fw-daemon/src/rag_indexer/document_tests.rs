@@ -412,3 +412,194 @@ fn many_changed_files_in_one_sync_match_a_fresh_index() {
     assert_eq!(rows.each_ref().map(Vec::len), [6, 9, 9, 6]);
     assert_eq!(rows, dump(&fresh));
 }
+
+#[test]
+fn symbols_missing_embed_partial_index_is_covering_and_idempotent() {
+    let fx = AutoFixture::new("partial-missing-embed");
+    fs::write(fx.root.join("alpha.rs"), "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+    fx.sync().unwrap();
+    // Repeated sync must stay idempotent with the existing index.
+    fx.sync().unwrap();
+    let db = Connection::open(&fx.path).unwrap();
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='symbols_missing_embed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(exists, "symbols_missing_embed partial index must exist after sync");
+    let plan: Vec<String> = db
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT file FROM symbols WHERE repo COLLATE BINARY=?1 AND coalesce(embed_digest,'')=''",
+        )
+        .unwrap()
+        .query_map([PROJECT], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("COVERING INDEX symbols_missing_embed")),
+        "expected covering partial index plan, got {plan:?}"
+    );
+    // Recovery schema must also create the partial index.
+    let dir = crate::storage::tests::TempDir::new("rag-recover-idx");
+    let recovered = dir.path().join("symbols.sqlite3");
+    fs::write(&recovered, b"corrupt header").unwrap();
+    crate::rag_sqlite::reader::recovery::rebuild(dir.path(), &recovered).unwrap();
+    let rdb = Connection::open(&recovered).unwrap();
+    let rec_exists: bool = rdb
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='symbols_missing_embed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(rec_exists, "recovery schema must include symbols_missing_embed");
+}
+
+#[test]
+fn batched_doc_and_symbol_removal_uses_constant_statements_and_preserves_siblings() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{Arc, Mutex};
+
+    let fx = AutoFixture::new("batched-doc-delete");
+    for i in 0..10 {
+        fs::write(
+            fx.root.join(format!("doc{i}.md")),
+            format!("# Doc {i}\nsection {i} {TERM}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(fx.root.join("keep.md"), "# Keep\nstill indexed\n").unwrap();
+    fx.sync().unwrap();
+
+    let mut db = Connection::open(&fx.path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE edges(repo TEXT NOT NULL, caller_file TEXT NOT NULL);
+         CREATE INDEX edges_source ON edges(repo, caller_file);
+         INSERT INTO edges VALUES ('demo', 'doc0.md'), ('demo', 'keep.md');",
+    )
+    .unwrap();
+    // Seed enough unrelated rows so SQLite's cost model prefers index seeks over single-page scans.
+    let seed = db.transaction().unwrap();
+    for i in 0..200 {
+        let pad = format!("pad{i}.rs");
+        seed.execute(
+            "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test,parse_error) \
+             VALUES ('filler',?,'rust','sha',0,1,0,'')",
+            [&pad],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,\
+             is_private,is_test,sha,name_words) \
+             VALUES ('filler',?,'sym','sym','fn',1,1,'fn sym()',0,0,'sha','sym')",
+            [&pad],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO edges(repo,caller_file) VALUES ('filler',?)",
+            [&pad],
+        )
+        .unwrap();
+    }
+    seed.commit().unwrap();
+    db.execute_batch("ANALYZE;").unwrap();
+    let traced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&traced);
+    db.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |ev: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(stmt, _) = ev
+                && let Some(expanded) = stmt.expanded_sql()
+            {
+                sink.lock().unwrap().push(expanded);
+            }
+        }),
+    )
+    .unwrap();
+
+    let removed_names: Vec<String> = (0..10).map(|i| format!("doc{i}.md")).collect();
+    let pairs: Vec<(&str, &str)> = removed_names
+        .iter()
+        .map(|f| (PROJECT, f.as_str()))
+        .collect();
+    let tx = db.transaction().unwrap();
+    super::purge::remove_many(&tx, &pairs, true).unwrap();
+    tx.commit().unwrap();
+
+    let sqls = traced.lock().unwrap().clone();
+    drop(traced);
+    db.trace_v2::<fn(TraceEvent<'_>)>(TraceEventCodes::empty(), None)
+        .unwrap();
+    let deletes = sqls
+        .iter()
+        .filter(|s| s.contains("DELETE FROM fw_doc_"))
+        .count();
+    assert_eq!(deletes, 4, "expected 4 batched fw_doc DELETE statements, got {deletes}: {sqls:?}");
+    let sym_deletes = sqls
+        .iter()
+        .filter(|s| s.contains("DELETE FROM symbols "))
+        .count();
+    assert_eq!(sym_deletes, 1, "expected 1 batched symbols DELETE statement, got {sym_deletes}");
+
+    for table in ["symbols", "files", "edges"] {
+        let needle = format!("DELETE FROM {table} ");
+        let matches: Vec<&String> = sqls.iter().filter(|s| s.contains(&needle)).collect();
+        assert_eq!(matches.len(), 1, "expected 1 batched delete for {table}, got {matches:?}");
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", matches[0]))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let alias = &table[..1];
+        assert!(
+            plan.iter().any(|l| l.contains("SEARCH ") && l.contains(table)),
+            "expected SEARCH on {table} in remove_many plan, got {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with(&format!("SEARCH {alias} "))),
+            "expected indexed subquery SEARCH on alias {alias} for {table}, got {plan:?}"
+        );
+        let bad_scan = |l: &str| {
+            let up = l.to_ascii_uppercase();
+            up == format!("SCAN {}", table.to_ascii_uppercase())
+                || up.starts_with(&format!("SCAN {} ", table.to_ascii_uppercase()))
+                || up == format!("SCAN {}", alias.to_ascii_uppercase())
+                || up.starts_with(&format!("SCAN {} ", alias.to_ascii_uppercase()))
+        };
+        assert!(
+            !plan.iter().any(|l| bad_scan(l)),
+            "unexpected SCAN on {table} in remove_many plan, got {plan:?}"
+        );
+    }
+
+    let remaining_docs: Vec<String> = db
+        .prepare("SELECT file FROM fw_doc_files ORDER BY file")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining_docs, ["keep.md"]);
+    let remaining_files: Vec<String> = db
+        .prepare("SELECT file FROM files WHERE repo='demo' ORDER BY file")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining_files, ["keep.md"]);
+    let remaining_edges: Vec<String> = db
+        .prepare("SELECT caller_file FROM edges WHERE repo='demo' ORDER BY caller_file")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining_edges, ["keep.md"]);
+}

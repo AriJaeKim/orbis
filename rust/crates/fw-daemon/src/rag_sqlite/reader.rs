@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) mod recovery;
 
-const MAX_IDLE: usize = 4;
+const MAX_IDLE: usize = crate::sqlite_pool::RAG_READERS;
 type Pool = Mutex<VecDeque<Reader>>;
 static IDLE: Pool = Mutex::new(VecDeque::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -19,6 +19,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 thread_local! {
     pub(super) static FIXTURE_POOL: std::cell::RefCell<Option<Pool>> = const { std::cell::RefCell::new(None) };
+    pub(super) static STAMP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn with_pool<T>(f: impl FnOnce(&Pool) -> T) -> T {
@@ -28,10 +29,12 @@ fn with_pool<T>(f: impl FnOnce(&Pool) -> T) -> T {
     f(&IDLE)
 }
 
-#[derive(PartialEq)]
-struct Stamp(FileStamp, Option<FileStamp>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp(FileStamp, Option<FileStamp>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(test)]
+    STAMP_CALLS.set(STAMP_CALLS.get() + 1);
     let mut wal = None;
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let mut name = path.as_os_str().to_owned();
@@ -46,6 +49,80 @@ fn stamp(path: &Path) -> Option<Stamp> {
         }
     }
     Some(Stamp(file_stamp(path)?, wal))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostCheck {
+    Unchecked,
+    Verified(u64),
+    Changed,
+}
+
+struct TrackedPath {
+    path: PathBuf,
+    before_gen: u64,
+    before_stamp: Option<Stamp>,
+    post: PostCheck,
+}
+
+#[derive(Default)]
+struct QueryCapture {
+    slots: Vec<TrackedPath>,
+}
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<QueryCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped single-query stamp handoff so cache-miss queries reuse the pre-check
+/// `Stamp` on entry and verify `Stamp` + `PRAGMA data_version` once on drop.
+pub(super) struct CaptureGuard {
+    prev: Option<QueryCapture>,
+    active: bool,
+}
+
+impl CaptureGuard {
+    pub(super) fn enter(items: Vec<(PathBuf, u64, Stamp)>) -> Self {
+        let slots = items
+            .into_iter()
+            .map(|(path, before_gen, before_stamp)| TrackedPath {
+                path,
+                before_gen,
+                before_stamp: Some(before_stamp),
+                post: PostCheck::Unchecked,
+            })
+            .collect();
+        let prev = CAPTURE.replace(Some(QueryCapture { slots }));
+        Self { prev, active: true }
+    }
+
+    pub(super) fn finish(mut self) -> Result<bool, Vec<PathBuf>> {
+        self.active = false;
+        let current = CAPTURE.replace(self.prev.take()).unwrap_or_default();
+        let mut unchecked = Vec::new();
+        for slot in current.slots {
+            match slot.post {
+                PostCheck::Changed => return Ok(false),
+                PostCheck::Verified(g) if g == slot.before_gen => {}
+                PostCheck::Verified(_) => return Ok(false),
+                PostCheck::Unchecked => unchecked.push(slot.path),
+            }
+        }
+        if unchecked.is_empty() {
+            Ok(true)
+        } else {
+            Err(unchecked)
+        }
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            CAPTURE.set(self.prev.take());
+            self.active = false;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +159,7 @@ pub(super) struct Reader {
     pub meta: Metadata,
 }
 
-pub(super) struct Lease(Option<Reader>, Instant);
+pub(super) struct Lease(Option<Reader>, Instant, bool);
 
 impl Lease {
     pub fn reader(&mut self) -> &mut Reader {
@@ -98,9 +175,35 @@ impl Drop for Lease {
             || !reader.conn.is_autocommit()
             || std::thread::panicking()
             || crate::dynamic_rag::cancel::cancelled()
-            || reader.stamp != stamp(&reader.path)
         {
             return;
+        }
+        if !self.2 {
+            let unchanged_stamp = reader.stamp == stamp(&reader.path);
+            let tracked = CAPTURE.with_borrow_mut(|cap| {
+                cap.as_mut()
+                    .and_then(|c| c.slots.iter_mut().find(|s| s.path == reader.path))
+                    .map(|slot| {
+                        if !unchanged_stamp || slot.post == PostCheck::Changed {
+                            slot.post = PostCheck::Changed;
+                            return false;
+                        }
+                        let post_ver = reader
+                            .conn
+                            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                            .ok();
+                        if post_ver == Some(reader.version) {
+                            slot.post = PostCheck::Verified(reader.generation);
+                            true
+                        } else {
+                            slot.post = PostCheck::Changed;
+                            false
+                        }
+                    })
+            });
+            if !unchanged_stamp || tracked == Some(false) {
+                return;
+            }
         }
         with_pool(|idle| {
             let Ok(mut pool) = idle.lock() else { return };
@@ -133,10 +236,22 @@ pub(crate) fn release_fixture(path: &Path) {
 }
 
 pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
+    checkout_inner(path, deadline, false)
+}
+
+fn checkout_inner(path: &Path, deadline: Instant, skip_drop_stamp: bool) -> Option<Lease> {
     if Instant::now() >= deadline || crate::dynamic_rag::cancel::cancelled() {
         return None;
     }
-    let before = stamp(path);
+    let prechecked = if skip_drop_stamp {
+        None
+    } else {
+        CAPTURE.with_borrow_mut(|cap| {
+            let slot = cap.as_mut()?.slots.iter_mut().find(|s| s.path == path)?;
+            slot.before_stamp.take()
+        })
+    };
+    let before = prechecked.or_else(|| stamp(path));
     let profile = memory_profile::active_profile();
     let cached = take_idle(path);
     let mut reader = match cached.filter(|r| r.stamp == before && r.profile == profile) {
@@ -176,10 +291,19 @@ pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
         reader.generation = NEXT.fetch_add(1, Ordering::Relaxed);
         reader.meta = Metadata::default();
     }
-    Some(Lease(Some(reader), deadline))
+    if !skip_drop_stamp {
+        CAPTURE.with_borrow_mut(|cap| {
+            if let Some(slot) = cap.as_mut().and_then(|c| c.slots.iter_mut().find(|s| s.path == path))
+                && reader.generation != slot.before_gen
+            {
+                slot.post = PostCheck::Changed;
+            }
+        });
+    }
+    Some(Lease(Some(reader), deadline, skip_drop_stamp))
 }
 
-pub(super) fn generation(path: &Path) -> Option<u64> {
+pub(super) fn generation_with_stamp(path: &Path) -> Option<(u64, Stamp)> {
     // A busy cache check must not consume the actual search budget.
     const CACHE_CHECK_MS: u64 = 10;
     let budget = Duration::from_millis(CACHE_CHECK_MS);
@@ -189,9 +313,14 @@ pub(super) fn generation(path: &Path) -> Option<u64> {
     } else {
         budget
     };
-    let mut lease = checkout(path, Instant::now() + budget)?;
+    let mut lease = checkout_inner(path, Instant::now() + budget, true)?;
     let reader = lease.reader();
-    reader.stamp.as_ref().map(|_| reader.generation)
+    let stamp = reader.stamp?;
+    Some((reader.generation, stamp))
+}
+
+pub(super) fn generation(path: &Path) -> Option<u64> {
+    generation_with_stamp(path).map(|(g, _)| g)
 }
 
 pub(crate) fn roots(
@@ -268,8 +397,35 @@ pub(super) fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fixture_reader_cache_kib(dir: &Path, count: usize) -> Vec<i64> {
+        struct ResetFixture(Option<Pool>);
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                FIXTURE_POOL.set(self.0.take());
+            }
+        }
+        let _reset = ResetFixture(FIXTURE_POOL.replace(Some(Default::default())));
+        let mut sizes = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = dir.join(format!("rag-reader-{index}.sqlite3"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x)")
+                .unwrap();
+            let mut lease = checkout(&path, Instant::now() + Duration::from_secs(2)).unwrap();
+            let kib = -lease
+                .reader()
+                .conn
+                .pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap();
+            sizes.push(kib);
+            drop(lease);
+        }
+        sizes
+    }
 
     #[test]
     fn idle_readers_share_at_most_four_mib_of_page_cache() {

@@ -43,6 +43,8 @@ pub(super) fn current(
     Ok(rows)
 }
 
+const DELETE_BATCH_SIZE: usize = 200;
+
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
     let id: Option<i64> = tx
@@ -61,6 +63,71 @@ pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str) -> Result<()>
         tx.prepare_cached(sql)?.execute([id])?;
     }
     Ok(())
+}
+
+/// Remove multiple native document projections in bounded batches of `file_id`s
+/// so sweeps and unregistered-repo purges avoid 4N per-file DELETE statements.
+pub(super) fn remove_many(tx: &Transaction<'_>, pairs: &[(&str, &str)]) -> Result<usize> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    if pairs.len() == 1 {
+        remove(tx, pairs[0].0, pairs[0].1)?;
+        return Ok(1);
+    }
+    let mut ids = Vec::new();
+    for chunk in pairs.chunks(DELETE_BATCH_SIZE) {
+        let values = std::iter::repeat_n("(?,?)", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "WITH wanted(repo,file) AS (VALUES {values})
+             SELECT d.id FROM fw_doc_files d JOIN wanted w ON d.repo=w.repo AND d.file=w.file"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let args = chunk.iter().flat_map(|(r, f)| [*r, *f]);
+        for row in stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))? {
+            ids.push(row?);
+        }
+    }
+    remove_ids(tx, &ids)
+}
+
+fn remove_ids(tx: &Transaction<'_>, ids: &[i64]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    for chunk in ids.chunks(DELETE_BATCH_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        // The shared writer disallows triggers. Delete in dependency order even with foreign keys off.
+        tx.execute(
+            &format!(
+                "DELETE FROM fw_doc_fts WHERE rowid IN (
+                    SELECT c.id FROM fw_doc_chunks c JOIN fw_doc_headings h ON h.id=c.heading_id
+                    WHERE h.file_id IN ({placeholders}))"
+            ),
+            rusqlite::params_from_iter(chunk.iter().copied()),
+        )?;
+        tx.execute(
+            &format!(
+                "DELETE FROM fw_doc_chunks WHERE heading_id IN (
+                    SELECT id FROM fw_doc_headings WHERE file_id IN ({placeholders}))"
+            ),
+            rusqlite::params_from_iter(chunk.iter().copied()),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM fw_doc_headings WHERE file_id IN ({placeholders})"),
+            rusqlite::params_from_iter(chunk.iter().copied()),
+        )?;
+        deleted += tx.execute(
+            &format!("DELETE FROM fw_doc_files WHERE id IN ({placeholders})"),
+            rusqlite::params_from_iter(chunk.iter().copied()),
+        )?;
+    }
+    Ok(deleted)
 }
 
 pub(super) fn index(

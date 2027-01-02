@@ -1,11 +1,13 @@
 //! Bounded raw lexical results per backend. Never cache permission decisions,
 //! rendered responses, vector candidates, or the outcome of an embedding check.
 use super::{RawRagProbeHit, query_scoped_terms, reader};
-use std::collections::VecDeque;
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::mem::size_of_val;
 use std::{
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -18,15 +20,29 @@ const MAX_ENTRIES: usize = 64;
 
 type Generation = (u64, Option<u64>);
 
-fn generation(index: &Path, docs: Option<&Path>) -> Option<Generation> {
-    let docs = match docs {
-        Some(path) => Some(reader::generation(path)?),
-        None => None,
-    };
-    Some((reader::generation(index)?, docs))
+struct GenSnapshot {
+    generation: Generation,
+    index_stamp: reader::Stamp,
+    docs_stamp: Option<reader::Stamp>,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+fn generation_snapshot(index: &Path, docs: Option<&Path>) -> Option<GenSnapshot> {
+    let (docs_gen, docs_stamp) = match docs {
+        Some(path) => {
+            let (g, s) = reader::generation_with_stamp(path)?;
+            (Some(g), Some(s))
+        }
+        None => (None, None),
+    };
+    let (index_gen, index_stamp) = reader::generation_with_stamp(index)?;
+    Some(GenSnapshot {
+        generation: (index_gen, docs_gen),
+        index_stamp,
+        docs_stamp,
+    })
+}
+
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub(crate) enum Mode {
     Excerpts,
     Symbols,
@@ -42,19 +58,285 @@ pub(crate) struct Key<'a> {
     pub mode: Mode,
 }
 
+#[derive(Clone)]
+struct OwnedKey {
+    index: PathBuf,
+    docs: Option<PathBuf>,
+    mode: Mode,
+    limit: usize,
+    project: Option<String>,
+    terms: Vec<String>,
+}
+
+impl OwnedKey {
+    fn from_key(key: &Key<'_>) -> Self {
+        Self {
+            index: key.index.to_path_buf(),
+            docs: key.docs.map(Path::to_path_buf),
+            mode: key.mode,
+            limit: key.limit,
+            project: key.project.map(str::to_owned),
+            terms: key.terms.to_vec(),
+        }
+    }
+}
+
+trait KeyParts {
+    fn key_parts(&self) -> (&Path, Option<&Path>, Mode, usize, Option<&str>, &[String]);
+}
+
+impl KeyParts for OwnedKey {
+    fn key_parts(&self) -> (&Path, Option<&Path>, Mode, usize, Option<&str>, &[String]) {
+        (
+            self.index.as_path(),
+            self.docs.as_deref(),
+            self.mode,
+            self.limit,
+            self.project.as_deref(),
+            self.terms.as_slice(),
+        )
+    }
+}
+
+impl KeyParts for Key<'_> {
+    fn key_parts(&self) -> (&Path, Option<&Path>, Mode, usize, Option<&str>, &[String]) {
+        (
+            self.index,
+            self.docs,
+            self.mode,
+            self.limit,
+            self.project,
+            self.terms,
+        )
+    }
+}
+
+impl PartialEq for OwnedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for OwnedKey {}
+
+impl Hash for OwnedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn KeyParts + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn KeyParts + '_ {}
+
+impl Hash for dyn KeyParts + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn KeyParts + 'a> for Arc<OwnedKey> {
+    fn borrow(&self) -> &(dyn KeyParts + 'a) {
+        &**self
+    }
+}
+
 struct Entry {
     bytes: usize,
     generation: Generation,
-    mode: Mode,
     started: Instant,
-    terms: Vec<String>,
-    limit: usize,
-    project: Option<String>,
     hits: Vec<RawRagProbeHit>,
+    #[cfg(test)]
+    terms: Vec<String>,
+}
+
+struct Node {
+    key: Arc<OwnedKey>,
+    entry: Entry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) lookup, promotion, and byte/entry-bounded LRU eviction using an
+/// intrusive doubly-linked list backed by a reusable slot vector.
+#[derive(Default)]
+struct LruCache {
+    map: HashMap<Arc<OwnedKey>, usize>,
+    nodes: Vec<Option<Node>>,
+    free: Vec<usize>,
+    /// Least recently used node (evicted first).
+    head: Option<usize>,
+    /// Most recently used node.
+    tail: Option<usize>,
+    total_bytes: usize,
+    last_sym_gen: Option<u64>,
+    last_docs_gen: Option<u64>,
+}
+
+impl LruCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live LRU node");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("live LRU node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        let node = self.nodes[idx].as_mut().expect("live LRU node");
+        node.prev = old_tail;
+        node.next = None;
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().expect("tail node").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_idx(&mut self, idx: usize) -> Option<Entry> {
+        self.unlink(idx);
+        let node = self.nodes[idx].take()?;
+        self.map.remove(&node.key);
+        self.total_bytes = self.total_bytes.saturating_sub(node.entry.bytes);
+        self.free.push(idx);
+        Some(node.entry)
+    }
+
+    fn evict_for_generation(&mut self, version: Generation) {
+        let sym_changed = self.last_sym_gen.is_some_and(|g| g != version.0);
+        let docs_changed = matches!((self.last_docs_gen, version.1), (Some(prev), Some(cur)) if prev != cur);
+        if sym_changed || docs_changed {
+            let mut cur = self.head;
+            while let Some(idx) = cur {
+                let (next, stale) = {
+                    let node = self.nodes[idx].as_ref().expect("live LRU node");
+                    let e = &node.entry;
+                    let docs_match = match (e.generation.1, version.1) {
+                        (Some(entry_docs), Some(current_docs)) => entry_docs == current_docs,
+                        _ => true,
+                    };
+                    (
+                        node.next,
+                        e.started.elapsed() >= TTL || e.generation.0 != version.0 || !docs_match,
+                    )
+                };
+                if stale {
+                    self.remove_idx(idx);
+                }
+                cur = next;
+            }
+        }
+        self.last_sym_gen = Some(version.0);
+        if version.1.is_some() {
+            self.last_docs_gen = version.1;
+        }
+    }
+
+    fn get(&mut self, key: &Key<'_>, version: Generation) -> Option<Vec<RawRagProbeHit>> {
+        self.evict_for_generation(version);
+        let lookup: &dyn KeyParts = key;
+        let idx = *self.map.get(lookup)?;
+        let valid = {
+            let entry = &self.nodes[idx].as_ref().expect("live LRU node").entry;
+            entry.started.elapsed() < TTL && entry.generation == version
+        };
+        if !valid {
+            self.remove_idx(idx);
+            return None;
+        }
+        self.touch(idx);
+        Some(self.nodes[idx].as_ref().expect("live LRU node").entry.hits.clone())
+    }
+
+    fn insert(&mut self, key: OwnedKey, entry: Entry) {
+        let lookup: &dyn KeyParts = &key;
+        if let Some(&existing_idx) = self.map.get(lookup) {
+            self.remove_idx(existing_idx);
+        }
+        while (self.map.len() >= MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry.bytes) > MAX_CACHE_BYTES)
+            && let Some(lru) = self.head
+        {
+            self.remove_idx(lru);
+        }
+        let idx = self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        });
+        let key = Arc::new(key);
+        self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+        self.map.insert(Arc::clone(&key), idx);
+        self.nodes[idx] = Some(Node {
+            key,
+            entry,
+            prev: None,
+            next: None,
+        });
+        self.push_tail(idx);
+    }
+
+    #[cfg(test)]
+    fn front(&self) -> Option<&Entry> {
+        self.nodes[self.head?].as_ref().map(|n| &n.entry)
+    }
+
+    #[cfg(test)]
+    fn back(&self) -> Option<&Entry> {
+        self.nodes[self.tail?].as_ref().map(|n| &n.entry)
+    }
+
+    #[cfg(test)]
+    fn back_mut(&mut self) -> Option<&mut Entry> {
+        self.nodes[self.tail?].as_mut().map(|n| &mut n.entry)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        let mut cur = self.head;
+        std::iter::from_fn(move || {
+            let idx = cur?;
+            let node = self.nodes[idx].as_ref()?;
+            cur = node.next;
+            Some(&node.entry)
+        })
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct SearchCache(Mutex<VecDeque<Entry>>);
+pub(crate) struct SearchCache(Mutex<LruCache>);
 
 impl SearchCache {
     // The owning LocalRagBackend fixes the index and optional sibling paths.
@@ -93,33 +375,36 @@ impl SearchCache {
             mode,
         } = key;
         let started = Instant::now();
-        let before = generation(index, docs);
-        if let Some(version) = before
-            && let Ok(mut entries) = self.0.lock()
+        let before = generation_snapshot(index, docs);
+        if let Some(snap) = before.as_ref()
+            && let Ok(mut cache) = self.0.lock()
+            && let Some(hits) = cache.get(&key, snap.generation)
         {
-            entries.retain(|entry| {
-                let docs_match = match (entry.generation.1, version.1) {
-                    (Some(entry_docs), Some(current_docs)) => entry_docs == current_docs,
-                    _ => true,
-                };
-                entry.started.elapsed() < TTL && entry.generation.0 == version.0 && docs_match
-            });
-            if let Some(entry) = entries.iter().rev().find(|e| {
-                e.mode == mode
-                    && e.generation == version
-                    && e.limit == limit
-                    && e.terms == terms
-                    && e.project.as_deref() == project
-            }) {
-                return Some(entry.hits.clone());
-            }
+            return Some(hits);
         }
+        let guard = before.as_ref().map(|snap| {
+            let mut items = vec![(index.to_path_buf(), snap.generation.0, snap.index_stamp)];
+            if let (Some(dp), Some(dg), Some(ds)) = (docs, snap.generation.1, snap.docs_stamp)
+                && dp != index
+            {
+                items.push((dp.to_path_buf(), dg, ds));
+            }
+            reader::CaptureGuard::enter(items)
+        });
         let hits = query()?;
-        // Charge the cloned strings and their containers, including empty fields.
-        let bytes = size_of::<Entry>()
+        let post_check = guard.map(reader::CaptureGuard::finish);
+        // Charge the shared Arc<OwnedKey> (including path/term/project allocations),
+        // the node slot, map entry, and cloned hit payloads.
+        let key_bytes = size_of::<OwnedKey>()
+            + 2 * size_of::<usize>()
+            + index.as_os_str().len()
+            + docs.map_or(0, |p| p.as_os_str().len())
             + size_of_val(terms)
             + terms.iter().map(String::len).sum::<usize>()
-            + project.map_or(0, str::len)
+            + project.map_or(0, str::len);
+        let bytes = size_of::<Option<Node>>()
+            + size_of::<(Arc<OwnedKey>, usize)>()
+            + key_bytes
             + size_of_val(hits.as_slice())
             + hits
                 .iter()
@@ -127,233 +412,50 @@ impl SearchCache {
                     h.path.len() + h.snippet.len() + h.symbol.len() + h.source.len() + h.kind.len()
                 })
                 .sum::<usize>();
-        if let Some(before) = before
+        let unchanged = before.as_ref().is_some_and(|snap| match &post_check {
+            Some(Ok(ok)) => *ok,
+            Some(Err(unchecked)) => unchecked.iter().all(|path| {
+                let expected = if path == index {
+                    snap.generation.0
+                } else {
+                    match snap.generation.1 {
+                        Some(g) => g,
+                        None => return false,
+                    }
+                };
+                reader::generation(path) == Some(expected)
+            }),
+            None => false,
+        });
+        if let Some(snap) = before
             && !hits.is_empty()
             && started.elapsed() < TTL
             && bytes <= MAX_ENTRY_BYTES
-            && generation(index, docs).as_ref() == Some(&before)
-            && let Ok(mut slot) = self.0.lock()
+            && unchanged
+            && let Ok(mut cache) = self.0.lock()
         {
-            let mut total = slot.iter().map(|e| e.bytes).sum::<usize>() + bytes;
-            while slot.len() >= MAX_ENTRIES || total > MAX_CACHE_BYTES {
-                total -= slot.pop_front().expect("a single entry fits").bytes;
-            }
-            slot.push_back(Entry {
-                bytes,
-                mode,
-                generation: before,
-                started,
-                terms: terms.to_vec(),
-                limit,
-                project: project.map(str::to_owned),
-                hits: hits.clone(),
-            });
+            cache.insert(
+                OwnedKey::from_key(&Key {
+                    index,
+                    docs,
+                    terms,
+                    limit,
+                    project,
+                    mode,
+                }),
+                Entry {
+                    bytes,
+                    generation: snap.generation,
+                    started,
+                    hits: hits.clone(),
+                    #[cfg(test)]
+                    terms: terms.to_vec(),
+                },
+            );
         }
         Some(hits)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn large_results_evict_oldest_before_the_entry_count_limit() {
-        reader::FIXTURE_POOL.set(Some(Default::default()));
-        let dir = crate::storage::tests::TempDir::new("rag-cache-budget");
-        let index = dir.path().join("symbols.sqlite3");
-        rusqlite::Connection::open(&index)
-            .unwrap()
-            .execute_batch("CREATE TABLE symbols(name TEXT)")
-            .unwrap();
-        let cache = SearchCache::default();
-        let hit: RawRagProbeHit = serde_json::from_value(serde_json::json!({
-            "path":"a.rs","snippet":"x".repeat(MAX_ENTRY_BYTES - 1024)
-        }))
-        .unwrap();
-        for i in 0..40 {
-            let key = Key {
-                index: &index,
-                docs: None,
-                terms: &[i.to_string()],
-                limit: 1,
-                project: None,
-                mode: Mode::Excerpts,
-            };
-            assert_eq!(
-                cache
-                    .get_or_query(key, || Some(vec![hit.clone()]))
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
-        let entries = cache.0.lock().unwrap();
-        assert_eq!(entries.len(), 32);
-        assert_eq!(entries.front().unwrap().terms, ["8"]);
-        assert!(entries.iter().map(|e| e.bytes).sum::<usize>() <= MAX_CACHE_BYTES);
-        reader::FIXTURE_POOL.take();
-    }
-
-    #[test]
-    fn lexical_generation_expires_and_tracks_wal_writes() {
-        // Keep the same connection across checks despite unrelated parallel queries.
-        reader::FIXTURE_POOL.set(Some(Default::default()));
-        let dir = crate::storage::tests::temp_root("rag-generations");
-        let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE symbols(name TEXT, file TEXT);
-            CREATE INDEX names ON symbols(name);
-            INSERT INTO symbols VALUES ('router', 'first.rs')",
-        )
-        .unwrap();
-        let cache = SearchCache::default();
-        let search = || {
-            cache
-                .query(&path, None, &["router".to_owned()], 1, None)
-                .unwrap()
-        };
-        assert_eq!(search()[0].path, "first.rs");
-        let old = cache.0.lock().unwrap().back().unwrap().started;
-        assert_eq!(search()[0].path, "first.rs");
-        assert_eq!(cache.0.lock().unwrap().back().unwrap().started, old);
-        cache.0.lock().unwrap().back_mut().unwrap().started -= TTL;
-        assert_eq!(search()[0].path, "first.rs");
-        assert!(cache.0.lock().unwrap().back().unwrap().started > old);
-        db.execute_batch("UPDATE symbols SET file='second.rs'; CREATE TABLE changed(id INTEGER);")
-            .unwrap();
-        assert_eq!(search()[0].path, "second.rs");
-        db.execute_batch("PRAGMA journal_mode=WAL; UPDATE symbols SET file='wal.rs';")
-            .unwrap();
-        assert_eq!(search()[0].path, "wal.rs");
-        let other = cache
-            .query(&path, None, &["router".into()], 2, None)
-            .unwrap();
-        assert_eq!(other[0].path, "wal.rs");
-        assert_eq!(cache.0.lock().unwrap().len(), 2);
-        let terms = ["router".to_owned()];
-        let key = Key {
-            index: &path,
-            docs: None,
-            terms: &terms,
-            limit: 1,
-            project: None,
-            mode: Mode::Symbols,
-        };
-        assert!(cache.get_or_query(key, || None).is_none());
-        let wal_key = Key {
-            index: &path,
-            docs: None,
-            terms: &terms,
-            limit: 1,
-            project: None,
-            mode: Mode::Excerpts,
-        };
-        let cached = cache.get_or_query(wal_key, || panic!("expected WAL cache hit"));
-        assert_eq!(cached.unwrap()[0].path, "wal.rs");
-        db.execute_batch("UPDATE symbols SET file='latest.rs'")
-            .unwrap();
-        assert_eq!(search()[0].path, "latest.rs");
-        reader::FIXTURE_POOL.take();
-        drop(db);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn docs_generation_change_evicts_stale_docs_entries_without_dropping_symbol_entries() {
-        reader::FIXTURE_POOL.set(Some(Default::default()));
-        let dir = crate::storage::tests::temp_root("rag-docs-generations");
-        let sym_path = dir.join("symbols.sqlite3");
-        let docs_path = dir.join("docs.sqlite3");
-        let sym_db = rusqlite::Connection::open(&sym_path).unwrap();
-        sym_db
-            .execute_batch(
-                "CREATE TABLE symbols(name TEXT, file TEXT);
-                INSERT INTO symbols VALUES ('router', 'sym.rs');",
-            )
-            .unwrap();
-        let docs_db = rusqlite::Connection::open(&docs_path).unwrap();
-        docs_db
-            .execute_batch(
-                "CREATE TABLE chunks(path TEXT, body TEXT);
-                INSERT INTO chunks VALUES ('doc1.md', 'router guide');",
-            )
-            .unwrap();
-
-        let cache = SearchCache::default();
-        let terms = ["router".to_owned()];
-        let sample_hit = |p: &str| {
-            vec![RawRagProbeHit {
-                path: p.into(),
-                symbol: String::new(),
-                snippet: p.into(),
-                source: "orbis".into(),
-                kind: "doc".into(),
-                lines: 1,
-                score: Some(1.0),
-                tokens_est: 4,
-                file_tokens_est: Some(10),
-            }]
-        };
-
-        // Insert a symbols-only entry and a docs-bearing entry.
-        let sym_key = Key {
-            index: &sym_path,
-            docs: None,
-            terms: &terms,
-            limit: 1,
-            project: None,
-            mode: Mode::Symbols,
-        };
-        assert_eq!(
-            cache.get_or_query(sym_key, || Some(sample_hit("sym.rs"))).unwrap()[0].path,
-            "sym.rs"
-        );
-        let doc_key = Key {
-            index: &sym_path,
-            docs: Some(&docs_path),
-            terms: &terms,
-            limit: 1,
-            project: None,
-            mode: Mode::Probe,
-        };
-        assert_eq!(
-            cache.get_or_query(doc_key, || Some(sample_hit("doc1.md"))).unwrap()[0].path,
-            "doc1.md"
-        );
-        assert_eq!(cache.0.lock().unwrap().len(), 2);
-
-        // Mutate docs.sqlite3 only; symbols generation stays unchanged.
-        docs_db
-            .execute_batch("UPDATE chunks SET path='doc2.md';")
-            .unwrap();
-        let refreshed_doc_key = Key {
-            index: &sym_path,
-            docs: Some(&docs_path),
-            terms: &terms,
-            limit: 1,
-            project: None,
-            mode: Mode::Probe,
-        };
-        assert_eq!(
-            cache
-                .get_or_query(refreshed_doc_key, || Some(sample_hit("doc2.md")))
-                .unwrap()[0]
-                .path,
-            "doc2.md"
-        );
-        // Stale doc1.md entry was evicted while sym.rs and fresh doc2.md remain (len == 2).
-        let entries = cache.0.lock().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(entries.iter().any(|e| e.hits[0].path == "sym.rs"));
-        assert!(entries.iter().any(|e| e.hits[0].path == "doc2.md"));
-        assert!(!entries.iter().any(|e| e.hits[0].path == "doc1.md"));
-        drop(entries);
-
-        reader::FIXTURE_POOL.take();
-        drop(docs_db);
-        drop(sym_db);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+mod tests;

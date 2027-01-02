@@ -20,7 +20,9 @@ use std::path::Path;
 /// Negative SQLite cache sizes are KiB. Preserve the smaller wearable budget.
 pub fn active_profile() -> SqliteMemoryProfile {
     let mut profile = memory_profile::active_profile();
-    profile.cache_size_kib = profile.cache_size_kib.clamp(-1024, -1);
+    profile.cache_size_kib = profile
+        .cache_size_kib
+        .clamp(-crate::sqlite_pool::RAG_READER_KIB, -1);
     profile
 }
 

@@ -15,7 +15,7 @@ use fw_core::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicBool, Ordering}, mpsc},
@@ -34,12 +34,14 @@ pub const RETENTION_1D_DAYS: i64 = 365;
 const WRITER_BUSY_TIMEOUT_MS: u64 = 50;
 const READER_DEADLINE_MS: u64 = 200;
 const EMITTER_CHANNEL_CAPACITY: usize = 512;
+const MAX_WRITE_BATCH: usize = 128;
+const MAX_DIM_CACHE_ENTRIES: usize = 2_048;
 const MAX_DIM_LABEL_BYTES: usize = 128;
 pub(crate) const HOST_SAMPLE_INTERVAL_SECS: i64 = 5;
 
 const SCHEMA_VERSION: i64 = 2;
 const BUSY: Duration = Duration::from_millis(WRITER_BUSY_TIMEOUT_MS);
-const PRAGMAS_RW: &str = "PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=256; PRAGMA foreign_keys=OFF;";
+const PRAGMAS_RW: &str = "PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=1000; PRAGMA foreign_keys=OFF;";
 const PRAGMAS_RO: &str = "PRAGMA mmap_size=0; PRAGMA query_only=ON;";
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
@@ -189,13 +191,44 @@ impl AnalyticsWorker {
         let stop_flag = Arc::clone(&stop);
         let store = AnalyticsStore::for_state_dir(&state_dir);
         let handle = thread::Builder::new().name("fw-analytics-writer".into()).spawn(move || {
-            let mut rw_conn: Option<Connection> = None;
+            let mut writer = WriterState::default();
+            let mut batch: Vec<Box<AnalyticsEvent>> = Vec::with_capacity(MAX_WRITE_BATCH);
+            let mut shutdown = false;
             while !stop_flag.load(Ordering::Acquire) {
+                batch.clear();
+                #[cfg(test)]
+                let mut flush_acks: Vec<mpsc::SyncSender<()>> = Vec::new();
                 match rx.recv() {
-                    Ok(EmitterCommand::Event(ev)) => store.apply_event_fail_open_on(&mut rw_conn, &ev),
+                    Ok(EmitterCommand::Event(ev)) => batch.push(ev),
                     #[cfg(test)]
-                    Ok(EmitterCommand::Flush(ack)) => { let _ = ack.send(()); }
+                    Ok(EmitterCommand::Flush(ack)) => {
+                        let _ = ack.send(());
+                        continue;
+                    }
                     Ok(EmitterCommand::Shutdown) | Err(_) => break,
+                }
+                while batch.len() < MAX_WRITE_BATCH {
+                    match rx.try_recv() {
+                        Ok(EmitterCommand::Event(ev)) => batch.push(ev),
+                        #[cfg(test)]
+                        Ok(EmitterCommand::Flush(ack)) => {
+                            flush_acks.push(ack);
+                            break;
+                        }
+                        Ok(EmitterCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                            shutdown = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                store.apply_batch_fail_open_on(&mut writer, &batch);
+                #[cfg(test)]
+                for ack in flush_acks {
+                    let _ = ack.send(());
+                }
+                if shutdown {
+                    break;
                 }
             }
         }).ok();
@@ -397,6 +430,7 @@ pub fn maintain_store(state_dir: &Path) -> crate::ports::maintenance::StoreOutco
     })
 }
 
+include!("analytics_sqlite/batch.rs");
 include!("analytics_sqlite/store.rs");
 
 #[cfg(test)]
