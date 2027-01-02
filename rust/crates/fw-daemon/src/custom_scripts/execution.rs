@@ -183,28 +183,58 @@ fn probe_stdout(cmd: &mut Command, timeout: Duration) -> Option<String> {
     status.success().then_some(text)
 }
 
+fn node_permission_flags_for_version(
+    version: &str,
+    perms: &ScriptPermissions,
+    script_dir: Option<&Path>,
+    working_dir: &Path,
+) -> Vec<String> {
+    let (supported, gates_network) = node_permission_support(version);
+    if !supported {
+        return Vec::new();
+    }
+    let mut flags = vec!["--permission".to_owned()];
+    let mut allowed_read_dirs = Vec::new();
+    for candidate in script_dir.into_iter().chain(std::iter::once(working_dir)) {
+        let cleaned = crate::cli_paths::strip_windows_verbatim_prefix(candidate.to_path_buf());
+        if !cleaned.as_os_str().is_empty() && !allowed_read_dirs.contains(&cleaned) {
+            allowed_read_dirs.push(cleaned);
+        }
+    }
+    for dir in allowed_read_dirs {
+        flags.push(format!("--allow-fs-read={}", dir.to_string_lossy()));
+    }
+    if gates_network && perms.allow_network {
+        flags.push("--allow-net".to_owned());
+    }
+    flags
+}
+
 /// Flags that make the runtime itself enforce the permissions. Deno starts from deny-all,
 /// so only grants need a flag; `.` is the working directory. Child processes stay denied.
-fn runtime_permission_flags(invocation: InvocationMethod, perms: &ScriptPermissions) -> Vec<&'static str> {
+/// Node's `--allow-fs-read` is scoped strictly to the script and working directories.
+fn runtime_permission_flags(
+    invocation: InvocationMethod,
+    perms: &ScriptPermissions,
+    script_dir: Option<&Path>,
+    working_dir: &Path,
+) -> Vec<String> {
     match invocation {
         InvocationMethod::Deno => {
             let net = if perms.allow_network { "--allow-net" } else { "--cached-only" };
-            let mut flags = vec!["--deny-run", "--deny-ffi", net];
+            let mut flags = vec![
+                "--deny-run".to_owned(),
+                "--deny-ffi".to_owned(),
+                net.to_owned(),
+            ];
             if !perms.read_only_fs {
-                flags.extend(["--allow-read=.", "--allow-write=."]);
+                flags.extend(["--allow-read=.".to_owned(), "--allow-write=.".to_owned()]);
             }
             flags
         }
-        InvocationMethod::Node if perms.read_only_fs => {
-            let (supported, gates_network) =
-                probe_node_version().map_or((false, false), |v| node_permission_support(&v));
-            let mut flags =
-                if supported { vec!["--permission", "--allow-fs-read=*"] } else { Vec::new() };
-            if gates_network && perms.allow_network {
-                flags.push("--allow-net");
-            }
-            flags
-        }
+        InvocationMethod::Node if perms.read_only_fs => probe_node_version()
+            .map(|v| node_permission_flags_for_version(&v, perms, script_dir, working_dir))
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -213,7 +243,7 @@ fn runtime_permission_flags(invocation: InvocationMethod, perms: &ScriptPermissi
 fn enforcement(
     record: &CustomScriptRecord,
     process_mode: &str,
-    runtime_flags: &[&str],
+    runtime_flags: &[String],
 ) -> (String, Vec<String>) {
     let by_runtime = !runtime_flags.is_empty();
     let mode = if by_runtime {
@@ -227,6 +257,12 @@ fn enforcement(
     }
     if record.permissions.read_only_fs && !cfg!(windows) && !by_runtime {
         unenforced.push("filesystem".to_owned());
+    }
+    if record.invocation == InvocationMethod::Node
+        && record.permissions.read_only_fs
+        && runtime_flags.iter().any(|flag| flag == "--allow-fs-read=*")
+    {
+        unenforced.push("filesystem_read".to_owned());
     }
     (mode, unenforced)
 }

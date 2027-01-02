@@ -327,7 +327,12 @@ impl CustomScriptsStore {
             return Err(CustomScriptsError::InvalidInput("too_many_env_vars"));
         }
 
-        let runtime_flags = runtime_permission_flags(record.invocation, &record.permissions);
+        let runtime_flags = runtime_permission_flags(
+            record.invocation,
+            &record.permissions,
+            canonical_script.parent(),
+            &working_dir,
+        );
         let mut cmd = build_shell_free_command(
             &record,
             &canonical_script,

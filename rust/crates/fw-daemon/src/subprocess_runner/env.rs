@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Provider-specific environment variables allowed through `env_clear()` for a single
@@ -133,9 +133,41 @@ pub(super) fn normalized_plan_env(
     Ok(std::borrow::Cow::Borrowed(env))
 }
 
+/// Returns `true` when `path` contains a Windows path component that ends with `.` or ` `,
+/// or contains an NTFS alternate data stream colon (`:`) outside a drive/verbatim prefix.
+#[cfg(windows)]
+pub(crate) fn has_invalid_win32_path_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(part) => {
+            let bytes = part.as_encoded_bytes();
+            bytes.contains(&b':') || bytes.ends_with(b".") || bytes.ends_with(b" ")
+        }
+        _ => false,
+    })
+}
+
+/// Non-Windows stub: NTFS ADS colons and Win32 trailing dot/space stripping do not apply.
+#[cfg(not(windows))]
+pub(crate) fn has_invalid_win32_path_component(_path: &Path) -> bool {
+    false
+}
+
+/// Returns the final file name after stripping any NTFS `:stream` suffix (on Windows)
+/// and trailing dots/spaces that Win32 strips during path resolution.
+pub(crate) fn normalized_win32_file_name(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    #[cfg(windows)]
+    let base = name.split(':').next().unwrap_or(name);
+    #[cfg(not(windows))]
+    let base = name;
+    let stripped = base.trim_end_matches(['.', ' ']);
+    (!stripped.is_empty()).then_some(stripped)
+}
+
 pub(crate) fn is_forbidden_shell_script(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
+    normalized_win32_file_name(path)
+        .and_then(|name| Path::new(name).extension())
+        .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
@@ -216,6 +248,12 @@ pub(crate) fn canonicalize_allowed_executable(path: &Path) -> Result<PathBuf, Ru
             path.display()
         )));
     }
+    if has_invalid_win32_path_component(path) {
+        return Err(RunnerError::InvalidInput(format!(
+            "executable path '{}' contains a disallowed trailing dot/space or ':' stream specifier",
+            path.display()
+        )));
+    }
     if is_forbidden_shell_script(path) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{}' (.cmd/.bat) is forbidden for shell-free safety",
@@ -228,6 +266,12 @@ pub(crate) fn canonicalize_allowed_executable(path: &Path) -> Result<PathBuf, Ru
             path.display()
         ))
     })?;
+    if has_invalid_win32_path_component(&canonical) {
+        return Err(RunnerError::InvalidInput(format!(
+            "executable path '{}' contains a disallowed trailing dot/space or ':' stream specifier",
+            canonical.display()
+        )));
+    }
     if is_forbidden_shell_script(&canonical) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{}' (.cmd/.bat) is forbidden for shell-free safety",
@@ -321,6 +365,11 @@ pub(super) fn validate_plan_for_spawn(
     }
 
     let program_path = Path::new(program);
+    if has_invalid_win32_path_component(program_path) {
+        return Err(RunnerError::InvalidInput(format!(
+            "program '{program}' contains a disallowed trailing dot/space or ':' stream specifier"
+        )));
+    }
     if is_forbidden_shell_script(program_path) {
         return Err(RunnerError::InvalidInput(format!(
             "shell batch script '{program}' (.cmd/.bat) is forbidden for shell-free safety"

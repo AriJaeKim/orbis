@@ -215,3 +215,171 @@ fn attachments_raw_http_accepts_full_video_and_audio_limits() {
         assert_eq!(respond_binary(dir.path(), mime, None, &raw[start..], Utc::now()).status, 413);
     }
 }
+
+fn test_python_exe() -> Option<&'static str> {
+    #[cfg(windows)]
+    let candidates = ["python", "python3"];
+    #[cfg(not(windows))]
+    let candidates = ["python3", "python"];
+    candidates.into_iter().find(|exe| {
+        Command::new(exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+fn wait_for_ready_port(path: &Path, timeout: Duration) -> u16 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(port) = raw.trim().parse::<u16>()
+            && port > 0
+        {
+            return port;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for grandchild port file {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_port_closed_promptly(port: u16, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let addr = format!("127.0.0.1:{port}");
+    loop {
+        if std::net::TcpStream::connect(&addr).is_err() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild listening on {addr} survived termination"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn temp_audio_guard_deletes_file_on_ok_err_and_panic() {
+    let dir = crate::storage::tests::TempDir::new("transcribe-guard");
+
+    let ok_path = dir.path().join("ok.webm");
+    std::fs::write(&ok_path, b"audio").unwrap();
+    let res = with_temp_audio_guard(ok_path.clone(), |p| {
+        assert!(p.exists());
+        Ok::<_, &'static str>("ok")
+    });
+    assert_eq!(res, Ok("ok"));
+    assert!(!ok_path.exists());
+
+    let err_path = dir.path().join("err.webm");
+    std::fs::write(&err_path, b"audio").unwrap();
+    let res: Result<(), &'static str> = with_temp_audio_guard(err_path.clone(), |p| {
+        assert!(p.exists());
+        Err("transcribe_failed")
+    });
+    assert_eq!(res, Err("transcribe_failed"));
+    assert!(!err_path.exists());
+
+    let panic_path = dir.path().join("panic.webm");
+    std::fs::write(&panic_path, b"audio").unwrap();
+    let panicked = std::panic::catch_unwind(|| {
+        with_temp_audio_guard(panic_path.clone(), |p| {
+            assert!(p.exists());
+            panic!("simulated transcriber panic");
+        });
+    });
+    assert!(panicked.is_err());
+    assert!(!panic_path.exists());
+}
+
+#[test]
+fn run_transcriber_command_returns_trimmed_transcript_and_handles_failure() {
+    let Some(python) = test_python_exe() else {
+        return;
+    };
+    let mut ok_cmd = Command::new(python);
+    ok_cmd.args(["-c", "print('  hello transcript  ')"]);
+    assert_eq!(
+        run_transcriber_command(ok_cmd, Duration::from_secs(5)),
+        Ok("hello transcript".to_owned())
+    );
+
+    let mut fail_cmd = Command::new(python);
+    fail_cmd.args(["-c", "import sys; sys.exit(2)"]);
+    assert_eq!(
+        run_transcriber_command(fail_cmd, Duration::from_secs(5)),
+        Err("transcribe_failed")
+    );
+}
+
+#[test]
+fn run_transcriber_command_kills_descendant_holding_stdout_on_timeout_and_exit() {
+    let Some(python) = test_python_exe() else {
+        return;
+    };
+    let dir = crate::storage::tests::TempDir::new("transcribe-tree");
+    let grandchild_code = r#"
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+time.sleep(30)
+"#;
+
+    // 1. Timeout kills parent + grandchild holding stdout open.
+    let timeout_ready = dir.path().join("timeout.port");
+    let timeout_parent = r#"
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(30)
+"#;
+    let mut timeout_cmd = Command::new(python);
+    timeout_cmd.args([
+        "-c",
+        timeout_parent,
+        grandchild_code,
+        &timeout_ready.to_string_lossy(),
+    ]);
+    let started = Instant::now();
+    let result = run_transcriber_command(timeout_cmd, Duration::from_secs(2));
+    let elapsed = started.elapsed();
+    assert_eq!(result, Err("transcribe_timeout"));
+    assert!(elapsed < Duration::from_secs(10), "timeout took {elapsed:?}");
+    let port = wait_for_ready_port(&timeout_ready, Duration::from_secs(1));
+    assert_port_closed_promptly(port, Duration::from_secs(3));
+
+    // 2. Normal exit kills surviving grandchild holding stdout open so reader exits promptly.
+    let exit_ready = dir.path().join("exit.port");
+    let exit_parent = r#"
+import os, subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.time() + 5
+while time.time() < deadline:
+    if os.path.exists(sys.argv[2]) and open(sys.argv[2]).read().strip():
+        break
+    time.sleep(0.02)
+print("done", flush=True)
+"#;
+    let mut exit_cmd = Command::new(python);
+    exit_cmd.args([
+        "-c",
+        exit_parent,
+        grandchild_code,
+        &exit_ready.to_string_lossy(),
+    ]);
+    let started = Instant::now();
+    let result = run_transcriber_command(exit_cmd, Duration::from_secs(10));
+    let elapsed = started.elapsed();
+    assert_eq!(result, Ok("done".to_owned()), "elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "normal exit hung for {elapsed:?}");
+    let port = wait_for_ready_port(&exit_ready, Duration::from_secs(1));
+    assert_port_closed_promptly(port, Duration::from_secs(3));
+}

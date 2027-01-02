@@ -14,7 +14,8 @@ use crate::{
         verify_dir_no_reparse, verify_file_no_reparse,
     },
     subprocess_runner::{
-        is_forbidden_shell_script, redact_stream_line, truncate_utf8_bytes, truncate_utf8_str,
+        has_invalid_win32_path_component, is_forbidden_shell_script, normalized_win32_file_name,
+        redact_stream_line, truncate_utf8_bytes, truncate_utf8_str,
     },
 };
 use chrono::Utc;

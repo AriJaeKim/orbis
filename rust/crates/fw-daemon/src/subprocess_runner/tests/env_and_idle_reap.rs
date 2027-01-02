@@ -761,3 +761,65 @@ fn delegate_env_defaults_to_the_catalog_for_its_permission_mode() {
         assert_eq!(env[OsStr::new("FW_MCP_TOOL_PROFILE")], profile, "{mode:?}");
     }
 }
+
+#[test]
+fn win32_path_filter_rejects_trailing_dot_space_and_ads_and_preserves_drive_prefix() {
+    for bad_script in [
+        "C:/temp/test.bat.",
+        "C:/temp/test.bat..",
+        "C:/temp/test.cmd. ",
+        "C:/temp/test.bat. . ",
+    ] {
+        assert!(
+            is_forbidden_shell_script(Path::new(bad_script)),
+            "expected forbidden shell script: {bad_script}"
+        );
+    }
+    assert!(!is_forbidden_shell_script(Path::new("C:/temp/tool.exe")));
+
+    #[cfg(windows)]
+    {
+        assert!(is_forbidden_shell_script(Path::new(r"C:\temp\test.bat::$DATA")));
+        assert!(is_forbidden_shell_script(Path::new(r"C:\temp\test.cmd:stream")));
+
+        for bad_path in [
+            r"C:\temp\cmd.exe.",
+            r"C:\temp\test.bat.",
+            r"C:\temp\pwsh.exe. ",
+            r"C:\temp\tool.exe ",
+            r"C:\temp\dir.\tool.exe",
+            r"C:\temp\dir \tool.exe",
+            r"C:\temp\tool.exe::$DATA",
+            r"C:\temp\tool.exe:stream",
+            r"\\?\C:\temp\tool.exe:ads",
+        ] {
+            let path = Path::new(bad_path);
+            assert!(
+                has_invalid_win32_path_component(path),
+                "expected invalid win32 component: {bad_path}"
+            );
+            assert!(
+                matches!(canonicalize_allowed_executable(path), Err(RunnerError::InvalidInput(_))),
+                "expected canonicalize_allowed_executable to reject: {bad_path}"
+            );
+            let mut plan = helper_plan("echo", "hi");
+            plan.program = bad_path.to_owned();
+            let cfg = SubprocessRunnerConfig::default().allow_program(bad_path);
+            assert!(
+                matches!(validate_plan_for_spawn(&plan, &cfg), Err(RunnerError::InvalidInput(_))),
+                "expected validate_plan_for_spawn to reject: {bad_path}"
+            );
+        }
+
+        for ok_path in [
+            r"C:\",
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"\\?\C:\temp\tool.exe",
+        ] {
+            assert!(
+                !has_invalid_win32_path_component(Path::new(ok_path)),
+                "valid drive/path rejected: {ok_path}"
+            );
+        }
+    }
+}

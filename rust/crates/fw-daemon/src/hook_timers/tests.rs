@@ -808,3 +808,46 @@ fn run_queued_after_failed_tick_skips_backoff() {
     service.wait_for_work(timeout, &AtomicBool::new(false), report.retry_queue_len);
     assert!(started.elapsed() < timeout / 2);
 }
+
+#[test]
+fn rejects_windows_trailing_dot_space_and_ads_commands() {
+    let dir = temp_root("fw-hook-timers-win32-bypass");
+    let cases = [
+        dir.join("cmd.exe.").to_string_lossy().into_owned(),
+        dir.join("test.bat.").to_string_lossy().into_owned(),
+        dir.join("pwsh.exe. ").to_string_lossy().into_owned(),
+        dir.join("tool.exe ").to_string_lossy().into_owned(),
+        dir.join("dir.").join("tool.exe").to_string_lossy().into_owned(),
+        dir.join("dir ").join("tool.exe").to_string_lossy().into_owned(),
+        dir.join("tool.exe::$DATA").to_string_lossy().into_owned(),
+        dir.join("tool.exe:stream").to_string_lossy().into_owned(),
+    ];
+
+    assert!(is_forbidden_shell_program(&dir.join("cmd.exe.")));
+    assert!(is_forbidden_shell_program(&dir.join("pwsh.exe. ")));
+    assert!(is_forbidden_hook_script(&dir.join("test.bat.")));
+    assert!(is_forbidden_hook_script(&dir.join("test.ps1. ")));
+    #[cfg(windows)]
+    {
+        assert!(is_forbidden_hook_script(&dir.join("test.bat::$DATA")));
+        assert!(is_forbidden_shell_program(&dir.join("cmd.exe::$DATA")));
+        for bad in &cases {
+            let err = validate_command(bad);
+            assert!(
+                matches!(err, Err(HookTimerError::InvalidInput(_))),
+                "expected InvalidInput for '{bad}', got {err:?}"
+            );
+        }
+        // Valid absolute path with non-trailing space and drive prefix passes syntax checks.
+        let valid_dir = dir.join("Program Tools");
+        fs::create_dir_all(&valid_dir).unwrap();
+        let valid_exe = valid_dir.join("tool.exe");
+        fs::write(&valid_exe, b"MZ").unwrap();
+        assert_eq!(
+            validate_command(&valid_exe.to_string_lossy()).unwrap(),
+            valid_exe.to_string_lossy()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
