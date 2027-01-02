@@ -445,11 +445,21 @@ pub(super) fn respond_dispatch_evaluate(
             && let Some(b) = balancer.filter(|b| b.linked())
             && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
         {
-            use crate::workload_balancer::{linked, PlacementScope};
+            use crate::workload_balancer::{DemandInput, PlacementDemand, PlacementScope, linked};
             let provider = peers::provider_key(provider.as_str());
             let requirements = delegate_requirements(&[], provider)?;
             let scope = if local_allowed { PlacementScope::Fleet } else { PlacementScope::Peers };
-            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, scope,
+            let demand = PlacementDemand::classify(DemandInput {
+                read_only: plan.isolation == "none",
+                uses_worktree: plan.isolation != "none",
+                task_kind: task.task_kind,
+                category: &classification.suggested_category,
+                prompt: &input.prompt,
+                prompt_context: task.prompt_context.as_deref(),
+                task_packet: input.task_packet.as_ref(),
+            });
+            let linked_live = live.map(crate::live_routes::LiveServices::without_fleet_peers);
+            plan.placement = Some(b.filtered_snapshot(linked_live.as_ref(), sessions, telemetry, (scope, demand),
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
                     && project.as_ref().is_none_or(|p| p.allows_peer(name))
                     && report.supports(provider, model))?.decision);
@@ -501,114 +511,210 @@ pub(super) fn respond_dispatch_evaluate(
 }
 
 #[cfg(test)]
-#[test]
-fn offload_text_delegate_obeys_target_and_provider_gates() {
-    let root = crate::storage::tests::temp_root("dispatch-offload");
-    let store = crate::threads::ThreadStore::open(&root).unwrap();
-    let mut svc = SessionService::new(store, std::sync::Arc::new(crate::runner::StubAgentRunner::new()));
-    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
-    let policy = AutoRoutePolicy {
-        task: Some(DispatchEvalRequest::inferred("", &[])),
-        ..Default::default()
-    };
-    let select = |target: &str, providers: &Value| {
-        let row = serde_json::from_value(json!({
-            "name":"Docs","id":"docs","enabled":true,"priority":10,
-            "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
-            "offload":target
-        })).unwrap();
-        let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
-        preferred_loopback(
-            &svc, &Snapshot { status: &json!({}).into(), providers }, &policy, &rule,
-            Some(40.), Utc::now(), false, |_| true,
-        ).map(|(name, _, _)| name)
-    };
-    let bonsai = crate::native_harness::DEFAULT_BONSAI_MODEL;
-    assert_eq!(select(bonsai, &json!({})), Some("bonsai"));
-    assert_eq!(select(bonsai, &json!({"bonsai":{"enabled":false}})), None);
-    assert_eq!(select("bonsai", &json!({})), Some("bonsai"));
-    assert_eq!(select("bonsai", &json!({"bonsai":{"enabled":false}})), None);
-    for alias in ["local", "Colibri", "qwen4_local"] {
-        assert_eq!(select(alias, &json!({})), Some("qwen4"));
-        assert_eq!(select(alias, &json!({"qwen4":{"enabled":false}})), None);
-    }
-    for alias in ["qwen4_colab", "colab_t4"] {
-        assert_eq!(select(alias, &json!({})), Some("colab"));
-    }
-}
+mod tests {
+    use super::*;
 
-#[cfg(test)]
-#[test]
-fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
-    use crate::storage::tests::temp_root;
-    use chrono::TimeZone;
-    let dir = temp_root("dispatch-ml");
-    let store = ToggleStore::new(&dir);
-    let now = Utc.with_ymd_and_hms(2026, 12, 6, 18, 0, 0).unwrap();
-    let token = "0123456789abcdef0123456789abcdef";
-    let bearer = BearerToken::new(token).unwrap();
-    let snap = Snapshot {
-        status: &json!({"meters":{"claude":{"ok":true,"stale":false,
-            "as_of":"2026-12-06T17:58:00Z","five_hour":{"pct":5.0},"seven_day":{"pct":10.0}}}}).into(),
-        providers: &json!({}),
-    };
-    let evaluate = |extra: &str| {
-        let data = format!(r#"{{"task_kind":"fix","risk_level":"high",{extra}}}"#);
-        let req = format!(
-            "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{data}",
-            data.len()
-        );
-        let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
-        assert_eq!(resp.status, 200);
-        serde_json::from_slice::<Value>(&resp.body).unwrap()
-    };
-    let result = evaluate(r#""stall_count":0"#);
-    let plan = serde_json::from_value::<fw_core::pacing::burn_plan::BurnPlan>(
-        result["burn_plan"].clone(),
-    ).unwrap();
-    assert_eq!(json!(plan), result["burn_plan"]);
-    assert_eq!(plan.new_admissions, 0);
-    let patch = serde_json::from_value(json!({"burn_mode_models":{"claude-opus-5-5":true}})).unwrap();
-    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
-    let report = evaluate(r#""stall_count":0"#);
-    assert_eq!(report["model_burn_modes"]["claude-opus-5-6"], true);
-    let codex_reason = || {
-        evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
-            .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
-    };
-    assert_ne!(codex_reason(), "provider_pacing_hold");
-    let patch = serde_json::from_value(json!({"provider_pacing":{"openai":{"mode":"hold"}}})).unwrap();
-    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
-    assert_eq!(codex_reason(), "provider_pacing_hold");
-    let stalled = evaluate(r#""stall_count":2"#);
-    assert_eq!(stalled["reason"], "replan_required");
-    assert_eq!(stalled["allowed"], false);
-    assert_ne!(evaluate(r#""stall_count":1"#)["reason"], "replan_required");
-    let evaluate = |extra: &str| {
-        evaluate(extra)["considered_providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["provider"] == "claude")
-            .unwrap()["reason"]
-            .clone()
-    };
-    for extra in [
-        r#""touches_ml":true"#,
-        r#""prompt_context":"LLM""#,
-        r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
-    ] {
-        assert_eq!(evaluate(extra), "eligible");
+    #[test]
+    fn offload_text_delegate_obeys_target_and_provider_gates() {
+        let root = crate::storage::tests::temp_root("dispatch-offload");
+        let store = crate::threads::ThreadStore::open(&root).unwrap();
+        let mut svc = SessionService::new(store, std::sync::Arc::new(crate::runner::StubAgentRunner::new()));
+        svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
+        let policy = AutoRoutePolicy {
+            task: Some(DispatchEvalRequest::inferred("", &[])),
+            ..Default::default()
+        };
+        let select = |target: &str, providers: &Value| {
+            let row = serde_json::from_value(json!({
+                "name":"Docs","id":"docs","enabled":true,"priority":10,
+                "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
+                "offload":target
+            })).unwrap();
+            let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
+            preferred_loopback(
+                &svc, &Snapshot { status: &json!({}).into(), providers }, &policy, &rule,
+                Some(40.), Utc::now(), false, |_| true,
+            ).map(|(name, _, _)| name)
+        };
+        let bonsai = crate::native_harness::DEFAULT_BONSAI_MODEL;
+        assert_eq!(select(bonsai, &json!({})), Some("bonsai"));
+        assert_eq!(select(bonsai, &json!({"bonsai":{"enabled":false}})), None);
+        assert_eq!(select("bonsai", &json!({})), Some("bonsai"));
+        assert_eq!(select("bonsai", &json!({"bonsai":{"enabled":false}})), None);
+        for alias in ["local", "Colibri", "qwen4_local"] {
+            assert_eq!(select(alias, &json!({})), Some("qwen4"));
+            assert_eq!(select(alias, &json!({"qwen4":{"enabled":false}})), None);
+        }
+        for alias in ["qwen4_colab", "colab_t4"] {
+            assert_eq!(select(alias, &json!({})), Some("colab"));
+        }
     }
-    store
-        .apply_patch(
-            &serde_json::from_value(json!({
-                "safety_guardrails":{"claude_ml_context_isolation":false}
-            }))
-            .unwrap(),
-            now.timestamp_millis(),
-        )
-        .unwrap();
-    // Current Claude models are also eligible without the ML allowlist.
-    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
+
+    #[test]
+    fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
+        use crate::storage::tests::temp_root;
+        use chrono::TimeZone;
+        let dir = temp_root("dispatch-ml");
+        let store = ToggleStore::new(&dir);
+        let now = Utc.with_ymd_and_hms(2026, 12, 6, 18, 0, 0).unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let bearer = BearerToken::new(token).unwrap();
+        let snap = Snapshot {
+            status: &json!({"meters":{"claude":{"ok":true,"stale":false,
+                "as_of":"2026-12-06T17:58:00Z","five_hour":{"pct":5.0},"seven_day":{"pct":10.0}}}}).into(),
+            providers: &json!({}),
+        };
+        let evaluate = |extra: &str| {
+            let data = format!(r#"{{"task_kind":"fix","risk_level":"high",{extra}}}"#);
+            let req = format!(
+                "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{data}",
+                data.len()
+            );
+            let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
+            assert_eq!(resp.status, 200);
+            serde_json::from_slice::<Value>(&resp.body).unwrap()
+        };
+        let result = evaluate(r#""stall_count":0"#);
+        let plan = serde_json::from_value::<fw_core::pacing::burn_plan::BurnPlan>(
+            result["burn_plan"].clone(),
+        ).unwrap();
+        assert_eq!(json!(plan), result["burn_plan"]);
+        assert_eq!(plan.new_admissions, 0);
+        let patch = serde_json::from_value(json!({"burn_mode_models":{"claude-opus-5-5":true}})).unwrap();
+        store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+        let report = evaluate(r#""stall_count":0"#);
+        assert_eq!(report["model_burn_modes"]["claude-opus-5-6"], true);
+        let codex_reason = || {
+            evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
+                .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
+        };
+        assert_ne!(codex_reason(), "provider_pacing_hold");
+        let patch = serde_json::from_value(json!({"provider_pacing":{"openai":{"mode":"hold"}}})).unwrap();
+        store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+        assert_eq!(codex_reason(), "provider_pacing_hold");
+        let stalled = evaluate(r#""stall_count":2"#);
+        assert_eq!(stalled["reason"], "replan_required");
+        assert_eq!(stalled["allowed"], false);
+        assert_ne!(evaluate(r#""stall_count":1"#)["reason"], "replan_required");
+        let evaluate = |extra: &str| {
+            evaluate(extra)["considered_providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["provider"] == "claude")
+                .unwrap()["reason"]
+                .clone()
+        };
+        for extra in [
+            r#""touches_ml":true"#,
+            r#""prompt_context":"LLM""#,
+            r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
+        ] {
+            assert_eq!(evaluate(extra), "eligible");
+        }
+        store
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails":{"claude_ml_context_isolation":false}
+                }))
+                .unwrap(),
+                now.timestamp_millis(),
+            )
+            .unwrap();
+        // Current Claude models are also eligible without the ML allowlist.
+        assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
+    }
+
+    #[test]
+    fn dispatch_evaluate_fleet_placement_uses_shared_demand_classifier() {
+        use crate::auto_policy::{AutoPolicy, AutoPolicyUpdate, PeerRole};
+        let dir = crate::storage::tests::temp_root("dispatch-fleet-demand");
+        let toggles = ToggleStore::new(&dir);
+        let auto_store = AutoPolicyStore::new(&dir);
+        let base = AutoPolicy::default();
+        auto_store
+            .replace(
+                AutoPolicyUpdate {
+                    schema_version: Some(base.schema_version),
+                    high_risk_rules: base.high_risk_rules,
+                    categories: base.categories,
+                    resource_guards: base.resource_guards,
+                    eval_on_add_provider: base.eval_on_add_provider,
+                    auto_adjust_capabilities: false,
+                    auto_delegate_mode: AutoDelegateMode::FullFleet,
+                    peer_roles: std::collections::BTreeMap::from([(
+                        "linked.example.org".into(),
+                        PeerRole::FullWorker,
+                    )]),
+                    auto_route_to_backlog: base.auto_route_to_backlog,
+                    updated_at_ms: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        // `simulated_link` reports `active_heavy_jobs: 1` on `linked.example.org` with `provider:codex`
+        // (`gpt-6.3-astra`). Capping `max_heavy_jobs: 1` saturates heavy slots (`1/1`) while leaving
+        // local without `provider:codex` so fleet placement evaluates the linked peer directly.
+        let balancer = crate::workload_balancer::WorkloadBalancer::new(dir.clone());
+        balancer.simulated_link();
+        balancer
+            .patch_policy(crate::workload_balancer::BalancePolicyPatch {
+                max_heavy_jobs: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let svc = SessionService::new(
+            crate::threads::ThreadStore::open(&dir).unwrap(),
+            std::sync::Arc::new(crate::runner::StubAgentRunner::new()),
+        );
+        let live = delegate_guards::healthy();
+        let telemetry =
+            crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let status = crate::dispatch_eval::usage::catch_up_burn_tests::raw_snapshot(now, 20.0);
+        let providers = json!({
+            "claude": { "enabled": false },
+            "antigravity": { "enabled": false }
+        });
+        let snap = Snapshot { status: &status.into(), providers: &providers };
+        let services = crate::slot_refill_publisher::live::pools::Services {
+            toggles: Some(&toggles),
+            sessions: Some(&svc),
+            live: Some(&live),
+            balancer: Some(&balancer),
+            telemetry: Some(&telemetry),
+            web: None,
+        };
+
+        let eval_placement = |kind: &str, prompt: &str| {
+            let body = json!({
+                "task_kind": kind,
+                "risk_level": "low",
+                "prompt": prompt
+            })
+            .to_string();
+            let raw = format!(
+                "POST /v1/dispatch/evaluate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let resp = respond_dispatch_evaluate(&head, &snap, now, None, Some(&auto_store), &services);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            serde_json::from_slice::<Value>(&resp.body).unwrap()["placement"].clone()
+        };
+
+        let pure_ro = eval_placement("verification", "Verify OpenAPI schema descriptions");
+        assert_eq!(pure_ro["status"], "selected", "{pure_ro}");
+        assert_eq!(pure_ro["node_id"], "linked.example.org", "{pure_ro}");
+
+        for (kind, prompt) in [
+            ("verification", "Run cargo test across the daemon crate"),
+            ("verification", "Run cargo clippy across the daemon crate"),
+            ("mechanical", "Verify OpenAPI schema descriptions"),
+        ] {
+            let saturated = eval_placement(kind, prompt);
+            assert_eq!(saturated["status"], "saturated", "{kind} / {prompt}: {saturated}");
+        }
+    }
 }

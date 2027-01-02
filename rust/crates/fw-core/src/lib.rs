@@ -17,6 +17,7 @@ pub mod curated_memory;
 pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
+pub mod drfh;
 pub mod elastic_pools;
 pub mod env_bool;
 pub mod family_adapter;

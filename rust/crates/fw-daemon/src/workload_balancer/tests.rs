@@ -402,3 +402,275 @@ fn w24_placement_reservation_and_implicit_admission_precede_missing_ram_fallback
     assert!(allowed());
     assert!(b.reserve_write(&svc, Some(&t)).is_ok());
 }
+
+#[test]
+fn drfh_chebyshev_avoids_single_axis_ram_and_disk_bottlenecks() {
+    let policy = BalancePolicy::default();
+    // ram-hot has lower arithmetic mean ((81 + 5 + 0)/3 = 28.7) than balanced ((46 + 46 + 0)/3 = 30.7),
+    // but Chebyshev bottleneck avoids the near-limit 81/85 RAM node.
+    let ram_hot = NodeCapacitySample { ram_pct: Some(81.0), cpu_pct: Some(5.0), ..node("a-ram-hot") };
+    let balanced = NodeCapacitySample { ram_pct: Some(46.0), cpu_pct: Some(46.0), ..node("b-balanced") };
+    assert!(matches!(
+        select_balanced_node(&policy, &[ram_hot, balanced], &[]),
+        BalanceDecision::Selected { node_id, .. } if node_id == "b-balanced"
+    ));
+
+    // Low local disk headroom (below engine_settings.disk_free_gb floor) steers placement to healthy peer.
+    let root = crate::storage::tests::TempDir::new("drfh-disk-headroom");
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 1}, "limits": {}
+    }}))
+    .unwrap();
+    crate::toggles::ToggleStore::new(root.path()).apply_patch(&patch, 1).unwrap();
+    struct LowDisk;
+    impl crate::live_routes::HardwareProbeBackend for LowDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(10.0);
+            report.disk_c.free_gb = Some(20.0);
+            report
+        }
+    }
+    let b = WorkloadBalancer::new(root.path().into());
+    let low_disk = b.simulated_peer().with_hardware_prober(Arc::new(LowDisk));
+    let t = ResourceTelemetry::with_host_sample_for_test(10.0, 10.0);
+    let snap = b.snapshot(Some(&low_disk), None, Some(&t), PlacementScope::Fleet, &[]).unwrap();
+    assert!(matches!(
+        snap.decision,
+        BalanceDecision::Selected { node_id, .. } if node_id == "first.net.ts.net"
+    ));
+}
+
+#[test]
+fn ef1_zero_heavy_reviews_admit_under_full_build_slots_and_honor_host_guards() {
+    let mut policy = BalancePolicy {
+        max_ram_pct: 90.0,
+        max_cpu_pct: 95.0,
+        host_guards: vec![
+            fw_core::host_guards::HostGuard {
+                host: "primary.net.ts.net".into(),
+                max_cpu_pct: Some(95),
+                max_ram_pct: Some(85),
+            },
+            fw_core::host_guards::HostGuard {
+                host: "secondary.net.ts.net".into(),
+                max_cpu_pct: Some(90),
+                max_ram_pct: Some(85),
+            },
+        ],
+        ..Default::default()
+    };
+    policy.peers.insert("primary.net.ts.net".into(), PeerConfig { port: 8444 });
+    policy.peers.insert("secondary.net.ts.net".into(), PeerConfig { port: 8444 });
+
+    // Both nodes have 2/2 heavy build slots full: HeavyBuild is saturated, ZeroHeavyReview succeeds via EF1.
+    let full_primary = NodeCapacitySample {
+        ram_pct: Some(70.0),
+        cpu_pct: Some(92.0),
+        active_heavy_jobs: 2,
+        ..node("primary.net.ts.net")
+    };
+    let full_secondary = NodeCapacitySample {
+        ram_pct: Some(60.0),
+        cpu_pct: Some(89.0),
+        active_heavy_jobs: 2,
+        ..node("secondary.net.ts.net")
+    };
+    let candidates = [full_primary.clone(), full_secondary.clone()];
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &candidates, &[], PlacementDemand::HeavyBuild),
+        BalanceDecision::Saturated { .. }
+    ));
+    // Secondary (89/90 CPU, 60/85 RAM) and Primary (92/95 CPU, 70/85 RAM) are both EF1-admitted;
+    // primary fails if moved to secondary's 90% CPU guard, proving 90% vs 95% host guards apply.
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[full_primary], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Selected { node_id, .. } if node_id == "primary.net.ts.net"
+    ));
+    let over_90_secondary = NodeCapacitySample { cpu_pct: Some(90.0), ..full_secondary.clone() };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[over_90_secondary], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+    let over_85_ram = NodeCapacitySample { ram_pct: Some(85.1), ..full_secondary };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[over_85_ram], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+}
+
+#[test]
+fn unknown_cpu_and_disk_fail_closed_when_guarded_and_never_boost_unknown_disk_peers() {
+    let policy = BalancePolicy::default();
+    // 1. Unknown CPU (`None`) fails closed on explicit EF1 admission (`admits_ef1_node`,
+    // `select_balanced_node_for_demand(..., ZeroHeavyReview)`, and `local_allowed_for` at full slots).
+    assert!(!policy.admits_ef1_node(
+        "local",
+        Some(30.0),
+        None,
+        2,
+        2,
+        host_limits::NodeDiskTelemetry::Unknown,
+    ));
+    let unknown_cpu = NodeCapacitySample {
+        ram_pct: Some(30.0),
+        cpu_pct: None,
+        active_heavy_jobs: 2,
+        ..node("local")
+    };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[unknown_cpu], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+
+    let root = crate::storage::tests::TempDir::new("ef1-unknown-cpu-disk");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    let full_unknown_cpu = Capacity {
+        ram_pct: Some(30.0),
+        cpu_pct: None,
+        active_heavy_jobs: Some(2),
+        capabilities: vec![],
+    };
+    assert!(!balancer.local_allowed_for(
+        balancer.local_disk_telemetry(None),
+        "codex",
+        &balancer.policy().unwrap(),
+        &full_unknown_cpu,
+        None,
+        PlacementDemand::ZeroHeavyReview,
+    ));
+
+    // 2. When a disk guard (`engine_settings.disk_free_gb`) is configured and disk telemetry is
+    // unknown (`None`), local placement fails closed instead of fabricating 150 GB free disk.
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 1}, "limits": {}
+    }}))
+    .unwrap();
+    crate::toggles::ToggleStore::new(root.path()).apply_patch(&patch, 1).unwrap();
+
+    struct UnknownDisk;
+    impl crate::live_routes::HardwareProbeBackend for UnknownDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(20.0);
+            report.disk_c.free_gb = None;
+            report
+        }
+    }
+    let t = ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
+    let unknown_live = LiveServices::new().with_hardware_prober(Arc::new(UnknownDisk));
+    assert!(matches!(
+        balancer.snapshot(None, None, Some(&t), PlacementScope::Local, &[]).unwrap().decision,
+        BalanceDecision::Saturated { .. }
+    ));
+    assert!(matches!(
+        balancer
+            .snapshot_for(
+                Some(&unknown_live),
+                None,
+                Some(&t),
+                PlacementScope::Local,
+                &[],
+                PlacementDemand::ZeroHeavyReview,
+            )
+            .unwrap()
+            .decision,
+        BalanceDecision::Saturated { .. }
+    ));
+
+    // 3. A probed local host passing its disk floor (60 GB >= 50 GB floor, i.e. 10 GB usable headroom)
+    // is NEVER outranked by a busier or tied unknown-disk peer (`first.net.ts.net` at 20% CPU/RAM).
+    struct TightValidDisk;
+    impl crate::live_routes::HardwareProbeBackend for TightValidDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(20.0);
+            report.disk_c.free_gb = Some(60.0);
+            report
+        }
+    }
+    let peer_live = balancer
+        .simulated_peer()
+        .with_hardware_prober(Arc::new(TightValidDisk));
+    // Equal 20% CPU / 20% RAM (and `"first.net.ts.net"` sorts alphabetically before `"local"`!):
+    // probed local host wins over unknown-disk peer instead of losing to fabricated 150 GB free disk.
+    let fleet_snap = balancer
+        .snapshot(Some(&peer_live), None, Some(&t), PlacementScope::Fleet, &[])
+        .unwrap();
+    assert!(matches!(
+        fleet_snap.decision,
+        BalanceDecision::Selected { ref node_id, .. } if node_id == "local"
+    ), "unexpected decision: {:?}", fleet_snap.decision);
+}
+
+#[test]
+fn implicit_local_enforces_disk_floor_fail_closed_on_unknown_and_low_disk() {
+    struct DiskProbe(Option<f64>, std::sync::atomic::AtomicUsize);
+    impl crate::live_routes::HardwareProbeBackend for DiskProbe {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(20.0);
+            report.disk_c.free_gb = self.0;
+            report
+        }
+    }
+
+    let root = crate::storage::tests::TempDir::new("implicit-local-disk-floor");
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 1}, "limits": {}
+    }}))
+    .unwrap();
+    crate::toggles::ToggleStore::new(root.path()).apply_patch(&patch, 1).unwrap();
+    let balancer = WorkloadBalancer::new(root.path().into());
+    let svc = SessionService::new(
+        crate::threads::ThreadStore::open(root.path()).unwrap(),
+        Arc::new(crate::runner::StubAgentRunner::new()),
+    );
+    let telemetry = ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
+
+    let unknown_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(None, 0.into())));
+    let low_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(Some(20.0), 0.into())));
+    let healthy_probe = Arc::new(DiskProbe(Some(80.0), 0.into()));
+    let healthy_live = LiveServices::new().with_hardware_prober(healthy_probe.clone());
+
+    for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
+        // Missing prober, unknown free disk, and below-floor free disk must all gate fail-closed.
+        assert!(
+            !balancer
+                .implicit_local_for(None, &svc, Some(&telemetry), Some(20.0), demand)
+                .unwrap()("codex"),
+            "missing live prober must gate {demand:?}"
+        );
+        assert!(
+            !balancer
+                .implicit_local_for(Some(&unknown_live), &svc, Some(&telemetry), Some(20.0), demand)
+                .unwrap()("codex"),
+            "unknown disk telemetry must gate {demand:?}"
+        );
+        assert!(
+            !balancer
+                .implicit_local_for(Some(&low_live), &svc, Some(&telemetry), Some(20.0), demand)
+                .unwrap()("codex"),
+            "below-floor disk must gate {demand:?}"
+        );
+        let before = healthy_probe.1.load(std::sync::atomic::Ordering::Relaxed);
+        let allowed = balancer
+            .implicit_local_for(Some(&healthy_live), &svc, Some(&telemetry), Some(20.0), demand)
+            .unwrap();
+        for provider in ["codex", "claude", "gemini", "antigravity"] {
+            assert!(allowed(provider), "probed disk above floor must admit {demand:?} ({provider})");
+        }
+        assert_eq!(
+            healthy_probe.1.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1,
+            "implicit_local_for must probe hardware once across multiple provider checks ({demand:?})"
+        );
+    }
+}

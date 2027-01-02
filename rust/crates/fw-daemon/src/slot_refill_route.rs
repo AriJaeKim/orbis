@@ -122,6 +122,7 @@ pub(super) use classifications::Classifications;
 
 pub(super) struct Selection {
     pub category: String,
+    pub demand: crate::workload_balancer::PlacementDemand,
     pub model: String,
     pub effort: Option<crate::dispatch_eval::EffortLevel>,
     pub revision: String,
@@ -518,10 +519,22 @@ impl<'a> Routes<'a> {
             0
         };
         let (_, provider, model, effort) = valid.swap_remove(chosen_idx);
+        let demand = crate::workload_balancer::PlacementDemand::classify(
+            crate::workload_balancer::DemandInput {
+                read_only: true,
+                uses_worktree: false,
+                task_kind: TaskKind::Review,
+                category: &policy.category,
+                prompt,
+                prompt_context: None,
+                task_packet: None,
+            },
+        );
         self.selected.insert(
             id.to_owned(),
             Selection {
                 category: policy.category,
+                demand,
                 model,
                 effort,
                 revision,

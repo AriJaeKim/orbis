@@ -281,6 +281,8 @@ fn place_admitted_delegate(
     let mut local_limit = None;
     let mut link_kind = task.task_kind;
     let risk_level = task.risk_level;
+    let mut demand_kind = task.task_kind;
+    let demand_category;
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
@@ -318,6 +320,8 @@ fn place_admitted_delegate(
             route_policy.feedback = crate::model_registry::Feedback::load(policy.state_dir(), task.task_kind, now);
         }
         link_kind = task.task_kind;
+        demand_kind = task.task_kind;
+        demand_category = route_policy.category.clone();
         route_policy.task = Some(task);
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
@@ -332,6 +336,15 @@ fn place_admitted_delegate(
         local_limit = Some(route_policy.max_concurrent_local_requests);
         Some(route_policy)
     } else {
+        let cat = auto_policy
+            .and_then(|s| s.load().ok())
+            .unwrap_or_default()
+            .classify_prompt(&packet_prompt, task.paths())
+            .suggested_category;
+        if input.task_kind.is_none() {
+            demand_kind = DispatchEvalRequest::inferred(&cat, task.paths()).task_kind;
+        }
+        demand_category = cat;
         None
     };
     let parent = svc.get_thread(&input.parent_thread_id).map_err(map_service_error)?;
@@ -372,7 +385,8 @@ fn place_admitted_delegate(
             && balance.portable.is_some_and(|cap| s.effective(&[name], cap))) && link_policy.as_ref().is_none_or(|(p,c)|
         crate::workload_balancer::linked::permitted(p, c, name));
     // Portable requests require linked sessions with a result channel.
-    let peer_live = if balance.portable.is_some() { None } else { live };
+    let linked_live = live.map(crate::live_routes::LiveServices::without_fleet_peers);
+    let peer_live = if balance.portable.is_some() { linked_live.as_ref() } else { live };
     let supports = |name: &str, report: &crate::workload_balancer::linked::Report| {
         balance.refill_peer.is_none_or(|target| target == name)
             && link_allowed(name) && (balance.portable.is_none() || report.results)
@@ -382,6 +396,17 @@ fn place_admitted_delegate(
     let mut ranked_placement = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
+    let placement_demand = crate::workload_balancer::PlacementDemand::classify(
+        crate::workload_balancer::DemandInput {
+            read_only: mode == PermissionMode::ReadOnly,
+            uses_worktree: isolation.is_some() || input.worktree.is_some() || build,
+            task_kind: demand_kind,
+            category: &demand_category,
+            prompt: &packet_prompt,
+            prompt_context: input.prompt_context.as_deref(),
+            task_packet: input.task_packet.as_ref(),
+        },
+    );
     let (provider, model, effort) = if let Some(record) = &custom {
         let model = input.model.as_ref().filter(|m| m.as_str() != "auto")
             .or(record.default_model.as_ref()).ok_or_else(|| error(400, "missing_model"))?;
@@ -407,7 +432,7 @@ fn place_admitted_delegate(
         // Compare transport choices against the same local sample and hold.
         let local_sample = std::cell::OnceCell::new();
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
-            local_sample.get_or_init(|| balancer.implicit_local(svc, balance.telemetry, ram_pct))
+            local_sample.get_or_init(|| balancer.implicit_local_for(live, svc, balance.telemetry, ram_pct, placement_demand))
                 .as_ref().is_ok_and(|allowed| allowed(name))
         });
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)
@@ -423,7 +448,7 @@ fn place_admitted_delegate(
                         return false;
                     };
                     let Ok(peers) = balancer.filtered_snapshot(
-                        peer_live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+                        peer_live, Some(svc), balance.telemetry, (PlacementScope::Peers, placement_demand), &requirements,
                         |node, report| supports(node, report) && (!implicit_link || report.results)
                             && report.supports(key, model),
                     ) else { return false };
@@ -446,7 +471,7 @@ fn place_admitted_delegate(
                 // so a second balance decision cannot invalidate this ranking.
                 let scope = if probe_peers && !prefer { PlacementScope::Fleet } else { PlacementScope::Local };
                 let Ok(candidate) = balancer.filtered_snapshot(
-                    peer_live, Some(svc), balance.telemetry, scope, &requirements,
+                    peer_live, Some(svc), balance.telemetry, (scope, placement_demand), &requirements,
                     |node, report| supports(node, report) && report.supports(key, model),
                 ) else { return false };
                 if !matches!(candidate.decision, BalanceDecision::Selected { .. }) {
@@ -558,7 +583,7 @@ fn place_admitted_delegate(
         let placement = match preferred_peer.or(ranked_placement.filter(|_| loopback.is_none())) {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
-                if handoff { None } else { peer_live }, Some(svc), balance.telemetry, scope, &requirements,
+                if handoff { linked_live.as_ref() } else { peer_live }, Some(svc), balance.telemetry, (scope, placement_demand), &requirements,
                 |name, report| supports(name, report) && report.supports(runner_provider, &model)
                     && (!handoff || (name == target && report.results && report.projects.iter()
                         .any(|p| Some(&p.id) == input.remote_project_id.as_ref()))),
@@ -610,8 +635,8 @@ fn place_admitted_delegate(
                         }
                     }
                     if peer_first && !peers_only && svc.check_delegate_transport(runner_provider).is_ok() {
-                        pending.allow_local = balancer.snapshot(None, Some(svc), balance.telemetry,
-                            PlacementScope::Local, &requirements)
+                        pending.allow_local = balancer.snapshot_for(live, Some(svc), balance.telemetry,
+                            PlacementScope::Local, &requirements, placement_demand)
                             .is_ok_and(|p| matches!(p.decision, BalanceDecision::Selected { .. }));
                     }
                 }

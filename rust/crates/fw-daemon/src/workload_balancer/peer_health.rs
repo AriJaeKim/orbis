@@ -2,12 +2,15 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    BalanceDecision, BalancePolicy, LOAD_COMPONENTS, NodeCapacitySample, PERCENT_SCALE,
+    BalanceDecision, BalancePolicy, NodeCapacitySample, PERCENT_SCALE, PlacementDemand,
+    host_limits::{NodeDiskTelemetry, REFERENCE_DISK_HEADROOM_GB},
     valid_weight,
 };
 use crate::live_routes::TailscalePeersBackend;
+use fw_core::drfh::{rank_hosts, score_order_key};
 use std::{
     cell::Cell,
+    cmp::Reverse,
     collections::BTreeMap,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -174,37 +177,88 @@ pub(super) fn ranked_nodes_with_derp<'a>(
     requirements: &[String],
     allow_scale_up: bool,
     derp_peers: &BTreeMap<String, bool>,
+    demand: PlacementDemand,
+    local_disk: NodeDiskTelemetry,
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
-    let score = |node: &NodeCapacitySample| {
-        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
+    let mut eligible = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let (Some(ram), Some(cpu)) = (node.ram_pct, node.cpu_pct) else { continue };
         if !node.reachable
             || !valid_weight(node.weight)
             || !requirements.iter().all(|req| node.capabilities.contains(req))
         {
-            return None;
+            continue;
+        }
+        let node_disk = if node.node_id == "local" {
+            local_disk
+        } else {
+            NodeDiskTelemetry::Unknown
+        };
+        if matches!(node_disk, NodeDiskTelemetry::Gated) {
+            continue;
         }
         let scaling = policy.node_slots(&node.node_id, Some(ram), Some(cpu), allow_scale_up, true);
-        if scaling.gated || node.active_heavy_jobs >= scaling.effective_slots {
-            return None;
+        if scaling.gated {
+            continue;
         }
-        let jobs_pct =
-            PERCENT_SCALE * node.active_heavy_jobs as f64 / scaling.effective_slots as f64;
-        let derp = derp_penalty(derp_peers.get(&node.node_id).copied().unwrap_or(false));
-        Some(
-            (ram + cpu + jobs_pct) / (LOAD_COMPONENTS * node.weight)
+        eligible.push((node, scaling.effective_slots, node_disk));
+    }
+    let all_disk_probed = eligible
+        .iter()
+        .all(|(_, _, d)| matches!(d, NodeDiskTelemetry::Probed { .. }));
+    let mut by_id = BTreeMap::new();
+    let mut drfh_hosts = Vec::with_capacity(eligible.len());
+    for (node, effective_slots, node_disk) in eligible {
+        let disk_probed = matches!(node_disk, NodeDiskTelemetry::Probed { .. });
+        let disk_pair = match (all_disk_probed, node_disk) {
+            (true, NodeDiskTelemetry::Probed { usable_gb }) => (
+                (REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0),
+                REFERENCE_DISK_HEADROOM_GB,
+            ),
+            (_, NodeDiskTelemetry::Gated) => continue,
+            _ => (0.0, 1.0),
+        };
+        if let Some(host) = policy.drfh_host(node, effective_slots, disk_pair) {
+            by_id.insert(node.node_id.as_str(), (node, disk_probed));
+            drfh_hosts.push(host);
+        }
+    }
+    let choices = rank_hosts(
+        &drfh_hosts,
+        &demand.demand_vec(),
+        Some(&demand.affinity_vec()),
+        None,
+    );
+    let mut scored: Vec<_> = choices
+        .into_iter()
+        .filter_map(|choice| {
+            let (node, disk_probed) = *by_id.get(choice.host_id.as_str())?;
+            let secondary = if demand.is_zero_heavy() {
+                choice.active_bottleneck
+            } else {
+                choice.pre_dominant_score
+            };
+            let base = 0.5
+                * (choice.weighted_chebyshev + (secondary / node.weight))
+                * PERCENT_SCALE;
+            let derp = derp_penalty(derp_peers.get(&node.node_id).copied().unwrap_or(false));
+            let score = base
                 + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches)
-                + derp,
+                + derp;
+            score
+                .is_finite()
+                .then_some((node, score, choice.cosine_affinity, disk_probed))
+        })
+        .collect();
+    let sort_key = |(_, score, cos, disk_probed): &(&NodeCapacitySample, f64, f64, bool)| {
+        (
+            score_order_key(*score),
+            Reverse(score_order_key(*cos)),
+            Reverse(*disk_probed),
         )
     };
-    let mut selected: Vec<_> = nodes
-        .iter()
-        .filter_map(|node| score(node).map(|score| (node, score)))
-        .collect();
-    selected.sort_by(|(a, a_score), (b, b_score)| {
-        a_score
-            .total_cmp(b_score)
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
+    scored.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| a.0.node_id.cmp(&b.0.node_id)));
+    let mut selected: Vec<_> = scored.into_iter().map(|(n, s, _, _)| (n, s)).collect();
     if derp_peers.len() >= 2 && selected.len() >= 2 {
         let draw = getrandom::u64().unwrap_or_default();
         let history = LATENCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -218,7 +272,9 @@ pub(super) fn decision(ranked: &[(&NodeCapacitySample, f64)], checked: usize) ->
         Some((node, score)) => BalanceDecision::Selected {
             node_id: node.node_id.clone(),
             score,
-            reason: if ranked.iter().skip(1).any(|(_, other)| *other < score) {
+            reason: if node.node_id != "local"
+                && ranked.iter().skip(1).any(|(_, other)| *other < score)
+            {
                 "peer_power_of_two"
             } else {
                 "lowest_weighted_load"
@@ -353,8 +409,18 @@ mod tests {
         let slow = "slow-probe.test.ts.net";
         let nodes = [sample(slow, 5.0, 5.0), sample(fast, 15.0, 15.0)];
         let mesh = BTreeMap::from([(fast.to_owned(), false), (slow.to_owned(), false)]);
-        let select =
-            || ranked_nodes_with_derp(&BalancePolicy::default(), &nodes, &[], true, &mesh)[0].0;
+        let select = || {
+            ranked_nodes_with_derp(
+                &BalancePolicy::default(),
+                &nodes,
+                &[],
+                true,
+                &mesh,
+                PlacementDemand::HeavyBuild,
+                NodeDiskTelemetry::Unknown,
+            )[0]
+            .0
+        };
         let mut tracker = PeerBackoffTracker::default();
         assert_eq!(select().node_id, slow);
         let _ = TailscalePeersBackend::is_peer_derp_relayed(fast);
@@ -478,7 +544,15 @@ mod tests {
             ("a-derp.net.ts.net".into(), true),
             ("z-lan.net.ts.net".into(), false),
         ]);
-        let ranked = ranked_nodes_with_derp(&policy, &equal, &[], true, &derp);
+        let ranked = ranked_nodes_with_derp(
+            &policy,
+            &equal,
+            &[],
+            true,
+            &derp,
+            PlacementDemand::HeavyBuild,
+            NodeDiskTelemetry::Unknown,
+        );
         assert!(matches!(
             decision(&ranked, equal.len()),
             BalanceDecision::Selected { node_id, .. } if node_id == "z-lan.net.ts.net"
@@ -490,7 +564,15 @@ mod tests {
             sample("a-derp.net.ts.net", 10.0, 10.0),
             sample("z-lan.net.ts.net", 75.0, 75.0),
         ];
-        let ranked_spill = ranked_nodes_with_derp(&policy, &overloaded, &[], true, &derp);
+        let ranked_spill = ranked_nodes_with_derp(
+            &policy,
+            &overloaded,
+            &[],
+            true,
+            &derp,
+            PlacementDemand::HeavyBuild,
+            NodeDiskTelemetry::Unknown,
+        );
         assert!(matches!(
             decision(&ranked_spill, overloaded.len()),
             BalanceDecision::Selected { node_id, .. } if node_id == "a-derp.net.ts.net"
@@ -555,5 +637,88 @@ mod tests {
         assert!(cache.fleet_refresh.last.is_none());
         drop(cache);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drfh_score_ranks_lighter_peer_first_and_probed_disk_breaks_ties() {
+        let policy = BalancePolicy::default();
+        let derp_two_peers = BTreeMap::from([
+            ("a-peer.net.ts.net".into(), false),
+            ("b-peer.net.ts.net".into(), false),
+        ]);
+
+        // (a) A significantly lighter peer (10% CPU/RAM) wins over a busier probed-disk local host (80% CPU/RAM).
+        let busier_local = [
+            sample("a-peer.net.ts.net", 10.0, 10.0),
+            sample("b-peer.net.ts.net", 12.0, 12.0),
+            sample("local", 80.0, 80.0),
+        ];
+        for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
+            let ranked = ranked_nodes_with_derp(
+                &policy,
+                &busier_local,
+                &[],
+                true,
+                &BTreeMap::new(),
+                demand,
+                NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+            );
+            assert_eq!(ranked[0].0.node_id, "a-peer.net.ts.net", "{demand:?}");
+            assert_eq!(ranked[2].0.node_id, "local", "{demand:?}");
+
+            let p2c_ranked = ranked_nodes_with_derp(
+                &policy,
+                &busier_local,
+                &[],
+                true,
+                &derp_two_peers,
+                demand,
+                NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+            );
+            assert_ne!(p2c_ranked[0].0.node_id, "local", "{demand:?} P2C must pick lighter peer");
+        }
+
+        // (b) On equal/tied load score, probed local disk breaks the tie over unknown-disk peers
+        // (even though "a-peer" and "b-peer" sort alphabetically ahead of "local").
+        let tied_nodes = [
+            sample("a-peer.net.ts.net", 20.0, 20.0),
+            sample("b-peer.net.ts.net", 20.0, 20.0),
+            sample("local", 20.0, 20.0),
+        ];
+        for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
+            for derp in [&BTreeMap::new(), &derp_two_peers] {
+                let ranked = ranked_nodes_with_derp(
+                    &policy,
+                    &tied_nodes,
+                    &[],
+                    true,
+                    derp,
+                    demand,
+                    NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+                );
+                assert_eq!(ranked[0].0.node_id, "local", "{demand:?}, derp={derp:?}");
+                assert!(matches!(
+                    decision(&ranked, tied_nodes.len()),
+                    BalanceDecision::Selected {
+                        ref node_id,
+                        reason: "lowest_weighted_load",
+                        ..
+                    } if node_id == "local"
+                ));
+            }
+
+            // When local disk fails its floor (`Gated`), local fails closed and spills to the peer.
+            let gated = ranked_nodes_with_derp(
+                &policy,
+                &tied_nodes,
+                &[],
+                true,
+                &BTreeMap::new(),
+                demand,
+                NodeDiskTelemetry::Gated,
+            );
+            assert!(gated.iter().all(|(n, _)| n.node_id != "local"));
+            assert_eq!(gated[0].0.node_id, "a-peer.net.ts.net");
+        }
     }
 }

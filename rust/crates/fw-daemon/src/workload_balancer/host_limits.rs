@@ -1,11 +1,146 @@
 //! Per-host CPU and RAM guards applied to placement.
 use super::{BalancePolicy, DEFAULT_MAX_HEAVY_JOBS_PER_NODE};
 use fw_core::{
+    drfh::{DrfhHost, Ef1HostLimits, ResourceVec, admit_ef1_review},
     elastic_pools::LOCAL_HOST,
     host_guards::{HostGuard, HostLimits, limits_for},
     resource_scaling::ResourceScalingResult,
 };
 use std::{io, path::Path};
+
+pub(super) const REFERENCE_DISK_HEADROOM_GB: f64 = 150.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum NodeDiskTelemetry {
+    /// Disk headroom was not reported on a host without a configured disk guard.
+    Unknown,
+    /// Verified usable free disk above any configured floor (`free_gb - floor_gb >= 0.0`).
+    Probed { usable_gb: f64 },
+    /// Disk guard failed (`free_gb < floor_gb`), telemetry was non-finite/negative,
+    /// or a disk guard (`engine_settings.disk_free_gb`) is configured and disk telemetry is missing.
+    Gated,
+}
+
+/// Return `true` when `category` or `prompt` implies heavy build, compile, lint, or test work.
+#[must_use]
+pub(crate) fn prompt_implies_heavy_build_or_test(category: &str, prompt: &str) -> bool {
+    if crate::oss_reuse::is_build(category, prompt) {
+        return true;
+    }
+    let mut prev_cargo = false;
+    for w in prompt
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+    {
+        if (prev_cargo && w.eq_ignore_ascii_case("check"))
+            || matches!(
+                w.to_ascii_lowercase().as_str(),
+                "build"
+                    | "builds"
+                    | "rebuild"
+                    | "compile"
+                    | "compiles"
+                    | "compiled"
+                    | "compiling"
+                    | "clippy"
+                    | "lint"
+                    | "test"
+                    | "tests"
+                    | "testing"
+                    | "nextest"
+                    | "unittest"
+                    | "pytest"
+                    | "jest"
+                    | "vitest"
+            )
+        {
+            return true;
+        }
+        prev_cargo = w.eq_ignore_ascii_case("cargo");
+    }
+    false
+}
+
+/// Inputs for canonical 0-heavy-slot vs heavy-build placement demand classification.
+#[derive(Clone, Copy)]
+pub(crate) struct DemandInput<'a> {
+    pub read_only: bool,
+    pub uses_worktree: bool,
+    pub task_kind: crate::dispatch_eval::TaskKind,
+    pub category: &'a str,
+    pub prompt: &'a str,
+    pub prompt_context: Option<&'a str>,
+    pub task_packet: Option<&'a fw_contract::delegation_contract::TaskPacket>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementDemand {
+    /// Heavy build or write workload requiring 1 heavy build slot.
+    #[default]
+    HeavyBuild,
+    /// Read-only review, audit, verification, or research requiring 0 heavy slots (EF1).
+    ZeroHeavyReview,
+}
+
+impl PlacementDemand {
+    /// Classify whether a request qualifies for 0-heavy-slot EF1 concurrent review admission
+    /// (`ZeroHeavyReview`) or must occupy a heavy build slot (`HeavyBuild`).
+    #[must_use]
+    pub(crate) fn classify(input: DemandInput<'_>) -> Self {
+        let review_kind = matches!(
+            input.task_kind,
+            crate::dispatch_eval::TaskKind::Review
+                | crate::dispatch_eval::TaskKind::BlindReview
+                | crate::dispatch_eval::TaskKind::Verification
+                | crate::dispatch_eval::TaskKind::Research
+        );
+        let packet_heavy = input.task_packet.is_some_and(|p| {
+            !p.scope.write_paths.is_empty()
+                || p.requires_worktree()
+                || !matches!(
+                    p.task_kind,
+                    fw_contract::delegation_contract::TaskKind::Review
+                        | fw_contract::delegation_contract::TaskKind::Research
+                )
+                || prompt_implies_heavy_build_or_test(input.category, &p.objective)
+        });
+        let context_heavy = input
+            .prompt_context
+            .is_some_and(|ctx| prompt_implies_heavy_build_or_test(input.category, ctx));
+        if input.read_only
+            && !input.uses_worktree
+            && review_kind
+            && !packet_heavy
+            && !context_heavy
+            && !prompt_implies_heavy_build_or_test(input.category, input.prompt)
+        {
+            Self::ZeroHeavyReview
+        } else {
+            Self::HeavyBuild
+        }
+    }
+
+    #[must_use]
+    pub const fn is_zero_heavy(self) -> bool {
+        matches!(self, Self::ZeroHeavyReview)
+    }
+
+    #[must_use]
+    pub const fn demand_vec(self) -> ResourceVec {
+        match self {
+            Self::HeavyBuild => ResourceVec { cpu: 0.0, ram: 0.0, heavy_slots: 1.0, disk_headroom: 0.0 },
+            Self::ZeroHeavyReview => ResourceVec { cpu: 0.0, ram: 0.0, heavy_slots: 0.0, disk_headroom: 0.0 },
+        }
+    }
+
+    #[must_use]
+    pub const fn affinity_vec(self) -> ResourceVec {
+        match self {
+            Self::HeavyBuild => ResourceVec { cpu: 1.0, ram: 1.0, heavy_slots: 1.0, disk_headroom: 0.5 },
+            Self::ZeroHeavyReview => ResourceVec { cpu: 0.5, ram: 0.5, heavy_slots: 0.0, disk_headroom: 0.1 },
+        }
+    }
+}
 
 /// A delegate may start compiling after placement. Until a reliable PID
 /// association exists, both the process and the write permit occupy capacity.
@@ -27,6 +162,35 @@ impl super::WorkloadBalancer {
     pub(super) fn refresh_pressure(&self, policy: &BalancePolicy) {
         if let Some(pressure) = self.pressure.get() {
             pressure.configure(policy.local_limits());
+        }
+    }
+
+    pub(super) fn local_disk_telemetry(
+        &self,
+        live: Option<&crate::live_routes::LiveServices>,
+    ) -> NodeDiskTelemetry {
+        let Ok(state) = crate::toggles::ToggleStore::new(&self.state_dir).load() else {
+            return NodeDiskTelemetry::Gated;
+        };
+        let floor_gb = state
+            .engine_settings
+            .and_then(|s| s.disk_free_gb)
+            .map(f64::from)
+            .filter(|&gb| gb > 0.0);
+        let free_gb = live
+            .and_then(|l| l.hardware_prober.as_ref())
+            .and_then(|p| p.probe_hardware().disk_c.free_gb);
+        match (free_gb, floor_gb) {
+            (Some(free), floor) => {
+                let floor = floor.unwrap_or(0.0);
+                if !free.is_finite() || free < 0.0 || free < floor {
+                    NodeDiskTelemetry::Gated
+                } else {
+                    NodeDiskTelemetry::Probed { usable_gb: free - floor }
+                }
+            }
+            (None, Some(_)) => NodeDiskTelemetry::Gated,
+            (None, None) => NodeDiskTelemetry::Unknown,
         }
     }
 
@@ -84,6 +248,88 @@ impl BalancePolicy {
         Self::clamped(ram, cpu)
     }
 
+    pub(super) fn effective_limits(&self, id: &str) -> (f64, f64) {
+        if id == LOCAL_HOST { self.local_limits() } else { self.limits(id) }
+    }
+
+    pub(super) fn ef1_limits(&self, id: &str) -> Option<Ef1HostLimits> {
+        let local = [LOCAL_HOST, crate::host::name()];
+        let peer = [id];
+        let names: &[&str] = if id == LOCAL_HOST { &local } else { &peer };
+        let (max_ram, max_cpu) = self.effective_limits(id);
+        Ef1HostLimits::resolve(names, &self.host_guards, max_ram, max_cpu)
+    }
+
+    pub(super) fn has_cpu_guard(&self, id: &str) -> bool {
+        if self.guard(id).max_cpu_pct.is_some() {
+            return true;
+        }
+        let Ok(raw) = std::env::var("ORBIS_HOST_CPU_CEILINGS") else {
+            return false;
+        };
+        let local = [LOCAL_HOST, crate::host::name()];
+        let peer = [id];
+        let names: &[&str] = if id == LOCAL_HOST { &local } else { &peer };
+        names.iter().filter_map(|n| n.split('.').next()).any(|label| {
+            !label.is_empty()
+                && label != LOCAL_HOST
+                && raw.split([',', ';']).any(|entry| {
+                    entry.trim().split_once('=').is_some_and(|(name, pct)| {
+                        name.trim().eq_ignore_ascii_case(label)
+                            && pct.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+                    })
+                })
+        })
+    }
+
+    pub(super) fn admits_ef1_node(
+        &self,
+        id: &str,
+        ram_pct: Option<f64>,
+        cpu_pct: Option<f64>,
+        active_heavy_jobs: usize,
+        effective_slots: usize,
+        disk: NodeDiskTelemetry,
+    ) -> bool {
+        let (Some(ram), Some(cpu)) = (ram_pct, cpu_pct) else {
+            return false;
+        };
+        let (disk_used, disk_cap) = match disk {
+            NodeDiskTelemetry::Gated => return false,
+            NodeDiskTelemetry::Probed { usable_gb } => (
+                (REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0),
+                REFERENCE_DISK_HEADROOM_GB,
+            ),
+            NodeDiskTelemetry::Unknown => (0.0, 1.0),
+        };
+        let (max_ram, max_cpu) = self.effective_limits(id);
+        let (Some(used), Some(cap), Some(limits)) = (
+            ResourceVec::new(cpu, ram, active_heavy_jobs as f64, disk_used),
+            ResourceVec::new(max_cpu, max_ram, effective_slots as f64, disk_cap),
+            self.ef1_limits(id),
+        ) else {
+            return false;
+        };
+        admit_ef1_review(&used, &ResourceVec::default(), &cap, limits, None).is_ok()
+    }
+
+    pub(super) fn drfh_host(
+        &self,
+        node: &super::NodeCapacitySample,
+        effective_slots: usize,
+        disk_usage: (f64, f64),
+    ) -> Option<DrfhHost> {
+        let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
+        let (max_ram, max_cpu) = self.effective_limits(&node.node_id);
+        Some(DrfhHost {
+            host_id: node.node_id.clone(),
+            used: ResourceVec::new(cpu, ram, node.active_heavy_jobs as f64, disk_usage.0)?,
+            capacity: ResourceVec::new(max_cpu, max_ram, effective_slots as f64, disk_usage.1)?,
+            weight: node.weight,
+            ef1_limits: self.ef1_limits(&node.node_id)?,
+        })
+    }
+
     fn clamped(ram: f64, cpu: f64) -> (f64, f64) {
         (ram.min(super::DEFAULT_MAX_NODE_RAM_PCT), cpu.min(fw_core::pacing::burn_plan::CPU_MAX_PCT))
     }
@@ -110,8 +356,40 @@ impl BalancePolicy {
     ) -> ResourceScalingResult {
         let (max_ram_pct, max_cpu_pct) = self.limits(id);
         // An explicit CPU guard cannot hold without a reading, so it always needs one.
-        let require_known_cpu = require_known_cpu || self.guard(id).max_cpu_pct.is_some();
+        let require_known_cpu = require_known_cpu || self.has_cpu_guard(id);
         Self { max_ram_pct, max_cpu_pct, ..self.clone() }
             .effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, require_known_cpu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_work_keywords_catch_unittest_nextest_lint_compiles_and_cargo_check_without_bare_check() {
+        for heavy in [
+            "python -m unittest discover",
+            "cargo nextest run",
+            "Run cargo check across the workspace",
+            "Run `cargo   check` on fw-daemon",
+            "Verify the crate compiles and passes lint",
+            "Ensure the binary compiled cleanly",
+        ] {
+            assert!(
+                prompt_implies_heavy_build_or_test("code_review", heavy),
+                "expected heavy classification for: {heavy}"
+            );
+        }
+
+        for light_review in [
+            "Check the diff for logic errors and check all error paths",
+            "Review cargo.toml metadata and check license headers",
+        ] {
+            assert!(
+                !prompt_implies_heavy_build_or_test("code_review", light_review),
+                "bare `check` must not classify read-only review as heavy: {light_review}"
+            );
+        }
     }
 }
