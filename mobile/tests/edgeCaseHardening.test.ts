@@ -8,7 +8,7 @@ import { type Frame, streamOnce } from '../src/api/eventStream';
 import { fixture, input, response } from '../src/storage/nodeSqlite';
 
 const conn: Connection = {
-  serverUrl: 'https://orbis.synthetic.ts.net',
+  serverUrl: 'https://orbis.example.invalid',
   token: 'a'.repeat(32),
   allowPrivateHttp: false,
 };
