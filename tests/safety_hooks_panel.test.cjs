@@ -107,6 +107,22 @@ test("mounts into Safety tab, sends live /v1/* requests with safe fetch options,
     if (url === "/v1/feature-requests") {
       return jsonRes(200, { items: [{ id: "fr_1", project_id: "orbis", prompt: "Add wave 3B", priority: "high", status: "queued" }] });
     }
+    if (url === "/v1/toggles") {
+      return jsonRes(200, {
+        ok: true,
+        toggles: {
+          safety_guardrails: {
+            protected_path_overlay_and_diff_gate: true,
+            signed_junit_merge_receipts: true,
+            claude_ml_context_isolation: true,
+            commit_reveal_blind_review_receipts: true,
+            mutation_and_drift_canaries: true,
+          },
+          auto_dispatch_feature_requests: true,
+          oss_reuse_check: true,
+        },
+      });
+    }
     return jsonRes(404, { error: "not_found" });
   };
 
@@ -122,6 +138,7 @@ test("mounts into Safety tab, sends live /v1/* requests with safe fetch options,
     "/v1/file-policy/session",
     "/v1/hook-timers",
     "/v1/memory-files",
+    "/v1/toggles",
   ]);
   assert.match(safetyHost.textContent, /Nightly Lint/);
   assert.match(safetyHost.textContent, /1 items/);
@@ -137,6 +154,10 @@ test("mounts into Safety tab, sends live /v1/* requests with safe fetch options,
 
   api.selectTab("requests");
   assert.match(safetyHost.textContent, /Add wave 3B/);
+
+  api.selectTab("toggles");
+  assert.match(safetyHost.textContent, /7\/7 ON/);
+  assert.match(safetyHost.textContent, /Protected-path overlay & AST diff gate/);
 });
 
 test("script Run status reports processes left after cleanup and never hides an unverified exit", async () => {
@@ -290,11 +311,11 @@ test("error and unavailable states show ? / unavailable and never report unknown
   const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
   await api.refreshAll();
 
-  for (const key of ["hooks", "scripts", "memory", "policy", "requests"]) {
+  for (const key of ["hooks", "scripts", "memory", "policy", "requests", "toggles"]) {
     api.selectTab(key);
     const text = api.panel.textContent;
     assert.match(text, /Unavailable \(\?\)/);
-    assert.doesNotMatch(text, /0 items|No hook timers|No custom scripts|No memory files|No feature requests/);
+    assert.doesNotMatch(text, /0 items|No hook timers|No custom scripts|No memory files|No feature requests|0\/7 ON/);
   }
 });
 
@@ -447,4 +468,364 @@ test("script and hook timer writes use the connected private bearer", async (t) 
   for (const url of ["/v1/custom-scripts/sc-1/other", "/v1/hook-timers-extra"]) {
     assert.throws(() => sandbox.fwPrivateFetch(url), /Unexpected private API route/);
   }
+});
+
+test("Safety Toggles panel & Settings Safety & Hooks unify canonically over /v1/toggles with rollback on failure", async (t) => {
+  delete globalThis.__fwSafetyTogglesHub;
+  t.after(() => delete globalThis.__fwSafetyTogglesHub);
+  const vm = require("node:vm");
+  const dash = require("./support/web_page.cjs").bundle("dashboard.js");
+  const slice = (a, b) => {
+    const i = dash.indexOf(a), j = dash.indexOf(b, i);
+    assert.ok(i >= 0 && j > i, `Missing slice ${a} .. ${b}`);
+    return dash.slice(i, j);
+  };
+
+  const daemonToggles = {
+    safety_guardrails: {
+      protected_path_overlay_and_diff_gate: true,
+      signed_junit_merge_receipts: true,
+      claude_ml_context_isolation: true,
+      commit_reveal_blind_review_receipts: true,
+      mutation_and_drift_canaries: true,
+    },
+    auto_dispatch_feature_requests: true,
+    oss_reuse_check: false,
+  };
+  let failNextPost = false;
+  let badEchoNextPost = false;
+  const posts = [];
+  const fetchFn = async (url, opts = {}) => {
+    const method = opts.method || "GET";
+    if (url === "/v1/toggles" && method === "GET") {
+      return jsonRes(200, { ok: true, toggles: JSON.parse(JSON.stringify(daemonToggles)) });
+    }
+    if (url === "/v1/toggles" && method === "POST") {
+      const patch = JSON.parse(opts.body);
+      posts.push(patch);
+      if (failNextPost) {
+        failNextPost = false;
+        return jsonRes(500, { ok: false, error: "disk_write_failed" });
+      }
+      if (badEchoNextPost) {
+        badEchoNextPost = false;
+        return jsonRes(200, { ok: true, toggles: JSON.parse(JSON.stringify(daemonToggles)) });
+      }
+      if (patch.safety_guardrails) Object.assign(daemonToggles.safety_guardrails, patch.safety_guardrails);
+      if (typeof patch.auto_dispatch_feature_requests === "boolean") daemonToggles.auto_dispatch_feature_requests = patch.auto_dispatch_feature_requests;
+      if (typeof patch.oss_reuse_check === "boolean") daemonToggles.oss_reuse_check = patch.oss_reuse_check;
+      return jsonRes(200, { ok: true, toggles: JSON.parse(JSON.stringify(daemonToggles)) });
+    }
+    if (url === "/v1/hook-timers") return jsonRes(200, { hook_timers: [] });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+    if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+    if (url === "/v1/file-policy/session") return jsonRes(200, { bearer: "tok-1" });
+    if (url === "/v1/file-policy") return jsonRes(200, { mode: "exclusions", allowed_roots: [], blocked_paths: [], blocked_globs: [] });
+    if (url === "/v1/feature-requests") return jsonRes(200, { items: [] });
+    return jsonRes(404, { error: "not_found" });
+  };
+
+  const { document } = createFakeDom();
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+  api.selectTab("toggles");
+  assert.equal(document.getElementById("fwShCountTag").textContent, "6/7 ON");
+
+  const els = {
+    uthHooksToggle: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } },
+    uthHooksBadge: { textContent: "", className: "" },
+    uthHooksSummaryTag: { textContent: "", className: "" },
+    uthGranularHooksTag: { textContent: "", className: "" },
+    uthSafetyFootNote: { textContent: "" },
+  };
+  const toasts = [];
+  const ctx = vm.createContext({
+    globalThis,
+    window: { V1_ROUTES: { getToggles: "/v1/toggles" } },
+    fetch: fetchFn,
+    $: (id) => els[id] || null,
+    state: { hooksEnabled: true, proEnv: null },
+    savePass3State() {},
+    saveProEnv() {},
+    showToast(m) { toasts.push(m); },
+    renderProEnvSettings() {
+      const cnt = ctx.countActiveProHooks(ctx.state.proEnv.hooks);
+      els.uthGranularHooksTag.textContent = ctx.state.hooksEnabled && cnt > 0 ? `${cnt}/5 guardrails ON` : "Guardrails OFF";
+    },
+  });
+  vm.runInContext(
+    slice("  const PRO_HOOK_DEFS =", "  function normalizeAgentCount") +
+    slice("  let _lastActiveHooksSnapshot =", "  function countActiveComputeFleet"),
+    ctx,
+  );
+  ctx.state.proEnv = ctx.createDefaultProEnv();
+  ctx.ensureSafetyTogglesHub().subscribe((snap, src) => {
+    if (src !== "dashboard_save" && snap?.safety_guardrails) ctx.applyCanonicalSafetyGuardrails(snap.safety_guardrails);
+  });
+
+  // Panel -> Settings unification: flipping a guardrail in Safety panel updates Settings state immediately
+  const r1 = await api.toggleSetting("signed_junit_merge_receipts", false);
+  assert.equal(r1.ok, true);
+  assert.deepEqual(posts.at(-1), { safety_guardrails: { signed_junit_merge_receipts: false } });
+  assert.equal(ctx.state.proEnv.hooks.signed_junit_merge_receipts, false);
+  assert.equal(els.uthHooksBadge.textContent, "4/5 guardrails ON");
+  assert.equal(document.getElementById("fwShCountTag").textContent, "5/7 ON");
+
+  // Root toggle persistence in Safety panel
+  const rRoot = await api.toggleSetting("oss_reuse_check", true);
+  assert.equal(rRoot.ok, true);
+  assert.deepEqual(posts.at(-1), { oss_reuse_check: true });
+  assert.equal(document.getElementById("fwShCountTag").textContent, "6/7 ON");
+
+  // Settings -> Panel unification: master switch OFF disables all 5 guardrails on daemon & updates panel
+  const rMasterOff = await ctx.setHooksEnabled(false);
+  assert.equal(rMasterOff.ok, true);
+  assert.equal(ctx.state.hooksEnabled, false);
+  assert.equal(els.uthHooksToggle.attrs["aria-checked"], "false");
+  assert.equal(els.uthHooksBadge.textContent, "Guardrails OFF");
+  assert.equal(api.getState().toggles.data.protected_path_overlay_and_diff_gate, false);
+  assert.equal(document.getElementById("fwShCountTag").textContent, "2/7 ON");
+
+  // Master switch ON restores last active 4/5 guardrails snapshot
+  const rMasterOn = await ctx.setHooksEnabled(true);
+  assert.equal(rMasterOn.ok, true);
+  assert.equal(ctx.state.proEnv.hooks.protected_path_overlay_and_diff_gate, true);
+  assert.equal(ctx.state.proEnv.hooks.signed_junit_merge_receipts, false);
+  assert.equal(els.uthHooksBadge.textContent, "4/5 guardrails ON");
+  assert.equal(document.getElementById("fwShCountTag").textContent, "6/7 ON");
+
+  // Error rollback on HTTP 500 in Safety panel & unconfirmed echo
+  failNextPost = true;
+  const rFail = await api.toggleSetting("claude_ml_context_isolation", false);
+  assert.equal(rFail.ok, false);
+  assert.equal(rFail.reverted, true);
+  assert.equal(api.getState().toggles.data.claude_ml_context_isolation, true);
+  assert.match(document.getElementById("fwShStatus").textContent, /reverted/);
+
+  badEchoNextPost = true;
+  const rSettingsFail = await ctx.persistSafetyGuardrailsToDaemon(
+    { mutation_and_drift_canaries: false },
+    Object.assign({}, ctx.state.proEnv.hooks),
+    ctx.state.hooksEnabled,
+  );
+  assert.equal(rSettingsFail.ok, false);
+  assert.equal(rSettingsFail.reverted, true);
+  assert.equal(ctx.state.proEnv.hooks.mutation_and_drift_canaries, true);
+});
+
+test("Saved Model Preference, Quick Connect switches, and Pro Envelope openPrCap persist & hydrate via /v1/toggles", async () => {
+  const vm = require("node:vm");
+  const webPage = require("./support/web_page.cjs");
+  const dash = webPage.bundle("dashboard.js");
+  const ux5 = webPage.bundle("ux5.js");
+  const aiRoutingSrc = fs.readFileSync(path.join(__dirname, "../web/assets/ai_routing.js"), "utf8");
+  const slice = (src, a, b) => {
+    const i = src.indexOf(a), j = src.indexOf(b, i);
+    assert.ok(i >= 0 && j > i, `Missing slice ${a} .. ${b}`);
+    return src.slice(i, j);
+  };
+
+  // 1. Saved Model Preference (state.defaultModel) + AI routing + Composer selection
+  let daemonGranularity = { default: { model: "gpt-6.3-astra" } };
+  let modelMode = "ok";
+  const modelPatches = [];
+  const selectEl = {
+    value: "Auto", hidden: false, listeners: {},
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    replaceChildren() {}, focus() {},
+  };
+  const formEl = { hidden: true, addEventListener() {} };
+  const inputEl = { value: "", addEventListener() {}, setCustomValidity() {}, reportValidity() { return true; }, focus() {} };
+  const modelWin = {
+    V1_ROUTES: { getToggles: "/v1/toggles" },
+    liveData: { providers: { codex: { enabled: true, auth_ready: true, models: ["gpt-6.3-astra"] } } },
+  };
+  const modelCtx = vm.createContext({
+    window: modelWin,
+    document: {
+      activeElement: null,
+      documentElement: { getAttribute: () => "complex" },
+      createDocumentFragment: () => ({ append() {} }),
+      createElement: () => ({ append() {} }),
+    },
+    $: (id) => ({
+      settingsDefaultModel: selectEl, settingsCustomModelForm: formEl, settingsCustomModelId: inputEl,
+      composerFamily: { value: "Auto" }, composerModel: { value: "Auto" }, composerEffort: { value: "Auto" },
+      composerEnv: { value: "Local" },
+    })[id] || null,
+
+    MODEL_DISPLAY_LABELS: {},
+    DEFAULT_T3_MODEL_CATALOG: [{ provider: "Codex", id: "gpt-6.3-astra", label: "Astra 6.3" }],
+    fallbackCatalog: [{ provider: "Codex", id: "gpt-6.3-astra", label: "Astra 6.3" }],
+    apiProfiles: new Map(),
+    modelAliases: new Map([["codex", "Codex"]]),
+    autoDefaults: { Codex: "gpt-6.2-sol", Auto: "Auto" },
+    getModelsForProvider: (p) => (p === "Codex" ? ["Auto", "gpt-6.3-astra"] : ["Auto"]),
+    findFamilyForModel: (m) => (m === "gpt-6.3-astra" ? "Codex" : ""),
+    state: { defaultModel: "Auto", customProviders: [] },
+    saveCustomization() {},
+    showToast() {},
+    fetch: async (_, opts = {}) => {
+      if ((opts.method || "GET") === "GET") return jsonRes(200, { ok: true, toggles: { schema_version: 1, provider_granularity: daemonGranularity } });
+      const body = JSON.parse(opts.body);
+      modelPatches.push(body);
+      if (modelMode === "400") return jsonRes(400, { ok: false, error: "invalid_model" });
+      if (modelMode === "offline") throw new Error("ECONNREFUSED");
+      daemonGranularity = body.provider_granularity;
+      return jsonRes(200, { ok: true, toggles: { schema_version: 1, provider_granularity: daemonGranularity } });
+    },
+  });
+  modelWin.window = modelWin;
+  vm.runInContext(
+    slice(dash, "  let fallbackSignature;", "  function renderProvidersModelsSettings()"),
+    modelCtx,
+  );
+  modelCtx.wireFallbackModels();
+  const hydModel = await modelWin.__fwHydrateDefaultModel();
+  assert.equal(hydModel.ok, true);
+  assert.equal(modelCtx.state.defaultModel, "gpt-6.3-astra");
+
+  // Wire into FW_AI_ROUTING.autoRoute("chat") & resolveComposerSelection()
+  const routeWin = {
+    __fwGetSavedDefaultModel: modelWin.__fwGetSavedDefaultModel,
+    FW_MODEL_CATALOG: { Claude: ["claude-sonnet-5-6"], Codex: ["gpt-6.3-astra"] },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    addEventListener() {},
+  };
+  vm.runInContext(aiRoutingSrc, vm.createContext({
+    window: routeWin,
+    fetch: async () => jsonRes(200, { claude: { status: "connected" }, codex: { status: "connected" } }),
+    document: {
+      readyState: "loading", currentScript: { dataset: { authUrl: "/v1/providers/auth" } },
+      documentElement: { getAttribute: () => "complex" },
+      getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+    },
+    localStorage: routeWin.localStorage, CustomEvent: function () {}, setTimeout, clearTimeout,
+  }));
+  await routeWin.FW_AI_ROUTING.refresh(true);
+  const picked = routeWin.FW_AI_ROUTING.autoRoute("chat");
+  assert.equal(picked.model, "gpt-6.3-astra");
+  assert.equal(picked.provider, "codex");
+
+  vm.runInContext("function resolveComposerSelection() {\n  const comp = 'Local', routing = window.FW_AI_ROUTING || null;\n" +
+    slice(dash, "    const { family: prov, model: mod, effort: eff } = composerIntent();", "  const DELEGATION_MODES ="), modelCtx);
+  const compSel = modelCtx.resolveComposerSelection();
+  assert.equal(compSel.resolvedModel, "gpt-6.3-astra");
+  assert.equal(compSel.savedDefaultModel, "gpt-6.3-astra");
+
+  // 4xx rolls back to confirmed model; offline falls back safely locally; "Auto" clears with null
+  modelMode = "400";
+  const rej = await modelWin.__fwSetDefaultModel("bad-model");
+  assert.equal(rej.reverted, true);
+  assert.equal(modelCtx.state.defaultModel, "gpt-6.3-astra");
+
+  modelMode = "offline";
+  const off = await modelWin.__fwSetDefaultModel("claude-sonnet-5-6");
+  assert.equal(off.offline, true);
+  assert.equal(modelCtx.state.defaultModel, "claude-sonnet-5-6");
+
+  modelMode = "ok";
+  const clr = await modelWin.__fwSetDefaultModel("Auto");
+  assert.equal(clr.ok, true);
+  assert.deepEqual(modelPatches.at(-1), { provider_granularity: { default: null } });
+
+  // 2. Quick Connect switches (hydrate + optimistic save + rollback on failure)
+  let daemonQuick = { claude: false, gemini: true };
+  let failQuick = false;
+  const quickPosts = [];
+  const cardResultEl = { dataset: {}, textContent: "" };
+  const quickGrid = { innerHTML: "", querySelector: () => cardResultEl };
+  const qcWin = { ORBIS_PACING_MODES: [{ wire: "auto", label: "Auto" }], V1_ROUTES: { getToggles: "/v1/toggles" } };
+  const qcStore = new Map();
+  const qcCtx = vm.createContext({
+    window: qcWin,
+    localStorage: { getItem: k => qcStore.get(k) ?? null, setItem: (k, v) => qcStore.set(k, v) },
+    document: { readyState: "loading", addEventListener() {}, getElementById: (id) => id === "fwxQuickGrid" ? quickGrid : null },
+    fetch: async (url, opts = {}) => {
+      if (url === "/v1/toggles" && (opts.method || "GET") === "GET") return jsonRes(200, { ok: true, toggles: { quick_connect: daemonQuick } });
+      if (url === "/v1/toggles" && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        quickPosts.push(body);
+        if (failQuick) return jsonRes(503, { error: "daemon_busy" });
+        daemonQuick = Object.assign({}, daemonQuick, body.quick_connect);
+        return jsonRes(200, { ok: true, toggles: { quick_connect: daemonQuick } });
+      }
+      return jsonRes(200, {});
+    },
+    setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(ux5, qcCtx);
+  const qHyd = await qcWin.fwUx5.hydrateQuickConnect(false);
+  assert.equal(qHyd.ok, true);
+  assert.equal(qHyd.quick.claude, false);
+  assert.equal(qHyd.quick.gemini, true);
+
+  const qSave = await qcWin.fwUx5.toggleQuickConnect("claude");
+  assert.equal(qSave.ok, true);
+  assert.equal(qSave.on, true);
+  assert.deepEqual(quickPosts.at(-1), { quick_connect: { claude: true } });
+
+  failQuick = true;
+  const qFail = await qcWin.fwUx5.toggleQuickConnect("claude");
+  assert.equal(qFail.ok, false);
+  assert.equal(qFail.reverted, true);
+  assert.equal(qFail.on, true);
+  assert.match(cardResultEl.textContent, /Save failed/);
+
+  // 3. Pro Operator Envelope openPrCap (bounds, hydration, sibling preservation, rollback)
+  let daemonEs = {
+    disk_free_gb: 40, tailscale_enabled: true, tailscale_hosts: "node-a", phone_https_bridge: false,
+    parallel_streams: 4, slot_refill: { enabled: true, min_active_streams: 2 },
+    limits: { max_concurrent_agents: 6, max_open_prs: 25, max_backlog_items: 50 },
+  };
+  let failPrCap = false;
+  const esPosts = [];
+  const prCtx = vm.createContext({
+    window: { V1_ROUTES: { getToggles: "/v1/toggles" } },
+    $: () => null,
+    fetch: async (_, opts = {}) => {
+      if ((opts.method || "GET") === "GET") return jsonRes(200, { ok: true, toggles: { engine_settings: daemonEs } });
+      const body = JSON.parse(opts.body);
+      esPosts.push(body);
+      if (failPrCap) return jsonRes(500, { ok: false, error: "io_err" });
+      daemonEs = body.engine_settings;
+      return jsonRes(200, { ok: true, toggles: { engine_settings: daemonEs } });
+    },
+    state: { proEnv: null },
+    saveProEnv() {}, renderProEnvSettings() {}, showToast() {},
+  });
+  vm.runInContext(
+    slice(dash, "  const PRO_HOOK_DEFS =", "  function normalizeAgentCount") +
+    slice(dash, "  async function resolveDashTogglesUrl()", "  const DEFAULT_PROVIDERS_CATALOG =") +
+    slice(dash, "  function normalizeRamGate", "  function buildGranularHooksHtml"),
+    prCtx,
+  );
+  prCtx.state.proEnv = prCtx.createDefaultProEnv();
+
+  assert.equal(prCtx.parseDaemonPrCap("0").ok, false);
+  assert.equal(prCtx.parseDaemonPrCap("100001").ok, false);
+  assert.deepEqual({ ...prCtx.parseDaemonPrCap("unlimited") }, { ok: true, value: "unlimited", wire: null });
+  assert.deepEqual({ ...prCtx.parseDaemonPrCap("42") }, { ok: true, value: 42, wire: 42 });
+
+  const prHyd = await prCtx.hydrateOpenPrCapFromDaemon();
+  assert.equal(prHyd.ok, true);
+  assert.equal(prCtx.state.proEnv.gates.openPrCap, 25);
+
+  const prSave = await prCtx.persistOpenPrCapToDaemon(18, 25);
+  assert.equal(prSave.ok, true);
+  assert.equal(esPosts.at(-1).engine_settings.disk_free_gb, 40);
+  assert.equal(esPosts.at(-1).engine_settings.limits.max_concurrent_agents, 6);
+  assert.equal(esPosts.at(-1).engine_settings.limits.max_open_prs, 18);
+
+  const prUnlim = await prCtx.persistOpenPrCapToDaemon("unlimited", 18);
+  assert.equal(prUnlim.ok, true);
+  assert.equal(esPosts.at(-1).engine_settings.limits.max_open_prs, null);
+  assert.equal(prCtx.state.proEnv.gates.openPrCap, "unlimited");
+
+  failPrCap = true;
+  prCtx.state.proEnv.gates.openPrCap = 12;
+  const prRollback = await prCtx.persistOpenPrCapToDaemon(12, "unlimited");
+  assert.equal(prRollback.ok, false);
+  assert.equal(prRollback.reverted, true);
+  assert.equal(prCtx.state.proEnv.gates.openPrCap, "unlimited");
 });

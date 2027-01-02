@@ -7,7 +7,9 @@
     const masterHooksOn = !!state.hooksEnabled;
 
     if ($("uthGranularHooksTag")) {
-      $("uthGranularHooksTag").textContent = masterHooksOn ? (hookCount + "/5 local selections") : "Local preferences off";
+      $("uthGranularHooksTag").textContent = masterHooksOn && hookCount > 0
+        ? (hookCount + "/" + PRO_HOOK_DEFS.length + " guardrails ON")
+        : "Guardrails OFF";
       $("uthGranularHooksTag").className = "tag mono " + (masterHooksOn && hookCount > 0 ? "ok" : "amber");
     }
     if ($("settingsGranularHooksList")) {

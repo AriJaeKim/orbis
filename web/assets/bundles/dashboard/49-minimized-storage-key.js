@@ -86,7 +86,12 @@
       $("engineJumpHooksBtn").addEventListener("click", () => { closeSettings(); switchTab("fleet"); switchFleetSub("pipeline"); });
     }
     if ($("engineRefreshLiveBtn")) {
-      $("engineRefreshLiveBtn").addEventListener("click", () => { fetchLive(true); });
+      $("engineRefreshLiveBtn").addEventListener("click", () => {
+        fetchLive(true);
+        if (typeof hydrateDefaultModelFromDaemon === "function") void hydrateDefaultModelFromDaemon();
+        if (typeof hydrateOpenPrCapFromDaemon === "function") void hydrateOpenPrCapFromDaemon();
+        if (typeof hydrateSafetyGuardrailsFromDaemon === "function") void hydrateSafetyGuardrailsFromDaemon();
+      });
     }
     if ($("engineResetAppearanceBtn")) {
       $("engineResetAppearanceBtn").addEventListener("click", () => {

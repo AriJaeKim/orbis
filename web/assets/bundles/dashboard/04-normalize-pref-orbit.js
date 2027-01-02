@@ -190,36 +190,72 @@
 
   const PRO_HOOK_DEFS = [
     {
-      key: "preToolSafety",
-      label: "Pre-Tool Safety Guard",
-      sub: "Blocks destructive ops & path escapes",
-      involves: "git push --force, rm -rf, gh pr merge, chmod/chown, destructive shell ops"
+      key: "protected_path_overlay_and_diff_gate",
+      label: "Protected-path overlay & AST diff gate",
+      sub: "Blocks destructive edits and unapproved protected-path mutations",
+      involves: "safety_guardrails.protected_path_overlay_and_diff_gate"
     },
     {
-      key: "secretRedaction",
-      label: "Secret & PII Redaction Hook",
-      sub: "Scrubs tokens, keys, and PII from logs",
-      involves: "env, cat .env, Authorization/Bearer tokens, API keys, SSH private keys"
+      key: "signed_junit_merge_receipts",
+      label: "Runner-signed JUnit merge receipts",
+      sub: "Requires verified JUnit test receipts before merge gates clear",
+      involves: "safety_guardrails.signed_junit_merge_receipts"
     },
     {
-      key: "quotaPacing",
-      label: "Quota & Pacing Gate Hook",
-      sub: "Auto-throttles fan-out near provider cap",
-      involves: "claude / codex / gemini dispatch, high-burn fan-out, provider failover"
+      key: "claude_ml_context_isolation",
+      label: "Claude ML-context isolation",
+      sub: "Isolates ML/weights context routing under daemon guardrails",
+      involves: "safety_guardrails.claude_ml_context_isolation"
     },
     {
-      key: "resourceMeter",
-      label: "Turn-Tail Resource Meter Hook",
-      sub: "KV-cache-safe token & cost footer",
-      involves: "every agent turn end — RAM %, token usage, latency & cost receipt"
+      key: "commit_reveal_blind_review_receipts",
+      label: "Commit-reveal blind review receipts",
+      sub: "Enforces commit-before-share blind review verdict isolation",
+      involves: "safety_guardrails.commit_reveal_blind_review_receipts"
     },
     {
-      key: "autoCompact",
-      label: "Context / Auto-Compact Guard",
-      sub: "Compacts long threads before context overflow",
-      involves: "context > 85% compact trigger, thread truncation & handoff summary"
+      key: "mutation_and_drift_canaries",
+      label: "Mutation spot-checks & drift canaries",
+      sub: "Runs mutation spot-checks and schema/config drift canaries",
+      involves: "safety_guardrails.mutation_and_drift_canaries"
     }
   ];
+
+  function ensureSafetyTogglesHub() {
+    if (globalThis.__fwSafetyTogglesHub) return globalThis.__fwSafetyTogglesHub;
+    const subs = new Set();
+    let snapshot = null;
+    const hub = {
+      getSnapshot: () => snapshot ? JSON.parse(JSON.stringify(snapshot)) : null,
+      publish(rawToggles, source) {
+        const t = rawToggles && typeof rawToggles === "object" && "toggles" in rawToggles ? rawToggles.toggles : rawToggles;
+        if (!t || typeof t !== "object" || !t.safety_guardrails || typeof t.safety_guardrails !== "object") return null;
+        const sg = {};
+        PRO_HOOK_DEFS.forEach((d) => {
+          if (typeof t.safety_guardrails[d.key] === "boolean") sg[d.key] = t.safety_guardrails[d.key];
+        });
+        if (!Object.keys(sg).length) return null;
+        const prevSg = snapshot && snapshot.safety_guardrails ? snapshot.safety_guardrails : {};
+        snapshot = {
+          safety_guardrails: Object.assign({}, prevSg, sg),
+          auto_dispatch_feature_requests: typeof t.auto_dispatch_feature_requests === "boolean"
+            ? t.auto_dispatch_feature_requests : (snapshot ? snapshot.auto_dispatch_feature_requests : null),
+          oss_reuse_check: typeof t.oss_reuse_check === "boolean"
+            ? t.oss_reuse_check : (snapshot ? snapshot.oss_reuse_check : null)
+        };
+        const copy = hub.getSnapshot();
+        subs.forEach((fn) => { try { fn(copy, source); } catch (_) {} });
+        return copy;
+      },
+      subscribe(fn) {
+        subs.add(fn);
+        if (snapshot) { try { fn(hub.getSnapshot(), "init"); } catch (_) {} }
+        return () => subs.delete(fn);
+      }
+    };
+    globalThis.__fwSafetyTogglesHub = hub;
+    return hub;
+  }
 
   const PRO_COMPUTE_FLEET_DEFS = [
     { key: "workstation", label: "This Workstation", status: "Online · Primary" },
@@ -232,11 +268,11 @@
   function createDefaultProEnv() {
     return {
       hooks: {
-        preToolSafety: true,
-        secretRedaction: true,
-        quotaPacing: true,
-        resourceMeter: true,
-        autoCompact: true
+        protected_path_overlay_and_diff_gate: true,
+        signed_junit_merge_receipts: true,
+        claude_ml_context_isolation: true,
+        commit_reveal_blind_review_receipts: true,
+        mutation_and_drift_canaries: true
       },
       computeFleet: {
         workstation: true,
@@ -375,4 +411,75 @@
   ];
 
   let LIVE_PRIO_ITEMS = [];
+  async function resolveDashTogglesUrl() {
+    return (typeof window !== "undefined" && window?.V1_ROUTES?.getToggles)
+      || (await import("/assets/generated/v1-routes.js")).V1_ROUTES.getToggles;
+  }
+  let _openPrCapSyncQueue = Promise.resolve();
+  async function hydrateOpenPrCapFromDaemon() {
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return { ok: false, offline: true };
+    const atStart = _openPrCapSyncQueue;
+    try {
+      await atStart;
+      const res = await fetch(await resolveDashTogglesUrl(), { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) return { ok: false, status: res.status };
+      const body = await res.json().catch(() => null), lim = body?.toggles?.engine_settings?.limits;
+      if (atStart !== _openPrCapSyncQueue || !lim || typeof lim !== "object" || !("max_open_prs" in lim)) return { ok: false };
+      state.proEnv.gates.openPrCap = lim.max_open_prs === null ? "unlimited" : normalizePrCap(lim.max_open_prs);
+      saveProEnv(); renderProEnvSettings();
+      return { ok: true, openPrCap: state.proEnv.gates.openPrCap };
+    } catch (_) { return { ok: false, offline: true }; }
+  }
+  function buildFallbackEngineSettings() {
+    const env = state.proEnv || createDefaultProEnv(), gb = env.gates.diskFreeGateGb;
+    return {
+      disk_free_gb: gb === "auto" ? null : (Number(gb) || 25),
+      tailscale_enabled: !!env.tailscale.enabled,
+      tailscale_hosts: cleanTailnetHosts(env.tailscale.hosts),
+      phone_https_bridge: !!env.tailscale.phoneHttpsBridge,
+      parallel_streams: null,
+      slot_refill: { enabled: false, min_active_streams: 1 },
+      limits: { max_concurrent_agents: null, max_open_prs: null, max_backlog_items: null }
+    };
+  }
+  function persistOpenPrCapToDaemon(val, prevVal) {
+    const parsed = parseDaemonPrCap(val);
+    if (!parsed.ok) {
+      if (prevVal !== undefined) { state.proEnv.gates.openPrCap = prevVal; saveProEnv(); renderProEnvSettings(); }
+      showToast(parsed.error);
+      return Promise.resolve({ ok: false, invalid: true, error: parsed.error });
+    }
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return Promise.resolve({ ok: false, offline: true });
+    let job;
+    job = _openPrCapSyncQueue.then(async () => {
+      try {
+        const togglesUrl = await resolveDashTogglesUrl();
+        const curRes = await fetch(togglesUrl, { cache: "no-store", credentials: "same-origin" });
+        if (!curRes.ok) throw new Error("HTTP " + curRes.status);
+        const curBody = await curRes.json().catch(() => null);
+        const baseEs = curBody?.toggles?.engine_settings && typeof curBody.toggles.engine_settings === "object"
+          ? JSON.parse(JSON.stringify(curBody.toggles.engine_settings)) : buildFallbackEngineSettings();
+        baseEs.limits = Object.assign({ max_concurrent_agents: null, max_open_prs: null, max_backlog_items: null },
+          baseEs.limits || {}, { max_open_prs: parsed.wire });
+        const res = await fetch(togglesUrl, {
+          method: "POST", cache: "no-store", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ engine_settings: baseEs })
+        });
+        const body = await res.json().catch(() => null), savedLim = body?.ok !== false ? body?.toggles?.engine_settings?.limits : null;
+        if (!res.ok || !savedLim || savedLim.max_open_prs !== parsed.wire) throw new Error("HTTP " + res.status);
+        state.proEnv.gates.openPrCap = parsed.value; saveProEnv(); renderProEnvSettings();
+        return { ok: true, openPrCap: parsed.value, wire: parsed.wire };
+      } catch (err) {
+        if (prevVal !== undefined) {
+          state.proEnv.gates.openPrCap = prevVal;
+          if (typeof onboardingDraft === "object" && onboardingDraft?.proEnv?.gates) onboardingDraft.proEnv.gates.openPrCap = prevVal;
+          saveProEnv(); renderProEnvSettings();
+          showToast("Open PR cap save failed — reverted");
+        }
+        return { ok: false, reverted: true, error: String(err?.message || "save_failed") };
+      }
+    });
+    _openPrCapSyncQueue = job.then(() => undefined, () => undefined);
+    return job;
+  }
 

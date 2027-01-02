@@ -83,7 +83,7 @@
           })(),
           model: (() => {
             if (sel.provider === "Auto" && state.delegation?.always && state.delegation.enabled && sel.model === "Auto") return "";
-            const raw = sel.model && sel.model !== "Auto" ? sel.model : (sel.routed && sel.resolvedModel !== "Default" ? sel.resolvedModel : "");
+            const raw = sel.model && sel.model !== "Auto" ? sel.model : (sel.savedDefaultModel || (sel.routed && sel.resolvedModel !== "Default" ? sel.resolvedModel : ""));
             const s = String(raw || "").trim();
             if (!s || s === "Auto" || s === "Default") return "";
             return /\s/.test(s) ? "" : s;
@@ -197,8 +197,8 @@
         liveTurn.sentTarget = { provider, model, effort: effort === "Auto" ? "" : effort };
         if (liveTurn.snapshot) liveTurn.snapshot.routedFromAuto = provider === "auto";
       }
-      // Auto previews are informational. Only a saved custom route pins the preview.
-      if (sel.provider === "Auto" && sel.model === "Auto" && sel.routed?.source !== "custom") {
+      // Auto previews are informational. Only a saved custom route or saved model preference pins the preview.
+      if (sel.provider === "Auto" && sel.model === "Auto" && sel.routed?.source !== "custom" && !sel.savedDefaultModel) {
         delete promptPayload.model;
         delete promptPayload.resolved_model;
         if (sel.effort === "Auto") delete promptPayload.effort;

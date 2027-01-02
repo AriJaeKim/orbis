@@ -15,8 +15,18 @@
   function clock() { const d = new Date(); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
 
   /* ── Shared POST /v1/toggles (live only). Never throws; resolves { ok, error }. Debounced per section. ── */
-  const togglePending = {};
-  const toggleTimers = {};
+  const quickSaving = {}, togglePending = {}, toggleTimers = {};
+  async function getToggles() {
+    if (FWX_DEMO) return { ok: false, demo: true, error: "demo" };
+    try {
+      const url = (typeof window !== "undefined" && window.V1_ROUTES?.getToggles)
+        || (await import("/assets/generated/v1-routes.js")).V1_ROUTES.getToggles;
+      const res = await fetch(url, { cache: "no-store", credentials: "same-origin" });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) return { ok: false, status: res.status, error: "HTTP " + res.status };
+      return body && typeof body.toggles === "object" ? { ok: true, toggles: body.toggles } : { ok: false, error: "bad_response" };
+    } catch (_) { return { ok: false, error: "offline" }; }
+  }
   async function postToggles(update) {
     if (FWX_DEMO) return { ok: false, demo: true, error: "demo" };
     try {
@@ -220,7 +230,8 @@
       return '<div class="fwx-prov-card" data-prov="' + p.id + '" data-on="' + (on ? 1 : 0) + '">' +
         '<div class="fwx-prov-top"><span class="fwx-prov-name">' + esc(p.name) + (p.optIn ? ' <span class="tag mono">opt-in</span>' : "") + '</span>' +
         '<span class="tag mono ' + st[0] + '" data-fwx-status>' + esc(st[1]) + '</span>' +
-        '<button class="hw-toggle" type="button" role="switch" data-fwx-onoff="' + p.id + '" aria-checked="' + on + '" aria-label="Turn ' + esc(p.name) + ' on or off"></button></div>' +
+        '<button class="hw-toggle" type="button" role="switch" data-fwx-onoff="' + p.id + '" aria-checked="' + on + '"' +
+          (quickSaving[p.id] ? " disabled" : "") + ' aria-label="Turn ' + esc(p.name) + ' on or off"></button></div>' +
         '<div class="fwx-prov-meta" data-fwx-meta>' + esc(metaOf(p)) + '</div>' +
         '<div class="fwx-cmd"><code title="' + esc(cmdOf(p)) + '">' + esc(cmdOf(p)) + '</code>' +
         '<button class="mini-btn" type="button" data-fwx-copy="' + p.id + '">Copy</button></div>' +

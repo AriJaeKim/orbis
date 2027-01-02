@@ -371,12 +371,9 @@
     const signature = JSON.stringify([...groups].map(([name, models]) => [name, [...models]]));
     if (signature !== fallbackSignature) {
       const options = document.createDocumentFragment();
-      function option(parent, id, label) {
-        const item = document.createElement("option");
-        item.value = id;
-        item.textContent = label;
-        parent.append(item);
-      }
+      const option = (parent, id, label) => {
+        const item = document.createElement("option"); item.value = id; item.textContent = label; parent.append(item);
+      };
       option(options, "Auto", "Auto (Best Available)");
       for (const [name, models] of groups) {
         const group = document.createElement("optgroup");
@@ -391,23 +388,92 @@
     if (select.value !== saved) select.value = saved;
   }
 
+  let _defaultModelSyncSeq = 0, _confirmedDaemonDefaultModel = null;
+  const defaultModelTogglesUrl = async () => (typeof resolveDashTogglesUrl === "function" ? resolveDashTogglesUrl()
+    : ((typeof window !== "undefined" && window?.V1_ROUTES?.getToggles) || (await import("/assets/generated/v1-routes.js")).V1_ROUTES.getToggles));
+  const canPersistDefaultModelOnDaemon = (id) => id === "Auto" || (typeof id === "string" && id.length >= 1
+    && id.length <= 80 && !/\s|\.\./.test(id) && /^[\x21-\x7e]+$/.test(id));
+  const notifyDefaultModelChanged = () => { window?.__fwAiRoutingNotify?.(); window?.__syncComposerTargetPill?.(); };
+  function applyDefaultModelRollback(prevModel, msg) {
+    state.defaultModel = _confirmedDaemonDefaultModel || prevModel || "Auto";
+    saveCustomization(); renderFallbackModels(window.liveData, true); notifyDefaultModelChanged();
+    if (msg) showToast(msg);
+  }
+  async function hydrateDefaultModelFromDaemon() {
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return { ok: false, offline: true };
+    const seq = _defaultModelSyncSeq;
+    try {
+      const res = await fetch(await defaultModelTogglesUrl(), { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) return { ok: false, status: res.status };
+      const body = await res.json().catch(() => null);
+      const toggles = body && typeof body === "object" && "toggles" in body ? body.toggles : body;
+      if (!toggles || typeof toggles !== "object" || Array.isArray(toggles) || seq !== _defaultModelSyncSeq) return { ok: false };
+      const raw = typeof toggles.provider_granularity?.default?.model === "string" ? toggles.provider_granularity.default.model.trim() : "";
+      if (raw) {
+        _confirmedDaemonDefaultModel = state.defaultModel = raw.toLowerCase() === "auto" ? "Auto" : raw;
+      } else if (typeof toggles.schema_version === "number" || "provider_granularity" in toggles) {
+        _confirmedDaemonDefaultModel = state.defaultModel = "Auto";
+      } else return { ok: false };
+      saveCustomization(); renderFallbackModels(window.liveData, true); notifyDefaultModelChanged();
+      return { ok: true, model: state.defaultModel };
+    } catch (_) { return { ok: false, offline: true }; }
+  }
+  async function persistDefaultModelToDaemon(id, prevModel) {
+    const seq = ++_defaultModelSyncSeq;
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return { ok: false, offline: true };
+    if (!canPersistDefaultModelOnDaemon(id)) return { ok: false, localOnly: true };
+    try {
+      const res = await fetch(await defaultModelTogglesUrl(), {
+        method: "PATCH", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_granularity: { default: id === "Auto" ? null : { model: id } } })
+      });
+      const body = await res.json().catch(() => null);
+      if (seq !== _defaultModelSyncSeq) return { ok: false, superseded: true };
+      if (!res.ok || (body && body.ok === false)) {
+        if (res.status >= 400 && res.status < 500) {
+          applyDefaultModelRollback(prevModel, "Default model rejected by daemon (HTTP " + res.status + ") — reverted");
+          return { ok: false, status: res.status, reverted: true, model: state.defaultModel };
+        }
+        showToast("Default model saved locally (daemon HTTP " + res.status + ")");
+        return { ok: false, status: res.status, offline: true, model: state.defaultModel };
+      }
+      const toggles = body && typeof body === "object" && "toggles" in body ? body.toggles : body;
+      const savedRaw = typeof toggles?.provider_granularity?.default?.model === "string" ? toggles.provider_granularity.default.model.trim() : "";
+      const echoed = !savedRaw || savedRaw.toLowerCase() === "auto" ? "Auto" : savedRaw;
+      if (echoed !== id) {
+        applyDefaultModelRollback(prevModel, "Default model not confirmed by daemon — reverted");
+        return { ok: false, reverted: true, error: "echo_mismatch", model: state.defaultModel };
+      }
+      _confirmedDaemonDefaultModel = id;
+      return { ok: true, model: id };
+    } catch (_) {
+      if (seq === _defaultModelSyncSeq) showToast("Default model saved locally (daemon unreachable)");
+      return { ok: false, offline: true, model: state.defaultModel };
+    }
+  }
+
   function setFallbackModel(id) {
-    state.defaultModel = id;
-    $("settingsCustomModelForm").hidden = true;
-    renderFallbackModels(window.liveData, true);
-    saveCustomization();
+    const prev = state.defaultModel || "Auto";
+    state.defaultModel = id; $("settingsCustomModelForm").hidden = true;
+    renderFallbackModels(window.liveData, true); saveCustomization(); notifyDefaultModelChanged();
     showToast("Default model set to " + id);
+    return persistDefaultModelToDaemon(id, prev);
   }
 
   function wireFallbackModels() {
+    if (typeof window !== "undefined" && window) {
+      window.__fwGetSavedDefaultModel = () => state.defaultModel;
+      window.__fwHydrateDefaultModel = hydrateDefaultModelFromDaemon;
+      window.__fwSetDefaultModel = setFallbackModel;
+    }
     const select = $("settingsDefaultModel");
     const form = $("settingsCustomModelForm");
     const input = $("settingsCustomModelId");
     select.addEventListener("blur", () => renderFallbackModels());
     select.addEventListener("change", () => {
       if (select.value) return setFallbackModel(select.value);
-      form.hidden = false;
-      input.focus();
+      form.hidden = false; input.focus();
     });
     input.addEventListener("input", () => input.setCustomValidity(""));
     form.addEventListener("submit", event => {
@@ -423,5 +489,6 @@
       select.focus();
     });
     renderFallbackModels();
+    void hydrateDefaultModelFromDaemon();
   }
 

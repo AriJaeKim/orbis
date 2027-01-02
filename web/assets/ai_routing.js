@@ -128,6 +128,15 @@
   function autoRoute(taskId) {
     const task = taskById(taskId);
     const connected = connectedProviders();
+    const pref = task.id === "chat" && typeof window !== "undefined" && typeof window.__fwGetSavedDefaultModel === "function"
+      ? String(window.__fwGetSavedDefaultModel() || "").trim() : "";
+    if (pref && pref.toLowerCase() !== "auto") {
+      const prefKey = connected.find((k) => !_isProviderCapped(k) && modelsFor(k).includes(pref)) || connected.find((k) => modelsFor(k).includes(pref));
+      if (prefKey) {
+        const p = CFG.providers[prefKey];
+        return { task: task.id, provider: prefKey, family: p.family, providerLabel: p.label, model: pref, effort: task.effort, tier: task.tier, source: "custom" };
+      }
+    }
     const key = connected.find((k) => !_isProviderCapped(k)) || connected[0];
     if (!key) return null;
     const p = CFG.providers[key];
@@ -148,9 +157,7 @@
     return autoRoute(task.id);
   }
   function requestFields(route) {
-    if (!route || route.source !== "custom") {
-      return { provider: "auto" };
-    }
+    if (!route || route.source !== "custom") return { provider: "auto" };
     const body = { provider: route.family, effort: route.effort };
     if (route.model && route.model !== CFG.noModelValue) body.model = route.model;
     return body;
@@ -349,20 +356,14 @@
            + describe(chat) + ". Use AI to Create: " + describe(create) + " (low tier).")
         : "Auto. Connect a subscription, API key or local LLM and Fleet Watch picks the model and effort for you.";
     }
-    listeners.add(renderTable);
-    listeners.add(renderSimple);
-    renderTable();
-    renderSimple();
+    listeners.add(renderTable); listeners.add(renderSimple);
+    renderTable(); renderSimple();
   }
 
   function init() {
-    mountComposerControls();
-    mountSettingsPanel();
-    listeners.add(renderComposerAuto);
-    renderComposerAuto();
-    refresh().then(() => {
-      if (typeof window.__syncComposerTargetPill === "function") { try { window.__syncComposerTargetPill(); } catch (_) {} }
-    });
+    mountComposerControls(); mountSettingsPanel();
+    listeners.add(renderComposerAuto); renderComposerAuto();
+    refresh().then(() => { try { window.__syncComposerTargetPill?.(); } catch (_) {} });
     // Re-render when the user switches mode (Default / Vibe / Engineer / Complex / Pro).
     new MutationObserver(notify).observe(document.documentElement, { attributes: true, attributeFilter: ["data-mode"] });
   }
@@ -389,6 +390,7 @@
     return getRouting();
   }
 
+  window.__fwAiRoutingNotify = notify;
   window.FW_AI_ROUTING = Object.freeze({
     CFG, refresh, notify, pick, autoRoute, run, runJson, describe, isManualMode, connectedProviders,
     providerKeyForFamily, requestFields, modelsFor, getRouting, setRouting });

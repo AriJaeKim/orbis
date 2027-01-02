@@ -436,6 +436,7 @@
         renderCustomizeModal();
         renderCoreConnect();
         renderCompanionWidget();
+        if (typeof hydrateSafetyGuardrailsFromDaemon === "function") void hydrateSafetyGuardrailsFromDaemon();
       });
     }
     let orbitSettingsHighlightTimer = null;

@@ -208,34 +208,80 @@
     }
   }
 
-  function setHooksEnabled(on, silent) {
-    state.hooksEnabled = !!on;
-    savePass3State();
-    renderHooksControl();
-    if (!silent) {
-      showToast(state.hooksEnabled
-        ? "Local hook preferences on"
-        : "Local hook preferences off");
+  let _lastActiveHooksSnapshot = null, _safetySyncSeq = 0;
+  const safetyTogglesUrl = async () => (typeof resolveDashTogglesUrl === "function" ? resolveDashTogglesUrl()
+    : ((typeof window !== "undefined" && window?.V1_ROUTES?.getToggles) || (await import("/assets/generated/v1-routes.js")).V1_ROUTES.getToggles));
+  function applyCanonicalSafetyGuardrails(sg) {
+    if (!sg || typeof sg !== "object" || !state.proEnv || !state.proEnv.hooks) return false;
+    let changed = false;
+    PRO_HOOK_DEFS.forEach((h) => { if (typeof sg[h.key] === "boolean") { state.proEnv.hooks[h.key] = sg[h.key]; changed = true; } });
+    if (!changed) return false;
+    state.hooksEnabled = countActiveProHooks(state.proEnv.hooks) > 0;
+    if (state.hooksEnabled) _lastActiveHooksSnapshot = Object.assign({}, state.proEnv.hooks);
+    savePass3State(); saveProEnv(); renderHooksControl();
+    return true;
+  }
+  async function hydrateSafetyGuardrailsFromDaemon() {
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return { ok: false, offline: true };
+    const seq = _safetySyncSeq;
+    try {
+      const res = await fetch(await safetyTogglesUrl(), { cache: "no-store", credentials: "same-origin" });
+      if (!res.ok) return { ok: false, status: res.status };
+      const body = await res.json().catch(() => null);
+      if (seq !== _safetySyncSeq || !body?.toggles?.safety_guardrails) return { ok: false };
+      applyCanonicalSafetyGuardrails(body.toggles.safety_guardrails);
+      if (typeof ensureSafetyTogglesHub === "function") ensureSafetyTogglesHub().publish(body.toggles, "dashboard_hydrate");
+      return { ok: true, hooks: Object.assign({}, state.proEnv.hooks), hooksEnabled: state.hooksEnabled };
+    } catch (_) { return { ok: false, offline: true }; }
+  }
+  async function persistSafetyGuardrailsToDaemon(patch, prevHooks, prevEnabled) {
+    if (!patch || typeof patch !== "object") return { ok: false, invalid: true };
+    if (typeof fetch !== "function" || (typeof fwDemoActive === "function" && fwDemoActive())) return { ok: false, offline: true };
+    const seq = ++_safetySyncSeq;
+    try {
+      const res = await fetch(await safetyTogglesUrl(), {
+        method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ safety_guardrails: patch })
+      });
+      const body = await res.json().catch(() => null);
+      if (seq !== _safetySyncSeq) return { ok: false, superseded: true };
+      const echoed = body?.ok !== false ? body?.toggles?.safety_guardrails : null;
+      if (!res.ok || !echoed || !Object.keys(patch).every((k) => echoed[k] === patch[k])) throw new Error("HTTP " + res.status);
+      applyCanonicalSafetyGuardrails(echoed);
+      if (typeof ensureSafetyTogglesHub === "function") ensureSafetyTogglesHub().publish(body.toggles, "dashboard_save");
+      return { ok: true, hooks: Object.assign({}, state.proEnv.hooks), hooksEnabled: state.hooksEnabled };
+    } catch (err) {
+      if (seq === _safetySyncSeq && prevHooks) {
+        state.proEnv.hooks = Object.assign({}, prevHooks); state.hooksEnabled = !!prevEnabled;
+        savePass3State(); saveProEnv(); renderHooksControl();
+        showToast("Safety guardrails save failed — reverted");
+      }
+      return { ok: false, reverted: true, error: String(err?.message || "save_failed") };
     }
   }
-
+  function setHooksEnabled(on, silent) {
+    const nextOn = !!on, prevHooks = Object.assign({}, state.proEnv.hooks), prevEnabled = !!state.hooksEnabled;
+    if (!nextOn && countActiveProHooks(prevHooks) > 0) _lastActiveHooksSnapshot = Object.assign({}, prevHooks);
+    const restoreSrc = nextOn && _lastActiveHooksSnapshot && countActiveProHooks(_lastActiveHooksSnapshot) > 0 ? _lastActiveHooksSnapshot : null;
+    const patch = {};
+    PRO_HOOK_DEFS.forEach((h) => {
+      const v = nextOn ? (restoreSrc ? restoreSrc[h.key] !== false : true) : false;
+      state.proEnv.hooks[h.key] = v; patch[h.key] = v;
+    });
+    state.hooksEnabled = nextOn;
+    savePass3State(); saveProEnv(); renderHooksControl();
+    if (!silent) showToast(nextOn ? "Daemon safety guardrails on" : "Daemon safety guardrails off");
+    return persistSafetyGuardrailsToDaemon(patch, prevHooks, prevEnabled);
+  }
   function renderHooksControl() {
-    const on = !!state.hooksEnabled;
-    const btn = $("uthHooksToggle");
-    const badge = $("uthHooksBadge");
-    const foot = $("uthSafetyFootNote");
-    const activeCount = countActiveProHooks(state.proEnv && state.proEnv.hooks);
+    const activeCount = countActiveProHooks(state.proEnv && state.proEnv.hooks), on = !!state.hooksEnabled && activeCount > 0;
+    const btn = $("uthHooksToggle"), badge = $("uthHooksBadge"), sum = $("uthHooksSummaryTag"), foot = $("uthSafetyFootNote");
     if (btn) btn.setAttribute("aria-checked", String(on));
-    if (badge) {
-      badge.textContent = on ? (activeCount + "/5 local selections") : "Local preferences off";
-      badge.className = "tag mono " + (on && activeCount > 0 ? "ok" : "amber");
-    }
-    if (foot) {
-      foot.textContent = "Client hooks unchanged";
-    }
-    if (typeof renderProEnvSettings === "function") {
-      renderProEnvSettings();
-    }
+    const label = on ? (activeCount + "/" + PRO_HOOK_DEFS.length + " guardrails ON") : "Guardrails OFF";
+    if (badge) { badge.textContent = label; badge.className = "tag mono " + (on ? "ok" : "amber"); }
+    if (sum) { sum.textContent = label; sum.className = "tag mono " + (on ? "ok" : "amber"); }
+    if (foot) foot.textContent = "Client hooks reported separately";
+    if (typeof renderProEnvSettings === "function") renderProEnvSettings();
   }
 
   /* ──────────────────────────────────────────────────────────
@@ -273,12 +319,19 @@
     return 2;
   }
 
+  function parseDaemonPrCap(rawVal) {
+    const raw = String(rawVal == null ? "" : rawVal).trim().toLowerCase();
+    if (!raw || raw === "unlimited" || raw === "inf" || raw === "∞") return { ok: true, value: "unlimited", wire: null };
+    if (!/^\d+$/.test(raw)) return { ok: false, error: "Open PR cap must be 1–100000 or Unlimited" };
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 1 || n > 100000) return { ok: false, error: "Open PR cap must be 1–100000 or Unlimited" };
+    return { ok: true, value: n, wire: n };
+  }
   function normalizePrCap(val) {
     const raw = String(val == null ? "" : val).trim().toLowerCase();
-    if (!raw || raw === "unlimited") return "unlimited";
+    if (!raw || raw === "unlimited" || raw === "inf" || raw === "∞") return "unlimited";
     const n = parseInt(raw, 10);
-    if (!isNaN(n)) return Math.max(1, Math.min(50, n));
-    return 10;
+    return !isNaN(n) ? Math.max(1, Math.min(100000, n)) : 10;
   }
 
   function normalizeDiskFreeGate(val) {
@@ -305,6 +358,10 @@
       const gb = normalizeDiskFreeGate(es.disk_free_gb ?? "auto"), value = gb === "auto" ? "" : String(gb);
       preserveDisk = !accept({settingsDiskGateInput: value});
       if (!preserveDisk) { state.proEnv.gates.diskFreeGateGb = gb; disk.value = value; }
+    }
+    if (es && es.limits && typeof es.limits === "object" && "max_open_prs" in es.limits) {
+      const nextCap = es.limits.max_open_prs === null ? "unlimited" : normalizePrCap(es.limits.max_open_prs);
+      if (accept({ settingsPrCapInput: nextCap === "unlimited" ? "" : String(nextCap) })) state.proEnv.gates.openPrCap = nextCap;
     }
     saveProEnv(); renderProEnvSettings(preserveDisk);
   } };

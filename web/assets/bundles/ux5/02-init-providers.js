@@ -56,7 +56,7 @@
         $("fwAuthLoginOverlay")?.querySelector("input")?.focus();
         return;
       }
-      if (t.id === "fwxQuickRefresh") return loadAuth();
+      if (t.id === "fwxQuickRefresh") { loadAuth(); hydrateQuickConnect(false); return; }
       if (t.dataset.apiAction) return saveApiProfile(t);
       if (t.dataset.fwxTest) return testProvider(t.dataset.fwxTest, t);
       if (t.dataset.fwxCopy) {
@@ -67,8 +67,7 @@
         return;
       }
       if (t.dataset.fwxOnoff) {
-        const p = PROVIDERS.find((x) => x.id === t.dataset.fwxOnoff); quick[p.id] = !isOn(p); store.set(KEYS.quick, quick);
-        renderQuick(); toast(p.name + (quick[p.id] ? " ON" : " OFF")); return;
+        toggleQuickConnect(t.dataset.fwxOnoff); return;
       }
       const segEl = t.closest("[data-fwx-seg]"), card = t.closest(".fwx-adv-card");
       if (segEl && card) {
@@ -101,10 +100,86 @@
       const text = (ev.clipboardData || window.clipboardData).getData("text");
       if (!checkEnvName(text).ok) { ev.preventDefault(); const err = el.closest(".fwx-adv-card").querySelector('[data-fwx-err="envVar"]'); if (err) err.textContent = checkEnvName(text).msg; }
     });
-    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing(); hydrateProviderStreams();
+    renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing(); hydrateProviderStreams(); hydrateQuickConnect(true);
     const tab = $("settingsTabProviders");
-    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
+    if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); hydrateQuickConnect(false); } });
     window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000, 120000);
+  }
+
+  let quickEpoch = 0;
+  function setQuickCardError(id, msg) {
+    const out = $("fwxQuickGrid")?.querySelector('[data-prov="' + id + '"] [data-fwx-result]');
+    if (!out) return;
+    out.dataset.tone = msg ? "bad" : "";
+    out.textContent = msg ? ("✕ " + msg) : "";
+  }
+  async function hydrateQuickConnect(useCached) {
+    if (FWX_DEMO) return { ok: false, demo: true };
+    const epoch = quickEpoch;
+    try {
+      let settings = null;
+      if (useCached && window.fwUxW2 && typeof window.fwUxW2.serverToggles === "function") {
+        settings = await window.fwUxW2.serverToggles();
+      }
+      if (!settings) {
+        const r = await getToggles();
+        settings = r.ok ? r.toggles : null;
+      }
+      if (!settings || typeof settings !== "object" || epoch !== quickEpoch) return { ok: false };
+      const saved = settings.quick_connect && typeof settings.quick_connect === "object" ? settings.quick_connect : {};
+      let changed = false;
+      for (const p of PROVIDERS) {
+        if (quickSaving[p.id]) continue;
+        if (typeof saved[p.id] === "boolean" && quick[p.id] !== saved[p.id]) {
+          quick[p.id] = saved[p.id];
+          changed = true;
+        }
+      }
+      if (changed) store.set(KEYS.quick, quick);
+      renderQuick();
+      return { ok: true, quick: Object.assign({}, quick) };
+    } catch (_) {
+      return { ok: false, error: "offline" };
+    }
+  }
+  async function toggleQuickConnect(id) {
+    const p = PROVIDERS.find((x) => x.id === id);
+    if (!p || quickSaving[p.id]) return { ok: false, busy: true };
+    const prevHad = Object.prototype.hasOwnProperty.call(quick, p.id);
+    const prevVal = quick[p.id];
+    const nextOn = !isOn(p);
+    quick[p.id] = nextOn;
+    if (FWX_DEMO) {
+      store.set(KEYS.quick, quick);
+      renderQuick();
+      toast(p.name + (nextOn ? " ON" : " OFF"));
+      return { ok: true, on: nextOn };
+    }
+    quickSaving[p.id] = true;
+    quickEpoch += 1;
+    renderQuick();
+    const r = await postToggles({ quick_connect: { [p.id]: nextOn } });
+    delete quickSaving[p.id];
+    quickEpoch += 1;
+    const echoedMap = r && r.ok && r.toggles && r.toggles.quick_connect && typeof r.toggles.quick_connect === "object"
+      ? r.toggles.quick_connect : null;
+    if (echoedMap && echoedMap[p.id] === nextOn) {
+      for (const prov of PROVIDERS) {
+        if (!quickSaving[prov.id] && typeof echoedMap[prov.id] === "boolean") quick[prov.id] = echoedMap[prov.id];
+      }
+      store.set(KEYS.quick, quick);
+      renderQuick();
+      setQuickCardError(p.id, "");
+      toast(p.name + (nextOn ? " ON" : " OFF"));
+      return { ok: true, on: nextOn };
+    }
+    if (prevHad) quick[p.id] = prevVal;
+    else delete quick[p.id];
+    renderQuick();
+    const why = (r && r.error) ? r.error : "daemon did not confirm quick_connect";
+    setQuickCardError(p.id, "Save failed (" + why + ")");
+    toast("Could not save " + p.name + ": " + why);
+    return { ok: false, reverted: true, error: why, on: isOn(p) };
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */
@@ -238,6 +313,6 @@
     try { initProviders(); } catch (err) { console.warn("[FW] providers UX init failed", err); }
     try { initEngine(); } catch (err) { console.warn("[FW] engine apply bar init failed", err); }
   }
-  window.fwUx5 = { postToggles, queueToggles, checkEnvName };
+  window.fwUx5 = { getToggles, postToggles, queueToggles, checkEnvName, hydrateQuickConnect, toggleQuickConnect };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();
