@@ -37,7 +37,7 @@ pub use protocol::{
 use std::io::{BufRead, Write};
 
 /// Run the stdio JSON-RPC 2.0 MCP server loop until clean EOF.
-pub fn serve_stdio<R: BufRead, W: Write>(
+pub fn serve_stdio<R: BufRead + Send + 'static, W: Write>(
     config: ServerConfig,
     reader: R,
     writer: W,

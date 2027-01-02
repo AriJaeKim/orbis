@@ -1,7 +1,7 @@
 //! Authenticated JSON requests to the daemon published on loopback.
 
 use super::local_endpoint::Endpoint;
-use super::rag_search::DaemonError;
+use super::rag_search::{http_status_error, DaemonError};
 use super::{append_only_annotations, read_only_annotations, BadArguments, ToolOutput};
 use crate::strict_json::redact_secrets;
 use serde_json::{json, Map, Value};
@@ -53,14 +53,35 @@ impl DaemonClient {
             Duration::from_secs(30)
         };
         let body = body.map(Value::to_string).unwrap_or_default();
-        self.0.request(
-            method,
-            route,
-            &body,
-            Instant::now() + deadline,
-            8 * 1024 * 1024,
-        )
-        .map_err(daemon_error)
+        let (status, reply) = self
+            .0
+            .exchange(
+                method,
+                route,
+                &body,
+                Instant::now() + deadline,
+                8 * 1024 * 1024,
+            )
+            .map_err(daemon_error)?;
+        if (200..300).contains(&status) {
+            return reply.map_err(daemon_error);
+        }
+        // Keep HTTP 401 pinned to `daemon_auth_rejected` after Endpoint::exchange retries once.
+        if status != 401 {
+            if let Ok(ref value) = reply {
+                if let Some(code) = extract_error_code(value) {
+                    return Err(ToolOutput {
+                        payload: json!({
+                            "ok": false,
+                            "reason": redact_secrets(code),
+                            "http_status": status,
+                        }),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        Err(daemon_error(http_status_error(status)))
     }
 
     /// Like `request`, but a refusal keeps the daemon's own error fields, such as the holder of a lease.
@@ -78,12 +99,16 @@ impl DaemonClient {
         if (200..300).contains(&status) {
             return reply.map_err(daemon_error);
         }
+        // As in `request`, a 401 body's own code never replaces `daemon_auth_rejected`.
+        if status == 401 {
+            return Err(daemon_error(http_status_error(status)));
+        }
         let Ok(Value::Object(mut fields)) = reply else {
-            return Err(daemon_error(DaemonError::HttpError(status)));
+            return Err(daemon_error(http_status_error(status)));
         };
         let error = fields.remove("error").unwrap_or_default();
-        let Some(reason) = error.as_str().or_else(|| error["code"].as_str()) else {
-            return Err(daemon_error(DaemonError::HttpError(status)));
+        let Some(reason) = error_code_from_value(&error) else {
+            return Err(daemon_error(http_status_error(status)));
         };
         fields.insert("ok".into(), json!(false));
         fields.insert("reason".into(), json!(reason));
@@ -92,6 +117,27 @@ impl DaemonClient {
         redact_text(&mut payload);
         Err(ToolOutput { payload, is_error: true })
     }
+}
+
+const MAX_ERROR_CODE_BYTES: usize = 128;
+
+fn is_safe_error_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_ERROR_CODE_BYTES
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn error_code_from_value(error: &Value) -> Option<&str> {
+    error
+        .as_str()
+        .or_else(|| error.get("code").and_then(Value::as_str))
+        .filter(|code| is_safe_error_code(code))
+}
+
+fn extract_error_code(reply: &Value) -> Option<&str> {
+    reply.get("error").and_then(error_code_from_value)
 }
 
 fn daemon_error(error: DaemonError) -> ToolOutput {

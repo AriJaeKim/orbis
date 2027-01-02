@@ -33,9 +33,35 @@ pub(super) fn handle_call(
     let summary = args.get("view").and_then(Value::as_str) == Some("summary");
     let result = output((|| {
         let client = DaemonClient::connect(skill_dir)?;
-        let registry = client.request("GET", "/v1/providers", None)?;
-        let auth = client.request("GET", "/v1/providers/auth", None)?;
-        let health = client.request("GET", "/v1/health", None)?;
+        let (registry, auth, health) = std::thread::scope(|scope| {
+            let client = &client;
+            let spawn_get = |route: &'static str| {
+                let parent = fw_core::trace_context::current();
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _trace = fw_core::trace_context::WorkerContext::enter(parent);
+                    client.request("GET", route, None)
+                })
+            };
+            let registry = spawn_get("/v1/providers");
+            let auth = spawn_get("/v1/providers/auth");
+            // Reuse the caller thread for the third probe to cap spawned threads at 2.
+            let health = client.request("GET", "/v1/health", None);
+            let join = |handle: std::io::Result<
+                std::thread::ScopedJoinHandle<'_, Result<Value, ToolOutput>>,
+            >,
+                        route: &'static str| match handle {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|_| Err(tool_error("probe_worker_failed"))),
+                Err(_) => client.request("GET", route, None),
+            };
+            (
+                join(registry, "/v1/providers"),
+                join(auth, "/v1/providers/auth"),
+                health,
+            )
+        });
+        let (registry, auth, health) = (registry?, auth?, health?);
         let providers = registry["providers"]["providers"]
             .as_object()
             .or_else(|| registry["providers"].as_object())

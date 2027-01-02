@@ -131,15 +131,27 @@ fn every_tool_without_a_read_only_hint_is_refused_to_limited_callers() {
 }
 
 #[test]
-fn every_notepad_action_is_refused_to_limited_callers() {
+fn notepad_mutations_are_refused_while_get_passes_the_gate() {
     let fixture = FullCatalog::new();
-    let actions = [
-        json!({"id": "sch-1", "action": "get"}),
+    let get = json!({"id": "sch-1", "action": "get"});
+    let mutations = [
         json!({"id": "sch-1", "action": "set", "key": "k", "value": "v"}),
         json!({"id": "sch-1", "action": "delete", "key": "k"}),
+        json!({"id": "sch-1"}),
+        json!({"id": "sch-1", "action": " get "}),
     ];
     for mode in LIMITED {
-        for args in &actions {
+        let get_out = call_tool_with_context(
+            "schedule_notepad", get.as_object().unwrap(), &fixture.0, None,
+            Some(&fixture.collab()), Some("N"), 0.0, Some(mode), 1024,
+        )
+        .unwrap_or_else(|_| panic!("get {mode:?}"));
+        assert_ne!(get_out.payload["reason"], "tool_requires_full_access", "{mode:?}");
+        assert_ne!(
+            get_out.payload["reason"], "schedule_creation_requires_full_access",
+            "{mode:?}"
+        );
+        for args in &mutations {
             let out = call_tool_with_context(
                 "schedule_notepad", args.as_object().unwrap(), &fixture.0, None,
                 Some(&fixture.collab()), Some("N"), 0.0, Some(mode), 1024,
@@ -147,6 +159,46 @@ fn every_notepad_action_is_refused_to_limited_callers() {
             .unwrap_or_else(|_| panic!("{args} {mode:?}"));
             assert!(out.is_error, "{args} {mode:?}");
             assert_eq!(out.payload["reason"], "tool_requires_full_access", "{args} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn mixed_tool_read_only_sub_actions_pass_while_mutations_stay_denied() {
+    let fixture = FullCatalog::new();
+    let server = "fw";
+    let allowed = [
+        ("mcp_server_update", json!({"action": "list"})),
+        ("mcp_server_update", json!({"action": "list", "targets": ["codex"]})),
+        ("theme_set", json!({"action": "get"})),
+    ];
+    let denied = [
+        ("mcp_server_update", json!({"action": "upsert", "name": server, "command": "fw-mcp", "targets": ["codex"]})),
+        ("mcp_server_update", json!({"action": "toggle", "name": server, "enabled": false})),
+        ("mcp_server_update", json!({"action": "remove", "name": server})),
+        ("mcp_server_update", json!({})),
+        ("theme_set", json!({"action": "set", "theme_preset": "obsidian"})),
+        ("theme_set", json!({"action": "reset"})),
+        ("theme_set", json!({})),
+        ("theme_set", json!({"theme_preset": "obsidian"})),
+    ];
+    for mode in LIMITED {
+        for (tool, args) in &allowed {
+            let out = call_tool_with_context(
+                tool, args.as_object().unwrap(), &fixture.0, None,
+                Some(&fixture.collab()), Some("N"), 0.0, Some(mode), 1024,
+            )
+            .unwrap_or_else(|_| panic!("{tool} {args} {mode:?}"));
+            assert_ne!(out.payload["reason"], "tool_requires_full_access", "{tool} {args} {mode:?}");
+        }
+        for (tool, args) in &denied {
+            let out = call_tool_with_context(
+                tool, args.as_object().unwrap(), &fixture.0, None,
+                Some(&fixture.collab()), Some("N"), 0.0, Some(mode), 1024,
+            )
+            .unwrap_or_else(|_| panic!("{tool} {args} {mode:?}"));
+            assert!(out.is_error, "{tool} {args} {mode:?}");
+            assert_eq!(out.payload["reason"], "tool_requires_full_access", "{tool} {args} {mode:?}");
         }
     }
 }

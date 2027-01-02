@@ -236,9 +236,94 @@ fn capability_requests(model: &str) -> Vec<Exchange> {
     ]
 }
 
+fn spawn_daemon_unordered(steps: Vec<Exchange>) -> (SkillDir, JoinHandle<()>) {
+    use std::sync::{Arc, Mutex};
+    let skill = SkillDir::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    skill.publish(&listener);
+    listener.set_nonblocking(true).unwrap();
+    let count = steps.len();
+    let remaining = Arc::new(Mutex::new(steps));
+    let worker = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..count {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("missing daemon request: {error}"),
+                }
+            };
+            let remaining = Arc::clone(&remaining);
+            workers.push(thread::spawn(move || {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let req = req_line.trim_end().strip_suffix(" HTTP/1.1").unwrap();
+                let mut authorized = false;
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Authorization: Bearer ") {
+                        authorized = value.trim_end() == TOKEN;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                assert!(authorized);
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let body = if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                };
+                let step = {
+                    let mut guard = remaining.lock().unwrap();
+                    let pos = guard
+                        .iter()
+                        .position(|s| s.request == req)
+                        .unwrap_or_else(|| panic!("unexpected daemon request {req}"));
+                    guard.remove(pos)
+                };
+                assert_eq!(body, step.body);
+                let response = step.response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    step.status,
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }));
+        }
+        for handle in workers {
+            handle.join().unwrap();
+        }
+        assert!(remaining.lock().unwrap().is_empty());
+    });
+    (skill, worker)
+}
+
 #[test]
 fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_credentials() {
-    let (skill, worker) = spawn_daemon(capability_requests("test-model"));
+    let (skill, worker) = spawn_daemon_unordered(capability_requests("test-model"));
     let response = assert_ok(skill.call("orchestrator_capabilities", json!({})));
     assert_eq!(
         response["providers"]["test"]["models"],
@@ -259,7 +344,7 @@ fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_cred
 #[test]
 fn capabilities_summary_preserves_routing_data_and_both_mcp_representations() {
     let requests = (0..3).flat_map(|_| capability_requests("モデル")).collect();
-    let (skill, worker) = spawn_daemon(requests);
+    let (skill, worker) = spawn_daemon_unordered(requests);
     let name = "orchestrator_capabilities";
     let default = assert_ok(skill.call(name, json!({})));
     let full = assert_ok(skill.call(name, json!({"view":"full"})));
@@ -298,7 +383,7 @@ fn capabilities_summary_preserves_routing_data_and_both_mcp_representations() {
 
 #[test]
 fn summary_budget_counts_escaping_and_structured_content() {
-    let (skill, worker) = spawn_daemon(capability_requests(&"x".repeat(700)));
+    let (skill, worker) = spawn_daemon_unordered(capability_requests(&"x".repeat(700)));
     let mut config = ServerConfig::new(skill.0.clone());
     config.compact.dual_output = true;
     let frame = McpServer::new(config).handle_value(json!({
@@ -315,7 +400,7 @@ fn summary_budget_counts_escaping_and_structured_content() {
 #[test]
 fn oversized_summary_requests_full_instead_of_silently_losing_models() {
     let model = "界".repeat(700);
-    let (skill, worker) = spawn_daemon(capability_requests(&model));
+    let (skill, worker) = spawn_daemon_unordered(capability_requests(&model));
     let result = skill.call("orchestrator_capabilities", json!({"view":"summary"}));
     assert!(result.is_error);
     assert_eq!(result.payload["reason"], "summary_too_large_use_full");
@@ -367,7 +452,8 @@ fn thread_list_passes_filters_and_thread_read_returns_a_page() {
 
 #[test]
 fn mcp_server_update_is_opt_in_for_registry_and_capabilities() {
-    let (skill, worker) = spawn_daemon((0..2).flat_map(|_| capability_requests("test-model")).collect());
+    let (skill, worker) =
+        spawn_daemon_unordered((0..2).flat_map(|_| capability_requests("test-model")).collect());
     assert!(!list_tools(&skill.0).iter().any(|t| t["name"] == "mcp_server_update"));
     fs::write(skill.0.join("config.json"), r#"{"mcp_manager":{"mcp_tool":true}}"#).unwrap();
     let descriptor = list_tools(&skill.0).into_iter().find(|t| t["name"] == "mcp_server_update").unwrap();

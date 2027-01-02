@@ -409,7 +409,7 @@ pub fn call_tool_with_context(
     if let Some(mode) = permission_gate::limited(permission_mode) {
         let descriptor = raw_tool_descriptor_with_context(name, skill_dir, collab_file, pinned_agent)
             .ok_or_else(|| BadArguments("unknown tool".to_owned()))?;
-        if !permission_gate::open_to_limited_callers(&descriptor) {
+        if !permission_gate::open_to_limited_callers_for_call(&descriptor, args) {
             return Ok(permission_gate::refusal(name, mode));
         }
     }
