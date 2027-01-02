@@ -144,7 +144,7 @@ export default function App() {
           <View style={styles.fill}>
             {active && <View key={'chats:' + active.key} style={tab === 'Chat' ? styles.fill : styles.hidden}>
               <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing} approvals={approvals}
-                active={tab === 'Chat' && foreground} />
+                active={tab === 'Chat' && foreground} shown={tab === 'Chat'} />
             </View>}
             {tab === 'System' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
               loadSaved={store.load} setTheme={changeTheme} />}

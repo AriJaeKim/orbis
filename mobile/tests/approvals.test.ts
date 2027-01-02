@@ -379,6 +379,7 @@ test('Now shows zero only for a fully loaded empty inbox with no outstanding che
   assert.equal(approvalSummary({ ...empty, pending: undefined }, 0), 'Approvals unavailable');
   assert.equal(approvalSummary({ ...empty, secrets: undefined }, 0), 'Approvals unavailable');
   assert.equal(approvalSummary({ ...empty, loading: true }, 0), 'Loading approvals…');
+  assert.equal(approvalSummary({ ...empty, held: true }, 0), 'Loading approvals…');
   assert.equal(approvalSummary({ ...empty, stopped: true }, 0), null);
   assert.equal(approvalSummary({ ...empty, truncated: true }, 0), null);
   assert.equal(approvalSummary({ ...empty, section: 't3_unavailable' }, 0), null);
@@ -606,6 +607,26 @@ test('M-02: paused and connecting keep the draft but block every action until a 
   assert.equal(c.canSecret(c.snapshot().secrets![0], false), true);
   draft.dispose();
   lifecycle.dispose();
+});
+
+test('M-02: Chat approval cards stay mounted across foreground flips', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { c, lifecycle, move, draft } = await lifecycleFixture();
+  for (const [foreground, connection] of [[false, 'paused'], [true, 'connecting'], [true, 'live']] as const) {
+    move(foreground, connection);
+    assert.equal(boundCards(c.snapshot().cards, 't3:abc').length, 1, `${foreground} ${connection}`);
+  }
+  await settle();
+  assert.equal(boundCards(c.snapshot().cards, 't3:abc').length, 1);
+  draft.dispose();
+  lifecycle.dispose();
+
+  // No React renderer is installed, so pin the mount gate in source: tab only, never foreground.
+  const appSrc = readFileSync(join(__dirname, '../src/App.tsx'), 'utf8');
+  const chatSrc = readFileSync(join(__dirname, '../src/screens/ConsoleScreen.tsx'), 'utf8');
+  assert.match(appSrc, /shown=\{tab === 'Chat'\} \/>/);
+  assert.match(chatSrc, /shown=\{shown\}/);
+  assert.match(chatSrc, /\{shown && approvals && thread\.id\.startsWith\('t3:'\) && <ThreadApprovals /);
 });
 
 test('M-02: a read or send that straddles a reconnect cannot release the hold early', async t => {
