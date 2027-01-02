@@ -71,6 +71,7 @@ fn reads_an_allowlisted_route_with_the_bearer() {
 
 include!("tests/thread_proxy.rs");
 include!("tests/onboarding.rs");
+include!("tests/cockpit.rs");
 
 #[test]
 fn onboarding_refusals_only_forward_identifier_subjects() {

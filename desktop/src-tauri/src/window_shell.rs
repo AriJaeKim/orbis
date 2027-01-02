@@ -139,13 +139,15 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 }
 
 pub fn on_run_event(app: &AppHandle, event: RunEvent) {
+    // Runs after tray Quit's `app.exit`. Blocks briefly while the owner session is revoked.
+    if matches!(event, RunEvent::Exit) {
+        crate::human_ipc::on_exit(app);
+    }
     // Clicking the Dock icon brings back a hidden window.
     #[cfg(target_os = "macos")]
     if let RunEvent::Reopen { .. } = event {
         show_main(app);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, event);
 }
 
 #[cfg(test)]

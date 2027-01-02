@@ -264,10 +264,79 @@ fn sign_out_revokes_the_daemon_session() {
     let api = api(port);
     let jar = signed_in(&api);
     let (_, session) = jar.take();
-    assert!(revoke(&session.unwrap(), &api).is_ok());
+    assert!(revoke(&session.unwrap(), &api, CLOSE_DEADLINE).is_ok());
     assert!(jar.cookie_for(&api).is_none());
     let request = server.join().unwrap();
     assert!(request.starts_with("POST /v1/auth/logout HTTP/1.1\r\n") && request.contains(COOKIE));
+}
+
+#[test]
+fn signing_out_of_a_stopped_daemon_clears_the_jar_without_an_error() {
+    let api = api(unused_port());
+    let jar = signed_in(&api);
+    let (_, session) = jar.take();
+    let signed_out_reply = signed_out(revoke(&session.unwrap(), &api, CLOSE_DEADLINE)).unwrap();
+    assert!(!signed_out_reply.authenticated);
+    assert!(jar.cookie_for(&api).is_none());
+    // No credential to reach the daemon with is the same sign-out. A request that did leave is not.
+    assert!(signed_out(Err(OwnerError::unsent(OFFLINE))).is_ok());
+    for failure in [OwnerError::lost("no_reply"), OwnerError::unsent(SIGN_IN)] {
+        assert_eq!(error(signed_out(Err(failure.clone()))), failure);
+    }
+}
+
+#[test]
+fn tray_quit_revokes_the_session_before_returning() {
+    let (port, server) = serve_once(http("200 OK", "", r#"{"authenticated":false}"#));
+    let api = api(port);
+    let jar = signed_in(&api);
+    let current = api.clone();
+    jar.finish(move || Some(current));
+    assert!(jar.cookie_for(&api).is_none());
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /v1/auth/logout HTTP/1.1\r\n") && request.contains(COOKIE));
+    // Nothing is left to revoke, so a second exit path does not look for the daemon.
+    jar.finish(|| panic!("no session"));
+}
+
+#[test]
+fn quit_waits_for_a_close_to_tray_revocation() {
+    let (port, server) = serve_once(http("200 OK", "", r#"{"authenticated":false}"#));
+    let api = api(port);
+    let jar = signed_in(&api);
+    let current = api.clone();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    jar.end_session(move || {
+        held.recv().unwrap();
+        Some(current)
+    });
+    // The close has signed out here before the daemon was reached.
+    assert!(jar.cookie_for(&api).is_none());
+    assert!(!server.is_finished());
+    release.send(()).unwrap();
+    jar.finish(|| panic!("no session"));
+    assert!(jar.lock().closing.is_empty());
+    assert!(server.join().unwrap().contains(COOKIE));
+}
+
+#[test]
+fn quit_does_not_hang_on_a_daemon_that_never_replies() {
+    let silent = crate::daemon_client::test_support::loopback_listener();
+    let api = api(silent.local_addr().unwrap().port());
+    let jar = signed_in(&api);
+    let started = Instant::now();
+    jar.finish(move || Some(api));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn quit_never_sends_the_cookie_to_another_daemon() {
+    let other = crate::daemon_client::test_support::loopback_listener();
+    other.set_nonblocking(true).unwrap();
+    let other_api = api_with(other.local_addr().unwrap().port(), "another-daemon-token-0123456789abcdef");
+    let jar = signed_in(&api(unused_port()));
+    jar.finish(move || Some(other_api));
+    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]
