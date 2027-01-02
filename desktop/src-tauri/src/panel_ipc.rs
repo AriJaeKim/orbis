@@ -427,7 +427,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
             Some(encode_json_body(payload)?)
         }
         ("GET" | "DELETE", None) => None,
-        // A bodyless stop ends the panel's runtime. The daemon's targeted and verify forms stay closed.
+        // The card's bodyless stop: the daemon picks the runtime. Its targeted and verify forms stay closed.
         ("POST", None) if route == cockpit::COLAB_STOP => None,
         ("PUT", Some(ref payload)) if route == AGENT_MEMORY => {
             let encoded = encode_json_body(payload)?;
