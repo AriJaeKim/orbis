@@ -90,7 +90,9 @@
 
   .orch-compose-card {
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
     padding: 10px 10px 8px;
     border: 1px solid var(--line-strong);

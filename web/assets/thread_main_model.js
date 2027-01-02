@@ -36,6 +36,7 @@
   const status = document.createElement("span");
   status.setAttribute("role", "status");
   const field = document.createElement("div");
+  field.className = "orch-thread-controls";
   if (field.style) {
     field.style.display = "none";
     field.style.gap = "6px";
