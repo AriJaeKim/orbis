@@ -352,11 +352,8 @@ impl WorktreeService {
             }
         }
 
-        let snapshot = run_worktree_diff_commands(
-            || git_command_with_dirs(&git_dir, &target),
-            cap,
-            remaining,
-        )?;
+        let snapshot =
+            crate::worktrees::diff::worktree_diff_verified(Some(&git_dir), &target, cap, remaining)?;
         if let Some(metadata) = metadata
             && DiffMetadata::read(&git_dir).as_ref() == Some(&metadata)
             && started.elapsed() < DIFF_CACHE_TTL

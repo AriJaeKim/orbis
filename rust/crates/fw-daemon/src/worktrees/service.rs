@@ -4,7 +4,6 @@
 use super::BEFORE_DIFF_METADATA_HOOK;
 use super::diff::{
     CachedDiff, DiffCache, DiffCacheMutation, DiffMetadata, parse_review_metadata,
-    run_worktree_diff_commands,
 };
 use super::git::{
     git_command_with_dirs, git_timed_out, parse_worktree_list_z, read_worktree_registry,

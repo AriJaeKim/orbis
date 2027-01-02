@@ -29,7 +29,9 @@ signing = ["dep:ed25519-dalek", "dep:curve25519-dalek"]
 
 [dependencies]
 blake3 = "=1.8.9"
-gix = { version = "=0.91.0", default-features = false, features = ["sha1", "status", "revision"] }
+# gix 0.91.0 unconditionally uses gix-zlib -> pure-Rust zlib-rs (no separate zlib-rs feature).
+# Omit pack-cache-lru-static to avoid pulling MPL-2.0 uluru into Cargo.lock (clru is already locked).
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "status", "revision", "blob-diff"] }
 hex = { workspace = true, optional = true }
 pulp = { version = "=0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 rusqlite.workspace = true
