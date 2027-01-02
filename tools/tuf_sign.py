@@ -21,6 +21,7 @@ import datetime
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 
@@ -131,16 +132,28 @@ def encode(envelope):
 
 
 def write_atomic(path, data):
-    folder = os.path.dirname(os.path.abspath(path))
-    handle, staged = tempfile.mkstemp(dir=folder, prefix='.tuf-')
+    target = os.path.abspath(path)
+    if os.path.islink(target) or getattr(os.path, 'isjunction', lambda _p: False)(target):
+        raise TufError('refusing to write through symlink or junction: ' + str(path))
+    if os.path.lexists(target):
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400):
+            raise TufError('refusing to write through symlink or junction: ' + str(path))
+    folder = os.path.dirname(target)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    handle, staged = tempfile.mkstemp(dir=folder or '.', prefix='.tuf-')
     try:
         with os.fdopen(handle, 'wb') as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(staged, path)
+        os.replace(staged, target)
     except BaseException:
-        os.unlink(staged)
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
         raise
 
 

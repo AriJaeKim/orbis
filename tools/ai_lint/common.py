@@ -5,14 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
+import stat
 import subprocess
 import tarfile
+import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = Path(__file__).resolve().with_name("baseline.json")
 GIT_TIMEOUT_S = 30
 _SKIP_DIRS = frozenset({".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"})
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 RULE_ALIASES = {
     "Q101": "FWL001",
@@ -103,8 +107,47 @@ def format_jsonl(diagnostics: list[Diagnostic]) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows junction/reparse point."""
+    try:
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            return True
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write LF-normalized UTF-8 text, refusing symlink or junction targets."""
+    if is_link_or_junction(path):
+        raise LintError(f"refusing to write through link or junction: {path}")
+    payload = normalize_newlines(text).encode("utf-8")
+    staged: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        staged = Path(raw_tmp)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+        staged = None
+    except OSError as exc:
+        raise LintError(f"cannot write {path}: {exc}") from exc
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
 def rel_posix(path: Path, root: Path) -> str:
-    return path.resolve().relative_to(root.resolve()).as_posix()
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError as exc:
+        raise LintError(f"path {path} escapes repository root {root}") from exc
 
 
 def git_run(root: Path, *args: str, check: bool = True) -> str:
@@ -289,11 +332,11 @@ def git_materialize_dirs(root: Path, rev: str, rel_dirs: tuple[str, ...], dest: 
 
 def git_changed_files(root: Path, base_sha: str, head_sha: str | None = None) -> list[str]:
     """Return sorted POSIX paths changed between base_sha and head_sha (or working tree)."""
-    args = ["diff", "--name-only", "--no-renames", base_sha]
+    args = ["diff", "-z", "--name-only", "--no-renames", base_sha]
     if head_sha:
         args.append(head_sha)
     raw = git_run(root, *args)
-    return sorted({line.strip().replace("\\", "/") for line in raw.splitlines() if line.strip()})
+    return sorted({entry.replace("\\", "/") for entry in raw.split("\0") if entry})
 
 
 def load_baseline_text(raw: str, source_label: str) -> dict[str, object]:
@@ -317,7 +360,7 @@ def load_baseline(path: Path = BASELINE_PATH, *, required: bool = False) -> dict
 
 def save_baseline(data: dict[str, object], path: Path = BASELINE_PATH) -> None:
     text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    path.write_text(text, encoding="utf-8", newline="\n")
+    atomic_write_text(path, text)
 
 
 def line_col_at(text: str, offset: int) -> tuple[int, int]:
@@ -333,16 +376,20 @@ def iter_files(root: Path, subdirs: tuple[str, ...], suffixes: tuple[str, ...]) 
     found: list[Path] = []
     for sub in subdirs:
         base = root / sub
-        if not base.exists():
+        if is_link_or_junction(base) or not base.exists():
             continue
         if base.is_file():
             if base.suffix in suffixes:
                 found.append(base)
             continue
-        for path in base.rglob("*"):
-            if not path.is_file() or path.suffix not in suffixes:
-                continue
-            if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
-                continue
-            found.append(path)
+        for folder, dirs, names in os.walk(base, followlinks=False):
+            folder_path = Path(folder)
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not is_link_or_junction(folder_path / d))
+            for name in names:
+                path = folder_path / name
+                if path.suffix not in suffixes or is_link_or_junction(path) or not path.is_file():
+                    continue
+                if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
+                    continue
+                found.append(path)
     return sorted(found)

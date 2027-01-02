@@ -84,6 +84,7 @@ PURE = (
     "test_platform_services_and_ci.py",
     "test_predict_wave_conflicts.py",
     "test_private_names.py",
+    "test_python_tools_windows_hardening.py",
     "test_rag_docs_replay.py",
     "test_ratchet_history.py",
     "test_release_atomic.py",

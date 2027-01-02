@@ -9,7 +9,9 @@ must resolve. Exit status 1 when any link is broken.
 
 import argparse
 import json
+import os
 import re
+import stat
 import string
 import sys
 from pathlib import Path
@@ -31,14 +33,26 @@ LINK_END = re.compile(r"""(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)""")
 REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
 HTML_ANCHOR = re.compile(r"""<a\s[^>]*?(?:id|name)\s*=\s*["']([^"']+)["']""", re.I)
 SKIP_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")  # http:, https:, mailto:, etc.
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_link_or_junction(path):
+    """Return True for POSIX/Windows symlinks and Windows directory junctions/reparse points."""
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR)
 
 
 def _has_symlink_component(candidate, resolved_root):
-    """Return True if candidate or any parent below resolved_root is a symlink."""
+    """Return True if candidate or any parent below resolved_root is a symlink or junction."""
     cur = candidate
     while True:
         try:
-            if cur.is_symlink():
+            if _is_link_or_junction(cur):
                 return True
         except OSError:
             return True
@@ -65,13 +79,21 @@ def doc_files(root):
     files = []
     for n in TOP_LEVEL:
         p = resolved_root / n
-        if not p.is_symlink() and p.is_file() and _is_within_root(p, resolved_root) is not None:
+        if not _is_link_or_junction(p) and p.is_file() and _is_within_root(p, resolved_root) is not None:
             files.append(p)
     docs_dir = resolved_root / "docs"
-    if docs_dir.is_dir() and not docs_dir.is_symlink() and _is_within_root(docs_dir, resolved_root) is not None:
-        for p in sorted(docs_dir.rglob("*.md")):
-            if not p.is_symlink() and p.is_file() and _is_within_root(p, resolved_root) is not None:
-                files.append(p)
+    if docs_dir.is_dir() and not _is_link_or_junction(docs_dir) and _is_within_root(docs_dir, resolved_root) is not None:
+        docs_found = []
+        for folder, dirs, names in os.walk(docs_dir, followlinks=False):
+            folder_path = Path(folder)
+            dirs[:] = sorted(d for d in dirs if not _is_link_or_junction(folder_path / d))
+            for name in sorted(names):
+                if not name.endswith(".md"):
+                    continue
+                p = folder_path / name
+                if not _is_link_or_junction(p) and p.is_file() and _is_within_root(p, resolved_root) is not None:
+                    docs_found.append(p)
+        files.extend(sorted(docs_found))
     return files
 
 

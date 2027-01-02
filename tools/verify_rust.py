@@ -7,6 +7,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+SCC_TIMEOUT_S = 120
+CARGO_TEST_TIMEOUT_S = 1800
 VERIFIER_HELPERS = {
     "tools/signed_junit_receipt.py", "tools/protected_path_overlay.py",
     "tools/mutation_checks.py", "tools/checkout_imports.py", "tools/run_smoke_shard.py",
@@ -24,14 +26,14 @@ def changed_paths(root, base):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE, timeout=20)
 
-    commit = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+    commit = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode("utf-8", errors="replace").strip()
     # Include both sides of moves, even across suite boundaries. Keep index
     # changes when the working tree happens to restore HEAD's contents.
     paths = set()
     for args in ((commit + "...HEAD",), ("--cached", "HEAD"), ()):
         paths.update(git("diff", "--name-only", "--no-renames", "-z", *args, "--").split(b"\0"))
     paths.update(git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-    return {p.decode("utf-8") for p in paths if p}
+    return {p.decode("utf-8", errors="replace") for p in paths if p}
 
 
 def workspace(root):
@@ -179,20 +181,28 @@ def main(argv=()):
         if not plan["selected_suites"]:
             return 0
         packages = None if plan["full"] else plan["selected_crates"]
-    check = subprocess.run(
-        [sys.executable, "-I", "-B", "-X", "utf8", "tools/scc_ratchet.py", "--check"],
-        cwd=ROOT, check=False,
-    )
-    if check.returncode:
-        return check.returncode
-    # Run from rust/ so that Cargo discovers the workspace linker configuration.
-    scope = [arg for name in packages for arg in ("-p", name)] if packages else ["--workspace"]
-    # A model configured on this host must not change test outcomes. Tests that
-    # need one set it on their own child process.
-    os.environ.pop("FW_DECISION_MODEL_DIR", None)
-    return subprocess.run(
-        ["cargo", "test", *scope, "--locked"], cwd=ROOT / "rust", check=False,
-    ).returncode
+    try:
+        check = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "tools/scc_ratchet.py", "--check"],
+            cwd=ROOT, check=False, timeout=SCC_TIMEOUT_S,
+        )
+        if check.returncode:
+            return check.returncode
+        # Run from rust/ so that Cargo discovers the workspace linker configuration.
+        scope = [arg for name in packages for arg in ("-p", name)] if packages else ["--workspace"]
+        # A model configured on this host must not change test outcomes. Tests that
+        # need one set it on their own child process.
+        os.environ.pop("FW_DECISION_MODEL_DIR", None)
+        return subprocess.run(
+            ["cargo", "test", *scope, "--locked"],
+            cwd=ROOT / "rust", check=False, timeout=CARGO_TEST_TIMEOUT_S,
+        ).returncode
+    except subprocess.TimeoutExpired as exc:
+        print(f"verify_rust timed out: {exc}", file=sys.stderr)
+        return 124
+    except OSError as exc:
+        print(f"verify_rust failed to launch command: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
