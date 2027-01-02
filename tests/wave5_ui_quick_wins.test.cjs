@@ -126,7 +126,7 @@ test("a closed event stream reconnects with backoff and close stops everything",
 });
 
 test("the page loads the event client and wires it to the strip, the open chat and the card clock", () => {
-  assert.ok(html.includes('<script src="/assets/delegate_events.js"></script>'));
+  assert.ok(html.includes('<script defer src="/assets/delegate_events.js"></script>'));
   const wiring = section("function onDelegateEvents(", "window.__fwCurrentT3 = currentT3;");
   assert.match(wiring, /window\.__fwRefreshOrchSubagentStrip\?\.\(\)/);
   assert.match(wiring, /refreshNativeT3\(chat\)/);
@@ -134,7 +134,7 @@ test("the page loads the event client and wires it to the strip, the open chat a
   assert.match(wiring, /!window\.FW_DEMO && window\.fwDelegateEvents/);
   assert.match(wiring, /connect\(\{\s+url: V1_ROUTES\.getEventsStream,\s+onChange: onDelegateEvents,/);
   assert.match(wiring, /onResync: \(\) => onStreamResync\(V1_ROUTES\.getDelegates\),\s+onOpenRequests,/);
-  const scripts = [...html.matchAll(/<script src="\/assets\/(event_stream_cursor|delegate_events)\.js"><\/script>/g)];
+  const scripts = [...html.matchAll(/<script defer src="\/assets\/(event_stream_cursor|delegate_events)\.js"><\/script>/g)];
   assert.deepEqual(scripts.map(m => m[1]), ["event_stream_cursor", "delegate_events"]);
   assert.match(html, /fetch\(V1_ROUTES\.getDelegatesId\.replace\("\{id\}", encodeURIComponent\(taskId\)\)/);
   const routes = fs.readFileSync(path.join(ROOT, "web/assets/generated/v1-routes.js"), "utf8");

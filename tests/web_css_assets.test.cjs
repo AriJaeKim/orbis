@@ -129,8 +129,8 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
     const tag = isCss
       ? `assets/${file}`
       : id === "fwAiRoutingScript"
-        ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
-        : `<script${attr} src="assets/${file}"></script>`;
+        ? '<script id="fwAiRoutingScript" defer src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
+        : `<script${attr} defer src="assets/${file}"></script>`;
     const pos = isCss ? styles.indexOf(tag) : html.indexOf(tag);
     if (isCss) {
       assert.equal(styles.filter(path => path === tag).length, 1, tag);

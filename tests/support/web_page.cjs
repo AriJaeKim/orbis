@@ -49,7 +49,7 @@ function dashboardPage(read = readWeb) {
         ? '<style>' + bundle(dep.slice("assets/bundles/".length), read) + '</style>'
         : '<link rel="stylesheet" href="' + dep + '">').join("") + link)
     .replace(/<script\b([^>]*) src="\/assets\/bundles\/([^"]+)"><\/script>/g,
-      (tag, attrs, name) => attrs.includes("defer") ? tag : `<script${id(attrs)}>${inlineScript(name)}</script>`)
+      (tag, attrs, name) => name === "boot-appearance.js" ? tag : `<script${id(attrs)}>${inlineScript(name)}</script>`)
     .replace(/<link\b([^>]*) href="\/assets\/bundles\/([^"]+)">/g, (_, attrs, name) => name.endsWith(".css")
       ? `<style${id(attrs)}>${bundle(name, read)}</style>`
       : `<script${id(attrs)}>${inlineScript(name)}</script>`);

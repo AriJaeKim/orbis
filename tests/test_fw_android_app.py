@@ -938,7 +938,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         node = shutil.which("node")
         if node:
             bundle = "assets/bundles/message-bubbles.js"
-            self.assertIn(f'<script id="fwMessageBubbles" src="/{bundle}"></script>', html)
+            self.assertIn(f'<script id="fwMessageBubbles" defer src="/{bundle}"></script>', html)
             js_probe = (
                 "const posted = [];\n"
                 "const mk = () => ({ hidden: false, disabled: false, textContent: '', "

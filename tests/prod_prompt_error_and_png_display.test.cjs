@@ -48,10 +48,10 @@ test("web/index.html loads thread_media and core asset scripts via root-absolute
   const entries = [...head.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/styles\/[^"]+)">/g)];
   assert.ok(entries.some(([, path]) => stylesheetImports(path).includes("assets/styles/thread_media.css")));
   const start = page.indexOf('<script src="/assets/backlog_panel.js" defer></script>');
-  const end = page.indexOf('<script src="/assets/bundles/dashboard.js"></script>', start);
+  const end = page.indexOf('<script defer src="/assets/bundles/dashboard.js"></script>', start);
   assert.ok(start >= 0 && end > start);
   const block = page.slice(start, end);
-  assert.match(block, /<script src="\/assets\/thread_media\.js"><\/script>/);
+  assert.match(block, /<script defer src="\/assets\/thread_media\.js"><\/script>/);
   assert.doesNotMatch(block, /(?:src|href)="assets\//);
 });
 

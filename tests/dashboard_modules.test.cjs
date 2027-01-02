@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const web = path.join(__dirname, "../web");
 const html = require("./support/web_page.cjs").dashboardPage();
-const sources = [...html.matchAll(/<script(?: id="[^"]+")? src="([^"]+\.js)"><\/script>/g)]
+const sources = [...html.matchAll(/<script(?: id="[^"]+")?(?: defer)? src="([^"]+\.js)"(?: defer)?><\/script>/g)]
   .map(match => match[1]);
 const scripts = sources.map(src => path.basename(src, ".js"));
 

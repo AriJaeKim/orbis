@@ -256,8 +256,8 @@ test("index.html wires the live poll, pill, card and assets", () => {
   for (const id of ["fwLoginAccessTag", "fwLoginAccessDetail", "fwLoginAccessHelp", "fwLoginAccessOrigin", "fwLoginAccessRefreshBtn"]) {
     assert.equal(html.split(`id="${id}"`).length, 2, id);
   }
-  const polishAt = html.indexOf('<script id="fwEightItemPolish20261210Script" src="assets/eight_item_polish.js"></script>');
-  const sectionsAt = html.indexOf('<script id="fwSettingsSectionsScript" src="assets/settings_sections.js"></script>');
+  const polishAt = html.indexOf('<script id="fwEightItemPolish20261210Script" defer src="assets/eight_item_polish.js"></script>');
+  const sectionsAt = html.indexOf('<script id="fwSettingsSectionsScript" defer src="assets/settings_sections.js"></script>');
   assert.ok(polishAt > 0 && sectionsAt > polishAt, "sections load synchronously after polish");
   assert.ok(html.includes('<link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">'));
   assert.ok(html.includes('<script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>'));
