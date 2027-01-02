@@ -414,18 +414,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/webhook_triggers.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-hooks/src/core_compat/storage.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1585,
-      "lineage_id": "rust/crates/fw-hooks/src/core_compat/storage.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-hooks/src/handoff_snapshot.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2226,
-      "lineage_id": "rust/crates/fw-hooks/src/handoff_snapshot.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-hooks/src/usage_statusline.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1049,
@@ -559,6 +547,8 @@
     "rust/crates/fw-daemon/src/web_host_routes.rs": "rust/crates/fw-daemon/src/web_host_routes.rs",
     "rust/crates/fw-daemon/src/workspace_routes.rs": "rust/crates/fw-daemon/src/workspace_routes.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
+    "rust/crates/fw-hooks/src/core_compat/storage.rs": "rust/crates/fw-hooks/src/core_compat/storage.rs",
+    "rust/crates/fw-hooks/src/handoff_snapshot.rs": "rust/crates/fw-hooks/src/handoff_snapshot.rs",
     "rust/crates/fw-hooks/src/lesson_prompt_inject.rs": "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
     "rust/crates/fw-hooks/src/rag_inject.rs": "rust/crates/fw-hooks/src/rag_inject.rs",
     "rust/crates/fw-hooks/src/team_gate.rs": "rust/crates/fw-hooks/src/team_gate.rs",

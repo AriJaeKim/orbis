@@ -1130,17 +1130,6 @@
     "430f4a32e95c651fc014",
     "c1832cdbd94c149f9f75"
   ],
-  "crates/fw-hooks/src/handoff_snapshot.rs": [
-    "d706ccd622d20763c790",
-    "621d711e3075e8d7e9eb",
-    "6a5e0a01df5cbdc2cf29",
-    "f15c24568bd63e52b00a",
-    "7aca9e648062ab9918ed",
-    "36027131d2f0468b5a37",
-    "7aca9e648062ab9918ed",
-    "7591d7b86f8d3bd4e07a",
-    "338d633708cb9ba0e5c8"
-  ],
   "crates/fw-hooks/src/usage_statusline.rs": [
     "f7545895139bec6470c9",
     "0d63e1a8f869dfd3ffa9"
