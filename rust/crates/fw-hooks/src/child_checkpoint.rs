@@ -17,7 +17,8 @@ use crate::handoff_snapshot::{self as snapshot, T3_SUBAGENT_PREFIX, T3_THREAD_EN
 use crate::registry::{POST_TOOL_USE, SESSION_START, USER_PROMPT_SUBMIT};
 use crate::token_guard::History;
 use fw_core::child_checkpoint::{
-    hook_threshold, pin_session, relative_to, valid_threshold, CheckpointDraft, ChildCheckpoint,
+    checkpoint_cadence_due, hook_threshold, pin_session, relative_to, valid_threshold,
+    CheckpointDraft, CheckpointReason, ChildCheckpoint, CHECKPOINT_CADENCE_TOKENS_ENV,
     CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV, RUN_ID_ENV,
 };
 use serde_json::{json, Value};
@@ -50,6 +51,8 @@ struct Target {
     /// Sequence already used up by the chain before this child.
     base_sequence: u32,
     threshold: u64,
+    /// Optional proactive Young-Daly checkpoint cadence, in tokens, below `threshold`.
+    cadence: Option<u64>,
     /// Managed by an Orbis daemon (`FW_RUN_ID` + `FW_CHILD_CHECKPOINT_DIR`).
     managed: bool,
 }
@@ -95,16 +98,21 @@ fn target(
         // Without a directory the daemon will not relaunch this run (a scheduled or
         // refill run, or the feature is off), so stopping it early would lose the work.
         let dir = PathBuf::from(env(CHECKPOINT_DIR_ENV).filter(|dir| !dir.is_empty())?);
+        let threshold = env(CHECKPOINT_TOKENS_ENV)
+            .and_then(|n| n.parse().ok())
+            .filter(|n| valid_threshold(*n))
+            .unwrap_or(configured);
+        let cadence = env(CHECKPOINT_CADENCE_TOKENS_ENV)
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| valid_threshold(n) && n < threshold);
         return Some(Target {
             dir,
             key: run_id,
             base_sequence: env(CHECKPOINT_SEQUENCE_ENV)
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0),
-            threshold: env(CHECKPOINT_TOKENS_ENV)
-                .and_then(|n| n.parse().ok())
-                .filter(|n| valid_threshold(*n))
-                .unwrap_or(configured),
+            threshold,
+            cadence,
             managed: true,
         });
     }
@@ -120,6 +128,7 @@ fn target(
         key: format!("{SESSION_KEY_PREFIX}{}", &hash[..SESSION_HASH_HEX_CHARS]),
         base_sequence: 0,
         threshold: configured,
+        cadence: None,
         managed: false,
     })
 }
@@ -285,32 +294,50 @@ fn evaluate(
         return None;
     }
     let history = History::load(event)?;
-    let tokens = history
-        .context_tokens()
-        .filter(|n| *n >= target.threshold)?;
+    let tokens = history.context_tokens()?;
     let prior = ChildCheckpoint::load(&target.dir, &target.key).ok();
-    if let Some(prior) = &prior {
-        // A lower count than last time means the child compacted and filled up again.
-        if (prior.tokens..prior.tokens.saturating_add(RENEW_AFTER_TOKENS)).contains(&tokens) {
+    let reason = if tokens >= target.threshold {
+        if let Some(prior) = &prior {
+            if prior.reason == CheckpointReason::ContextThreshold
+                && (prior.tokens..prior.tokens.saturating_add(RENEW_AFTER_TOKENS))
+                    .contains(&tokens)
+            {
+                // A lower count than last time means the child compacted and filled up again.
+                // Only suppress duplicate ContextThreshold prompts; an earlier PreemptYield must
+                // never delay a real ContextThreshold stop.
+                return None;
+            }
+        }
+        CheckpointReason::ContextThreshold
+    } else {
+        let cadence = target.cadence?;
+        let prior_tokens = prior.as_ref().map(|p| p.tokens);
+        if !checkpoint_cadence_due(tokens, prior_tokens, cadence) {
             return None;
         }
-    }
+        CheckpointReason::PreemptYield
+    };
     let sequence = prior
         .map_or(0, |prior| prior.sequence)
         .max(target.base_sequence)
         .checked_add(1)?;
     let draft = draft(event, &history)?;
-    let mut checkpoint = ChildCheckpoint::from_draft(
+    let mut checkpoint = ChildCheckpoint::from_draft_with_reason(
         &target.key,
         sequence,
         tokens,
         target.threshold,
+        reason,
         chrono::Utc::now().to_rfc3339(),
         &draft,
         None,
     );
     // Without a saved checkpoint the child must keep going. The next tool call retries.
     let path = checkpoint.write(&target.dir).ok()?;
+    if reason == CheckpointReason::PreemptYield {
+        // Proactive cadence checkpoints persist silently without interrupting the child.
+        return None;
+    }
     let outcome = serde_json::to_string(&checkpoint.outcome(&path)).ok()?;
     let message = format!(
         "Context checkpoint: this delegated child is at {tokens} tokens (limit {}). A checkpoint \

@@ -21,8 +21,8 @@ use fw_core::child_checkpoint::{
 use std::collections::hash_map::Entry;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Condvar, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 mod files;
 mod preempt;
@@ -58,14 +58,29 @@ struct Launch {
     threshold_tokens: u64,
     /// Young-Daly proactive checkpoint cadence exported to this child, in tokens.
     cadence_tokens: u64,
-    /// Most recent checkpoint token count observed in this chain.
+    /// Most recent checkpoint token count observed in this child's own context window.
     last_checkpoint_tokens: Option<u64>,
+    /// Latest context token count observed from live output for this child.
+    observed_tokens: u64,
+    /// True once observed tokens crossed the current Young-Daly cadence interval.
+    cadence_due: bool,
     /// Reason attached to the most recent checkpoint in this chain.
     last_reason: CheckpointReason,
-    /// Scheduling priority of this active run (higher = more urgent).
-    priority: i32,
+    /// Explicit scheduling priority of this active run (higher = more urgent).
+    /// `None` until explicitly configured via `set_run_preemption_context` or priority dispatch.
+    priority: Option<i32>,
     /// Estimated remaining wall-clock seconds, used by the 90s Gittins preemption shield.
     estimated_remaining_secs: Option<u64>,
+    /// Monotonic timestamp when this child run started, used to estimate burn rate.
+    started_at: Instant,
+    /// A preemption-yield checkpoint write is currently in flight for this run.
+    yielding: bool,
+    /// A daemon `PreemptYield` checkpoint was written so preemption cancel can hand over.
+    preempt_yielded: bool,
+    /// Highest checkpoint sequence allocated for this run by daemon preemption writes.
+    allocated_sequence: u32,
+    /// Per-run lock serializing checkpoint writes and sequence allocation.
+    write_lock: Arc<Mutex<()>>,
     /// The run ended and its replacement is being started.
     handing_over: bool,
 }
@@ -75,6 +90,9 @@ struct Launch {
 pub(super) struct Checkpoints {
     service: OnceLock<Weak<SessionService>>,
     launches: Mutex<HashMap<String, Launch>>,
+    /// Active preemptors holding slot priority over a yielded victim's relaunch.
+    preempt_holds: Mutex<HashMap<String, usize>>,
+    preempt_cvar: Condvar,
     /// Runs in the middle of a handover, right before its outcome is stored.
     #[cfg(test)]
     pub(super) before_settle: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -87,6 +105,14 @@ impl Checkpoints {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn service_ref(&self) -> Option<Arc<SessionService>> {
+        self.service.get().and_then(Weak::upgrade)
+    }
+
+    pub(super) fn is_tracked(&self, id: &str) -> bool {
+        self.launches().contains_key(id)
+    }
+
     pub(super) fn has_active_handover(&self) -> bool {
         self.launches().values().any(|launch| launch.handing_over)
     }
@@ -96,22 +122,38 @@ impl Checkpoints {
         self.launches().get(id).map(|launch| launch.handing_over)
     }
 
-    /// Tracks a run when it reports `CONTINUE`, marking it as being handed over.
+    /// Tracks a run when it reports `CONTINUE` or exits from a daemon `PreemptYield`,
+    /// marking it as being handed over. Serializes with any in-flight preemption write.
     /// `None` leaves the completion alone; `Some(None)` means a handover already owns it.
     fn claim(&self, event: &CompletionEvent) -> Option<Option<Launch>> {
-        let mut launches = self.launches();
-        let launch = launches.get_mut(&event.run_id)?;
-        if launch.handing_over {
-            return Some(None);
+        loop {
+            let inflight_write = {
+                let mut launches = self.launches();
+                let launch = launches.get_mut(&event.run_id)?;
+                if launch.yielding {
+                    Some(Arc::clone(&launch.write_lock))
+                } else if launch.handing_over {
+                    return Some(None);
+                } else {
+                    let continue_handover = event.state == DelegateState::Completed
+                        && event.summary.as_deref().is_some_and(reports_continue);
+                    let preempt_handover =
+                        event.state == DelegateState::Cancelled && launch.preempt_yielded;
+                    if continue_handover || preempt_handover {
+                        launch.handing_over = true;
+                        return Some(Some(launch.clone()));
+                    }
+                    launches.remove(&event.run_id);
+                    return None;
+                }
+            };
+            if let Some(lock) = inflight_write {
+                // Wait for the in-flight preemption write to complete without holding `launches`.
+                let _guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
-        if event.state == DelegateState::Completed
-            && event.summary.as_deref().is_some_and(reports_continue)
-        {
-            launch.handing_over = true;
-            return Some(Some(launch.clone()));
-        }
-        launches.remove(&event.run_id);
-        None
     }
 }
 
@@ -200,6 +242,10 @@ impl SessionService {
                 existing.permission_mode = existing.permission_mode.min(request.permission_mode);
                 existing.threshold_tokens = tokens;
                 existing.cadence_tokens = cadence;
+                existing.last_checkpoint_tokens = None;
+                existing.observed_tokens = 0;
+                existing.cadence_due = false;
+                existing.started_at = Instant::now();
             }
             Entry::Vacant(entry) => {
                 entry.insert(Launch {
@@ -209,10 +255,17 @@ impl SessionService {
                     trail: Vec::new(),
                     threshold_tokens: tokens,
                     cadence_tokens: cadence,
-                    last_checkpoint_tokens: checkpoint.and_then(|c| c.checkpoint_tokens),
+                    last_checkpoint_tokens: None,
+                    observed_tokens: 0,
+                    cadence_due: false,
                     last_reason: CheckpointReason::ContextThreshold,
-                    priority: 0,
+                    priority: None,
                     estimated_remaining_secs: None,
+                    started_at: Instant::now(),
+                    yielding: false,
+                    preempt_yielded: false,
+                    allocated_sequence: 0,
+                    write_lock: Arc::new(Mutex::new(())),
                     handing_over: false,
                 });
             }
@@ -306,7 +359,11 @@ impl CoordinatedSink {
                 return false;
             }
         };
-        if view.relaunch_count >= MAX_CHILD_CHECKPOINT_RELAUNCHES {
+        // PreemptYield relaunches are involuntary slot yields and do not consume
+        // the 3-relaunch context-threshold cap.
+        if checkpoint.reason == CheckpointReason::ContextThreshold
+            && view.relaunch_count >= MAX_CHILD_CHECKPOINT_RELAUNCHES
+        {
             let stop = Stop::blocked(
                 CAP_REACHED,
                 format!("{MAX_CHILD_CHECKPOINT_RELAUNCHES} fresh children already ran"),
@@ -372,8 +429,17 @@ impl CoordinatedSink {
             without_path(&checkpoint.render(), &run.id, &outcome.checkpoint_path)
         ));
         launch.last_reason = checkpoint.reason;
-        launch.last_checkpoint_tokens = Some(outcome.tokens);
+        // A fresh successor starts in an empty context window, so its Young-Daly cadence
+        // resets to 0 instead of inheriting its predecessor's token watermark.
+        launch.last_checkpoint_tokens = None;
+        launch.observed_tokens = 0;
+        launch.cadence_due = false;
         launch.estimated_remaining_secs = None;
+        launch.started_at = Instant::now();
+        launch.yielding = false;
+        launch.preempt_yielded = false;
+        launch.allocated_sequence = 0;
+        launch.write_lock = Arc::new(Mutex::new(()));
         launch.handing_over = false;
         self.checkpoints
             .launches()

@@ -284,6 +284,16 @@ impl SessionService {
                 }
                 Err(err) => return Err(Stop::blocked(RELAUNCH_FAILED, err.to_string())),
             }
+            if service.checkpoints.wait_preempt_hold(&run.id, RELAUNCH_POLL) {
+                if Instant::now() >= deadline {
+                    return Err(Stop::blocked(
+                        RELAUNCH_AT_CAPACITY,
+                        "preemptor held runner slot past relaunch deadline".into(),
+                    ));
+                }
+                drop(service);
+                continue;
+            }
             let _gate = match service.admit_relaunch(run, launch.permission_mode) {
                 Ok(guard) => guard,
                 Err(GateDenial::QuotaHeld(detail)) => {
@@ -334,12 +344,13 @@ impl SessionService {
                     parent_permission_ceiling: None,
                     output_schema: inherited.clone(),
                 },
-                Some(next_lineage(run)),
+                Some(next_lineage(run, launch.last_reason)),
                 None,
                 launch.effort,
                 None,
                 None,
                 Some(&mut verify_handover),
+                None,
                 None,
                 Utc::now(),
             );
@@ -388,8 +399,15 @@ impl SessionService {
 
 /// The fresh run keeps the task's identity, limits and packet. It is a sibling of the
 /// finished run, started by the daemon, so it stays at the same depth.
-fn next_lineage(run: &DelegateRun) -> DelegateLineage {
+///
+/// `PreemptYield` relaunches do not increment `relaunch_count` so involuntary slot yields
+/// never consume the 3-relaunch context-threshold cap.
+fn next_lineage(run: &DelegateRun, reason: CheckpointReason) -> DelegateLineage {
     let checkpoint = run.checkpoint.clone().unwrap_or_default();
+    let relaunch_count = match reason {
+        CheckpointReason::PreemptYield => checkpoint.relaunch_count,
+        CheckpointReason::ContextThreshold => checkpoint.relaunch_count + 1,
+    };
     DelegateLineage {
         prompt_fingerprint: None,
         seat_id: run.seat_id.clone(),
@@ -399,7 +417,7 @@ fn next_lineage(run: &DelegateRun) -> DelegateLineage {
         capability_grant: run.capability_grant,
         task_packet: run.task_packet.clone(),
         checkpoint: Some(DelegateCheckpoint {
-            relaunch_count: checkpoint.relaunch_count + 1,
+            relaunch_count,
             continued_from: Some(run.id.clone()),
             relaunched_as: None,
             terminal_reason: None,

@@ -2,10 +2,14 @@
 //! Young-Daly checkpoint cadence, and the 90-second Gittins near-completion shield.
 
 use super::*;
+use crate::runner::{OutputChunk, OutputStream};
 use fw_core::child_checkpoint::{
-    CHECKPOINT_CADENCE_TOKENS_ENV, CheckpointReason, GITTINS_SHIELD_SECS, PreemptDecision,
-    PreemptYieldOutcome, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS, young_daly_cadence_for_threshold,
+    CHECKPOINT_CADENCE_TOKENS_ENV, CheckpointError, CheckpointReason, GITTINS_SHIELD_SECS,
+    PreemptDecision, PreemptYieldOutcome, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS,
+    young_daly_cadence_for_threshold,
 };
+use sha2::{Digest, Sha256};
+use std::sync::{Barrier, Mutex};
 
 fn sample_draft(stage: &str) -> CheckpointDraft {
     CheckpointDraft {
@@ -148,10 +152,36 @@ fn context_threshold_checkpoint_below_threshold_still_fails_handover() {
         None,
     );
     let path = bad.write(&dir).unwrap();
-    let json = fs::read_to_string(&path)
-        .unwrap()
-        .replace(&THRESHOLD.to_string(), "26600");
-    fs::write(&path, json).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    // Mutate ONLY `tokens` (not `threshold_tokens`) and re-seal the SHA-256 digest so
+    // verification fails specifically on the token-threshold guard, not on digest mismatch.
+    let old_tokens = format!("\"tokens\":{THRESHOLD}");
+    let new_tokens = "\"tokens\":26600";
+    assert!(raw.contains(&old_tokens), "{raw}");
+    let mutated = raw.replacen(&old_tokens, new_tokens, 1);
+    assert!(
+        mutated.contains(&format!("\"threshold_tokens\":{THRESHOLD}")),
+        "{mutated}"
+    );
+    let digest_key = "\"digest\":\"";
+    let digest_start = mutated.find(digest_key).unwrap() + digest_key.len();
+    let digest_end = digest_start + mutated[digest_start..].find('"').unwrap();
+    let unsealed = format!("{}{}", &mutated[..digest_start], &mutated[digest_end..]);
+    let resealed_digest: String = Sha256::digest(unsealed.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let resealed = format!(
+        "{}{}{}",
+        &mutated[..digest_start],
+        resealed_digest,
+        &mutated[digest_end..]
+    );
+    fs::write(&path, resealed).unwrap();
+    assert_eq!(
+        ChildCheckpoint::load(&dir, "first"),
+        Err(CheckpointError::Corrupt("token count"))
+    );
 
     let first = f.hand_over("first");
     assert_eq!(first.state, DelegateState::Failed);
@@ -304,4 +334,403 @@ fn select_preemption_victim_respects_priority_and_gittins_shield() {
     );
 
     let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn request_preempt_yield_enforces_authoritative_tracked_priority_and_gittins_shield() {
+    let f = fixture("ckpt-auth-state", Some(THRESHOLD));
+    f.start("first");
+    let dir = PathBuf::from(&f.plan("first").env[CHECKPOINT_DIR_ENV]);
+
+    // Track authoritative priority=100 and remaining=30s (inside 90s Gittins shield).
+    assert!(f.svc.set_run_preemption_context("first", 100, Some(30)));
+
+    // Caller tries to bypass tracked priority (100) and shield (30s) by passing (10, 50, None).
+    let outcome = f
+        .svc
+        .request_preempt_yield(
+            "first",
+            10,
+            50,
+            None,
+            &sample_draft("bypass-priority"),
+            20_000,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(outcome, PreemptYieldOutcome::InsufficientPriority);
+    assert!(!dir.join("first.json").exists());
+
+    // Even with incoming priority 200 > 100, passing None cannot bypass the tracked 30s shield.
+    let shielded = f
+        .svc
+        .request_preempt_yield(
+            "first",
+            10,
+            200,
+            None,
+            &sample_draft("bypass-shield"),
+            20_000,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        shielded,
+        PreemptYieldOutcome::ShieldedNearCompletion {
+            remaining_work_secs: 30
+        }
+    );
+    assert!(!dir.join("first.json").exists());
+
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn successor_resets_cadence_baseline_and_compaction_reset_persists() {
+    let f = fixture("ckpt-cadence-reset", Some(THRESHOLD));
+    f.start("first");
+
+    // Yield `first` at 26_600 via PreemptYield and hand over to fresh successor `next`.
+    let outcome = f
+        .svc
+        .request_preempt_yield(
+            "first",
+            10,
+            50,
+            Some(GITTINS_SHIELD_SECS + 60),
+            &sample_draft("yield-26600"),
+            YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS,
+            Utc::now(),
+        )
+        .unwrap();
+    assert!(matches!(outcome, PreemptYieldOutcome::Yielded { .. }));
+
+    let first = f.hand_over("first");
+    assert_eq!(first.state, DelegateState::Continued);
+    let next = successor(&first);
+    assert_eq!(f.svc.get_delegate(&next).unwrap().state, DelegateState::Working);
+
+    // Fresh successor starts its own Young-Daly cadence at 26_600 (NOT 53_200).
+    assert!(!f
+        .svc
+        .is_cadence_checkpoint_due(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS - 1));
+    assert!(f
+        .svc
+        .is_cadence_checkpoint_due(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS));
+
+    // Compaction reset persists: 26_600 -> 1_000 -> 26_600 triggers again at 26_600.
+    assert!(f
+        .svc
+        .record_cadence_checkpoint(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS));
+    assert!(!f
+        .svc
+        .is_cadence_checkpoint_due(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS * 2 - 1));
+    assert!(!f.svc.is_cadence_checkpoint_due(&next, 1_000));
+    assert!(!f
+        .svc
+        .is_cadence_checkpoint_due(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS - 1));
+    assert!(f
+        .svc
+        .is_cadence_checkpoint_due(&next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS));
+
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn concurrent_preempt_yield_serializes_sequences_and_handover_leaves_no_orphan() {
+    let f = fixture("ckpt-toctou", Some(THRESHOLD));
+    f.start("first");
+    let dir = PathBuf::from(&f.plan("first").env[CHECKPOINT_DIR_ENV]);
+
+    // 4 concurrent preemption requests serialize cleanly and allocate monotonic sequences 1..=4.
+    let barrier = Arc::new(Barrier::new(4));
+    let mut seqs: Vec<u32> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(4);
+        for i in 0..4 {
+            let svc = Arc::clone(&f.svc);
+            let barrier = Arc::clone(&barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                let outcome = svc
+                    .request_preempt_yield(
+                        "first",
+                        10,
+                        50,
+                        Some(300),
+                        &sample_draft(&format!("worker-{i}")),
+                        20_000 + (i as u64) * 100,
+                        Utc::now(),
+                    )
+                    .unwrap();
+                match outcome {
+                    PreemptYieldOutcome::Yielded { sequence, .. } => sequence,
+                    other => panic!("expected Yielded, got {other:?}"),
+                }
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    seqs.sort_unstable();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!(ChildCheckpoint::load(&dir, "first").unwrap().sequence, 4);
+
+    // Pause during handover before settle and race a preemption write: must return
+    // NotPreemptible and leave no orphan file once handover finishes.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    f.svc.before_handover_write(move || {
+        entered_hook.wait();
+        release_hook.wait();
+    });
+
+    let runner = Arc::clone(&f.runner);
+    let finish_thread = std::thread::spawn(move || {
+        runner
+            .inner
+            .finish_success("first", "CONTINUE: handing over")
+            .unwrap();
+    });
+    entered.wait();
+    let raced = f
+        .svc
+        .request_preempt_yield(
+            "first",
+            10,
+            50,
+            Some(300),
+            &sample_draft("raced-handover"),
+            30_000,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(raced, PreemptYieldOutcome::NotPreemptible);
+    release.wait();
+    finish_thread.join().unwrap();
+
+    let first = f.settled("first");
+    assert_eq!(first.state, DelegateState::Continued);
+    assert!(
+        !dir.join("first.json").exists(),
+        "must not leave an orphan checkpoint after handover"
+    );
+
+    // Completed run also refuses preemption without writing an orphan file.
+    f.start("done");
+    f.runner.inner.finish_success("done", "All finished").unwrap();
+    assert_eq!(f.settled("done").state, DelegateState::Completed);
+    let after_done = f
+        .svc
+        .request_preempt_yield(
+            "done",
+            10,
+            50,
+            Some(300),
+            &sample_draft("after-done"),
+            20_000,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(after_done, PreemptYieldOutcome::NotPreemptible);
+    assert!(!dir.join("done.json").exists());
+
+    let _ = fs::remove_dir_all(f.root);
+}
+
+struct BoundedSlotRunner {
+    inner: StubAgentRunner,
+    tokens: u64,
+    limit: usize,
+    reserved: Arc<Mutex<usize>>,
+}
+
+impl BoundedSlotRunner {
+    fn new(limit: usize, tokens: u64) -> Self {
+        Self {
+            inner: StubAgentRunner::new(),
+            tokens,
+            limit,
+            reserved: Arc::new(Mutex::new(0)),
+        }
+    }
+}
+
+impl AgentRunner for BoundedSlotRunner {
+    fn supports_program(&self, _: &str) -> bool {
+        true
+    }
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        Some(self.tokens)
+    }
+    fn active_delegate_count(&self) -> Option<usize> {
+        let reserved = *self.reserved.lock().unwrap();
+        Some(self.inner.active_delegate_count()? + reserved)
+    }
+    fn reserve_capacity(&self) -> Result<RunnerPermit, RunnerError> {
+        let mut reserved = self.reserved.lock().unwrap();
+        let active = self.inner.active_delegate_count().unwrap_or(0);
+        if active + *reserved >= self.limit {
+            return Err(RunnerError::AtCapacity { limit: self.limit });
+        }
+        *reserved += 1;
+        let slot = Arc::clone(&self.reserved);
+        Ok(RunnerPermit::for_owner(1, move || {
+            let mut r = slot.lock().unwrap();
+            *r = r.saturating_sub(1);
+        }))
+    }
+    fn start(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+    ) -> Result<RunHandle, RunnerError> {
+        self.inner.start(request, plan, sink)
+    }
+    fn start_reserved(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        mut permit: RunnerPermit,
+    ) -> Result<RunHandle, RunnerError> {
+        let handle = self.inner.start(request, plan, sink)?;
+        if let Some(release) = permit.consume_for_owner(1) {
+            release();
+        }
+        Ok(handle)
+    }
+    fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {
+        self.inner.cancel(run_id)
+    }
+}
+
+#[test]
+fn capacity_preemption_yields_victim_preserves_slot_and_excludes_relaunch_cap() {
+    let root = temp_root("ckpt-live-preempt");
+    write_meter_status(&root, 20.0, 20.0, serde_json::json!({}));
+    let runner = Arc::new(BoundedSlotRunner::new(1, THRESHOLD));
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone()).into_shared();
+    parent_thread(&svc, "parent");
+
+    // 1. Start a low-priority run occupying the single runner slot.
+    svc.create_delegate_with_priority(
+        StartDelegateRequest {
+            prompt: "Background index build".into(),
+            worktree: Some("C:/wt/low".into()),
+            ..delegate_request("low", "parent")
+        },
+        10,
+        Utc::now(),
+    )
+    .unwrap();
+    // Feed live stdout usage JSON through the real CoordinatedSink::emit_output path.
+    let sink = svc.test_launch_sink();
+    sink.emit_output(OutputChunk {
+        run_id: "low".into(),
+        parent_thread_id: "parent".into(),
+        stream: OutputStream::Stdout,
+        text: "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":600,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":25000}}}\n".into(),
+    });
+    assert!(svc.is_cadence_checkpoint_due("low", YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS));
+
+    // 2. While `low` is Gittins-shielded (<=90s), a higher-priority request MUST be refused.
+    assert!(svc.set_run_preemption_context("low", 10, Some(GITTINS_SHIELD_SECS)));
+    let blocked = svc.create_delegate_with_priority(
+        delegate_request("high-blocked", "parent"),
+        50,
+        Utc::now(),
+    );
+    assert!(matches!(
+        blocked,
+        Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 1 }))
+    ));
+
+    // 3. Once remaining work exceeds 90s, high-priority admission preempts `low`, claims
+    //    the freed slot, and prevents `low`'s relaunch from stealing the slot back.
+    assert!(svc.set_run_preemption_context("low", 10, Some(GITTINS_SHIELD_SECS + 120)));
+    let (high, _) = svc
+        .create_delegate_with_priority(delegate_request("high", "parent"), 50, Utc::now())
+        .unwrap();
+    assert_eq!(high.state, DelegateState::Working);
+    let low_after = svc.get_delegate("low").unwrap();
+    assert_eq!(low_after.state, DelegateState::Continued);
+    assert!(
+        low_after
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("(preempt_yield)")),
+        "{:?}",
+        low_after.summary
+    );
+    let low_next = successor(&low_after);
+    // While `high` owns the single slot, `low`'s successor has not stolen it.
+    assert!(svc.get_delegate(&low_next).is_err());
+
+    // 4. Finishing `high` frees the slot so `low_next` launches automatically with
+    //    `relaunch_count == 0` (PreemptYield never consumes the 3-relaunch context cap).
+    runner.inner.finish_success("high", "Urgent work complete").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !svc
+        .get_delegate(&low_next)
+        .is_ok_and(|run| run.state == DelegateState::Working)
+    {
+        assert!(Instant::now() < deadline, "preempted successor never reached Working");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let resumed = svc.get_delegate(&low_next).unwrap();
+    assert_eq!(resumed.state, DelegateState::Working);
+    assert_eq!(resumed.checkpoint.as_ref().unwrap().relaunch_count, 0);
+    assert_eq!(
+        resumed.checkpoint.as_ref().unwrap().continued_from.as_deref(),
+        Some("low")
+    );
+    // Successor keeps its fresh Young-Daly cadence at 26_600.
+    assert!(svc.is_cadence_checkpoint_due(&low_next, YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS));
+
+    // 5. Even 4 PreemptYield relaunches never trip MAX_CHILD_CHECKPOINT_RELAUNCHES (3).
+    let mut current = low_next;
+    for hop in 0..4 {
+        let outcome = svc
+            .request_preempt_yield(
+                &current,
+                10,
+                50,
+                Some(300),
+                &sample_draft(&format!("preempt-hop-{hop}")),
+                YOUNG_DALY_CHECKPOINT_CADENCE_TOKENS,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, PreemptYieldOutcome::Yielded { .. }));
+        runner
+            .inner
+            .finish_success(&current, "CONTINUE: yielded for higher priority")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let store = ThreadStore::open(&root).unwrap();
+        while store.delivery_pending(&current).unwrap() {
+            assert!(Instant::now() < deadline, "hop {hop} never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ended = store.get_delegate(&current).unwrap();
+        assert_eq!(
+            ended.state,
+            DelegateState::Continued,
+            "hop {hop} must not hit context-threshold relaunch cap: {:?}",
+            ended.summary
+        );
+        current = successor(&ended);
+        assert_eq!(
+            svc.get_delegate(&current)
+                .unwrap()
+                .checkpoint
+                .unwrap()
+                .relaunch_count,
+            0
+        );
+    }
+
+    let _ = fs::remove_dir_all(root);
 }

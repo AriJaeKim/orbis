@@ -395,6 +395,18 @@ impl SessionService {
             .map(|(run, plan, _)| (run, plan))
     }
 
+    /// Like [`Self::create_delegate`], attaching an explicit scheduling `priority`
+    /// (higher = more urgent) used for preemption victim selection and Gittins shielding.
+    pub fn create_delegate_with_priority(
+        &self,
+        input: StartDelegateRequest,
+        priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan), ServiceError> {
+        self.start_delegate_with_priority(input, None, None, None, None, Some(priority), now)
+            .map(|(run, plan, _)| (run, plan))
+    }
+
     pub(crate) fn create_refill_delegate(
         &self,
         input: StartDelegateRequest,
@@ -405,9 +417,17 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
         let mut persisted = false;
-        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, reserve, &mut persisted)), now)
-            .map(|(run, plan, _)| (run, plan))
-            .map_err(|error| RefillFailure { error, persisted })
+        self.start_delegate_with_priority(
+            input,
+            None,
+            effort,
+            None,
+            Some((admit, &mut approve_prompt, reserve, &mut persisted)),
+            None,
+            now,
+        )
+        .map(|(run, plan, _)| (run, plan))
+        .map_err(|error| RefillFailure { error, persisted })
     }
 
     /// Like [`Self::create_delegate`], optionally provisioning a dedicated Git
@@ -423,7 +443,7 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.start_delegate(input, isolation, effort, batch, None, now)
+        self.start_delegate_with_priority(input, isolation, effort, batch, None, None, now)
     }
 
     pub(crate) fn ml_isolation_enabled(&self) -> bool {
@@ -433,13 +453,18 @@ impl SessionService {
             .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()))
     }
 
-    fn start_delegate(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate optional launch input"
+    )]
+    fn start_delegate_with_priority(
         &self,
         mut input: StartDelegateRequest,
         isolation: Option<WorktreeIsolation>,
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
+        priority: Option<i32>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let ml_isolation = self.ml_isolation_enabled();
@@ -455,14 +480,16 @@ impl SessionService {
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(
+        self.create_prepared_delegate_checked(
             input,
             None,
             isolation,
             effort,
             batch,
             refill,
+            None,
             Some(ml_isolation),
+            priority,
             now,
         )
     }
@@ -471,7 +498,7 @@ impl SessionService {
         clippy::too_many_arguments,
         reason = "each argument is a separate optional launch input"
     )]
-    pub(crate) fn create_prepared_delegate(
+    pub(crate) fn create_prepared_delegate_with_priority(
         &self,
         input: StartDelegateRequest,
         lineage: Option<DelegateLineage>,
@@ -480,9 +507,21 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
         ml_isolation: Option<bool>,
+        priority: Option<i32>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.create_prepared_delegate_checked(input, lineage, isolation, effort, batch, refill, None, ml_isolation, now)
+        self.create_prepared_delegate_checked(
+            input,
+            lineage,
+            isolation,
+            effort,
+            batch,
+            refill,
+            None,
+            ml_isolation,
+            priority,
+            now,
+        )
     }
 }
 

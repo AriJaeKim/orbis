@@ -13,6 +13,7 @@ impl SessionService {
         refill: Option<RefillDispatch<'_>>,
         pre_persist: Option<PrePersistCheck<'_>>,
         ml_isolation: Option<bool>,
+        incoming_priority: Option<i32>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         self.check_estop()?;
@@ -56,7 +57,11 @@ impl SessionService {
 
         // Reserve runner capacity BEFORE persisting the delegate record so a 503
         // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
-        let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
+        // If the runner is at capacity and this request carries a higher priority than
+        // an unshielded tracked child, yield that victim while holding slot priority
+        // until our launch completes.
+        let (permit, _preempt_hold) =
+            self.reserve_capacity_or_preempt(runner, incoming_priority, now)?;
 
         let mut provisioned = None;
         if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
@@ -152,6 +157,9 @@ impl SessionService {
         })?;
         if reserve.is_none() {
             self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
+            if let Some(priority) = incoming_priority {
+                let _ = self.set_run_preemption_context(&request.run_id, priority, None);
+            }
         }
 
         self.launch_prepared(

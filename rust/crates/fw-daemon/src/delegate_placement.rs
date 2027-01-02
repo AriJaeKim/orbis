@@ -280,6 +280,7 @@ fn place_admitted_delegate(
     let mut link_policy = None;
     let mut local_limit = None;
     let mut link_kind = task.task_kind;
+    let risk_level = task.risk_level;
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
             return Err(error(400, "auto_delegate_requires_auto_model"));
@@ -698,7 +699,12 @@ fn place_admitted_delegate(
     let _write_slot = balance.balancer
         .filter(|_| mode != PermissionMode::ReadOnly)
         .map(|b| b.reserve_write(svc, balance.telemetry)).transpose()?;
-    match svc.create_prepared_delegate(
+    let incoming_priority = match risk_level {
+        crate::dispatch_eval::RiskLevel::High => 20,
+        crate::dispatch_eval::RiskLevel::Medium => 10,
+        crate::dispatch_eval::RiskLevel::Low => 0,
+    };
+    match svc.create_prepared_delegate_with_priority(
         StartDelegateRequest {
             id: input.id,
             parent_thread_id: input.parent_thread_id,
@@ -710,7 +716,7 @@ fn place_admitted_delegate(
             parent_permission_ceiling: None,
             output_schema: input.output_schema,
         },
-        Some(lineage), isolation, effort, batch, None, Some(ml_isolation), now,
+        Some(lineage), isolation, effort, batch, None, Some(ml_isolation), Some(incoming_priority), now,
     ) {
         Ok((delegate, command_plan, provisioned)) => {
             if let Some(sha) = restore {
