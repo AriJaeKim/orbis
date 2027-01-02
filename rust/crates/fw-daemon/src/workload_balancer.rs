@@ -210,7 +210,7 @@ pub fn select_balanced_node_for_demand(
         };
     }
     peer_health::decision(
-        &ranked_nodes(policy, nodes, requirements, true, demand, host_limits::DEFAULT_LOCAL_DISK_USAGE),
+        &ranked_nodes(policy, nodes, requirements, true, demand, host_limits::NodeDiskTelemetry::Unknown),
         nodes.len(),
     )
 }
@@ -221,7 +221,7 @@ fn ranked_nodes<'a>(
     requirements: &[String],
     allow_scale_up: bool,
     demand: PlacementDemand,
-    local_disk: (f64, f64),
+    local_disk: host_limits::NodeDiskTelemetry,
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
     peer_health::ranked_nodes_with_derp(
         policy,
@@ -418,7 +418,14 @@ impl WorkloadBalancer {
             return false;
         };
         if demand.is_zero_heavy() {
-            policy.admits_ef1_node("local", ram, local.cpu_pct, jobs, scaling.effective_slots)
+            if local.cpu_pct.is_some() || jobs >= scaling.effective_slots || policy.has_cpu_guard("local") {
+                policy.admits_ef1_node(
+                    "local", ram, local.cpu_pct, jobs, scaling.effective_slots,
+                    host_limits::NodeDiskTelemetry::Unknown,
+                )
+            } else {
+                ram.is_some_and(|r| r.is_finite() && (0.0..=fw_core::drfh::EF1_MAX_RAM_PCT).contains(&r))
+            }
         } else {
             jobs < scaling.effective_slots
         }
@@ -654,14 +661,14 @@ impl WorkloadBalancer {
             let reachable = online && may_send && capacity.is_some();
             add(&id, reachable, capacity);
         }
-        let local_disk = self.local_disk_usage(live);
+        let local_disk = self.local_disk_telemetry(live);
         let (mut decision, alternatives) = if scope == PlacementScope::Local {
             let local_decision = if !policy.valid() {
                 BalanceDecision::Saturated {
                     reason: "invalid_balance_policy",
                     candidates_checked: nodes.len(),
                 }
-            } else if allow_scale_up && local_disk == host_limits::DEFAULT_LOCAL_DISK_USAGE {
+            } else if allow_scale_up && local_disk == host_limits::NodeDiskTelemetry::Unknown {
                 if demand == PlacementDemand::HeavyBuild {
                     select_balanced_node(&policy, &nodes, requirements)
                 } else {

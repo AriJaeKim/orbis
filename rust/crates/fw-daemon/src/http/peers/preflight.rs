@@ -190,7 +190,7 @@ fn placeable(input: &CreateDelegateBody, task: &PeerTask<'_>) -> Result<(), Resp
         .map_err(delegate_guards::LaunchGateDenial::into_response)?,
     );
     let placement = b.snapshot_for(
-        None,
+        live,
         Some(svc),
         telemetry,
         PlacementScope::Local,

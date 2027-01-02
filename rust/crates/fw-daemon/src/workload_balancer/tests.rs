@@ -500,3 +500,108 @@ fn ef1_zero_heavy_reviews_admit_under_full_build_slots_and_honor_host_guards() {
         BalanceDecision::Saturated { .. }
     ));
 }
+
+#[test]
+fn unknown_cpu_and_disk_fail_closed_when_guarded_and_never_boost_unknown_disk_peers() {
+    let policy = BalancePolicy::default();
+    // 1. Unknown CPU (`None`) fails closed on explicit EF1 admission (`admits_ef1_node`,
+    // `select_balanced_node_for_demand(..., ZeroHeavyReview)`, and `local_allowed_for` at full slots).
+    assert!(!policy.admits_ef1_node(
+        "local",
+        Some(30.0),
+        None,
+        2,
+        2,
+        host_limits::NodeDiskTelemetry::Unknown,
+    ));
+    let unknown_cpu = NodeCapacitySample {
+        ram_pct: Some(30.0),
+        cpu_pct: None,
+        active_heavy_jobs: 2,
+        ..node("local")
+    };
+    assert!(matches!(
+        select_balanced_node_for_demand(&policy, &[unknown_cpu], &[], PlacementDemand::ZeroHeavyReview),
+        BalanceDecision::Saturated { .. }
+    ));
+
+    let root = crate::storage::tests::TempDir::new("ef1-unknown-cpu-disk");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    let full_unknown_cpu = Capacity {
+        ram_pct: Some(30.0),
+        cpu_pct: None,
+        active_heavy_jobs: Some(2),
+        capabilities: vec![],
+    };
+    assert!(!balancer.local_allowed_for(
+        "codex",
+        &balancer.policy().unwrap(),
+        &full_unknown_cpu,
+        None,
+        PlacementDemand::ZeroHeavyReview,
+    ));
+
+    // 2. When a disk guard (`engine_settings.disk_free_gb`) is configured and disk telemetry is
+    // unknown (`None`), local placement fails closed instead of fabricating 150 GB free disk.
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 1}, "limits": {}
+    }}))
+    .unwrap();
+    crate::toggles::ToggleStore::new(root.path()).apply_patch(&patch, 1).unwrap();
+
+    struct UnknownDisk;
+    impl crate::live_routes::HardwareProbeBackend for UnknownDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(20.0);
+            report.disk_c.free_gb = None;
+            report
+        }
+    }
+    let t = ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
+    let unknown_live = LiveServices::new().with_hardware_prober(Arc::new(UnknownDisk));
+    assert!(matches!(
+        balancer.snapshot(None, None, Some(&t), PlacementScope::Local, &[]).unwrap().decision,
+        BalanceDecision::Saturated { .. }
+    ));
+    assert!(matches!(
+        balancer
+            .snapshot_for(
+                Some(&unknown_live),
+                None,
+                Some(&t),
+                PlacementScope::Local,
+                &[],
+                PlacementDemand::ZeroHeavyReview,
+            )
+            .unwrap()
+            .decision,
+        BalanceDecision::Saturated { .. }
+    ));
+
+    // 3. A probed local host passing its disk floor (60 GB >= 50 GB floor, i.e. 10 GB usable headroom)
+    // is NEVER outranked by a busier or tied unknown-disk peer (`first.net.ts.net` at 20% CPU/RAM).
+    struct TightValidDisk;
+    impl crate::live_routes::HardwareProbeBackend for TightValidDisk {
+        fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            let mut report = crate::live_routes::HardwareReport::default();
+            report.ram.used_pct = Some(20.0);
+            report.disk_c.free_gb = Some(60.0);
+            report
+        }
+    }
+    let peer_live = balancer
+        .simulated_peer()
+        .with_hardware_prober(Arc::new(TightValidDisk));
+    // Equal 20% CPU / 20% RAM (and `"first.net.ts.net"` sorts alphabetically before `"local"`!):
+    // probed local host wins over unknown-disk peer instead of losing to fabricated 150 GB free disk.
+    let fleet_snap = balancer
+        .snapshot(Some(&peer_live), None, Some(&t), PlacementScope::Fleet, &[])
+        .unwrap();
+    assert!(matches!(
+        fleet_snap.decision,
+        BalanceDecision::Selected { ref node_id, .. } if node_id == "local"
+    ), "unexpected decision: {:?}", fleet_snap.decision);
+}

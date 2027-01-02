@@ -454,7 +454,8 @@ pub(super) fn respond_dispatch_evaluate(
             } else {
                 PlacementDemand::HeavyBuild
             };
-            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, (scope, demand),
+            let linked_live = live.map(crate::live_routes::LiveServices::without_fleet_peers);
+            plan.placement = Some(b.filtered_snapshot(linked_live.as_ref(), sessions, telemetry, (scope, demand),
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
                     && project.as_ref().is_none_or(|p| p.allows_peer(name))
                     && report.supports(provider, model))?.decision);

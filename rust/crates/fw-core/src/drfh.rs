@@ -1,13 +1,17 @@
 //! Four-resource Weighted Dominant Resource Fairness across Heterogeneous hosts (W-DRFH),
 //! Chebyshev bottleneck scoring, Cosine Best-Fit affinity tie-breaking, and 0-heavy-slot
 //! EF1 (Envy-Free up to 1 item) concurrent review admission.
+//!
+//! Single-request daemon placement consumes [`rank_hosts`] and [`admit_ef1_review`];
+//! [`select_wdrfh_step`] and [`Ef1ShareCheck`] provide the multi-principal W-DRFH wave
+//! fairness primitives for callers tracking per-principal allocations.
 #![forbid(unsafe_code)]
 
 use crate::host_guards::{HostGuard, limits_for};
 use crate::pacing::burn_plan::{CPU_MAX_PCT, RAM_START_PCT, cpu_ceiling_pct_with_overrides};
 use crate::resource_scaling::valid_gate_pct;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 /// Hard RAM ceiling percentage (`85.0%`) for 0-heavy-slot EF1 concurrent review admission.
 pub const EF1_MAX_RAM_PCT: f64 = RAM_START_PCT;
@@ -17,13 +21,27 @@ pub const EF1_MAX_CPU_PCT: f64 = CPU_MAX_PCT;
 pub const EF1_SECONDARY_CPU_PCT: f64 = 90.0;
 const FULL_PCT: f64 = 100.0;
 const TIE_EPSILON: f64 = 1e-9;
+/// Micro-unit quantization scale (`1e6`) for transitive total-order score sorting.
+const SCORE_QUANTUM_PER_UNIT: f64 = 1_000_000.0;
+/// Safe `f64 -> i64` quantization bound (`1e12 * 1e6 = 1e18 < i64::MAX`).
+const SCORE_QUANTUM_BOUND: f64 = 1_000_000_000_000.0;
 
 fn canonical_non_neg(v: f64) -> Option<f64> {
     (v.is_finite() && v >= 0.0).then_some(if v == 0.0 { 0.0 } else { v })
 }
 
-fn cmp_approx(a: f64, b: f64) -> Ordering {
-    if (a - b).abs() <= TIE_EPSILON { Ordering::Equal } else { a.total_cmp(&b) }
+/// Map any `f64` score to a strictly transitive `Ord` tuple key (`1e-6` resolution).
+#[must_use]
+pub fn score_order_key(v: f64) -> (i8, i64, u64) {
+    if !v.is_finite() {
+        (2, 0, v.to_bits())
+    } else if v > SCORE_QUANTUM_BOUND {
+        (1, 0, v.to_bits())
+    } else if v < -SCORE_QUANTUM_BOUND {
+        (-1, 0, !v.to_bits())
+    } else {
+        (0, (v * SCORE_QUANTUM_PER_UNIT).round() as i64, 0)
+    }
 }
 
 /// Resource dimensions tracked across heterogeneous fleet hosts.
@@ -412,22 +430,21 @@ pub fn rank_hosts(
             ef1_review_admitted,
         });
     }
-    choices.sort_by(|a, b| {
-        cmp_approx(a.weighted_chebyshev, b.weighted_chebyshev)
-            .then_with(|| {
-                if req.is_zero_heavy() && a.ef1_review_admitted && b.ef1_review_admitted {
-                    cmp_approx(a.active_bottleneck, b.active_bottleneck)
-                } else {
-                    Ordering::Equal
-                }
-            })
-            .then_with(|| cmp_approx(b.cosine_affinity, a.cosine_affinity))
-            .then_with(|| a.host_id.cmp(&b.host_id))
-    });
+    let zero_heavy = req.is_zero_heavy();
+    let sort_key = |c: &DrfhHostChoice| {
+        (
+            score_order_key(c.weighted_chebyshev),
+            c.ef1_review_admitted,
+            if zero_heavy { score_order_key(c.active_bottleneck) } else { (0, 0, 0) },
+            Reverse(score_order_key(c.cosine_affinity)),
+        )
+    };
+    choices.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| a.host_id.cmp(&b.host_id)));
     choices
 }
 
-/// Select the next W-DRFH `(principal, host)` placement across heterogeneous hosts.
+/// Library primitive for multi-principal wave schedulers: selects the next W-DRFH
+/// `(principal, host)` placement across heterogeneous hosts with EF1 share checks.
 #[must_use]
 pub fn select_wdrfh_step(hosts: &[DrfhHost], principals: &[DrfhPrincipal]) -> Option<DrfhPlacement> {
     let total_cap = cluster_capacity(hosts)?;
@@ -448,6 +465,14 @@ pub fn select_wdrfh_step(hosts: &[DrfhHost], principals: &[DrfhPrincipal]) -> Op
         .iter()
         .map(|p| !p.demand.is_zero() && !rank_hosts(hosts, &p.demand, None, None).is_empty())
         .collect();
+    let principal_key = |idx: usize, w_share: f64, post_share: f64| {
+        (
+            score_order_key(w_share),
+            score_order_key(post_share),
+            Reverse(score_order_key(principals[idx].weight)),
+            principals[idx].principal_id.as_str(),
+        )
+    };
     let mut best: Option<(usize, f64, f64, DrfhHostChoice)> = None;
     for (i, p) in principals.iter().enumerate() {
         if !feasible[i] {
@@ -466,11 +491,7 @@ pub fn select_wdrfh_step(hosts: &[DrfhHost], principals: &[DrfhPrincipal]) -> Op
         }).flatten();
         let Some(host) = rank_hosts(hosts, &p.demand, None, ef1_share).into_iter().next() else { continue };
         let wins = best.as_ref().is_none_or(|(b_idx, b_share, b_post, _)| {
-            cmp_approx(w_share, *b_share)
-                .then_with(|| cmp_approx(post_share, *b_post))
-                .then_with(|| cmp_approx(principals[*b_idx].weight, p.weight))
-                .then_with(|| p.principal_id.cmp(&principals[*b_idx].principal_id))
-                .is_lt()
+            principal_key(i, w_share, post_share) < principal_key(*b_idx, *b_share, *b_post)
         });
         if wins {
             best = Some((i, w_share, post_share, host));

@@ -188,3 +188,38 @@ fn nan_inf_negative_zero_and_overflow_inputs_fail_closed() {
     assert_eq!(cosine_best_fit(&vec4(1e-300, 1e-300, 0.0, 0.0), &vec4(1e-300, 1e-300, 0.0, 0.0)), Some(1.0));
     assert_eq!(cosine_best_fit(&ResourceVec::default(), &huge), Some(0.0));
 }
+
+#[test]
+fn rank_hosts_total_order_is_transitive_across_sub_epsilon_and_mixed_ef1_chains() {
+    let cap = vec4(100.0, 100.0, 2.0, 100.0);
+    // Dense sub-micro and boundary-crossing increments that break non-transitive epsilon comparators.
+    let mut forward = Vec::new();
+    for idx in 0..24_u32 {
+        let delta = f64::from(idx) * 7e-8;
+        let heavy_used = if idx % 3 == 0 { 2.0 } else { 1.999_999_9 };
+        let ram_used = 40.0 + f64::from(24 - idx) * 0.25;
+        forward.push(host(
+            &format!("node-{idx:02}"),
+            vec4(50.0 + delta * 100.0, ram_used, heavy_used, 10.0),
+            cap,
+            95.0,
+        ));
+    }
+    let mut reversed = forward.clone();
+    reversed.reverse();
+
+    let review_req = vec4(0.0, 0.0, 0.0, 0.0);
+    let ranked_fwd: Vec<_> = rank_hosts(&forward, &review_req, None, None)
+        .into_iter()
+        .map(|c| c.host_id)
+        .collect();
+    let ranked_rev: Vec<_> = rank_hosts(&reversed, &review_req, None, None)
+        .into_iter()
+        .map(|c| c.host_id)
+        .collect();
+    assert_eq!(ranked_fwd.len(), 24);
+    assert_eq!(ranked_fwd, ranked_rev);
+
+    assert!(score_order_key(1e100) < score_order_key(2e100));
+    assert!(score_order_key(-2e100) < score_order_key(-1e100));
+}

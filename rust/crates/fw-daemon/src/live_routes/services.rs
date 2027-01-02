@@ -485,6 +485,13 @@ impl LiveServices {
         self
     }
 
+    #[must_use]
+    pub(crate) fn without_fleet_peers(&self) -> Self {
+        let mut copy = self.clone();
+        copy.fleet_peers = None;
+        copy
+    }
+
     pub fn with_daemon_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.daemon_dir = Some(path.into());
         self

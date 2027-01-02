@@ -3,12 +3,14 @@
 
 use super::{
     BalanceDecision, BalancePolicy, NodeCapacitySample, PERCENT_SCALE, PlacementDemand,
-    host_limits::DEFAULT_LOCAL_DISK_USAGE, valid_weight,
+    host_limits::{NodeDiskTelemetry, REFERENCE_DISK_HEADROOM_GB},
+    valid_weight,
 };
 use crate::live_routes::TailscalePeersBackend;
-use fw_core::drfh::rank_hosts;
+use fw_core::drfh::{rank_hosts, score_order_key};
 use std::{
     cell::Cell,
+    cmp::Reverse,
     collections::BTreeMap,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -176,10 +178,9 @@ pub(super) fn ranked_nodes_with_derp<'a>(
     allow_scale_up: bool,
     derp_peers: &BTreeMap<String, bool>,
     demand: PlacementDemand,
-    local_disk: (f64, f64),
+    local_disk: NodeDiskTelemetry,
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
-    let mut by_id = BTreeMap::new();
-    let mut drfh_hosts = Vec::with_capacity(nodes.len());
+    let mut eligible = Vec::with_capacity(nodes.len());
     for node in nodes {
         let (Some(ram), Some(cpu)) = (node.ram_pct, node.cpu_pct) else { continue };
         if !node.reachable
@@ -188,13 +189,37 @@ pub(super) fn ranked_nodes_with_derp<'a>(
         {
             continue;
         }
+        let node_disk = if node.node_id == "local" {
+            local_disk
+        } else {
+            NodeDiskTelemetry::Unknown
+        };
+        if matches!(node_disk, NodeDiskTelemetry::Gated) {
+            continue;
+        }
         let scaling = policy.node_slots(&node.node_id, Some(ram), Some(cpu), allow_scale_up, true);
         if scaling.gated {
             continue;
         }
-        let disk = if node.node_id == "local" { local_disk } else { DEFAULT_LOCAL_DISK_USAGE };
-        if let Some(host) = policy.drfh_host(node, scaling.effective_slots, disk) {
-            by_id.insert(node.node_id.as_str(), node);
+        eligible.push((node, scaling.effective_slots, node_disk));
+    }
+    let all_disk_probed = eligible
+        .iter()
+        .all(|(_, _, d)| matches!(d, NodeDiskTelemetry::Probed { .. }));
+    let mut by_id = BTreeMap::new();
+    let mut drfh_hosts = Vec::with_capacity(eligible.len());
+    for (node, effective_slots, node_disk) in eligible {
+        let disk_probed = matches!(node_disk, NodeDiskTelemetry::Probed { .. });
+        let disk_pair = match (all_disk_probed, node_disk) {
+            (true, NodeDiskTelemetry::Probed { usable_gb }) => (
+                (REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0),
+                REFERENCE_DISK_HEADROOM_GB,
+            ),
+            (_, NodeDiskTelemetry::Gated) => continue,
+            _ => (0.0, 1.0),
+        };
+        if let Some(host) = policy.drfh_host(node, effective_slots, disk_pair) {
+            by_id.insert(node.node_id.as_str(), (node, disk_probed));
             drfh_hosts.push(host);
         }
     }
@@ -207,34 +232,33 @@ pub(super) fn ranked_nodes_with_derp<'a>(
     let mut scored: Vec<_> = choices
         .into_iter()
         .filter_map(|choice| {
-            let node = *by_id.get(choice.host_id.as_str())?;
+            let (node, disk_probed) = *by_id.get(choice.host_id.as_str())?;
             let secondary = if demand.is_zero_heavy() {
                 choice.active_bottleneck
             } else {
                 choice.pre_dominant_score
             };
             let base = 0.5
-                * (choice.chebyshev_score.min(1.0) + secondary)
-                * PERCENT_SCALE
-                / node.weight;
+                * (choice.weighted_chebyshev + (secondary / node.weight))
+                * PERCENT_SCALE;
             let derp = derp_penalty(derp_peers.get(&node.node_id).copied().unwrap_or(false));
             let score = base
                 + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches)
                 + derp;
-            score.is_finite().then_some((node, score, choice.cosine_affinity))
+            score
+                .is_finite()
+                .then_some((node, score, choice.cosine_affinity, disk_probed))
         })
         .collect();
-    scored.sort_by(|(a, a_score, a_cos), (b, b_score, b_cos)| {
-        let primary = if (a_score - b_score).abs() <= 1e-9 {
-            std::cmp::Ordering::Equal
-        } else {
-            a_score.total_cmp(b_score)
-        };
-        primary
-            .then_with(|| b_cos.total_cmp(a_cos))
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
-    let mut selected: Vec<_> = scored.into_iter().map(|(n, s, _)| (n, s)).collect();
+    let sort_key = |(_, score, cos, disk_probed): &(&NodeCapacitySample, f64, f64, bool)| {
+        (
+            score_order_key(*score),
+            Reverse(score_order_key(*cos)),
+            Reverse(*disk_probed),
+        )
+    };
+    scored.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| a.0.node_id.cmp(&b.0.node_id)));
+    let mut selected: Vec<_> = scored.into_iter().map(|(n, s, _, _)| (n, s)).collect();
     if derp_peers.len() >= 2 && selected.len() >= 2 {
         let draw = getrandom::u64().unwrap_or_default();
         let history = LATENCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -391,7 +415,7 @@ mod tests {
                 true,
                 &mesh,
                 PlacementDemand::HeavyBuild,
-                DEFAULT_LOCAL_DISK_USAGE,
+                NodeDiskTelemetry::Unknown,
             )[0]
             .0
         };
@@ -525,7 +549,7 @@ mod tests {
             true,
             &derp,
             PlacementDemand::HeavyBuild,
-            DEFAULT_LOCAL_DISK_USAGE,
+            NodeDiskTelemetry::Unknown,
         );
         assert!(matches!(
             decision(&ranked, equal.len()),
@@ -545,7 +569,7 @@ mod tests {
             true,
             &derp,
             PlacementDemand::HeavyBuild,
-            DEFAULT_LOCAL_DISK_USAGE,
+            NodeDiskTelemetry::Unknown,
         );
         assert!(matches!(
             decision(&ranked_spill, overloaded.len()),

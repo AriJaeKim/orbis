@@ -9,7 +9,17 @@ use fw_core::{
 use std::{io, path::Path};
 
 pub(super) const REFERENCE_DISK_HEADROOM_GB: f64 = 150.0;
-pub(super) const DEFAULT_LOCAL_DISK_USAGE: (f64, f64) = (0.0, REFERENCE_DISK_HEADROOM_GB);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum NodeDiskTelemetry {
+    /// Disk headroom was not reported on a host without a configured disk guard.
+    Unknown,
+    /// Verified usable free disk above any configured floor (`free_gb - floor_gb >= 0.0`).
+    Probed { usable_gb: f64 },
+    /// Disk guard failed (`free_gb < floor_gb`), telemetry was non-finite/negative,
+    /// or a disk guard (`engine_settings.disk_free_gb`) is configured and disk telemetry is missing.
+    Gated,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlacementDemand {
@@ -66,26 +76,33 @@ impl super::WorkloadBalancer {
         }
     }
 
-    pub(super) fn local_disk_usage(
+    pub(super) fn local_disk_telemetry(
         &self,
         live: Option<&crate::live_routes::LiveServices>,
-    ) -> (f64, f64) {
-        let Some(free_gb) = live
-            .and_then(|l| l.hardware_prober.as_ref())
-            .and_then(|p| p.probe_hardware().disk_c.free_gb)
-        else {
-            return DEFAULT_LOCAL_DISK_USAGE;
+    ) -> NodeDiskTelemetry {
+        let Ok(state) = crate::toggles::ToggleStore::new(&self.state_dir).load() else {
+            return NodeDiskTelemetry::Gated;
         };
-        let floor_gb = crate::toggles::ToggleStore::new(&self.state_dir)
-            .load()
-            .ok()
-            .and_then(|s| s.engine_settings?.disk_free_gb)
-            .map_or(0.0, f64::from);
-        if !free_gb.is_finite() || free_gb < 0.0 || free_gb < floor_gb {
-            return (REFERENCE_DISK_HEADROOM_GB + 1.0, REFERENCE_DISK_HEADROOM_GB);
+        let floor_gb = state
+            .engine_settings
+            .and_then(|s| s.disk_free_gb)
+            .map(f64::from)
+            .filter(|&gb| gb > 0.0);
+        let free_gb = live
+            .and_then(|l| l.hardware_prober.as_ref())
+            .and_then(|p| p.probe_hardware().disk_c.free_gb);
+        match (free_gb, floor_gb) {
+            (Some(free), floor) => {
+                let floor = floor.unwrap_or(0.0);
+                if !free.is_finite() || free < 0.0 || free < floor {
+                    NodeDiskTelemetry::Gated
+                } else {
+                    NodeDiskTelemetry::Probed { usable_gb: free - floor }
+                }
+            }
+            (None, Some(_)) => NodeDiskTelemetry::Gated,
+            (None, None) => NodeDiskTelemetry::Unknown,
         }
-        let usable_gb = free_gb - floor_gb;
-        ((REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0), REFERENCE_DISK_HEADROOM_GB)
     }
 
     /// Ranked snapshots can predate another launch. Recount under the same
@@ -154,6 +171,28 @@ impl BalancePolicy {
         Ef1HostLimits::resolve(names, &self.host_guards, max_ram, max_cpu)
     }
 
+    pub(super) fn has_cpu_guard(&self, id: &str) -> bool {
+        if self.guard(id).max_cpu_pct.is_some() {
+            return true;
+        }
+        let Ok(raw) = std::env::var("ORBIS_HOST_CPU_CEILINGS") else {
+            return false;
+        };
+        let local = [LOCAL_HOST, crate::host::name()];
+        let peer = [id];
+        let names: &[&str] = if id == LOCAL_HOST { &local } else { &peer };
+        names.iter().filter_map(|n| n.split('.').next()).any(|label| {
+            !label.is_empty()
+                && label != LOCAL_HOST
+                && raw.split([',', ';']).any(|entry| {
+                    entry.trim().split_once('=').is_some_and(|(name, pct)| {
+                        name.trim().eq_ignore_ascii_case(label)
+                            && pct.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+                    })
+                })
+        })
+    }
+
     pub(super) fn admits_ef1_node(
         &self,
         id: &str,
@@ -161,17 +200,23 @@ impl BalancePolicy {
         cpu_pct: Option<f64>,
         active_heavy_jobs: usize,
         effective_slots: usize,
+        disk: NodeDiskTelemetry,
     ) -> bool {
-        let Some(ram) = ram_pct else { return false };
-        let cpu = match cpu_pct {
-            Some(c) => c,
-            None if self.guard(id).max_cpu_pct.is_some() => return false,
-            None => 0.0,
+        let (Some(ram), Some(cpu)) = (ram_pct, cpu_pct) else {
+            return false;
+        };
+        let (disk_used, disk_cap) = match disk {
+            NodeDiskTelemetry::Gated => return false,
+            NodeDiskTelemetry::Probed { usable_gb } => (
+                (REFERENCE_DISK_HEADROOM_GB - usable_gb).max(0.0),
+                REFERENCE_DISK_HEADROOM_GB,
+            ),
+            NodeDiskTelemetry::Unknown => (0.0, 1.0),
         };
         let (max_ram, max_cpu) = self.effective_limits(id);
         let (Some(used), Some(cap), Some(limits)) = (
-            ResourceVec::new(cpu, ram, active_heavy_jobs as f64, 0.0),
-            ResourceVec::new(max_cpu, max_ram, effective_slots as f64, REFERENCE_DISK_HEADROOM_GB),
+            ResourceVec::new(cpu, ram, active_heavy_jobs as f64, disk_used),
+            ResourceVec::new(max_cpu, max_ram, effective_slots as f64, disk_cap),
             self.ef1_limits(id),
         ) else {
             return false;
@@ -222,7 +267,7 @@ impl BalancePolicy {
     ) -> ResourceScalingResult {
         let (max_ram_pct, max_cpu_pct) = self.limits(id);
         // An explicit CPU guard cannot hold without a reading, so it always needs one.
-        let require_known_cpu = require_known_cpu || self.guard(id).max_cpu_pct.is_some();
+        let require_known_cpu = require_known_cpu || self.has_cpu_guard(id);
         Self { max_ram_pct, max_cpu_pct, ..self.clone() }
             .effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, require_known_cpu)
     }
