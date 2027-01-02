@@ -34,7 +34,6 @@ fn unchanged_root_uses_cached_fast_path_and_detects_watcher_failure() {
     // Allow at most one trailing NTFS flush notification right after initial file creation,
     // then verify steady-state loads hit the watch fast path without full rescans.
     assert_eq!(scan.load(T0).unwrap().as_ref(), [(T0 + 1.0, 100.0)]);
-    #[cfg(windows)]
     let steady = scan.full_scans;
     assert!(steady <= 2, "expected at most one post-create settle scan, got {steady}");
 
