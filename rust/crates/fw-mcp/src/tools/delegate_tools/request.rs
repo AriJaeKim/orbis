@@ -212,9 +212,10 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             })
         }
         TASK_CANCEL => {
-            reject_unknown_args(args, &["task_id"])?;
+            reject_unknown_args(args, &["task_id", "reason"])?;
             Ok(DelegateRequest::Cancel {
                 task_id: required_id(args, "task_id")?,
+                reason: optional_text(args, "reason", MAX_CANCEL_REASON_BYTES)?,
             })
         }
         RULES => {
@@ -222,7 +223,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             Ok(DelegateRequest::Rules { project_id: required_id(args, "project_id")? })
         }
         TASK_LIST => {
-            reject_unknown_args(args, &["limit"])?;
+            reject_unknown_args(args, &["limit", "cursor"])?;
             let limit = match args.get("limit") {
                 None => DEFAULT_LIST_LIMIT,
                 Some(value) => value
@@ -232,7 +233,20 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                         BadArguments("limit must be an integer from 1 to 100".to_owned())
                     })?,
             };
-            Ok(DelegateRequest::List { limit })
+            let cursor = match args.get("cursor") {
+                None => None,
+                Some(value) => value
+                    .as_str()
+                    .filter(|s| {
+                        (2..=MAX_DELEGATE_CURSOR_BYTES).contains(&s.len())
+                            && s.len() % 2 == 0
+                            && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .map(str::to_owned)
+                    .map(Some)
+                    .ok_or_else(|| BadArguments("cursor must be an even-length hex token".to_owned()))?,
+            };
+            Ok(DelegateRequest::List { limit, cursor })
         }
         _ => Err(BadArguments("unknown tool".to_owned())),
     }

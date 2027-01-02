@@ -228,14 +228,15 @@ fn schedule_task_strips_top_level_oneof_for_llm_compat_and_enforces_modes() {
         "top-level oneOf must be stripped for LLM provider compatibility"
     );
     let desc = schedule["description"].as_str().expect("description");
-    assert!(desc.contains("three mutually exclusive modes"));
+    assert!(desc.contains("four mutually exclusive modes"));
     assert!(desc.contains("schedule_id"));
     assert!(desc.contains("reset_compute=true"));
+    assert!(desc.contains("run_now=true"));
 
-    // Raw descriptor retains the 3-mode `oneOf` contract before sanitization.
+    // Raw descriptor retains the 4-mode `oneOf` contract before sanitization.
     let raw = raw_tool_descriptor_with_context("schedule_task", &tmp.0, None, None)
         .expect("raw schedule_task descriptor");
-    assert!(raw["inputSchema"]["oneOf"].is_array());
+    assert_eq!(raw["inputSchema"]["oneOf"].as_array().map(Vec::len), Some(4));
 
     // Runtime validation still rejects mixed/invalid mode combinations cleanly.
     let bad_mode = rpc(

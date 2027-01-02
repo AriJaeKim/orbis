@@ -11,7 +11,7 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 40] = [
+const MUTATING: [&str; 43] = [
     "backlog_claim", "backlog_claim_next", "backlog_complete", "backlog_heartbeat", "backlog_release",
     "blackboard_ack", "blackboard_post",
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
@@ -19,7 +19,8 @@ const MUTATING: [&str; 40] = [
     "lesson_verify", "link_pull_request", "mcp_server_update", "message_send",
     "preview_open", "preview_screenshot", "project_memory_delete",
     "project_memory_upsert", "request_secret", "schedule_delete", "schedule_notepad",
-    "schedule_task", "task_cancel", "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
+    "schedule_task", "task_cancel", "theme_set", "thread_bookmark", "thread_interrupt",
+    "thread_launch", "thread_organize", "thread_restore", "thread_send", "thread_steer",
     "unlink_pull_request", "unwatch_pull_request", "watch_pull_request", "worktree_create",
     "worktree_remove",
 ];

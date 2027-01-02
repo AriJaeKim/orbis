@@ -450,10 +450,10 @@ stay in the metadata replica and never change local policy.
 | secret_tools.rs | `request_secret` |
 | team_gate.rs | `team_gate` |
 | theme_tools.rs | `theme_set` |
-| thread_tools.rs | `create_threads`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send` |
+| thread_tools.rs | `create_threads`, `thread_bookmark`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_restore`, `thread_send`, `thread_steer` |
 | usage_history.rs | `usage_history` |
 | usage_status.rs | `usage_status` |
-| worktree_tools.rs | `worktree_create`, `worktree_list`, `worktree_remove` |
+| worktree_tools.rs | `worktree_create`, `worktree_diff`, `worktree_list`, `worktree_remove` |
 
 ## Web UI Architecture
 
