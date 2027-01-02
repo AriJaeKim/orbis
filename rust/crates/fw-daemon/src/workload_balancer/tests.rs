@@ -534,7 +534,7 @@ fn unknown_cpu_and_disk_fail_closed_when_guarded_and_never_boost_unknown_disk_pe
         capabilities: vec![],
     };
     assert!(!balancer.local_allowed_for(
-        None,
+        balancer.local_disk_telemetry(None),
         "codex",
         &balancer.policy().unwrap(),
         &full_unknown_cpu,
@@ -609,9 +609,10 @@ fn unknown_cpu_and_disk_fail_closed_when_guarded_and_never_boost_unknown_disk_pe
 
 #[test]
 fn implicit_local_enforces_disk_floor_fail_closed_on_unknown_and_low_disk() {
-    struct DiskProbe(Option<f64>);
+    struct DiskProbe(Option<f64>, std::sync::atomic::AtomicUsize);
     impl crate::live_routes::HardwareProbeBackend for DiskProbe {
         fn probe_hardware(&self) -> crate::live_routes::HardwareReport {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut report = crate::live_routes::HardwareReport::default();
             report.ram.used_pct = Some(20.0);
             report.disk_c.free_gb = self.0;
@@ -634,9 +635,10 @@ fn implicit_local_enforces_disk_floor_fail_closed_on_unknown_and_low_disk() {
     );
     let telemetry = ResourceTelemetry::with_host_sample_for_test(20.0, 20.0);
 
-    let unknown_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(None)));
-    let low_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(Some(20.0))));
-    let healthy_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(Some(80.0))));
+    let unknown_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(None, 0.into())));
+    let low_live = LiveServices::new().with_hardware_prober(Arc::new(DiskProbe(Some(20.0), 0.into())));
+    let healthy_probe = Arc::new(DiskProbe(Some(80.0), 0.into()));
+    let healthy_live = LiveServices::new().with_hardware_prober(healthy_probe.clone());
 
     for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
         // Missing prober, unknown free disk, and below-floor free disk must all gate fail-closed.
@@ -658,11 +660,17 @@ fn implicit_local_enforces_disk_floor_fail_closed_on_unknown_and_low_disk() {
                 .unwrap()("codex"),
             "below-floor disk must gate {demand:?}"
         );
-        assert!(
-            balancer
-                .implicit_local_for(Some(&healthy_live), &svc, Some(&telemetry), Some(20.0), demand)
-                .unwrap()("codex"),
-            "probed disk above floor must admit {demand:?}"
+        let before = healthy_probe.1.load(std::sync::atomic::Ordering::Relaxed);
+        let allowed = balancer
+            .implicit_local_for(Some(&healthy_live), &svc, Some(&telemetry), Some(20.0), demand)
+            .unwrap();
+        for provider in ["codex", "claude", "gemini", "antigravity"] {
+            assert!(allowed(provider), "probed disk above floor must admit {demand:?} ({provider})");
+        }
+        assert_eq!(
+            healthy_probe.1.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1,
+            "implicit_local_for must probe hardware once across multiple provider checks ({demand:?})"
         );
     }
 }

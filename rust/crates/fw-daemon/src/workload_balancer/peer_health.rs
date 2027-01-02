@@ -164,7 +164,7 @@ fn choose_peer(
     if let Some(other) = ranked
         .iter()
         .position(|(node, _)| !mesh.contains_key(&node.node_id))
-        && (other < winner || ranked[other].1 <= ranked[winner].1)
+        && ranked[other].1 <= ranked[winner].1
     {
         winner = other;
     }
@@ -252,9 +252,9 @@ pub(super) fn ranked_nodes_with_derp<'a>(
         .collect();
     let sort_key = |(_, score, cos, disk_probed): &(&NodeCapacitySample, f64, f64, bool)| {
         (
-            Reverse(*disk_probed),
             score_order_key(*score),
             Reverse(score_order_key(*cos)),
+            Reverse(*disk_probed),
         )
     };
     scored.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)).then_with(|| a.0.node_id.cmp(&b.0.node_id)));
@@ -640,25 +640,56 @@ mod tests {
     }
 
     #[test]
-    fn verified_healthy_local_disk_outranks_lighter_unknown_disk_peers() {
+    fn drfh_score_ranks_lighter_peer_first_and_probed_disk_breaks_ties() {
         let policy = BalancePolicy::default();
-        // Unknown-disk peers have a lower CPU/RAM score (10% vs 45% on local),
-        // and sort alphabetically ahead of "local".
-        let nodes = [
-            sample("a-peer.net.ts.net", 10.0, 10.0),
-            sample("b-peer.net.ts.net", 12.0, 12.0),
-            sample("local", 45.0, 45.0),
-        ];
         let derp_two_peers = BTreeMap::from([
             ("a-peer.net.ts.net".into(), false),
             ("b-peer.net.ts.net".into(), false),
         ]);
 
+        // (a) A significantly lighter peer (10% CPU/RAM) wins over a busier probed-disk local host (80% CPU/RAM).
+        let busier_local = [
+            sample("a-peer.net.ts.net", 10.0, 10.0),
+            sample("b-peer.net.ts.net", 12.0, 12.0),
+            sample("local", 80.0, 80.0),
+        ];
+        for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
+            let ranked = ranked_nodes_with_derp(
+                &policy,
+                &busier_local,
+                &[],
+                true,
+                &BTreeMap::new(),
+                demand,
+                NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+            );
+            assert_eq!(ranked[0].0.node_id, "a-peer.net.ts.net", "{demand:?}");
+            assert_eq!(ranked[2].0.node_id, "local", "{demand:?}");
+
+            let p2c_ranked = ranked_nodes_with_derp(
+                &policy,
+                &busier_local,
+                &[],
+                true,
+                &derp_two_peers,
+                demand,
+                NodeDiskTelemetry::Probed { usable_gb: 40.0 },
+            );
+            assert_ne!(p2c_ranked[0].0.node_id, "local", "{demand:?} P2C must pick lighter peer");
+        }
+
+        // (b) On equal/tied load score, probed local disk breaks the tie over unknown-disk peers
+        // (even though "a-peer" and "b-peer" sort alphabetically ahead of "local").
+        let tied_nodes = [
+            sample("a-peer.net.ts.net", 20.0, 20.0),
+            sample("b-peer.net.ts.net", 20.0, 20.0),
+            sample("local", 20.0, 20.0),
+        ];
         for demand in [PlacementDemand::HeavyBuild, PlacementDemand::ZeroHeavyReview] {
             for derp in [&BTreeMap::new(), &derp_two_peers] {
                 let ranked = ranked_nodes_with_derp(
                     &policy,
-                    &nodes,
+                    &tied_nodes,
                     &[],
                     true,
                     derp,
@@ -667,7 +698,7 @@ mod tests {
                 );
                 assert_eq!(ranked[0].0.node_id, "local", "{demand:?}, derp={derp:?}");
                 assert!(matches!(
-                    decision(&ranked, nodes.len()),
+                    decision(&ranked, tied_nodes.len()),
                     BalanceDecision::Selected {
                         ref node_id,
                         reason: "lowest_weighted_load",
@@ -679,7 +710,7 @@ mod tests {
             // When local disk fails its floor (`Gated`), local fails closed and spills to the peer.
             let gated = ranked_nodes_with_derp(
                 &policy,
-                &nodes,
+                &tied_nodes,
                 &[],
                 true,
                 &BTreeMap::new(),

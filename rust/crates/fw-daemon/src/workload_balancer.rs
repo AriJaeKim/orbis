@@ -393,8 +393,9 @@ impl WorkloadBalancer {
     ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let (local, held) = Capacity::local(&policy, Some(sessions), telemetry);
+        let disk = self.local_disk_telemetry(live);
         Ok(move |provider: &str| {
-            !held && self.local_allowed_for(live, provider, &policy, &local, admitted_ram_pct, demand)
+            !held && self.local_allowed_for(disk, provider, &policy, &local, admitted_ram_pct, demand)
         })
     }
 
@@ -402,12 +403,12 @@ impl WorkloadBalancer {
     fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
         admitted_ram_pct: Option<f64>) -> bool {
         let healthy = crate::http::delegate_guards::healthy();
-        self.local_allowed_for(Some(&healthy), provider, policy, local, admitted_ram_pct, PlacementDemand::HeavyBuild)
+        let disk = self.local_disk_telemetry(Some(&healthy));
+        self.local_allowed_for(disk, provider, policy, local, admitted_ram_pct, PlacementDemand::HeavyBuild)
     }
 
-    fn local_allowed_for(&self, live: Option<&LiveServices>, provider: &str, policy: &BalancePolicy,
+    fn local_allowed_for(&self, disk: host_limits::NodeDiskTelemetry, provider: &str, policy: &BalancePolicy,
         local: &Capacity, admitted_ram_pct: Option<f64>, demand: PlacementDemand) -> bool {
-        let disk = self.local_disk_telemetry(live);
         if matches!(disk, host_limits::NodeDiskTelemetry::Gated) {
             return false;
         }

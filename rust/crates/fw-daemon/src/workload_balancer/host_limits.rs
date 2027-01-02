@@ -24,26 +24,41 @@ pub(super) enum NodeDiskTelemetry {
 /// Return `true` when `category` or `prompt` implies heavy build, compile, lint, or test work.
 #[must_use]
 pub(crate) fn prompt_implies_heavy_build_or_test(category: &str, prompt: &str) -> bool {
-    crate::oss_reuse::is_build(category, prompt)
-        || prompt
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .any(|w| {
-                matches!(
-                    w.to_ascii_lowercase().as_str(),
-                    "build"
-                        | "builds"
-                        | "rebuild"
-                        | "compile"
-                        | "compiling"
-                        | "clippy"
-                        | "test"
-                        | "tests"
-                        | "testing"
-                        | "pytest"
-                        | "jest"
-                        | "vitest"
-                )
-            })
+    if crate::oss_reuse::is_build(category, prompt) {
+        return true;
+    }
+    let mut prev_cargo = false;
+    for w in prompt
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| !w.is_empty())
+    {
+        if (prev_cargo && w.eq_ignore_ascii_case("check"))
+            || matches!(
+                w.to_ascii_lowercase().as_str(),
+                "build"
+                    | "builds"
+                    | "rebuild"
+                    | "compile"
+                    | "compiles"
+                    | "compiled"
+                    | "compiling"
+                    | "clippy"
+                    | "lint"
+                    | "test"
+                    | "tests"
+                    | "testing"
+                    | "nextest"
+                    | "unittest"
+                    | "pytest"
+                    | "jest"
+                    | "vitest"
+            )
+        {
+            return true;
+        }
+        prev_cargo = w.eq_ignore_ascii_case("cargo");
+    }
+    false
 }
 
 /// Inputs for canonical 0-heavy-slot vs heavy-build placement demand classification.
@@ -344,5 +359,37 @@ impl BalancePolicy {
         let require_known_cpu = require_known_cpu || self.has_cpu_guard(id);
         Self { max_ram_pct, max_cpu_pct, ..self.clone() }
             .effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, require_known_cpu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_work_keywords_catch_unittest_nextest_lint_compiles_and_cargo_check_without_bare_check() {
+        for heavy in [
+            "python -m unittest discover",
+            "cargo nextest run",
+            "Run cargo check across the workspace",
+            "Run `cargo   check` on fw-daemon",
+            "Verify the crate compiles and passes lint",
+            "Ensure the binary compiled cleanly",
+        ] {
+            assert!(
+                prompt_implies_heavy_build_or_test("code_review", heavy),
+                "expected heavy classification for: {heavy}"
+            );
+        }
+
+        for light_review in [
+            "Check the diff for logic errors and check all error paths",
+            "Review cargo.toml metadata and check license headers",
+        ] {
+            assert!(
+                !prompt_implies_heavy_build_or_test("code_review", light_review),
+                "bare `check` must not classify read-only review as heavy: {light_review}"
+            );
+        }
     }
 }
