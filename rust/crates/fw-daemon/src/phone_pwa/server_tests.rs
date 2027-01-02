@@ -136,13 +136,35 @@ fn worker_pool_queue_saturation_returns_503_without_blocking_accept() {
         addr.port()
     );
     let mut held = Vec::with_capacity(total_slots);
-    for _ in 0..total_slots {
+    for _ in 0..PHONE_PWA_WORKER_COUNT {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         // Send authenticated POST headers declaring an unread body so each active worker
         // parks under IO_DEADLINE (5s) rather than expiring at UNAUTH_HEADER_TIMEOUT (1.5s).
+        stream.write_all(held_head.as_bytes()).unwrap();
+        held.push(stream);
+    }
+
+    // Wait for all workers to dequeue and park on the initial batch before filling the
+    // bounded queue, preventing a loaded runner's accept loop from overflowing the 16-slot
+    // queue before workers dequeue their 8 connections.
+    let wait_until = Instant::now() + Duration::from_secs(3);
+    while srv.server.pool_occupancy() != (PHONE_PWA_WORKER_COUNT, 0) {
+        assert!(
+            Instant::now() < wait_until,
+            "timed out waiting for worker pool occupancy; got {:?}",
+            srv.server.pool_occupancy()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    for _ in 0..PHONE_PWA_QUEUE_CAPACITY {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         stream.write_all(held_head.as_bytes()).unwrap();
         held.push(stream);
     }
