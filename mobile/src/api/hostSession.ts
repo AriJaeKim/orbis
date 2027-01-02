@@ -99,7 +99,7 @@ export function bindHost(
 
   async function reconcile(
     signal: AbortSignal, reset = false, eventId?: string | null, changedId?: string, keepCursor = false,
-    onListed?: () => void,
+    onListed?: () => void, turnOver = false,
   ) {
     // A gap means buffered text may be missing chunks.
     if (reset) live.clear();
@@ -143,8 +143,9 @@ export function bindHost(
     if (signal.aborted) return;
     const nextEventId = eventId !== undefined ? eventId : (reset && !keepCursor ? null : previous.lastEventId);
     // The cursor stays behind text that is only in memory, so a reconnect replays it.
-    await cache.publish(live.drainedBy(streamed) ? nextEventId : undefined, { threads, quotas, peers });
-    live.settle(streamed);
+    await cache.publish(live.drainedBy(streamed, undefined, turnOver) ? nextEventId : undefined,
+      { threads, quotas, peers });
+    live.settle(streamed, undefined, turnOver);
     revision++;
     connectedProfile = await markConnected();
   }
@@ -170,11 +171,19 @@ export function bindHost(
       const named = typeof message === 'string' && message !== '';
       // Append a chunk in memory. A closed, unnamed or truncated one is read from the daemon instead.
       if (done !== true && named && typeof delta === 'string' && !delta.startsWith(TRUNCATED_DELTA)) {
-        const text = live.text(thread, message)
-          ?? (await cache.tail(thread))?.messages.find(row => row.id === message)?.content ?? '';
-        live.append(thread, message, text + delta);
-        revision++;
-        if (!live.due(thread, LIVE_PERSIST_MS)) return;
+        const readAt = live.pagedAt(thread, message);
+        if (readAt === undefined) {
+          const saved = live.text(thread, message) !== undefined ? ''
+            : (await cache.tail(thread))?.messages.find(row => row.id === message)?.content ?? '';
+          // Over a limit, this chunk falls through to a page read.
+          if (live.append(thread, message, delta, saved)) {
+            revision++;
+            if (!live.due(thread, LIVE_PERSIST_MS)) return;
+          } else live.paged(thread, message);
+        } else {
+          if (Date.now() - readAt < LIVE_PERSIST_MS) return;
+          live.paged(thread, message);
+        }
       }
       // The canonical tail is idempotent even when replay repeats a partial delta.
       await cache.clear();
@@ -195,8 +204,11 @@ export function bindHost(
       await cache.publish(live.drainedBy(pages, finished) ? id : undefined);
       live.settle(pages, finished);
       revision++;
-    } else if (event === 'local_reading_updated' || event === 'harness_prompt_finished') {
+    } else if (event === 'local_reading_updated') {
       await reconcile(signal, false, id ?? undefined);
+    } else if (event === 'harness_prompt_finished') {
+      // The event names no thread, and a cancelled turn sends no `done`: trust the pages.
+      await reconcile(signal, false, id ?? undefined, undefined, false, undefined, true);
     } else if (id && live.empty) await cache.checkpoint(id);
   }
 
@@ -225,6 +237,7 @@ export function bindHost(
             await synchronize(() => {
               // The replay after lastEventId rebuilds buffered text. Keeping it would repeat chunks.
               live.clear();
+              if (lastEventId) live.resume();
               return reconcile(signal, false, undefined, undefined, false,
                 () => { if (!signal.aborted) onChange(); });
             });

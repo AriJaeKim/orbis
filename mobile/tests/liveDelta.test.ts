@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { DaemonFetch } from '../src/api/daemonClient';
+import {
+  liveTails, MAX_LIVE_TAIL_BYTES, MAX_LIVE_TAIL_MESSAGE_BYTES, MAX_LIVE_TAIL_MESSAGES,
+} from '../src/api/liveTails';
 import { fixture, input, response } from '../src/storage/nodeSqlite';
 
 const PERSIST_MS = 2_000;
@@ -172,4 +175,104 @@ test('a reply to a screen request ends the reconnect backoff at once', async t =
   await d.host.client.fetchStatus();
   // No timer has advanced.
   await turns(() => d.state.opened.length === 2);
+});
+
+const HALF_MESSAGE = 'x'.repeat(MAX_LIVE_TAIL_MESSAGE_BYTES / 4);
+
+test('the buffer refuses text past its per-message, total and count limits', () => {
+  const one = liveTails();
+  assert.equal(one.append('a', 'r', HALF_MESSAGE, ''), true);
+  assert.equal(one.append('a', 'r', HALF_MESSAGE, ''), true);
+  assert.equal(one.append('a', 'r', 'x', ''), false);
+  assert.equal(one.empty, true);
+  assert.equal(one.pagedAt('a', 'r'), 0);
+
+  const total = liveTails();
+  const full = MAX_LIVE_TAIL_BYTES / MAX_LIVE_TAIL_MESSAGE_BYTES;
+  for (let i = 0; i < full; i++) assert.equal(total.append('a', 'r' + i, HALF_MESSAGE + HALF_MESSAGE, ''), true);
+  assert.equal(total.append('b', 'r', 'x', ''), false);
+
+  const count = liveTails();
+  for (let i = 0; i < MAX_LIVE_TAIL_MESSAGES; i++) assert.equal(count.append('t' + i, 'r', 'x', ''), true);
+  assert.equal(count.append('more', 'r', 'x', ''), false);
+  assert.equal(count.append('t0', 'r', 'y', ''), true);
+});
+
+test('a message past the buffer limit falls back to throttled page reads', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const d = await daemon(t);
+  await d.live();
+  d.state.messages = [{ id: 'r', role: 'assistant', content: 'canonical' }];
+  // Eight chunks reach the limit; each stays under the event stream's own frame limit.
+  const part = 'x'.repeat(MAX_LIVE_TAIL_MESSAGE_BYTES / 16);
+  d.state.push(Array.from({ length: 8 }, (_, i) => delta('ep-' + (i + 2), part)).join('') + delta('ep-10', 'over'));
+  await until(async () => await d.cursor() === 'ep-10', 'fallback read');
+  assert.equal(await d.text(), 'canonical');
+  assert.equal(d.state.reads.length, 2);
+  d.state.push(delta('ep-11', 'soon'));
+  await idle();
+  assert.equal(d.state.reads.length, 2);
+  t.mock.timers.tick(PERSIST_MS);
+  d.state.messages = [{ id: 'r', role: 'assistant', content: 'canonical, longer' }];
+  d.state.push(delta('ep-12', 'later'));
+  await until(async () => await d.text() === 'canonical, longer', 'next read');
+  assert.equal(d.state.reads.length, 3);
+  assert.deepEqual(d.errors, []);
+});
+
+test('a finished turn without done drops its unsaved tail and lets the cursor advance', async t => {
+  const d = await daemon(t);
+  await d.live();
+  d.state.push(delta('ep-2', 'never saved'));
+  await until(async () => await d.text() === 'never saved', 'buffered text');
+  d.state.push('id: ep-3\nevent: harness_prompt_finished\ndata: {"request_id":"q"}\n\n');
+  await until(async () => await d.cursor() === 'ep-3', 'cursor past the turn');
+  assert.equal(await d.text(), undefined);
+  d.state.push('id: ep-4\nevent: heartbeat\ndata: {}\n\n');
+  await until(async () => await d.cursor() === 'ep-4', 'later checkpoint');
+  assert.deepEqual(d.errors, []);
+});
+
+test('a stale shorter page keeps the buffered text and holds the cursor', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const d = await daemon(t);
+  await d.live();
+  d.state.push(delta('ep-2', 'Hel'));
+  await until(async () => await d.text() === 'Hel', 'first chunk');
+  d.state.messages = [{ id: 'r', role: 'assistant', content: 'Hel' }];
+  t.mock.timers.tick(PERSIST_MS);
+  d.state.push(delta('ep-3', 'lo'));
+  await until(() => d.state.reads.length === 2, 'periodic read');
+  await idle();
+  assert.equal(await d.text(), 'Hello');
+  assert.equal(await d.cursor(), 'ep-1');
+});
+
+test('replayed chunks the page already holds are not appended again', async t => {
+  const d = await daemon(t);
+  await d.live();
+  d.state.push(delta('ep-2', 'Hel') + delta('ep-3', 'lo'));
+  await until(async () => await d.text() === 'Hello', 'buffered text');
+  d.state.messages = [{ id: 'r', role: 'assistant', content: 'Hello' }];
+  const first = d.changes();
+  d.state.drop();
+  await until(() => d.state.opened.length === 2 && d.changes() > first, 'reconnect');
+  const connected = d.changes();
+  d.state.push(delta('ep-2', 'Hel') + delta('ep-3', 'lo'));
+  await until(() => d.changes() >= connected + 2, 'replayed chunks');
+  assert.equal(await d.text(), 'Hello');
+  d.state.push(delta('ep-4', ' there'));
+  await until(async () => (await d.text())?.endsWith('there'), 'new text');
+  assert.equal(await d.text(), 'Hello there');
+});
+
+test('a chunk the page already ran ahead to is not appended again', () => {
+  const live = liveTails();
+  live.append('a', 'r', 'Hel', '');
+  live.settle(new Map([['a', { messages: [{ id: 'r', role: 'assistant', content: 'Hello' }], olderCursor: null }]]));
+  assert.equal(live.empty, true);
+  live.append('a', 'r', 'lo', 'Hello');
+  assert.equal(live.text('a', 'r'), 'Hello');
+  live.append('a', 'r', '!', '');
+  assert.equal(live.text('a', 'r'), 'Hello!');
 });
