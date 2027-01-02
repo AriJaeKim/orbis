@@ -337,7 +337,6 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
           render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} reconcileDecision={reconcileApproval}
             onCancel={cancelRuntimeRequest} />} />,
       }))),
-
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",
     () => import("../components/agent-brain/AgentBrainPanel")
       .then(({ AgentBrainPanel }) => ({
@@ -396,7 +395,6 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       })),
     "Connectors load from and save to the daemon's connectors route. Until they load, editing and Apply stay off. "
       + "Test checks the saved config and credential env var on the daemon; it does not contact the connector."),
-
   def("provider-connect", "Connect providers", "providers", "Quick connect and per-provider granularity for CLI sign-in.",
     () => import("../components/provider-connect/ProviderConnectPanel")
       .then(({ ProviderConnectPanel }) => ({
@@ -423,7 +421,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       })),
     "Token economics, the health probe and the diagnostics bundle come from the daemon. Keys are never shown or stored here; " +
       "OpenAI checks only the saved Codex CLI and key. Custom URLs remain unverified."),
-
+  def("resource-telemetry", "Resource Telemetry", "system", "Host sensor envelopes, daemon process samples and wave inhibit.",
+    () => import("./ResourceTelemetry")),
   def("rag-directory", "RAG directory", "system", "Indexed documents grouped by folder.",
     () => import("../components/rag-directory/RagDirectoryPanel")
       .then(({ RagDirectoryPanel }) => ({

@@ -98,18 +98,62 @@ function worstSensorState(states: SensorState[]): SensorState {
   return "fresh";
 }
 
+/// Builds segmented SVG `M ... L ...` path commands that break cleanly at `NaN` gaps instead of plotting `0`.
+export function buildChartGapSegments(
+  values: readonly number[],
+  width = 160,
+  height = 28,
+): string[] {
+  const finite = values.filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  if (finite.length === 0) return [];
+  const pad = 2;
+  const plotW = Math.max(1, width - pad * 2);
+  const plotH = Math.max(1, height - pad * 2);
+  const yMax = Math.max(1, ...finite);
+  const denom = Math.max(1, values.length - 1);
+  const segments: string[] = [];
+  let current: string[] = [];
+  values.forEach((v, idx) => {
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+      const x = values.length === 1 ? pad + plotW / 2 : pad + (idx / denom) * plotW;
+      const y = pad + plotH * (1 - Math.min(v, yMax) / yMax);
+      current.push(`${current.length === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`);
+    } else if (current.length > 0) {
+      segments.push(current.join(" "));
+      current = [];
+    }
+  });
+  if (current.length > 0) segments.push(current.join(" "));
+  return segments;
+}
+
 function inspectTelemetrySnapshot<T>(
   state: FeedState<T>,
-): { waveInhibit: boolean; entries: Array<[SensorKey, SensorEnvelope<number>]>; sensorState: SensorState } {
-  const fallback: SensorState =
-    state.kind === "ready" ? "fresh" : state.kind === "stale" || state.kind === "cached" ? "stale" : "unknown";
+  telemetryEnvelopes: boolean,
+): {
+  isTelemetry: boolean;
+  waveInhibit: boolean;
+  entries: Array<[SensorKey, SensorEnvelope<number>]>;
+  sensorState: SensorState | undefined;
+} {
   if (!("data" in state) || !state.data || typeof state.data !== "object") {
-    return { waveInhibit: false, entries: [], sensorState: fallback };
+    return {
+      isTelemetry: telemetryEnvelopes,
+      waveInhibit: false,
+      entries: [],
+      sensorState: telemetryEnvelopes ? "unknown" : undefined,
+    };
   }
   const snap = state.data as TelemetryEnvelopeSnapshot;
+  const hasSensorsObj = Boolean(snap.sensors && typeof snap.sensors === "object");
+  const hasWaveFlag = typeof snap.wave_inhibit === "boolean";
+  const isTelemetry = telemetryEnvelopes || hasSensorsObj || hasWaveFlag;
+  if (!isTelemetry) {
+    return { isTelemetry: false, waveInhibit: false, entries: [], sensorState: undefined };
+  }
   const waveInhibit = snap.wave_inhibit === true;
-  if (!snap.sensors || typeof snap.sensors !== "object") {
-    return { waveInhibit, entries: [], sensorState: fallback };
+  if (!hasSensorsObj || !snap.sensors) {
+    return { isTelemetry: true, waveInhibit, entries: [], sensorState: "unknown" };
   }
   const entries: Array<[SensorKey, SensorEnvelope<number>]> = [];
   for (const key of SENSOR_KEYS) {
@@ -122,9 +166,10 @@ function inspectTelemetrySnapshot<T>(
     entries.push([key, downgraded]);
   }
   return {
+    isTelemetry: true,
     waveInhibit,
     entries,
-    sensorState: entries.length > 0 ? worstSensorState(entries.map(([, env]) => env.state)) : fallback,
+    sensorState: entries.length > 0 ? worstSensorState(entries.map(([, env]) => env.state)) : "unknown",
   };
 }
 
@@ -133,6 +178,8 @@ export interface LiveFeedProps<T> {
   source: string;
   load: () => Promise<T>;
   pollMs?: number;
+  /// Marks a feed as carrying 4-state dark-cockpit telemetry envelopes so loading/error states fail closed to `unknown`.
+  telemetryEnvelopes?: boolean;
   /// `reload` reads the feed again. `revision` increments on every live load; `refreshRevision` increments on explicit reload.
   render: (data: T | null, reload: () => void, revision: number, refreshRevision: number) => ReactNode;
 }
@@ -153,7 +200,13 @@ function serializeReading(data: unknown): string | null {
   }
 }
 
-export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) {
+export function LiveFeed<T>({
+  source,
+  load,
+  render,
+  pollMs,
+  telemetryEnvelopes = false,
+}: LiveFeedProps<T>) {
   const revisionRef = useRef(0);
   const refreshRevRef = useRef(0);
   const prevLoadRef = useRef(load);
@@ -264,15 +317,17 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     };
   }, [load, attempt, pollMs]);
 
-  const telemetry = inspectTelemetrySnapshot(state);
+  const telemetry = inspectTelemetrySnapshot(state, telemetryEnvelopes);
 
   return (
     <div
       className="live-feed"
       data-testid="live-feed"
       data-feed-state={state.kind}
-      data-sensor-state={telemetry.sensorState}
-      data-wave-inhibit={telemetry.waveInhibit ? "true" : "false"}
+      data-sensor-state={telemetry.isTelemetry ? telemetry.sensorState : undefined}
+      data-wave-inhibit={
+        telemetry.isTelemetry ? (telemetry.waveInhibit ? "true" : "false") : undefined
+      }
     >
       {state.kind === "loading" && <p className="muted small" role="status">Reading {source} from the daemon…</p>}
       {state.kind === "cached" && <p className="muted small" role="status">Showing the last reading while {source} refreshes.</p>}

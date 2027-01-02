@@ -3,15 +3,32 @@ use super::{
     DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT, HostLoad, MAX_HOST_SAMPLE_AGE,
     envelope::{CPU_RAM_TTL_SECS, DISK_TTL_SECS, GPU_TTL_SECS, HostSensorEnvelopes, from_pct_age},
 };
+use crate::host::CpuProbeOutcome;
 use std::{
     sync::{
-        Arc, RwLock,
+        Arc, RwLock, RwLockWriteGuard,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Reading = Option<(f64, Instant)>;
+
+/// Maximum lifetime of an in-process RAII `WaveInhibitGuard` lease if never dropped.
+pub(crate) const WAVE_INHIBIT_LEASE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Maximum lifetime of an external gate-wave inhibit signal without a fresh heartbeat.
+pub(crate) const WAVE_INHIBIT_EXTERNAL_TTL: Duration = Duration::from_secs(30);
+
+/// Result of one non-CPU host probe (`ram` or `disk`) on a telemetry tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ProbeReading {
+    /// Probe returned a valid utilization percentage (`0.0..=100.0`).
+    Sample(f64),
+    /// Platform does not expose this probe; retains prior state without flagging an error.
+    Unsupported,
+    /// Probe is supported on this platform and failed; preserves last-good timestamps as `Uncertain`.
+    Failed,
+}
 
 pub(crate) trait LiveTrim: Send + Sync {
     /// Publish the flag under the sample lock without taking a cache lock.
@@ -27,9 +44,61 @@ impl HostLoad {
                 && now.saturating_duration_since(at) < MAX_HOST_SAMPLE_AGE
         };
         (
-            self.ram_pct.zip(self.ram_sampled_at).filter(valid),
-            self.cpu_pct.zip(self.cpu_sampled_at).filter(valid),
+            (!self.ram_error)
+                .then(|| self.ram_pct.zip(self.ram_sampled_at).filter(valid))
+                .flatten(),
+            (!self.cpu_error)
+                .then(|| self.cpu_pct.zip(self.cpu_sampled_at).filter(valid))
+                .flatten(),
         )
+    }
+
+    pub(super) fn apply_probe_tick(
+        &mut self,
+        now: Instant,
+        now_ms: u64,
+        ram: ProbeReading,
+        cpu: CpuProbeOutcome,
+        disk: ProbeReading,
+    ) {
+        match ram {
+            ProbeReading::Sample(pct) => {
+                self.ram_pct = Some(pct);
+                self.ram_sampled_at = Some(now);
+                self.ram_observed_at_ms = Some(now_ms);
+                self.ram_error = false;
+            }
+            ProbeReading::Unsupported => {}
+            ProbeReading::Failed => {
+                self.ram_error = true;
+            }
+        }
+        match cpu {
+            CpuProbeOutcome::Sample(r) => {
+                self.cpu_pct = Some(r.pct);
+                self.cpu_sampled_at = Some(r.sampled_at);
+                self.cpu_observed_at_ms = Some(r.observed_at_ms);
+                self.cpu_error = false;
+            }
+            CpuProbeOutcome::Baseline | CpuProbeOutcome::Stalled => {
+                self.cpu_error = false;
+            }
+            CpuProbeOutcome::Error => {
+                self.cpu_error = true;
+            }
+        }
+        match disk {
+            ProbeReading::Sample(pct) => {
+                self.disk_pct = Some(pct);
+                self.disk_sampled_at = Some(now);
+                self.disk_observed_at_ms = Some(now_ms);
+                self.disk_error = false;
+            }
+            ProbeReading::Unsupported => {}
+            ProbeReading::Failed => {
+                self.disk_error = true;
+            }
+        }
     }
 
     fn envelopes(&self, now: Instant, wave_inhibit: bool) -> HostSensorEnvelopes {
@@ -98,10 +167,24 @@ struct State {
     live: Option<Arc<dyn LiveTrim>>,
     schedule_ram: Option<f64>,
     cadence: Hold,
-    wave_inhibit: bool,
+    external_wave_until: Option<Instant>,
+    next_wave_lease_id: u64,
+    wave_leases: Vec<(u64, Instant)>,
 }
 
 impl State {
+    fn is_wave_inhibited(&self, now: Instant) -> bool {
+        self.external_wave_until.is_some_and(|until| now < until)
+            || self.wave_leases.iter().any(|&(_, until)| now < until)
+    }
+
+    fn prune_expired_waves(&mut self, now: Instant) {
+        if self.external_wave_until.is_some_and(|until| now >= until) {
+            self.external_wave_until = None;
+        }
+        self.wave_leases.retain(|&(_, until)| now < until);
+    }
+
     fn limits(&self) -> (f64, f64) {
         self.limits
             .unwrap_or((DEFAULT_MAX_NODE_RAM_PCT, DEFAULT_MAX_NODE_CPU_PCT))
@@ -160,10 +243,7 @@ impl State {
 pub(crate) struct Pressure(Arc<RwLock<State>>);
 
 impl Pressure {
-    pub(super) fn publish(&self, load: HostLoad) {
-        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        state.load = load;
+    fn finish_publish(mut state: RwLockWriteGuard<'_, State>, now: Instant) {
         state.evaluate(now);
         let ram = state.load.fresh(now).0;
         state.live_ram.axis(ram, super::RAM_GUARD_PCT, true, now);
@@ -176,6 +256,27 @@ impl Pressure {
         if held && let Some(trim) = trim {
             trim.try_trim();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish(&self, load: HostLoad) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        state.load = load;
+        Self::finish_publish(state, now);
+    }
+
+    pub(super) fn record_probes(
+        &self,
+        now: Instant,
+        now_ms: u64,
+        ram: ProbeReading,
+        cpu: CpuProbeOutcome,
+        disk: ProbeReading,
+    ) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        state.load.apply_probe_tick(now, now_ms, ram, cpu, disk);
+        Self::finish_publish(state, now);
     }
 
     pub(crate) fn bind_live(&self, live: Arc<dyn LiveTrim>) {
@@ -213,18 +314,52 @@ impl Pressure {
         (ram.map(|v| v.0), cpu.map(|v| v.0))
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "wired by upcoming gate-wave orchestrator callers"))]
     pub(crate) fn set_wave_inhibit(&self, active: bool) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).wave_inhibit = active;
+        self.set_wave_inhibit_at(active, Instant::now(), WAVE_INHIBIT_EXTERNAL_TTL);
     }
 
+    pub(crate) fn set_wave_inhibit_at(&self, active: bool, now: Instant, ttl: Duration) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        state.prune_expired_waves(now);
+        state.external_wave_until = active.then(|| now + ttl);
+    }
+
+    pub(crate) fn inhibit_wave(&self) -> WaveInhibitGuard {
+        self.inhibit_wave_for(Instant::now(), WAVE_INHIBIT_LEASE_TTL)
+    }
+
+    pub(crate) fn inhibit_wave_for(&self, now: Instant, ttl: Duration) -> WaveInhibitGuard {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        state.prune_expired_waves(now);
+        state.next_wave_lease_id = state.next_wave_lease_id.wrapping_add(1);
+        let lease_id = state.next_wave_lease_id;
+        state.wave_leases.push((lease_id, now + ttl));
+        WaveInhibitGuard {
+            pressure: self.clone(),
+            lease_id,
+        }
+    }
+
+    fn release_wave_lease(&self, lease_id: u64) {
+        let mut state = self.0.write().unwrap_or_else(|e| e.into_inner());
+        state.wave_leases.retain(|&(id, _)| id != lease_id);
+    }
+
+    #[cfg(test)]
     pub(crate) fn wave_inhibit(&self) -> bool {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).wave_inhibit
+        self.wave_inhibit_at(Instant::now())
+    }
+
+    pub(crate) fn wave_inhibit_at(&self, now: Instant) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_wave_inhibited(now)
     }
 
     pub(super) fn envelopes(&self, now: Instant) -> HostSensorEnvelopes {
         let state = self.0.read().unwrap_or_else(|e| e.into_inner());
-        state.load.envelopes(now, state.wave_inhibit)
+        state.load.envelopes(now, state.is_wave_inhibited(now))
     }
 
     #[cfg(test)]
@@ -284,6 +419,21 @@ pub(crate) struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// RAII lease keeping `wave_inhibit` active for the duration of a heavy build/verification wave.
+///
+/// Dropping the guard — including during panic unwinding — immediately releases its lease.
+#[must_use = "dropping WaveInhibitGuard immediately releases wave_inhibit"]
+pub(crate) struct WaveInhibitGuard {
+    pressure: Pressure,
+    lease_id: u64,
+}
+
+impl Drop for WaveInhibitGuard {
+    fn drop(&mut self) {
+        self.pressure.release_wave_lease(self.lease_id);
     }
 }
 

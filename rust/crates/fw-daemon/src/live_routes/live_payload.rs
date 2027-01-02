@@ -17,6 +17,10 @@ use super::workspace::{
 };
 use crate::{
     http::SCHEMA_VERSION,
+    resource_telemetry::{
+        CPU_RAM_TTL_SECS, DISK_TTL_SECS, GPU_TTL_SECS, HostSensorEnvelopes, SensorEnvelope,
+        from_pct_age,
+    },
     schedules::{ScheduleAccess, ScheduleStatus},
     toggles::{ToggleState, ToggleStore},
     web_host_routes::read_hooks_status,
@@ -25,6 +29,25 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn hardware_sensor_envelopes(
+    hardware: &super::hardware::HardwareReport,
+    now_ms: u64,
+    wave_inhibit: bool,
+) -> HostSensorEnvelopes {
+    let pct_env = |pct: Option<f64>, ttl_secs: u64| match pct {
+        Some(v) => from_pct_age(Some(v), Some(Duration::ZERO), Some(now_ms), ttl_secs, false),
+        None => SensorEnvelope::unknown(ttl_secs),
+    };
+    HostSensorEnvelopes {
+        cpu: pct_env(hardware.cpu_pct, CPU_RAM_TTL_SECS),
+        ram: pct_env(hardware.ram.used_pct, CPU_RAM_TTL_SECS),
+        disk: pct_env(hardware.disk_c.used_pct, DISK_TTL_SECS),
+        gpu: SensorEnvelope::unknown(GPU_TTL_SECS),
+        wave_inhibit,
+    }
+}
 
 /// What a list needs of one schedule. `ui:read` tokens reach this view, so the prompt and the
 /// monitor command stay behind `/v1/schedules/{id}`.
@@ -389,6 +412,19 @@ impl LiveInputs<'_> {
             Some(prober) => prober.probe_hardware(),
             None => LocalHardwareProber.probe_hardware(),
         };
+        let gate_wave_active = gate_queue.available
+            && (gate_queue.core_workers > 0 || !gate_queue.running.is_empty());
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let sensor_envelopes = if let Some(telemetry) =
+            live.and_then(|s| s.resource_telemetry.as_ref())
+        {
+            if effective_daemon_dir.is_some() {
+                telemetry.set_wave_inhibit(gate_wave_active);
+            }
+            telemetry.sensor_envelopes_at(Instant::now())
+        } else {
+            hardware_sensor_envelopes(&hardware, now_ms, gate_wave_active)
+        };
         let hooks = read_hooks_status(effective_daemon_dir, effective_fw_dir);
         let local_stores = read_local_stores(effective_daemon_dir, effective_fw_dir, now);
         let skills = if let Some(dirs) =
@@ -493,6 +529,11 @@ impl LiveInputs<'_> {
         payload.insert(
             "hardware".into(),
             serde_json::to_value(hardware).unwrap_or(Value::Null),
+        );
+        payload.insert("wave_inhibit".into(), json!(sensor_envelopes.wave_inhibit));
+        payload.insert(
+            "sensor_envelopes".into(),
+            serde_json::to_value(sensor_envelopes).unwrap_or(Value::Null),
         );
         payload.insert(
             "hooks".into(),

@@ -48,6 +48,7 @@ pub use fleet_peers::{
     LocalLlmPortSpec, PeerLocalLlm, TAILSCALE_CACHE_TTL, TailscalePeersBackend,
     is_tailscale_cgnat_ipv4, parse_tailscale_status_json,
 };
+pub(crate) use gate_queue::gate_queue_wave_active;
 pub use gate_queue::{
     GateQueueCompletedEntry, GateQueueCounts, GateQueueQueuedEntry, GateQueueRunnerInfo,
     GateQueueRunningEntry, GateQueueSummary, MAX_GATE_QUEUE_ACTIVE_ENTRIES,

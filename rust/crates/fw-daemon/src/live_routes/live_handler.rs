@@ -44,6 +44,8 @@ const LIVE_FIELDS: &[&str] = &[
     "merged_prs",
     "backlog",
     "hardware",
+    "sensor_envelopes",
+    "wave_inhibit",
     "hooks",
     "local_stores",
     "skills",

@@ -80,23 +80,59 @@ test("surfaces all 4 sensor states, NaN chart gaps, and WAVE INHIBIT without fab
 });
 
 test("rejects malformed values and hostile state strings without fabricating 0%", () => {
-  for (const bad of [NaN, Infinity, -Infinity, -1, 100.1, "", false]) {
+  assert.match(html, /id="fwSensorStatus"/, "web dashboard HTML must expose real #fwSensorStatus element");
+  for (const bad of [NaN, Infinity, -Infinity, -1, 100.1, "", "   ", false, true, [], [null], { toString: null }]) {
     const data = {
       sensors: {
         cpu: { state: "fresh", value: bad },
         ram: { state: "<img src=x onerror=alert(1)>", value: 42 },
       },
-      hardware: {},
+      hardware: { disk_c: { used_pct: bad } },
     };
     const { sensorEl, envelopes } = runDashboard(data);
-    assert.equal(envelopes.cpu.state, "uncertain", `bad=${String(bad)}`);
+    assert.equal(envelopes.cpu.state, "uncertain");
     assert.equal(envelopes.cpu.value, null);
     assert.ok(Number.isNaN(envelopes.cpu.chartValue));
+    assert.equal(envelopes.disk.state, "uncertain");
+    assert.equal(envelopes.disk.value, null);
+    assert.ok(Number.isNaN(envelopes.disk.chartValue));
     assert.equal(envelopes.ram.state, "uncertain");
     assert.equal(envelopes.ram.value, null);
     assert.ok(Number.isNaN(envelopes.ram.chartValue));
     assert.equal(sensorEl.dataset.waveInhibit, "false");
     assert.doesNotMatch(sensorEl.textContent, /<img|WAVE INHIBIT|0%/);
+  }
+});
+
+test("preserves danger styling for >100% provider usage while rejecting non-number meter coercion", () => {
+  const overage = runDashboard({
+    providers: {
+      claude: { ok: true, session_pct: 101, weekly_pct: 101 },
+      codex: { ok: true, session_pct: 101, weekly_pct: 101 },
+      gemini: { ok: true, session_pct: 101, weekly_pct: 101 },
+    },
+    sensor_envelopes: {
+      cpu: { state: "fresh", value: 31.5, observed_at_ms: 100, age_ms: 20, ttl_ms: 15000 },
+    },
+  });
+  for (const id of ["claude", "codex", "gemini"]) {
+    const card = overage.cards.find((c) => c.id === id);
+    assert.equal(card.win5h, 101, `${id} win5h`);
+    assert.equal(card.win7d, 101, `${id} win7d`);
+    assert.equal(card.color, "danger", `${id} danger color`);
+  }
+  assert.equal(overage.envelopes.cpu.state, "fresh");
+  assert.equal(overage.envelopes.cpu.value, 31.5);
+
+  for (const bad of [[], [null], "   ", { toString: null }]) {
+    const malformed = runDashboard({
+      providers: {
+        claude: { ok: true, session_pct: bad, weekly_pct: bad, session_elapsed_pct: bad },
+      },
+    });
+    const claude = malformed.cards.find((c) => c.id === "claude");
+    assert.equal(claude.win5h, null);
+    assert.equal(claude.win7d, null);
   }
 });
 

@@ -369,11 +369,10 @@
     const claude = provs.claude || {};
     const codex = provs.codex || {};
     const gemini = provs.gemini || {};
-    const readPct = (raw) => {
-      if (raw == null || raw === "" || typeof raw === "boolean") return null;
-      const n = Number(raw);
-      return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
-    };
+    const readPct = (raw) =>
+      typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 100 ? raw : null;
+    const readProviderPct = (raw) =>
+      typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
     const SENSOR_BADGES = { fresh: "FRESH", stale: "STALE", uncertain: "UNCERTAIN", unknown: "UNKNOWN" };
     const readSensor = (env, fallbackRaw) => {
       if (env && typeof env === "object") {
@@ -402,7 +401,7 @@
       const shown = {};
       [[last.five_hour, 300], [last.seven_day, 10080], [last.primary, null], [last.secondary, null]].forEach(([w, min]) => {
         const label = w && LABELS[w.window_min != null ? w.window_min : min];
-        if (label && !shown[label] && w.pct != null && Number.isFinite(Number(w.pct))) shown[label] = label + " " + fmtPctOrUnknown(w.pct);
+        if (label && !shown[label] && readProviderPct(w.pct) != null) shown[label] = label + " " + fmtPctOrUnknown(w.pct);
       });
       const parts = [shown["5h"], shown["7d"]].filter(Boolean);
       return parts.length ? "Last good " + parts.join(" · ") + " at " + fmtDateTimeShort(last.as_of || last.checked_at) : "";
@@ -417,30 +416,33 @@
 
     const cUnknown = !claude.ok || (claude.session_pct == null && claude.weekly_pct == null);
     const cNoOpen5h = !cUnknown && claude.session_pct == null && /no open window/i.test(String(provs.pace_line || ""));
-    const c5 = (!cUnknown && claude.session_pct != null) ? readPct(claude.session_pct) : null;
-    const c5Exp = claude.session_elapsed_pct != null ? Number(claude.session_elapsed_pct) : null;
-    const c7 = (!cUnknown && claude.weekly_pct != null) ? readPct(claude.weekly_pct) : null;
-    const c7Exp = claude.weekly_elapsed_pct != null ? Number(claude.weekly_elapsed_pct) : null;
+    const c5 = (!cUnknown && claude.session_pct != null) ? readProviderPct(claude.session_pct) : null;
+    const c5Exp = claude.session_elapsed_pct != null ? readProviderPct(claude.session_elapsed_pct) : null;
+    const c7 = (!cUnknown && claude.weekly_pct != null) ? readProviderPct(claude.weekly_pct) : null;
+    const c7Exp = claude.weekly_elapsed_pct != null ? readProviderPct(claude.weekly_elapsed_pct) : null;
     const cLevel = String(claude.level || provs.level || "unknown").toUpperCase();
     const cColor = cUnknown ? "muted" : (cLevel === "STOP" || (c5 != null && c5 >= 95) || (c7 != null && c7 >= 95) ? "danger" : ((c5 != null && c5 >= 80) || (c7 != null &&
       c7 >= 75) ? "amber" : "ok"));
 
     const xWeeklyOnly = codex.five_hour_applicable === false;
     const xUnknown = !codex.ok || (codex.session_pct == null && codex.weekly_pct == null);
-    const x5 = (!xUnknown && !xWeeklyOnly && codex.session_pct != null) ? readPct(codex.session_pct) : null;
-    const x5Exp = (!xUnknown && !xWeeklyOnly && codex.session_elapsed_pct != null) ? Number(codex.session_elapsed_pct) : null;
-    const x7 = (!xUnknown && codex.weekly_pct != null) ? readPct(codex.weekly_pct) : null;
-    const x7Exp = codex.weekly_elapsed_pct != null ? Number(codex.weekly_elapsed_pct) : null;
+    const x5 = (!xUnknown && !xWeeklyOnly && codex.session_pct != null) ? readProviderPct(codex.session_pct) : null;
+    const x5Exp = (!xUnknown && !xWeeklyOnly && codex.session_elapsed_pct != null) ? readProviderPct(codex.session_elapsed_pct) : null;
+    const x7 = (!xUnknown && codex.weekly_pct != null) ? readProviderPct(codex.weekly_pct) : null;
+    const x7Exp = codex.weekly_elapsed_pct != null ? readProviderPct(codex.weekly_elapsed_pct) : null;
     const xColor = xUnknown ? "muted" : ((x5 != null && x5 >= 90) || (x7 != null && x7 >= 90) ? "danger" : ((x5 != null && x5 >= 75) || (x7 != null && x7 >= 75) ? "amber" : "accent"));
 
     const gUnknown = !gemini.ok || (gemini.session_pct == null && gemini.weekly_pct == null);
-    const g5 = (!gUnknown && gemini.session_pct != null) ? readPct(gemini.session_pct) : null;
-    const g7 = (!gUnknown && gemini.weekly_pct != null) ? readPct(gemini.weekly_pct) : null;
-    const g5Exp = gemini.session_elapsed_pct != null ? Number(gemini.session_elapsed_pct) : null;
-    const g7Exp = gemini.weekly_elapsed_pct != null ? Number(gemini.weekly_elapsed_pct) : null;
+    const g5 = (!gUnknown && gemini.session_pct != null) ? readProviderPct(gemini.session_pct) : null;
+    const g7 = (!gUnknown && gemini.weekly_pct != null) ? readProviderPct(gemini.weekly_pct) : null;
+    const g5Exp = gemini.session_elapsed_pct != null ? readProviderPct(gemini.session_elapsed_pct) : null;
+    const g7Exp = gemini.weekly_elapsed_pct != null ? readProviderPct(gemini.weekly_elapsed_pct) : null;
     const gColor = gUnknown ? "muted" : ((g5 != null && g5 >= 90) || (g7 != null && g7 >= 90) ? "danger" : ((g5 != null && g5 >= 75) || (g7 != null && g7 >= 75) ? "amber" : "ok"));
 
-    const rawSensors = (data && data.sensors && typeof data.sensors === "object") ? data.sensors : {};
+    const rawSensors = (data && typeof data === "object")
+      ? ((data.sensors && typeof data.sensors === "object" && data.sensors)
+        || (data.sensor_envelopes && typeof data.sensor_envelopes === "object" && data.sensor_envelopes) || {})
+      : {};
     const waveInhibit = Boolean((data && data.wave_inhibit === true) || rawSensors.wave_inhibit === true);
     const sensorEnvelopes = {
       ram: readSensor(rawSensors.ram, hw.ram && hw.ram.used_pct),

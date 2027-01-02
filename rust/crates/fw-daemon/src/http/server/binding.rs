@@ -142,12 +142,31 @@ impl LoopbackServer {
 
     pub(crate) fn with_resource_telemetry(mut self) -> Self {
         if self.token.is_some() {
-            let telemetry = Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn(self.events.push.clone()));
+            let daemon_dir = self
+                .rw_options
+                .as_ref()
+                .map(|rw| rw.daemon_dir.clone())
+                .or_else(|| {
+                    self.live_services
+                        .as_ref()
+                        .and_then(|s| s.daemon_dir.clone())
+                });
+            let wave_probe = daemon_dir.clone().map(|dir| -> crate::resource_telemetry::ExternalWaveProbe {
+                Box::new(move || crate::live_routes::gate_queue_wave_active(&dir))
+            });
+            let telemetry = Arc::new(
+                crate::resource_telemetry::ResourceTelemetry::spawn_with_daemon_dir(
+                    daemon_dir,
+                    wave_probe,
+                    self.events.push.clone(),
+                ),
+            );
             if let Some(balancer) = &self.workload_balancer {
                 balancer.bind_pressure(telemetry.pressure.clone());
             }
-            if let Some(live) = &self.live_services {
+            if let Some(live) = &mut self.live_services {
                 telemetry.pressure.bind_live(live.live_trim());
+                live.resource_telemetry = Some(Arc::clone(&telemetry));
             }
             self.resource_telemetry = Some(telemetry);
         }
@@ -307,12 +326,13 @@ impl LoopbackServer {
         self
     }
     /// Configure live/RAG/provider-test backends for `/v1/live`, `/v1/providers/test`, and `/v1/rag/*`.
-    pub fn with_live_services(mut self, services: crate::live_routes::LiveServices) -> Self {
+    pub fn with_live_services(mut self, mut services: crate::live_routes::LiveServices) -> Self {
         if self.token.is_some() && let Some(b) = &self.workload_balancer {
             crate::t3_handoff::start(Arc::downgrade(b), services.clone());
         }
         if let Some(telemetry) = &self.resource_telemetry {
             telemetry.pressure.bind_live(services.live_trim());
+            services.resource_telemetry = Some(Arc::clone(telemetry));
         }
         self.worktree_activity = services.worktree_activity.clone();
         self.live_services = Some(services);

@@ -7,7 +7,8 @@ fn resource_telemetry_serves_native_daemon_samples_over_loopback() {
 
     let server = LoopbackServer::bind(0, Some(bearer()))
         .unwrap()
-        .with_resource_telemetry();
+        .with_resource_telemetry()
+        .with_live_services(crate::live_routes::LiveServices::new());
     let status = status();
     let providers = providers();
     let snap = Snapshot {
@@ -42,6 +43,11 @@ fn resource_telemetry_serves_native_daemon_samples_over_loopback() {
             assert_eq!(latest["sample"]["pid"], std::process::id());
             assert!(latest["age_ms"].is_u64());
             assert!(latest.get("samples").is_none());
+            assert!(payload["sensors"]["disk"]["state"].is_string());
+            let live = fetch("/v1/live");
+            assert_eq!(live["wave_inhibit"], false);
+            assert!(live["sensor_envelopes"]["ram"]["state"].is_string());
+            assert!(live["sensor_envelopes"]["disk"]["state"].is_string());
             break;
         }
         assert!(

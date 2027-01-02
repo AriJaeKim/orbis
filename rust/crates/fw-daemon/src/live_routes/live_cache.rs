@@ -242,6 +242,20 @@ fn stable_content(mut content: Map<String, Value>) -> Value {
             }
         }
     }
+    if let Some(sensors) = content
+        .get_mut("sensor_envelopes")
+        .and_then(Value::as_object_mut)
+    {
+        for key in ["cpu", "ram", "disk", "gpu"] {
+            if let Some(env) = sensors.get_mut(key).and_then(Value::as_object_mut) {
+                env.remove("observed_at_ms");
+                env.remove("age_ms");
+                if let Some(val) = env.get_mut("value") {
+                    coarsen_load(val);
+                }
+            }
+        }
+    }
     let mut content = Value::Object(content);
     for pacing in ["/colab", "/providers/colab"] {
         if let Some(pacing) = content.pointer_mut(pacing).and_then(Value::as_object_mut)

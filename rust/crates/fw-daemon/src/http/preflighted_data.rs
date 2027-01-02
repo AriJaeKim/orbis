@@ -16,6 +16,11 @@ pub(super) fn respond(ctx: DispatchContext<'_>, demo: bool) -> Response {
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
     if matches!(res, Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig) {
+        let _wave_guard = (res == Resource::HygieneRun && head.method == "POST")
+            .then(|| {
+                resource_telemetry.map(crate::resource_telemetry::ResourceTelemetry::inhibit_wave)
+            })
+            .flatten();
         return crate::build_hygiene::respond(
             effective_daemon_dir, head, live_services.map(|s| &s.worktree_activity),
             crate::runtime::HYGIENE_SIGNALS,
@@ -81,6 +86,11 @@ pub(super) fn respond(ctx: DispatchContext<'_>, demo: bool) -> Response {
         _ => None,
     };
     if let Some(route) = train_route {
+        let _wave_guard = (route == TrainRoute::Build)
+            .then(|| {
+                resource_telemetry.map(crate::resource_telemetry::ResourceTelemetry::inhibit_wave)
+            })
+            .flatten();
         return crate::merge_train::routes::respond(route, head, sessions, worktrees, map_worktree_error);
     }
     if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease) {

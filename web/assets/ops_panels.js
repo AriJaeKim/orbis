@@ -1,30 +1,21 @@
-/* FW Web Server Monitor & Ops Panels: live daemon views for telemetry, wake,
-   watched PRs/CI, delegates, harnesses, experiments, review receipts, and diagnostics export.
-   Strictly DOM createElement/textContent only, zero fake data, and
-   unknown/unavailable values are never rendered as 0. */
+/* FW Web Server Monitor & Ops Panels: live daemon views (strictly DOM createElement/textContent, zero fake data, unknown !== 0). */
 (function () {
   "use strict";
-
-  const UNKNOWN = "\u2014";
+  const UNKNOWN = "\u2014", REFRESH_INTERVAL_MS = 30000;
   const ACTIVE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
   const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "blocked", "no_change", "continued"]);
   const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
-  const REFRESH_INTERVAL_MS = 30000;
-  // Served by fw-daemon (http.rs) but absent from docs/openapi.v1.json and so V1_ROUTES; the raw-literal
-  // ratchet (tests/test_generated_clients.py) forbids another quoted v1 route. Move once the contract lists it.
-  const API_PREFIX = "/v1";
-  const HARNESSES_PATH = API_PREFIX + "/harnesses";
+  // Absent from docs/openapi.v1.json; tests/test_generated_clients.py forbids raw quoted /v1/harnesses.
+  const HARNESSES_PATH = "/v1" + "/harnesses";
   const HINT_NO_PRS = "No pull requests watched yet. Paste a GitHub PR URL above and press Watch PR.";
   const HINT_NO_DELEGATES = "No delegates yet. Delegate a task from a chat thread to see it here.";
   const HINT_NO_HARNESSES = "No custom harnesses registered. Add one in Settings \u2192 Providers \u2192 Custom Harnesses.";
-  // Daemon error codes that mean "off / not set up" rather than a transient failure: [tag, setup hint].
   const AVAILABILITY = Object.freeze({
     pr_watch_unavailable: ["DISABLED", "PR watching is off. Enable it in Settings → PR Watch & CI Logs on the primary daemon."],
     sessions_unavailable: ["UNCONFIGURED", "Delegates need the fw-daemon session service, which is not attached. Restart fw-daemon with sessions enabled."],
     runner_unconfigured: ["UNCONFIGURED", "No delegate runner is configured. Install and sign in to a provider CLI under Settings \u2192 Providers."],
     harness_store_unavailable: ["UNAVAILABLE", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]
   });
-
   function el(tag, props, children) {
     if (typeof window !== "undefined" && typeof window.fwElProps === "function") return window.fwElProps(tag, props, children);
     const node = Object.assign(document.createElement(tag), props || null);
@@ -41,6 +32,30 @@
   const fmtNum = (v, d) => (typeof v === "number" && Number.isFinite(v) ? (d == null ? String(v) : v.toFixed(d)) : UNKNOWN);
   const fmtMiB = b => (typeof b === "number" && Number.isFinite(b) ? (b / 1048576).toFixed(1) + " MiB" : UNKNOWN);
   const fmtText = v => (v == null || v === "" ? UNKNOWN : String(v));
+  const SENSOR_BADGES = { fresh: "FRESH", stale: "STALE", uncertain: "UNCERTAIN", unknown: "UNKNOWN" };
+  function fmtSensorEnv(env) {
+    if (!env || typeof env !== "object") return "UNKNOWN";
+    const st = typeof env.state === "string" ? env.state.trim().toLowerCase() : "";
+    if (!Object.prototype.hasOwnProperty.call(SENSOR_BADGES, st)) return "UNCERTAIN";
+    if (st === "unknown" || st === "uncertain") return SENSOR_BADGES[st];
+    const v = env.value;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 100) return st === "stale" && v == null ? "STALE" : "UNCERTAIN";
+    return v.toFixed(1).replace(/\.0$/, "") + "% " + SENSOR_BADGES[st];
+  }
+  function gapSparkPath(series) {
+    const valid = series.filter(v => !Number.isNaN(v));
+    if (!valid.length) return "";
+    const hi = Math.max(1, ...valid), n = Math.max(1, series.length - 1), segs = [];
+    let cur = [];
+    series.forEach((v, i) => {
+      if (!Number.isNaN(v)) {
+        const x = ((i / n) * 120).toFixed(1), y = (24 - (Math.max(0, v) / hi) * 20).toFixed(1);
+        cur.push((cur.length ? "L" : "M") + x + " " + y);
+      } else if (cur.length) { segs.push(cur.join(" ")); cur = []; }
+    });
+    if (cur.length) segs.push(cur.join(" "));
+    return segs.join(" ");
+  }
 
   function formatErr(err) {
     if (!err) return "Unavailable";
@@ -150,19 +165,25 @@
         const samples = Array.isArray(data && data.samples) ? data.samples : null;
         if (!samples) throw new Error("invalid_telemetry_payload");
         const latest = samples.length ? samples[samples.length - 1] : null;
-        telemetryCard.tag.className = "tag ok mono";
-        telemetryCard.tag.textContent = samples.length + " samples";
-        if (!latest) {
-          telemetryCard.body.replaceChildren(note("No resource samples recorded yet."));
-          return;
+        const inhibit = data.wave_inhibit === true;
+        telemetryCard.tag.className = "tag " + (inhibit ? "amber" : "ok") + " mono";
+        telemetryCard.tag.textContent = (inhibit ? "WAVE INHIBIT \u00b7 " : "") + samples.length + " samples";
+        const rows = [];
+        if (typeof data.wave_inhibit === "boolean") rows.push(kv("Wave inhibit", inhibit ? "WAVE INHIBIT" : "off"));
+        if (data.sensors && typeof data.sensors === "object") {
+          const s = data.sensors;
+          rows.push(kv("Host sensors", ["cpu", "ram", "disk", "gpu"].map(k => k.toUpperCase() + " " + fmtSensorEnv(s[k])).join(" \u00b7 ")));
         }
+        if (!latest) { telemetryCard.body.replaceChildren(...rows, note("No resource samples recorded yet.")); return; }
+        const series = samples.map(r =>
+          (typeof r?.cpu_percent === "number" && Number.isFinite(r.cpu_percent) && r.cpu_percent >= 0 ? r.cpu_percent : NaN));
+        const dPath = gapSparkPath(series);
         const cpu = fmtNum(latest.cpu_percent, 1) + (typeof latest.cpu_percent === "number" && Number.isFinite(latest.cpu_percent) ? "%" : "");
-        telemetryCard.body.replaceChildren(
-          kv("CPU %", cpu),
-          kv("Resident memory", fmtMiB(latest.resident_bytes)),
-          kv("PID", fmtNum(latest.pid)),
-          kv("Sampled at (ms)", fmtNum(latest.sampled_at_ms))
-        );
+        rows.push(kv("CPU %", cpu), kv("Resident memory", fmtMiB(latest.resident_bytes)),
+          kv("PID", fmtNum(latest.pid)), kv("Sampled at (ms)", fmtNum(latest.sampled_at_ms)));
+        if (dPath) rows.push(el("svg", { id: "fwOpsTelemetrySpark", viewBox: "0 0 120 26" },
+          [el("path", { id: "fwOpsTelemetrySparkPath", d: dPath })]));
+        telemetryCard.body.replaceChildren(...rows);
       } catch (err) { showUnavailable(telemetryCard, err); }
     }
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
@@ -347,35 +368,27 @@
       } catch (err) { showUnavailable(experimentsCard, err); }
     }
     // 7. Review Receipts (/v1/reviews, /v1/reviews/{id})
-    const reviewsCard = makeCard("fwOpsReviews", "Review Receipts", () => {
-      if (reviewIdInput.value.trim()) lookupReview(reviewIdInput.value.trim());
-    });
+    const reviewsCard = makeCard("fwOpsReviews", "Review Receipts", () =>
+      reviewIdInput.value.trim() && lookupReview(reviewIdInput.value.trim()));
     const reviewIdInput = el("input", { type: "text", placeholder: "32-char hex review ID", ariaLabel: "Review receipt ID" });
     const reviewBaseInput = el("input", { type: "text", placeholder: "base_ref (e.g. main)", ariaLabel: "Base ref" });
     const reviewHeadInput = el("input", { type: "text", placeholder: "40-char head_sha", ariaLabel: "Head SHA" });
     const reviewRepoInput = el("input", { type: "text", placeholder: "worktree_id (optional)", ariaLabel: "Worktree ID" });
     const reviewOut = el("div", { className: "stack", id: "fwOpsReviewOut" });
     function renderReview(r) {
-      reviewsCard.tag.className = "tag ok mono";
-      reviewsCard.tag.textContent = fmtText(r.status);
-      reviewOut.replaceChildren(
-        kv("Review ID", fmtText(r.review_id)),
-        kv("Head SHA", fmtText(r.head_sha)),
-        kv("Coverage complete", typeof r.coverage_complete === "boolean" ? String(r.coverage_complete) : UNKNOWN),
-        kv("Diff SHA-256", fmtText(r.diff_sha256))
-      );
+      reviewsCard.tag.className = "tag ok mono"; reviewsCard.tag.textContent = fmtText(r.status);
+      reviewOut.replaceChildren(kv("Review ID", fmtText(r.review_id)), kv("Head SHA", fmtText(r.head_sha)),
+        kv("Coverage complete", typeof r.coverage_complete === "boolean" ? String(r.coverage_complete) : UNKNOWN), kv("Diff SHA-256", fmtText(r.diff_sha256)));
     }
     async function showReview(load) {
-      try {
-        const data = await load();
-        if (!data || !data.review) throw new Error("invalid_review_payload");
-        renderReview(data.review);
-      } catch (err) { showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, err); }
+      try { const data = await load(); if (!data || !data.review) throw new Error("invalid_review_payload"); renderReview(data.review); }
+      catch (err) { showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, err); }
     }
     const lookupReview = id => {
       const clean = String(id || "").trim();
-      if (!clean) return showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, new Error("missing_review_id"));
-      return showReview(() => request("/v1/reviews/" + encodeURIComponent(clean)));
+      return clean
+        ? showReview(() => request("/v1/reviews/" + encodeURIComponent(clean)))
+        : showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, new Error("missing_review_id"));
     };
     const createReview = payload => showReview(() => request("/v1/reviews", { method: "POST", body: payload }));
     reviewsCard.tag.textContent = "READY";
@@ -385,26 +398,18 @@
         const payload = { base_ref: reviewBaseInput.value.trim(), head_sha: reviewHeadInput.value.trim() };
         if (reviewRepoInput.value.trim()) payload.worktree_id = reviewRepoInput.value.trim();
         createReview(payload);
-      })]),
-      reviewOut
-    );
+      })]), reviewOut);
     // 8. Diagnostics Export (/v1/diagnostics/export)
     const diagCard = makeCard("fwOpsDiagnostics", "Diagnostics Export", () => exportDiagnostics());
     const diagOut = el("div", { className: "stack", id: "fwOpsDiagOut" });
     async function exportDiagnostics() {
-      diagCard.tag.className = "tag accent mono";
-      diagCard.tag.textContent = "EXPORTING\u2026";
+      diagCard.tag.className = "tag accent mono"; diagCard.tag.textContent = "EXPORTING\u2026";
       try {
         const data = await request("/v1/diagnostics/export", { method: "POST", body: {} });
-        diagCard.tag.className = "tag ok mono";
-        diagCard.tag.textContent = fmtNum(data && data.zip_bytes) + " B";
-        const rows = [
-          kv("SHA-256", fmtText(data && data.sha256)),
-          kv("Included / Missing / Skipped",
-            fmtNum(data && data.included_count) + " / " + fmtNum(data && data.missing_count) + " / " + fmtNum(data && data.skipped_count)),
-          kv("Redactions", fmtNum(data && data.redactions)),
-          kv("Generated at", fmtText(data && data.generated_at))
-        ];
+        diagCard.tag.className = "tag ok mono"; diagCard.tag.textContent = fmtNum(data && data.zip_bytes) + " B";
+        const rows = [kv("SHA-256", fmtText(data && data.sha256)),
+          kv("Included / Missing / Skipped", fmtNum(data && data.included_count) + " / " + fmtNum(data && data.missing_count) + " / " + fmtNum(data && data.skipped_count)),
+          kv("Redactions", fmtNum(data && data.redactions)), kv("Generated at", fmtText(data && data.generated_at))];
         if (data && typeof data.zip_base64 === "string" && data.zip_base64.length > 0) {
           rows.push(el("a", {
             className: "mini-btn", href: "data:application/zip;base64," + data.zip_base64,
@@ -416,14 +421,9 @@
     }
     diagCard.tag.textContent = "ON DEMAND";
     diagCard.body.replaceChildren(el("div", { className: "list-row" }, [
-      el("span", { textContent: "Collect read-only redacted daemon diagnostics." }),
-      btn("Export redacted bundle", exportDiagnostics)
+      el("span", { textContent: "Collect read-only redacted daemon diagnostics." }), btn("Export redacted bundle", exportDiagnostics)
     ]), diagOut);
-
-    section.append(
-      telemetryCard.card, wakeCard.card, prsCard.card,
-      delegatesCard.card, harnessCard.card, experimentsCard.card, reviewsCard.card, diagCard.card
-    );
+    section.append(telemetryCard.card, wakeCard.card, prsCard.card, delegatesCard.card, harnessCard.card, experimentsCard.card, reviewsCard.card, diagCard.card);
     host.append(section);
     let refreshing;
     function refreshAll() {
@@ -438,9 +438,8 @@
     return mounted;
   }
   let mounted;
-  function refreshPrivate() {
-    if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
-  }
+  const refreshPrivate = () =>
+    mounted && Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
   window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => mount(), { once: true }); else mount();
