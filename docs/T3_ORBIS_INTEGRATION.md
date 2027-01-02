@@ -63,7 +63,7 @@ Both GET routes use the daemon's normal bearer or session authentication. Config
 
 The daemon inspects allowlisted repositories and workspace roots. It prefers `orbis.json` over `t3.json`, checks the exact bytes against the skill directory's project trust store and reports trigger fingerprints without command text. Inspection neither grants command approval nor executes scripts.
 
-At startup the daemon discovers `userdata/statev2.sqlite` under `T3CODE_HOME` (default `~/.t3`). Once discovered, inaccessible or incompatible state blocks mutation. Managed worktree changes and subprocess delegates check active runs against canonical checkout paths. Local reservations cover the child lifetime. The external check is an admission snapshot. Preventing a new external run from starting after admission requires a lock shared by both processes.
+At startup the daemon discovers `userdata/statev2.sqlite` under `T3CODE_HOME` (default `~/.t3`). Once discovered, inaccessible or incompatible state blocks mutation. Orbis refuses to open the database if it, a `-wal`, `-shm` or `-journal` sidecar, or any parent folder is a symlink, junction or other reparse point. To keep T3 data on another drive, point `T3CODE_HOME` at the real folder instead of linking to it. Managed worktree changes and subprocess delegates check active runs against canonical checkout paths. Local reservations cover the child lifetime. The external check is an admission snapshot. Preventing a new external run from starting after admission requires a lock shared by both processes.
 
 ### Thread reads
 

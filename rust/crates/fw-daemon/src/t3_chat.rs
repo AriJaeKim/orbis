@@ -7,7 +7,7 @@ use crate::{
     t3_integration::bridge,
 };
 use fw_core::storage::VerifiedDir;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -97,11 +97,7 @@ mod connection {
 
     /// No open transaction, so waiting between queries never holds back T3's WAL.
     pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
-        let db =
-        Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
-        db.pragma_update(None, "trusted_schema", false)?;
-        Ok(db)
+        crate::t3_integration::open_state_db(&dir.join("statev2.sqlite"))
     }
 }
 /// One snapshot for several queries. T3 cannot reset its WAL until it is dropped, so

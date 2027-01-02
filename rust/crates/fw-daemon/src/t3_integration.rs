@@ -1,6 +1,7 @@
 //! Read-only bridge evidence. Repository commands are inspected, never executed.
 use crate::{
     live_routes::{LiveServices, LocalServiceProber},
+    storage::{regular_exists_no_follow, verify_parent_no_reparse},
     t3_quota::{T3QuotaConfig, project_quota},
     workspace_lease::GLOBAL_COORDINATOR,
     workspace_routes::WorkspaceRoots,
@@ -33,9 +34,34 @@ pub(crate) fn userdata() -> Option<PathBuf> {
 }
 
 pub(crate) fn state_path() -> Option<PathBuf> {
-    let path = userdata()?.join("statev2.sqlite");
-    // An installation discovered at startup must stay readable. Never create a missing DB.
-    (!matches!(path.try_exists(), Ok(false))).then_some(path)
+    installed_state_db(userdata()?.join("statev2.sqlite"))
+}
+
+/// An installation discovered at startup must stay readable. Never create a missing DB.
+/// A dangling link is not a missing DB: keep it so [`open_state_db`] refuses it.
+fn installed_state_db(path: PathBuf) -> Option<PathBuf> {
+    let absent =
+        matches!(path.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+    (!absent).then_some(path)
+}
+
+/// Open T3's state database read-only. SQLite ignores `NOFOLLOW` on Windows, so
+/// first refuse a redirected parent, database or sidecar.
+pub(crate) fn open_state_db(db: &Path) -> rusqlite::Result<Connection> {
+    let refused = |_| rusqlite::Error::InvalidPath(db.to_path_buf());
+    verify_parent_no_reparse(db).map_err(refused)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut file = db.as_os_str().to_owned();
+        file.push(suffix);
+        regular_exists_no_follow(Path::new(&file)).map_err(refused)?;
+    }
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    Ok(conn)
 }
 
 const UNKNOWN: &str = "active checkout state unavailable";
@@ -47,11 +73,7 @@ pub(crate) fn check_idle(
 ) -> Result<(), std::borrow::Cow<'static, str>> {
     use crate::shared_checkout_guard::{CheckoutIdleInput, CheckoutThread, assert_checkout_idle};
 
-    let conn =
-        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| UNKNOWN)?;
-    conn.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)
-        .and_then(|()| conn.pragma_update(None, "trusted_schema", false))
-        .map_err(|_| UNKNOWN)?;
+    let conn = open_state_db(db).map_err(|_| UNKNOWN)?;
     // Legacy projection_threads doesn't contain v2 threads. Keep archived runs, and
     // use LEFT JOIN so orphaned active records cannot silently grant permission.
     let mut query = conn
@@ -285,7 +307,10 @@ pub(crate) fn status(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::worktrees::{WorktreeError, tests::TempGitFixture};
+    use crate::{
+        storage::tests::{TempDir, create_dir_redirect, remove_dir_redirect},
+        worktrees::{WorktreeError, tests::TempGitFixture},
+    };
 
     #[test]
     fn compatibility_files_share_fingerprints_but_changes_revoke_trust() {
@@ -412,5 +437,118 @@ pub(crate) mod tests {
         assert_eq!(usage_snapshot(&cache, now).unwrap()["sessions"], 4);
         cache["entries"][0]["summary"]["sources"][0]["distinctSessions"] = Value::Null;
         assert!(usage_snapshot(&cache, now).is_none());
+    }
+
+    #[test]
+    fn state_db_opens_distrust_the_stored_schema() {
+        let root = TempDir::new("t3-state-pragma");
+        let path = root.path().join("statev2.sqlite");
+        drop(active_parent(&path));
+        for db in [
+            open_state_db(&path).unwrap(),
+            crate::t3_chat::open(root.path()).unwrap(),
+        ] {
+            let trusted: i64 = db
+                .pragma_query_value(None, "trusted_schema", |r| r.get(0))
+                .unwrap();
+            assert_eq!(trusted, 0);
+        }
+    }
+
+    fn assert_state_db_refused(dir: &Path) {
+        let path = dir.join("statev2.sqlite");
+        for opened in [open_state_db(&path), crate::t3_chat::open(dir)] {
+            assert!(matches!(opened, Err(rusqlite::Error::InvalidPath(_))));
+        }
+        assert_eq!(
+            check_idle(&path, dir, "", &["worktree"]).unwrap_err(),
+            UNKNOWN
+        );
+    }
+
+    #[test]
+    fn state_db_rejects_redirected_parent_database_and_sidecars() {
+        let root = TempDir::new("t3-state-redirect");
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        drop(active_parent(&target.join("statev2.sqlite")));
+        let before = std::fs::read(target.join("statev2.sqlite")).unwrap();
+
+        // The directory holding the database, then a directory further up.
+        let linked = root.path().join("linked");
+        create_dir_redirect(&linked, &target).unwrap();
+        assert_state_db_refused(&linked);
+        remove_dir_redirect(&linked);
+        let nested = target.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        drop(active_parent(&nested.join("statev2.sqlite")));
+        create_dir_redirect(&linked, &target).unwrap();
+        assert_state_db_refused(&linked.join("nested"));
+        remove_dir_redirect(&linked);
+
+        // A redirect sitting at the database name or a sidecar name.
+        for (index, name) in [
+            "statev2.sqlite",
+            "statev2.sqlite-wal",
+            "statev2.sqlite-shm",
+            "statev2.sqlite-journal",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = root.path().join(format!("case-{index}"));
+            std::fs::create_dir(&dir).unwrap();
+            if index > 0 {
+                drop(active_parent(&dir.join("statev2.sqlite")));
+            }
+            create_dir_redirect(&dir.join(name), &target).unwrap();
+            assert_state_db_refused(&dir);
+            remove_dir_redirect(&dir.join(name));
+        }
+        assert_eq!(
+            std::fs::read(target.join("statev2.sqlite")).unwrap(),
+            before
+        );
+        assert!(!target.join("statev2.sqlite-wal").exists());
+    }
+
+    #[test]
+    fn state_db_rejects_file_symlinks() {
+        let root = TempDir::new("t3-state-file-link");
+        let target = root.path().join("outside.sqlite");
+        drop(active_parent(&target));
+        for name in ["statev2.sqlite", "statev2.sqlite-wal"] {
+            let dir = root.path().join(format!("{name}-case"));
+            std::fs::create_dir(&dir).unwrap();
+            if name != "statev2.sqlite" {
+                drop(active_parent(&dir.join("statev2.sqlite")));
+            }
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&target, dir.join(name));
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_file(&target, dir.join(name));
+            // Windows needs Developer Mode or elevation for file symlinks.
+            // The junction cases above cover reparse rejection without either.
+            if cfg!(windows) && linked.is_err() {
+                return;
+            }
+            linked.unwrap();
+            assert_state_db_refused(&dir);
+        }
+    }
+
+    #[test]
+    fn only_a_plainly_missing_state_db_counts_as_not_installed() {
+        let root = TempDir::new("t3-state-discovery");
+        let path = root.path().join("statev2.sqlite");
+        assert_eq!(installed_state_db(path.clone()), None);
+        // Link first, then remove the target, so the link dangles.
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        create_dir_redirect(&path, &gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert_eq!(installed_state_db(path.clone()), Some(path.clone()));
+        assert!(open_state_db(&path).is_err());
+        remove_dir_redirect(&path);
     }
 }
