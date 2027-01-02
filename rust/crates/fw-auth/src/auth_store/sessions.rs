@@ -71,11 +71,24 @@ pub(super) fn grant_session(
     s.sessions
         .retain(|session| now < session.last || State::active(session, s.session_epoch, now)
             || peer_renewal::renewable(session, s.session_epoch, now));
+    let is_peer = browser.is_none();
     if s.sessions.len() >= MAX_SESSIONS {
-        // An expired enrollment gives way before any session that still works.
-        let expired = s.sessions.iter()
-            .position(|session| now >= session.last && !State::active(session, s.session_epoch, now));
-        s.sessions.remove(expired.unwrap_or(0));
+        // An expired enrollment gives way before any session that still works;
+        // peer sessions give way before active owner sessions.
+        let victim = s
+            .sessions
+            .iter()
+            .position(|session| now >= session.last && !State::active(session, s.session_epoch, now))
+            .or_else(|| s.sessions.iter().position(|session| session.peer));
+        match victim {
+            Some(index) => {
+                s.sessions.remove(index);
+            }
+            None if is_peer => return Ok(AuthResult::Denied),
+            None => {
+                s.sessions.remove(0);
+            }
+        }
     }
     s.sessions.push(Session {
         environment: Some(environment),
@@ -167,4 +180,76 @@ pub fn check_session(
         }
     }
     Ok((false, remaining))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RuntimeEnvironment::Production;
+
+    #[test]
+    fn peer_session_churn_never_evicts_active_owner_sessions() {
+        let (root, _) = super::super::tests::fixture();
+        let grant = |at, src: &str, browser| {
+            let tx = Transaction::load(&root).unwrap();
+            grant_session(tx, Production, digest(src), at, browser).unwrap()
+        };
+        let AuthResult::Granted(owner_session) = grant(1, "local", Some(false)) else {
+            panic!("owner session denied");
+        };
+        let AuthResult::Granted(owner_persistent) = grant(1, "local", Some(true)) else {
+            panic!("persistent owner session denied");
+        };
+
+        let mut peer_ids = Vec::new();
+        for i in 0..(MAX_SESSIONS + 12) {
+            let src = format!("100.64.0.{i}");
+            let AuthResult::Granted(peer_id) = grant(1, &src, None) else {
+                panic!("peer session {i} denied");
+            };
+            peer_ids.push((src, peer_id));
+        }
+
+        let tx = Transaction::load(&root).unwrap();
+        assert_eq!(tx.state.sessions.len(), MAX_SESSIONS);
+        drop(tx);
+        for id in [&owner_session, &owner_persistent] {
+            assert!(
+                check_session(&root, Production, "local", 2, Some(id), false, false)
+                    .unwrap()
+                    .0
+            );
+        }
+        // Oldest peer was evicted; newest peer remains valid.
+        let (old_src, old_id) = &peer_ids[0];
+        let (new_src, new_id) = peer_ids.last().unwrap();
+        assert!(!check_session(&root, Production, old_src, 2, Some(old_id), false, true).unwrap().0);
+        assert!(check_session(&root, Production, new_src, 2, Some(new_id), false, true).unwrap().0);
+    }
+
+    #[test]
+    fn peer_session_denied_when_store_is_full_of_active_owner_sessions() {
+        let (root, _) = super::super::tests::fixture();
+        let mut owner_ids = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            let tx = Transaction::load(&root).unwrap();
+            let AuthResult::Granted(id) =
+                grant_session(tx, Production, digest("local"), 1, Some(false)).unwrap()
+            else {
+                panic!("owner session denied");
+            };
+            owner_ids.push(id);
+        }
+        let tx = Transaction::load(&root).unwrap();
+        assert!(matches!(
+            grant_session(tx, Production, digest("100.64.0.1"), 2, None).unwrap(),
+            AuthResult::Denied
+        ));
+        let tx = Transaction::load(&root).unwrap();
+        assert_eq!(tx.state.sessions.len(), MAX_SESSIONS);
+        assert!(tx.state.sessions.iter().all(|s| !s.peer));
+        for id in &owner_ids {
+            assert!(tx.state.session_index(Production, &digest(id), Some(2), false).is_some());
+        }
+    }
 }

@@ -325,13 +325,36 @@ fn revoke(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<
         return Err(trust_error(cause));
     }
     // The pin is already revoked, so the peer can no longer renew. End what it renewed before.
-    if input.key_id.is_none()
-        && matches!(crate::auth_store::enabled(root), Ok(true))
-        && let Err(cause) = crate::auth_store::revoke_peer(root, &id)
-    {
-        eprintln!("peer session revocation: {cause}");
+    if input.key_id.is_none() {
+        let session_result = match crate::auth_store::enabled(root) {
+            Ok(false) => Ok(()),
+            Ok(true) => crate::auth_store::revoke_peer(root, &id).map(drop),
+            Err(cause) => Err(cause),
+        };
+        if let Err(cause) = session_result {
+            eprintln!("peer session revocation: {cause}");
+            return Err(session_revocation_failed(ctx));
+        }
     }
     finish_trust_mutation(ctx)
+}
+
+fn session_revocation_failed(ctx: IdentityAuditCtx<'_>) -> Response {
+    const CODE: &str = "peer_session_revocation_failed";
+    const REASON: &str = "session_revocation_failed";
+    let audit_error = audit_identity(ctx, "partial", true, Some(CODE), Some(REASON), None);
+    let mut body = json!({
+        "schema_version": SCHEMA_VERSION,
+        "error": { "code": CODE },
+        "committed": true,
+        "reason": REASON,
+    });
+    if let Some(code) = audit_error {
+        body["audit_error"] = json!(code);
+    }
+    let mut response = error(503, "peer_session_revocation_failed");
+    response.replace_json(&body);
+    response
 }
 
 fn key_error(cause: KeyStoreError) -> Response {
@@ -370,5 +393,125 @@ fn trust_error(cause: TrustStoreError) -> Response {
             eprintln!("peer identity trust store: {other}");
             error(503, "peer_identity_unavailable")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_store::{self, AuthResult, RuntimeEnvironment};
+    use crate::peer_identity::keys::HostKeyStore;
+    use crate::storage::tests::TempDir;
+
+    fn revoke_request(root: &Path, peer_id: &str) -> Response {
+        let toggles = ToggleStore::new(root);
+        let body = serde_json::to_vec(&json!({ "peer_id": peer_id })).unwrap();
+        let mut raw = format!(
+            "POST /v1/peers/identity/revoke HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        let head = parse_head(&raw).unwrap();
+        respond(&head, Some(&toggles), Utc::now())
+    }
+
+    fn pin_fixture(state: &Path, key_dir: &Path, peer_id: &str) {
+        let key = HostKeyStore::load_or_create(key_dir, peer_id, 1).unwrap();
+        PeerTrustStore::pin_peer(state, peer_id, None, key.public_key(), None, 1).unwrap();
+    }
+
+    #[test]
+    fn revoke_fails_closed_with_503_when_auth_store_revocation_fails() {
+        let state = TempDir::new("peer-revoke-503");
+        let key_dir = TempDir::new("peer-revoke-503-k");
+        let peer_id = "worker-fail.example.org";
+        pin_fixture(state.path(), key_dir.path(), peer_id);
+        auth_store::init(state.path(), "owner", "correct horse battery staple").unwrap();
+        // Corrupt the encrypted auth store so enabled() is true and revoke_peer() fails.
+        std::fs::write(state.path().join("auth").join("auth.enc"), b"corrupt-auth").unwrap();
+
+        let resp = revoke_request(state.path(), peer_id);
+        assert_eq!(resp.status, 503);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "peer_session_revocation_failed");
+        assert_eq!(body["committed"], true);
+        assert_eq!(body["reason"], "session_revocation_failed");
+        assert!(body.get("audit_error").is_none(), "{body}");
+        assert!(!String::from_utf8_lossy(&resp.body).contains("corrupt-auth"));
+        assert!(!String::from_utf8_lossy(&resp.body).contains("auth.enc"));
+
+        // Trust pin revocation already committed.
+        let snap = PeerTrustStore::snapshot(state.path()).unwrap();
+        assert!(snap.peers.iter().any(|p| p.peer_id == peer_id && p.revoked));
+
+        let rows = crate::operator_outcomes::read_outcomes(state.path()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "peer_identity.revoke");
+        assert_eq!(rows[0].target, peer_id);
+        assert_eq!(rows[0].outcome, "partial");
+        assert!(rows[0].committed);
+        assert_eq!(rows[0].error.as_deref(), Some("peer_session_revocation_failed"));
+        assert_eq!(rows[0].reason.as_deref(), Some("session_revocation_failed"));
+
+        // Audit write failure still returns 503 and surfaces audit_error.
+        let key_dir_two = TempDir::new("peer-revoke-503-k2");
+        let peer_two = "worker-audit.example.org";
+        pin_fixture(state.path(), key_dir_two.path(), peer_two);
+        crate::operator_outcomes::FAIL_APPEND.set(true);
+        let resp = revoke_request(state.path(), peer_two);
+        assert_eq!(resp.status, 503);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["error"]["code"], "peer_session_revocation_failed");
+        assert_eq!(body["audit_error"], crate::operator_outcomes::AUDIT_WRITE_FAILED_CODE);
+    }
+
+    #[test]
+    fn revoke_succeeds_and_removes_renewed_peer_session_when_auth_store_is_healthy() {
+        let state = TempDir::new("peer-revoke-ok");
+        let key_dir = TempDir::new("peer-revoke-ok-k");
+        let peer_id = "worker-ok.example.org";
+        pin_fixture(state.path(), key_dir.path(), peer_id);
+        auth_store::init(state.path(), "owner", "correct horse battery staple").unwrap();
+        let now = Utc::now().timestamp().max(1) as u64;
+        let AuthResult::Granted(session_id) = auth_store::issue(
+            state.path(),
+            RuntimeEnvironment::Production,
+            "100.64.0.9",
+            now,
+            "owner",
+            "correct horse battery staple",
+            None,
+        )
+        .unwrap() else {
+            panic!("peer session grant failed");
+        };
+        assert!(
+            auth_store::renew_peer(
+                state.path(),
+                RuntimeEnvironment::Production,
+                "100.64.0.9",
+                now,
+                &session_id,
+                peer_id,
+            )
+            .unwrap()
+        );
+
+        let resp = revoke_request(state.path(), peer_id);
+        assert_eq!(resp.status, 200);
+        assert!(
+            !auth_store::check_session(
+                state.path(),
+                RuntimeEnvironment::Production,
+                "100.64.0.9",
+                now,
+                Some(&session_id),
+                false,
+                true,
+            )
+            .unwrap()
+            .0
+        );
     }
 }
