@@ -10,9 +10,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import re
+import stat
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -432,6 +435,26 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _write_report_json(dest: Path, report: dict) -> None:
+    reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if dest.is_symlink() or getattr(dest, "is_junction", lambda: False)() or (
+        os.path.lexists(dest) and bool(getattr(dest.lstat(), "st_file_attributes", 0) & reparse_bit)
+    ):
+        raise ValueError(f"refusing to write JSON report through link or junction: {dest}")
+    raw_json = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".bench-xmem-", suffix=".json.tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_json)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, dest)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--topics", type=int, nargs="+", default=[20, 60, 160])
@@ -446,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run(args.topics, args.seed, args.repeats, args.extraction_recall)
     print(render(report))
     if args.json:
-        args.json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_report_json(args.json, report)
     return 0
 
 

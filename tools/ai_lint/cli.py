@@ -23,6 +23,7 @@ from tools.ai_lint.common import (
     REPO_ROOT,
     RULE_ALIASES,
     SUPPORTED_RULES,
+    atomic_write_text,
     format_jsonl,
     git_changed_files,
     git_list_files,
@@ -72,7 +73,7 @@ def _build_baseline(root: Path) -> dict[str, object]:
     long_fns: dict[str, int] = {}
     unread_consts: set[str] = set()
     for path in rust_files:
-        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        rel = rel_posix(path, root)
         text = read_text_lf(path)
         for item in scan_allow_attrs(text, rel):
             allow_keys.add(f"{item['path']}|{item['symbol']}|{item['lint']}|{item['cfg']}")
@@ -267,8 +268,8 @@ def _run(argv: list[str] | None) -> int:
             sys.stdout.write(payload)
         else:
             try:
-                Path(args.jsonl).write_text(payload, encoding="utf-8", newline="\n")
-            except OSError as exc:
+                atomic_write_text(Path(args.jsonl), payload)
+            except LintError as exc:
                 print(f"error: cannot write --jsonl output {args.jsonl}: {exc}", file=sys.stderr)
                 return 2
         for d in errors[:20]:

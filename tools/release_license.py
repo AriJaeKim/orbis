@@ -1,6 +1,7 @@
 """Signing seed reads, offline license validation and atomic output."""
 from datetime import datetime, timezone
 import os
+import stat
 import tempfile
 from .release_profiles import (ED, Stop)
 
@@ -46,30 +47,50 @@ def _valid_license_pubkey(key):
             and ED._compress(ED._scalar_mult(ED._Q, point)) == identity)
 
 
+def _is_link_or_reparse(path):
+    if os.path.islink(path) or getattr(os.path, 'isjunction', lambda _p: False)(path):
+        return True
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+
+
 def _write_license_file(out, raw_bytes, force=False):
     out = os.path.abspath(out)
-    if os.path.islink(out):
+    if _is_link_or_reparse(out):
         raise Stop('refusing to write through symlink %s' % out)
     if os.path.lexists(out) and not force:
         raise Stop('refusing to overwrite %s (pass --force to replace)' % out)
     folder = os.path.dirname(out)
     if folder and not os.path.isdir(folder):
-        os.makedirs(folder)
-    if not force:
-        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, 'wb') as f:
-            f.write(raw_bytes)
-        return out
+        os.makedirs(folder, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.license-', dir=folder or '.')
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(raw_bytes)
+            f.flush()
+            os.fsync(f.fileno())
         if os.name != 'nt':
             os.chmod(tmp, 0o644)
-        os.replace(tmp, out)
-    except Exception:
-        try:
+        if force:
+            os.replace(tmp, out)
+        elif os.name == 'nt':
+            try:
+                os.rename(tmp, out)
+            except FileExistsError:
+                raise Stop('refusing to overwrite %s (pass --force to replace)' % out)
+        else:
+            try:
+                os.link(tmp, out)
+            except FileExistsError:
+                raise Stop('refusing to overwrite %s (pass --force to replace)' % out)
             os.unlink(tmp)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         except OSError:
             pass
         raise

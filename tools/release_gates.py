@@ -301,18 +301,25 @@ def check_debt(current, previous, allow_unchanged_reason=None):
     return before, after
 
 
+GIT_TIMEOUT_S = 30
+
+
 def _try_git(repo, *args):
     """Stripped output of a git command, or None when git cannot run or the command fails."""
     try:
-        done = subprocess.run(['git', *args], cwd=repo, capture_output=True, encoding='utf-8')
-    except OSError:
+        done = subprocess.run(['git', *args], cwd=repo, capture_output=True,
+                              encoding='utf-8', errors='replace', timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     return None if done.returncode else done.stdout.strip()
 
 
 def _git(repo, *args, hint=''):
     try:
-        done = subprocess.run(['git', *args], cwd=repo, capture_output=True, encoding='utf-8')
+        done = subprocess.run(['git', *args], cwd=repo, capture_output=True,
+                              encoding='utf-8', errors='replace', timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise Stop('git %s timed out%s' % (' '.join(args), hint))
     except OSError as e:
         raise Stop('cannot run git (%s)%s' % (e, hint))
     if done.returncode:

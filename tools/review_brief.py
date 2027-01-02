@@ -13,10 +13,13 @@ import argparse
 from dataclasses import dataclass
 from itertools import groupby
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from typing import Iterable, Optional
 
 SCHEMA_VERSION = 1
@@ -78,17 +81,20 @@ def _check_proc(tool: str, args: tuple[str, ...], proc: subprocess.CompletedProc
     return proc.stdout
 
 
-def _run_git(repo: Path, *args: str) -> str:
+def _exec_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=repo, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
+        return subprocess.run(
+            ["git", "-c", "core.quotePath=false", *args], cwd=repo, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
         )
     except OSError as exc:
         raise BriefError(f"failed to run git: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         raise BriefError(f"command timed out: git {' '.join(args[:3])}") from exc
-    return _check_proc("git", args, proc)
+
+
+def _run_git(repo: Path, *args: str) -> str:
+    return _check_proc("git", args, _exec_git(repo, *args))
 
 
 def _run_gh(repo: Path, *args: str) -> str:
@@ -120,11 +126,7 @@ def _resolve_merge_base(repo: Path, base_sha: str, head_sha: str) -> str:
 
 
 def _is_ancestor(repo: Path, ancestor_sha: str, descendant_sha: str) -> bool:
-    proc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-        cwd=repo, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
-    )
+    proc = _exec_git(repo, "merge-base", "--is-ancestor", ancestor_sha, descendant_sha)
     if proc.returncode in (0, 1):
         return proc.returncode == 0
     detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
@@ -168,15 +170,9 @@ def _count_changed_lines(repo: Path, diff_base: str, head_sha: str) -> int:
 
 
 def recommend_effort(
-    *,
-    prev_head_sha: Optional[str],
-    head_sha: str,
-    prev_head_is_ancestor: Optional[bool],
-    commit_count: int,
-    changed_files: int,
-    changed_lines: int,
-    max_commits: int = DELTA_RECHECK_MAX_COMMITS,
-    max_files: int = DELTA_RECHECK_MAX_FILES,
+    *, prev_head_sha: Optional[str], head_sha: str, prev_head_is_ancestor: Optional[bool],
+    commit_count: int, changed_files: int, changed_lines: int,
+    max_commits: int = DELTA_RECHECK_MAX_COMMITS, max_files: int = DELTA_RECHECK_MAX_FILES,
     max_changed_lines: int = DELTA_RECHECK_MAX_CHANGED_LINES,
 ) -> EffortRecommendation:
     """Choose recommended review effort; mirrors fw-daemon review_process.rs."""
@@ -189,11 +185,7 @@ def recommend_effort(
         return EffortRecommendation(DEFAULT_EFFORT, False, "non_linear_history")
     if commit_count <= 0:
         return EffortRecommendation(DEFAULT_EFFORT, False, "missing_delta_commits")
-    if (
-        commit_count <= max_commits
-        and changed_files <= max_files
-        and changed_lines <= max_changed_lines
-    ):
+    if commit_count <= max_commits and changed_files <= max_files and changed_lines <= max_changed_lines:
         return EffortRecommendation(DELTA_RECHECK_EFFORT, True, "targeted_delta_recheck")
     return EffortRecommendation(DEFAULT_EFFORT, False, "delta_exceeds_recheck_bounds")
 
@@ -225,11 +217,7 @@ def _extract_symbols(changed_files: Iterable[str], unified_diff: str, max_symbol
 
 
 def _discover_callers(
-    repo: Path,
-    head_sha: str,
-    changed_files: list[str],
-    symbols: list[str],
-    max_caller_lines: int,
+    repo: Path, head_sha: str, changed_files: list[str], symbols: list[str], max_caller_lines: int,
 ) -> tuple[list[dict[str, object]], int, bool]:
     changed_set = set(changed_files)
     seen_keys: set[tuple[str, int, str]] = set()
@@ -237,11 +225,7 @@ def _discover_callers(
     prefix = f"{head_sha}:"
 
     for symbol in symbols:
-        proc = subprocess.run(
-            ["git", "grep", "-n", "-I", "-F", "-w", "--", symbol, head_sha],
-            cwd=repo, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_SECONDS, check=False,
-        )
+        proc = _exec_git(repo, "grep", "-n", "-I", "-F", "-w", "--", symbol, head_sha)
         if proc.returncode not in (0, 1):
             detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
             raise BriefError(f"git grep failed for {symbol!r}: {detail}")
@@ -290,14 +274,9 @@ def _bound_diff(unified_diff: str, max_diff_bytes: int, diff_base: str, head_sha
 
 
 def build_review_brief(
-    *,
-    repo: Path,
-    base: Optional[str] = None,
-    head: Optional[str] = None,
-    pr: Optional[int] = None,
-    prev_head: Optional[str] = None,
-    max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES,
-    max_caller_lines: int = DEFAULT_MAX_CALLER_LINES,
+    *, repo: Path, base: Optional[str] = None, head: Optional[str] = None,
+    pr: Optional[int] = None, prev_head: Optional[str] = None,
+    max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES, max_caller_lines: int = DEFAULT_MAX_CALLER_LINES,
     max_symbols: int = DEFAULT_MAX_SYMBOLS,
 ) -> dict[str, object]:
     if max_diff_bytes <= 0:
@@ -314,13 +293,7 @@ def build_review_brief(
         pr_meta = _resolve_pr_metadata(repo, pr)
         base_ref = base or str(pr_meta["base_oid"])
         head_ref = head or str(pr_meta["head_oid"])
-        pr_info = {
-            "number": pr_meta["number"],
-            "title": pr_meta["title"],
-            "url": pr_meta["url"],
-            "base_ref": pr_meta["base_ref"],
-            "head_ref": pr_meta["head_ref"],
-        }
+        pr_info = {k: pr_meta[k] for k in ("number", "title", "url", "base_ref", "head_ref")}
     else:
         base_ref = str(base)
         head_ref = head or "HEAD"
@@ -343,9 +316,9 @@ def build_review_brief(
     commits_in_range = int(commit_count_raw) if commit_count_raw.isdigit() else 0
 
     changed_files = sorted(
-        line.strip()
-        for line in _run_git(repo, "diff", "--name-only", diff_base_sha, head_sha).splitlines()
-        if line.strip()
+        entry.replace("\\", "/")
+        for entry in _run_git(repo, "diff", "-z", "--name-only", diff_base_sha, head_sha).split("\0")
+        if entry
     )
     diff_stat = _run_git(repo, "diff", "--no-color", "--stat", diff_base_sha, head_sha).rstrip("\n")
     changed_lines = _count_changed_lines(repo, diff_base_sha, head_sha)
@@ -457,33 +430,55 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _write_output(output_arg: Optional[str], rendered: str) -> None:
+    if not output_arg:
+        try:
+            sys.stdout.write(rendered)
+        except UnicodeEncodeError:
+            enc = sys.stdout.encoding or "utf-8"
+            sys.stdout.write(rendered.encode(enc, errors="replace").decode(enc, errors="replace"))
+        return
+    dest = Path(output_arg)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if dest.is_symlink() or getattr(dest, "is_junction", lambda: False)() or (
+        os.path.lexists(dest) and bool(getattr(dest.lstat(), "st_file_attributes", 0) & reparse)
+    ):
+        raise BriefError(f"refusing to write through link or junction: {dest}")
+    tmp: Optional[Path] = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw = tempfile.mkstemp(prefix=".brief-", suffix=".tmp", dir=str(dest.parent))
+        tmp = Path(raw)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(rendered.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+        tmp = None
+    except OSError as exc:
+        raise BriefError(f"cannot write output {dest}: {exc}") from exc
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
         packet = build_review_brief(
-            repo=Path(args.repo),
-            base=args.base,
-            head=args.head,
-            pr=args.pr,
-            prev_head=args.prev_head,
-            max_diff_bytes=args.max_diff_bytes,
-            max_caller_lines=args.max_caller_lines,
-            max_symbols=args.max_symbols,
+            repo=Path(args.repo), base=args.base, head=args.head, pr=args.pr,
+            prev_head=args.prev_head, max_diff_bytes=args.max_diff_bytes,
+            max_caller_lines=args.max_caller_lines, max_symbols=args.max_symbols,
         )
+        rendered = (
+            json.dumps(packet, separators=(",", ":"), sort_keys=True) + "\n"
+            if args.format == "json" else render_markdown(packet)
+        )
+        _write_output(args.output, rendered)
     except BriefError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
-    if args.format == "json":
-        rendered = json.dumps(packet, separators=(",", ":"), sort_keys=True) + "\n"
-    else:
-        rendered = render_markdown(packet)
-
-    if args.output:
-        Path(args.output).write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
     return 0
 
 
