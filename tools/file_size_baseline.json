@@ -384,12 +384,6 @@
       "lineage_id": "rust/crates/fw-core/src/provider_capabilities.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-core/src/rag_compact.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1895,
-      "lineage_id": "rust/crates/fw-core/src/rag_compact.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-core/src/rag_directory.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1157,
@@ -418,12 +412,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1212,
       "lineage_id": "rust/crates/fw-daemon/src/html_render_safety.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/rag_sqlite.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2890,
-      "lineage_id": "rust/crates/fw-daemon/src/rag_sqlite.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/slot_refill_publisher.rs": {
@@ -486,12 +474,6 @@
       "lineage_id": "rust/crates/fw-mcp/src/sources.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-mcp/src/tools/rag_search.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1228,
-      "lineage_id": "rust/crates/fw-mcp/src/tools/rag_search.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-mcp/src/tools/usage_history.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1434,
@@ -547,6 +529,7 @@
     "rust/crates/fw-cli/src/doctor.rs": "rust/crates/fw-cli/src/doctor.rs",
     "rust/crates/fw-core/src/direct_cli_runner.rs": "rust/crates/fw-core/src/direct_cli_runner.rs",
     "rust/crates/fw-core/src/maximize_usage.rs": "rust/crates/fw-core/src/maximize_usage.rs",
+    "rust/crates/fw-core/src/rag_compact.rs": "rust/crates/fw-core/src/rag_compact.rs",
     "rust/crates/fw-core/src/skills_guard.rs": "rust/crates/fw-core/src/skills_guard.rs",
     "rust/crates/fw-core/src/standalone_cutover.rs": "rust/crates/fw-core/src/standalone_cutover.rs",
     "rust/crates/fw-daemon/src/ad_hoc.rs": "rust/crates/fw-daemon/src/ad_hoc.rs",
@@ -583,6 +566,7 @@
     "rust/crates/fw-daemon/src/provider_ingest.rs": "rust/crates/fw-daemon/src/provider_ingest.rs",
     "rust/crates/fw-daemon/src/rag_collections.rs": "rust/crates/fw-daemon/src/rag_collections.rs",
     "rust/crates/fw-daemon/src/rag_indexer.rs": "rust/crates/fw-daemon/src/rag_indexer.rs",
+    "rust/crates/fw-daemon/src/rag_sqlite.rs": "rust/crates/fw-daemon/src/rag_sqlite.rs",
     "rust/crates/fw-daemon/src/rag_vector_provider.rs": "rust/crates/fw-daemon/src/rag_vector_provider.rs",
     "rust/crates/fw-daemon/src/repo_updater.rs": "rust/crates/fw-daemon/src/repo_updater.rs",
     "rust/crates/fw-daemon/src/runner.rs": "rust/crates/fw-daemon/src/runner.rs",
@@ -606,6 +590,7 @@
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
     "rust/crates/fw-mcp/src/tools/delegate_tools.rs": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",
+    "rust/crates/fw-mcp/src/tools/rag_search.rs": "rust/crates/fw-mcp/src/tools/rag_search.rs",
     "rust/crates/fw-mcp/src/tools/team_gate.rs": "rust/crates/fw-mcp/src/tools/team_gate.rs",
     "rust/crates/fw-mcp/tests/lesson_tools_tests.rs": "rust/crates/fw-mcp/tests/lesson_tools_tests.rs",
     "tests/test_gate_receipt.py": "tests/test_gate_receipt.py",

@@ -188,7 +188,13 @@ pub(super) fn index(
                 end = start + pos;
             }
             let id = chunk.insert(params![heading_id, start as i64, end as i64])?;
-            fts.execute(params![id, breadcrumb, &text[start..end]])?;
+            let chunk_body = crate::rag_sqlite::headers::prepend_context_header(
+                repo,
+                file,
+                &breadcrumb,
+                &text[start..end],
+            );
+            fts.execute(params![id, breadcrumb, chunk_body])?;
             start = end;
         }
     }

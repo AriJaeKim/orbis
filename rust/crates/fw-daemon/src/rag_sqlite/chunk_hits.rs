@@ -187,11 +187,17 @@ impl Probe<'_> {
                 .max(blen_u64 / CHARS_PER_TOKEN_EST)
                 .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
         };
+        let source = self.source_or_default(row.source);
+        let snippet = if self.excerpts && !row.snippet.is_empty() {
+            headers::prepend_context_header(&source, &row.path, "", &row.snippet)
+        } else {
+            row.snippet
+        };
         RawRagProbeHit {
             symbol: String::new(),
-            snippet: row.snippet,
+            snippet,
             path: row.path,
-            source: self.source_or_default(row.source),
+            source,
             kind: kind_or(row.kind, DEFAULT_DOCS_KIND),
             lines,
             score: Some(round_score(score)),

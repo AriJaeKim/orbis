@@ -559,17 +559,7 @@
     "b53517ce813074decd7d"
   ],
   "crates/fw-daemon/src/rag_sqlite.rs": [
-    "f06d7f3ced0496df7846",
-    "ea1c1139ee0bedba557b",
-    "1e297b03064563646ee5",
-    "bca1a7aba4d7f9477011",
-    "06bf30b5186ec7d6e23e",
-    "1cabf08a8f8ff04edeb9",
-    "4a028a26fe75452ff630",
-    "5ee677e3092fffd4c8e4",
-    "394dd2e9047e333601c8",
-    "bc23769272502153b4e5",
-    "39556ea17410ce19eb54"
+    "f06d7f3ced0496df7846"
   ],
   "crates/fw-daemon/src/rag_sqlite/project_scope.rs": [
     "21013e11811704bfa9ec"
