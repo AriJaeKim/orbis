@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Handle one `tools/call` for `rag_search`.
-pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+pub(super) fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
     let parsed = parse_args(args)?;
     let endpoint = match Endpoint::load(skill_dir) {
         Ok(ep) => ep,

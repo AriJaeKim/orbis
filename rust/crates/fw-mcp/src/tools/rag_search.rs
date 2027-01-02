@@ -7,10 +7,11 @@
 //! ([`MAX_RAG_MCP_BYTES`]), and never reports unknown metrics as `0`.
 #![forbid(unsafe_code)]
 
-use crate::tools::{read_only_annotations, MAX_FIELDS_LENGTH};
-use serde_json::{json, Value};
+use crate::tools::{read_only_annotations, BadArguments, ToolOutput, MAX_FIELDS_LENGTH};
+use serde_json::{json, Map, Value};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 
 pub(super) use fw_core::loopback_client::percent_encode;
 pub use fw_core::loopback_client::{
@@ -30,7 +31,7 @@ pub(crate) use http_transport::{loopback_exchange, loopback_request};
 pub(super) use http_transport::{
     checked_response, exchange_json, http_status_error, validated_run_id, Exchange,
 };
-pub use query::{execute_search, handle_call};
+pub use query::execute_search;
 
 /// MCP tool name registered in `tools/list` and `tools/call`.
 pub const TOOL_NAME: &str = "rag_search";
@@ -70,6 +71,11 @@ pub const RAG_THREADS_SEARCH_PATH: &str = "/v1/rag/threads/search";
 pub const RAG_PROBE_PATH: &str = "/v1/rag/probe";
 /// Daemon route for active RAG engine metadata.
 pub const RAG_ENGINE_PATH: &str = "/v1/rag/engine";
+
+/// Handle one `tools/call` for `rag_search`.
+pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+    query::handle_call(skill_dir, args)
+}
 
 /// Compact MCP `tools/list` descriptor for `rag_search`.
 pub fn descriptor() -> Value {
