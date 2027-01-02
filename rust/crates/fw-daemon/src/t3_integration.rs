@@ -18,7 +18,6 @@ use fw_core::{
         UsageSourceStatus, merge_usage,
     },
 };
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -288,6 +287,7 @@ pub(crate) fn status(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use rusqlite::Connection;
     use crate::{
         storage::tests::{TempDir, create_dir_redirect, remove_dir_redirect},
         worktrees::{WorktreeError, tests::TempGitFixture},
