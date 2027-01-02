@@ -374,14 +374,18 @@ describe("App browser hosted daemon mode", () => {
       const urls = fetchMock.mock.calls.map(([u]) => String(u));
       expect(urls).toContain(`${ROUTE_THREADS}?view=summary&include_children=1&cursor=web2`);
       expect(urls).not.toContain(ROUTE_THREADS);
-      expect(urls.filter(url => url.startsWith(`${ROUTE_THREADS}/`))).toEqual([
-        expect.stringMatching(/^\/v1\/threads\/thr-web-1\?max_bytes=\d+$/),
-      ]);
+      expect(urls.filter(url => url.startsWith(`${ROUTE_THREADS}/`))).toEqual([]);
       expect(urls).toContain(ROUTE_DELEGATES);
       expect(urls).toContain(ROUTE_PROVIDERS);
     });
 
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
+    await waitFor(() => {
+      const urls = fetchMock.mock.calls.map(([u]) => String(u));
+      expect(urls.filter(url => url.startsWith(`${ROUTE_THREADS}/`))).toEqual([
+        expect.stringMatching(/^\/v1\/threads\/thr-web-1\?max_bytes=\d+$/),
+      ]);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Threads/i }));
     await waitFor(() => {
       expect(screen.getByText("Hosted Browser Thread", { selector: ".threads-row-title" })).toBeTruthy();

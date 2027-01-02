@@ -27,12 +27,19 @@ import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from
 /// shows its unavailable state instead of invented values.
 
 type Json = Record<string, unknown>;
-type Method = "GET" | "POST" | "PUT" | "PATCH";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /// Replies from these routes do not stamp `schema_version`.
-const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
+const PROJECT_MEMORY_PREFIX = V1_ROUTES.getProjectsProjectIdMemory.split("{")[0];
+const UNSTAMPED = new Set<string>([
+  V1_ROUTES.getRagContents,
+  V1_ROUTES.getBacklog,
+  V1_ROUTES.getLocalLlmStatus,
+]);
 const stamped = (route: string) =>
-  !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
+  !UNSTAMPED.has(route)
+  && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"))
+  && !(route.startsWith(PROJECT_MEMORY_PREFIX) && route.includes("/memory"));
 
 let statusGetInFlight: Promise<Json> | null = null;
 

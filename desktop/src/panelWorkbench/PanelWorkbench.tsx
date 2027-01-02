@@ -1,4 +1,6 @@
-import { Component, Suspense, useCallback, useContext, useMemo, useState, type ReactNode, type SyntheticEvent } from "react";
+import {
+  Component, Suspense, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode, type SyntheticEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatContext";
 import type { DataSourceKind } from "../daemonApi";
@@ -26,6 +28,8 @@ export interface PanelWorkbenchProps {
   initialPanelId?: string;
   /// External navigation request; incrementing `seq` switches panels without remounting the workbench.
   requestedPanel?: PanelNavRequest;
+  /// Reports whether the Workbench Chat composer panel is currently visible.
+  onChatVisibleChange?: (visible: boolean) => void;
 }
 
 /// Fixed, user-facing text per connection state. Never a token, path or raw error.
@@ -98,7 +102,9 @@ function RetainedChat({ connected, panel }: { connected: boolean; panel: Workben
   ), [panel, thread, writable]);
 }
 
-export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId, requestedPanel }: PanelWorkbenchProps) {
+export function PanelWorkbench({
+  sourceKind, live = true, visible = true, initialPanelId, requestedPanel, onChatVisibleChange,
+}: PanelWorkbenchProps) {
   const [selectedId, setSelectedId] = useState<string>(() => {
     const candidate = requestedPanel && requestedPanel.seq > 0 ? requestedPanel.id : initialPanelId;
     return candidate && findWorkbenchPanel(candidate) ? candidate : WORKBENCH_PANELS[0].id;
@@ -111,6 +117,13 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
     }
   }
   const selected = findWorkbenchPanel(selectedId) ?? WORKBENCH_PANELS[0];
+  const chatVisible = Boolean(visible && chatPanel && selected.id === chatPanel.id);
+  useLayoutEffect(() => {
+    onChatVisibleChange?.(chatVisible);
+    return () => {
+      if (chatVisible) onChatVisibleChange?.(false);
+    };
+  }, [chatVisible, onChatVisibleChange]);
   // Create the portal target only when the chat slot first enters the document.
   // Reattach the same target on return, preserving React state and pending receipts.
   const [chatTarget, setChatTarget] = useState<HTMLDivElement | null>(null);
