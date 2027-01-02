@@ -19,10 +19,40 @@ const page = rawPage();
 const parts = [...shell.matchAll(DIRECTIVE)].map(match => match[1]);
 const files = ["index.html", ...parts].map(name => [name, readFileSync("web/" + name, "utf8")]);
 
+// Comments and script bodies are found by indexOf scans, not by regex filters.
+function withoutComments(source) {
+  let kept = "";
+  let done = 0;
+  for (let at = source.indexOf("<!--"); at >= 0; at = source.indexOf("<!--", done)) {
+    const close = source.indexOf("-->", at + 4);
+    if (close < 0) break;
+    kept += source.slice(done, at);
+    done = close + 3;
+  }
+  return kept + source.slice(done);
+}
+
+/** Empties the named elements, in any letter case. Without keepTags their tags go too. */
+function withoutRawText(source, names, keepTags) {
+  const lower = source.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  let kept = "";
+  let done = 0;
+  for (let at = lower.indexOf("<"); at >= 0; at = lower.indexOf("<", Math.max(at + 1, done))) {
+    const name = names.find(tag => lower.startsWith(tag, at + 1) && !/\w/.test(lower[at + 1 + tag.length] ?? ""));
+    if (!name) continue;
+    const open = lower.indexOf(">", at);
+    const close = open < 0 ? -1 : lower.indexOf("</" + name + ">", open + 1);
+    if (close < 0) continue;
+    const end = close + name.length + 3;
+    kept += keepTags ? source.slice(done, open + 1) + source.slice(close, end) : source.slice(done, at);
+    done = end;
+  }
+  return kept + source.slice(done);
+}
+
 /** Every element closes inside the file that opens it, except the document wrapper of the shell. */
 function unbalanced(source) {
-  const markup = source.replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/(<(script|style)\b[^>]*>)[\s\S]*?(<\/\2>)/gi, "$1$3");
+  const markup = withoutRawText(withoutComments(source), ["script", "style"], true);
   const open = [];
   const problems = [];
   for (const [tag, slash, raw] of markup.matchAll(/<(\/?)([a-zA-Z][\w:-]*)(?:"[^"]*"|'[^']*'|[^'">])*>/g)) {
@@ -62,7 +92,7 @@ test("the stitched page is whole", () => {
   assert.ok(!page.includes("<!--#part"), "unresolved or nested directive");
   assert.ok(Buffer.byteLength(page) <= MAX_PAGE_BYTES);
   assert.deepEqual(unbalanced(page), []);
-  const ids = [...page.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "").matchAll(/<[a-z][^<>]*?\sid="([^"]+)"/g)];
+  const ids = [...withoutRawText(page, ["script"], false).matchAll(/<[a-z][^<>]*?\sid="([^"]+)"/g)];
   const seen = new Set();
   assert.deepEqual(ids.map(match => match[1]).filter(id => seen.size === seen.add(id).size), []);
 });
