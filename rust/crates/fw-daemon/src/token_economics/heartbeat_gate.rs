@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
 #[cfg(windows)]
 use fw_core::windows_host::DirChangeWatch;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 pub(super) const CADENCE: Duration = Duration::from_secs(60);
 
