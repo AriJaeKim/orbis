@@ -148,9 +148,7 @@ impl LoopbackServer {
                 sockets: Vec::new(),
             };
             listener.set_nonblocking(false)?;
-            capacity.listening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)[active.index] = true;
+            lock_unpoisoned(&capacity.listening)[active.index] = true;
             while capacity.wait(self, &overflow) {
                 #[cfg(test)]
                 self.dispatch_test

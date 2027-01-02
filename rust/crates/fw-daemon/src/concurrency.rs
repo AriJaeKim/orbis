@@ -223,10 +223,7 @@ impl<Q: WorkQueue> Worker<Q> {
                 if state.closed {
                     return;
                 }
-                state = worker
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                state = worker.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
         })?;
         Ok(Self {
@@ -237,11 +234,10 @@ impl<Q: WorkQueue> Worker<Q> {
 
     fn wait_while(&self, mut pending: impl FnMut(&WorkerState<Q>) -> bool) {
         let WorkerShared { state, changed } = &*self.shared;
-        drop(
-            changed
-                .wait_while(lock_unpoisoned(state), |state| pending(state))
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let mut state = lock_unpoisoned(state);
+        while pending(&state) {
+            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     fn drain(&self) {
@@ -475,13 +471,10 @@ mod tests {
     #[test]
     fn keyed_lock_releases_during_unwind_and_can_reuse_key() {
         let lock = KeyedLock::new();
-        assert!(
-            catch_unwind(|| {
-                let _held = lock.lock(BUSY);
-                panic!("unwind while holding the key");
-            })
-            .is_err()
-        );
+        assert!(catch_unwind(|| {
+            let _held = lock.lock(BUSY);
+            panic!("unwind while holding the key");
+        }).is_err());
         assert!(lock.active_keys().is_empty());
         let guard = lock.lock(BUSY);
         assert_eq!(lock.active_keys(), [BUSY]);
@@ -503,28 +496,15 @@ mod tests {
             let entered_alias = entered.clone();
             let queue = &queue;
             scope.spawn(move || {
-                queue
-                    .with_file_mutation_lock(&alias, || {
-                        entered_alias.send("alias").unwrap();
-                        Ok(())
-                    })
-                    .unwrap()
+                queue.with_file_mutation_lock(&alias, || entered_alias.send("alias").map_err(io::Error::other)).unwrap()
             });
             let deadline = Instant::now() + WAIT;
             while queue.files.slots.lock().unwrap()[&key].is_empty() {
-                assert!(
-                    Instant::now() < deadline,
-                    "alias did not register for the held file"
-                );
+                assert!(Instant::now() < deadline, "alias did not register for the held file");
                 thread::yield_now();
             }
             scope.spawn(move || {
-                queue
-                    .with_file_mutation_lock(&distinct, || {
-                        entered.send("distinct").unwrap();
-                        Ok(())
-                    })
-                    .unwrap()
+                queue.with_file_mutation_lock(&distinct, || entered.send("distinct").map_err(io::Error::other)).unwrap()
             });
             assert_eq!(observed.recv_timeout(WAIT).unwrap(), "distinct");
             assert!(observed.try_recv().is_err());
@@ -564,26 +544,15 @@ mod tests {
         let queue = FileMutationQueue::new();
         let path = Path::new("future-file");
         assert_eq!(
-            queue
-                .with_file_mutation_lock(path, || Err::<(), _>(io::Error::other("error")))
-                .unwrap_err()
-                .kind(),
+            queue.with_file_mutation_lock(path, || Err::<(), _>(io::Error::other("error"))).unwrap_err().kind(),
             io::ErrorKind::Other
         );
         assert!(queue.files.active_keys().is_empty());
-        assert!(
-            catch_unwind(|| {
-                let _ = queue.with_file_mutation_lock::<()>(path, || panic!("mutation unwound"));
-            })
-            .is_err()
-        );
+        assert!(catch_unwind(|| {
+            let _ = queue.with_file_mutation_lock::<()>(path, || panic!("mutation unwound"));
+        }).is_err());
         assert!(queue.files.active_keys().is_empty());
-        assert_eq!(
-            queue
-                .with_file_mutation_lock(path, || Ok("retried"))
-                .unwrap(),
-            "retried"
-        );
+        assert_eq!(queue.with_file_mutation_lock(path, || Ok("retried")).unwrap(), "retried");
         assert!(queue.files.active_keys().is_empty());
         assert!(
             queue
@@ -602,8 +571,7 @@ mod tests {
                 gate.recv_timeout(WAIT).unwrap();
             }
             Ok::<(), ()>(())
-        })
-        .unwrap();
+        }).unwrap();
         worker.enqueue(BUSY, 0).unwrap();
         assert_eq!(seen.recv_timeout(WAIT).unwrap(), (BUSY, 0));
         worker.enqueue(OTHER, 0).unwrap();
@@ -654,16 +622,10 @@ mod tests {
                 worker.drain_key(&BUSY);
                 drained.send(()).unwrap();
             });
-            assert_eq!(
-                done.recv_timeout(BLOCKED_CHECK),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            );
+            assert_eq!(done.recv_timeout(BLOCKED_CHECK), Err(mpsc::RecvTimeoutError::Timeout));
             release.send(()).unwrap();
             assert_eq!(seen.recv_timeout(WAIT).unwrap(), 1);
-            assert_eq!(
-                done.recv_timeout(BLOCKED_CHECK),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            );
+            assert_eq!(done.recv_timeout(BLOCKED_CHECK), Err(mpsc::RecvTimeoutError::Timeout));
             release.send(()).unwrap();
             done.recv_timeout(WAIT).unwrap();
         });
@@ -681,8 +643,7 @@ mod tests {
                 gate.recv_timeout(WAIT).unwrap();
             }
             Ok::<(), ()>(())
-        })
-        .unwrap();
+        }).unwrap();
         worker.enqueue(0).unwrap();
         assert_eq!(seen.recv_timeout(WAIT).unwrap(), 0);
         worker.enqueue(1).unwrap();
@@ -694,10 +655,7 @@ mod tests {
                 worker.shutdown().unwrap();
                 stopped.send(()).unwrap();
             });
-            assert_eq!(
-                done.recv_timeout(BLOCKED_CHECK),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            );
+            assert_eq!(done.recv_timeout(BLOCKED_CHECK), Err(mpsc::RecvTimeoutError::Timeout));
             release.send(()).unwrap();
             done.recv_timeout(WAIT).unwrap();
         });
@@ -771,30 +729,60 @@ mod tests {
         assert!(lock.try_lock(OTHER).is_some());
     }
 
+    fn assert_poisoned_wait<Q: WorkQueue>(
+        shared: &WorkerShared<Q>,
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        wait: impl FnOnce() + Send,
+    ) {
+        entered.recv_timeout(WAIT).unwrap();
+        thread::scope(|s| {
+            let (tx, done) = mpsc::channel();
+            s.spawn(move || {
+                wait();
+                tx.send(()).unwrap();
+            });
+            assert!(done.recv_timeout(BLOCKED_CHECK).is_err());
+            shared.changed.notify_all();
+            assert!(done.recv_timeout(BLOCKED_CHECK).is_err());
+            release.send(()).unwrap();
+            done.recv_timeout(WAIT).unwrap();
+        });
+    }
+
     #[test]
     fn workers_recover_from_poisoned_state_including_drop() {
-        let (tx, rx) = mpsc::channel();
-        let drainable =
-            DrainableWorker::new(NonZeroUsize::MIN, move |v| tx.send(v)).unwrap();
+        let (started, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let drainable = DrainableWorker::new(NonZeroUsize::MIN, move |_| {
+            started.send(()).unwrap();
+            gate.recv_timeout(WAIT)
+        }).unwrap();
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = lock_unpoisoned(&drainable.worker.shared.state);
+            let _g = lock_unpoisoned(&drainable.worker.shared.state);
             panic!("poison worker state");
         }));
         assert!(drainable.worker.shared.state.is_poisoned());
         assert_eq!(drainable.failure_count(), 0);
         drainable.enqueue(BUSY).unwrap();
-        drainable.drain();
-        assert_eq!(rx.recv_timeout(WAIT).unwrap(), BUSY);
+        assert_poisoned_wait(&drainable.worker.shared, entered, release, || drainable.drain());
         assert!(catch_unwind(AssertUnwindSafe(|| drop(drainable))).is_ok());
-        let (ktx, krx) = mpsc::channel();
-        let coalescing = KeyedCoalescingWorker::new(move |&k, v| ktx.send((k, v))).unwrap();
+
+        let (kstarted, kentered) = mpsc::channel();
+        let (krelease, kgate) = mpsc::channel();
+        let coalescing = KeyedCoalescingWorker::new(move |_, _| {
+            kstarted.send(()).unwrap();
+            kgate.recv_timeout(WAIT)
+        }).unwrap();
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = lock_unpoisoned(&coalescing.worker.shared.state);
+            let _g = lock_unpoisoned(&coalescing.worker.shared.state);
             panic!("poison coalescing state");
         }));
+        assert!(coalescing.worker.shared.state.is_poisoned());
         coalescing.enqueue(BUSY, 1).unwrap();
-        coalescing.drain_key(&BUSY);
-        assert_eq!(krx.recv_timeout(WAIT).unwrap(), (BUSY, 1));
+        assert_poisoned_wait(&coalescing.worker.shared, kentered, krelease, || {
+            coalescing.drain_key(&BUSY);
+        });
         assert!(catch_unwind(AssertUnwindSafe(|| drop(coalescing))).is_ok());
     }
 }

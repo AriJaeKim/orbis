@@ -11,6 +11,15 @@ mod estop_reserve;
 mod readiness;
 
 const WAIT: Duration = Duration::from_secs(15);
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+const DRAIN_POLL: Duration = Duration::from_millis(5);
+
+fn wait_for_active_connections(server: &LoopbackServer, at_most: usize) {
+    let deadline = Instant::now() + DRAIN_WAIT;
+    while server.active_connections() > at_most && Instant::now() < deadline {
+        thread::sleep(DRAIN_POLL);
+    }
+}
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
     let server = Arc::new(server);
@@ -373,12 +382,7 @@ fn health_and_shutdown_bypass_a_stalled_response_writer() {
     assert_eq!(&prefix, b"HTTP/1.1 200 OK");
     probes(addr);
     // The last probe's server worker may still be dropping its connection slot.
-    const PROBE_DRAIN_WAIT: Duration = Duration::from_millis(500);
-    const PROBE_DRAIN_POLL: Duration = Duration::from_millis(5);
-    let drain_deadline = Instant::now() + PROBE_DRAIN_WAIT;
-    while server.active_connections() > 1 && Instant::now() < drain_deadline {
-        thread::sleep(PROBE_DRAIN_POLL);
-    }
+    wait_for_active_connections(&server, 1);
     assert_eq!(
         server.active_connections(),
         1,
@@ -546,5 +550,6 @@ fn v1_keep_alive_sse_streams_and_shutdown_wakes_idle_connection() {
     closed(&mut idle);
     let mut tail = String::new();
     sse.read_to_string(&mut tail).unwrap();
+    wait_for_active_connections(&server, 0);
     assert_eq!(server.active_connections(), 0);
 }
